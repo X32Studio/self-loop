@@ -1,20 +1,22 @@
-name: verify
+name: test
 on:
   push:
-    branches: [main, 'ci/**']
-  pull_request:
-    branches: [main, 'ci/**']
+    branches: [loop/v1, master, 'ci/**']
 permissions:
   contents: read
 jobs:
-  unit:
-    name: unit (${{ matrix.os }})
-    timeout-minutes: 45
+  suite:
+    name: suite (${{ matrix.platform }})
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
+        include:
+          - platform: self-hosted-linux-arm64
+            labels: [self-hosted, Linux, ARM64, self-loop-ci]
+          - platform: self-hosted-macos-arm64
+            labels: [self-hosted, macOS, ARM64, self-loop-ci]
+    runs-on: ${{ matrix.labels }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,42 +25,64 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
-      - name: Configure Git identity for test repositories
+      - name: git identity for the tests' own repositories
+        shell: bash
         run: |
-          git config --global user.name "self-loop CI"
-          git config --global user.email "ci@self-loop.invalid"
-          git config --global init.defaultBranch main
-          git config --global gc.auto 0
-          git config --global maintenance.auto false
-      - name: Run unit suite with relay
+          git config --local user.name "self-loop CI"
+          git config --local user.email "ci@self-loop.invalid"
+          git config --local init.defaultBranch main
+      - name: suite and acceptance under the host suite lock
+        shell: bash
         env:
-          SELF_LOOP_RELAY_DIR: ${{ runner.temp }}/self-loop-ci-relay
-        run: node scripts/suite-green.mjs --repo . --sha HEAD --command "node --test scripts/test" --format node-test --relay
-
-  acceptance:
-    name: acceptance (${{ matrix.os }})
-    timeout-minutes: 45
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
-          persist-credentials: false
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-      - name: Configure Git identity for test repositories
+          GIT_AUTHOR_NAME: self-loop CI
+          GIT_AUTHOR_EMAIL: ci@self-loop.invalid
+          GIT_COMMITTER_NAME: self-loop CI
+          GIT_COMMITTER_EMAIL: ci@self-loop.invalid
+          GIT_CONFIG_COUNT: "3"
+          GIT_CONFIG_KEY_0: init.defaultBranch
+          GIT_CONFIG_VALUE_0: main
+          GIT_CONFIG_KEY_1: gc.auto
+          GIT_CONFIG_VALUE_1: "0"
+          GIT_CONFIG_KEY_2: maintenance.auto
+          GIT_CONFIG_VALUE_2: "false"
         run: |
-          git config --global user.name "self-loop CI"
-          git config --global user.email "ci@self-loop.invalid"
-          git config --global init.defaultBranch main
-          git config --global gc.auto 0
-          git config --global maintenance.auto false
-      - name: Run acceptance suite with relay
-        env:
-          SELF_LOOP_RELAY_DIR: ${{ runner.temp }}/self-loop-ci-relay
-        run: node scripts/suite-green.mjs --repo . --sha HEAD --command "node --test acceptance" --format node-test --relay
+          deadline=$((SECONDS + 600))
+          if [ "$RUNNER_OS" = Linux ]; then
+            command -v flock >/dev/null
+            exec 9>>/tmp/self-loop-full-suite.lock
+            while :; do
+              if flock -w 10 9; then
+                if node --input-type=module -e '
+                  import { readFileSync } from "node:fs";
+                  const load = Number(readFileSync("/proc/loadavg", "utf8").split(" ")[0]);
+                  const match = readFileSync("/proc/meminfo", "utf8").match(/^MemAvailable:\s+(\d+) kB$/m);
+                  const available = match ? Number(match[1]) * 1024 : NaN;
+                  console.log(JSON.stringify({load1: load, availableGiB: available / 2 ** 30}));
+                  process.exit(load <= 14 && available >= 16 * 2 ** 30 ? 0 : 1);
+                '; then
+                  break
+                fi
+                flock -u 9
+              fi
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "Host suite admission timed out" >&2
+                exit 1
+              fi
+              sleep 10
+            done
+          elif [ "$RUNNER_OS" = macOS ]; then
+            suite_lock=/tmp/self-loop-full-suite.lock.d
+            until mkdir "$suite_lock" 2>/dev/null; do
+              if [ "$SECONDS" -ge "$deadline" ]; then
+                echo "Host suite lock unavailable; inspect owner before removing a stale lock" >&2
+                exit 1
+              fi
+              sleep 10
+            done
+            trap 'rmdir "$suite_lock"' EXIT
+          else
+            echo "Unsupported runner OS" >&2
+            exit 1
+          fi
+          export SELF_LOOP_RELAY_DIR="${SELF_LOOP_RELAY_DIR:-${HOME:-/tmp}/.self-loop/ci-relay}"
+          node scripts/suite-green.mjs --repo . --sha HEAD --command "node --test scripts/test acceptance" --format node-test --relay

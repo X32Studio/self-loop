@@ -12,7 +12,7 @@ export function gitTopLevel(dir) {
   try { return realpathSync(top); } catch { return resolve(top); }
 }
 
-export function splitIgnoreLines(buf) {
+function splitIgnoreLines(buf) {
   const lines = [];
   for (let start = 0; start < buf.length; ) {
     const nl = buf.indexOf(0x0a, start);

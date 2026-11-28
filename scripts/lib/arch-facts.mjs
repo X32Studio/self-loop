@@ -4,6 +4,7 @@ import { mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSyn
 import { tmpdir } from "node:os";
 import { join, posix } from "node:path";
 import { ANTI_ROT_THRESHOLDS, antiRotBreaches, scanAntiRot } from "./anti-rot.mjs";
+import { isAncestorFast } from "./dag.mjs";
 import { blobs, git, gitOk, regularFiles, run } from "./git-plumbing.mjs";
 
 export const ARCH_THRESHOLDS = Object.freeze({
@@ -82,7 +83,7 @@ function resolveImport(fromPath, spec, knownFiles) {
 
 function collectChurn(productRepo, baselineSha, sha, extSet, limits) {
   if (!baselineSha || baselineSha === sha) return [];
-  if (!gitOk(productRepo, "merge-base", "--is-ancestor", baselineSha, sha)) return [];
+  if (!isAncestorFast(productRepo, baselineSha, sha)) return [];
   const raw = run(
     "git",
     ["-C", productRepo, "log", "--first-parent", "--name-only", "--format=%x00%H", `${baselineSha}..${sha}`],

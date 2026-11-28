@@ -1,9 +1,4 @@
-// The heartbeat (design §2.6, §6.1): the OS scheduler runs `tick` every HEARTBEAT_MINUTES with nobody in a session and
-// no harness involved; launchd on macOS, cron elsewhere. Every path it runs is in the release worktree (D-0002, D-0004:
-// live commands run a reviewed release, never the development clone a round is editing). A release worktree is a
-// checkout whose HEAD is detached at the tag v<VERSION> of its own VERSION file, a plain X.Y.Z (a prerelease such as
-// 0.4.4-v1.5 is a round's candidate, never installed; D-0008, D-0015 item 4), whose tagged commit holds
-// scripts/self-loop.mjs, and whose tracked files have no local changes: what runs is what was tagged.
+// D-0002, D-0004, D-0008, D-0014, D-0015
 import { spawnSync } from "node:child_process";
 import { accessSync, constants, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
@@ -13,15 +8,14 @@ import { real } from "./registry.mjs";
 import { HEARTBEAT_MINUTES } from "./thresholds.mjs";
 import { isRelease, parseVersion } from "./version.mjs";
 
-export const LABEL = "self-loop.heartbeat";
-export const CRON_TAG = "# self-loop heartbeat";
-export const ENTRY = join("scripts", "self-loop.mjs");
+const LABEL = "self-loop.heartbeat";
+const CRON_TAG = "# self-loop heartbeat";
+const ENTRY = join("scripts", "self-loop.mjs");
 const SYSTEM_PATH = ["/usr/bin", "/bin", "/usr/sbin", "/sbin"];
 
 const git = (dir, ...argv) => spawnSync("git", ["-C", dir, ...argv], { encoding: "utf8" });
 
-/** Why `dir` is not a release worktree; null when it is. */
-export function releaseProblem(dir) {
+function releaseProblem(dir) {
   const top = git(dir, "rev-parse", "--show-toplevel");
   if (top.status !== 0) return "not a Git checkout";
   if (real(top.stdout.trim()) !== real(dir)) return "not the top of its checkout";
@@ -34,16 +28,12 @@ export function releaseProblem(dir) {
   const tags = git(dir, "tag", "--points-at", "HEAD").stdout.split("\n").map(t => t.trim());
   if (!tags.includes(tag)) return `HEAD is not tagged ${tag}`;
   if (git(dir, "cat-file", "-e", `HEAD:${ENTRY}`).status !== 0) return `${tag} has no ${ENTRY} (it predates the heartbeat; upgrade the release first)`;
-  const changes = git(dir, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no"); // reads, never refreshes the index
+  const changes = git(dir, "--no-optional-locks", "status", "--porcelain", "--untracked-files=no");
   if (changes.status !== 0 || changes.stdout.trim()) return `tracked files have local changes, so it does not run ${tag}`;
   if (!existsSync(join(dir, ENTRY))) return `${ENTRY} is missing from the working tree`;
   return null;
 }
 
-/**
- * The release the heartbeat runs: --release (which must be one), else the running skill checkout when it is a release,
- * else the one release worktree of the skill's repository. None or several is a usage error naming them.
- */
 export function resolveRelease({ skill, release }) {
   if (release) {
     const problem = releaseProblem(release);
@@ -60,15 +50,13 @@ export function resolveRelease({ skill, release }) {
   throw new UsageError(`several release worktrees: ${releases.join(", ")}; pass --release <release worktree>`);
 }
 
-/** The first executable named `name` on the PATH. */
 function which(name, path = process.env.PATH ?? "") {
   for (const dir of path.split(delimiter).filter(Boolean)) {
-    try { accessSync(join(dir, name), constants.X_OK); return join(dir, name); } catch { /* next */ }
+    try { accessSync(join(dir, name), constants.X_OK); return join(dir, name); } catch {}
   }
   return null;
 }
 
-/** The facts of one heartbeat entry: node, the release entry point, the owner store, the log and a PATH holding git and gh. */
 export function heartbeatEntry({ release, store, home = homedir(), node = process.execPath }) {
   const tools = [dirname(node), ...["git", "gh"].map(t => which(t)).filter(Boolean).map(dirname)];
   return { release, store, node, log: join(home, ".self-loop", "heartbeat.log"), path: [...new Set([...tools, ...SYSTEM_PATH])].join(":") };
@@ -77,7 +65,6 @@ export function heartbeatEntry({ release, store, home = homedir(), node = proces
 const xml = text => String(text).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&apos;");
 const argv = ({ release, store, node }) => [node, join(release, ENTRY), "tick", "--owner-store", store];
 
-/** A launchd agent that runs tick every `minutes`. */
 export function launchdPlist({ release, store, node, log, path, minutes = HEARTBEAT_MINUTES }) {
   const string = value => `<string>${xml(value)}</string>`;
   return [
@@ -103,7 +90,6 @@ const schedule = minutes => minutes < 60 && 60 % minutes === 0 ? `*/${minutes} *
   : minutes % 60 === 0 && 24 % (minutes / 60) === 0 ? `0 ${minutes === 60 ? "*" : `*/${minutes / 60}`} * * *`
   : (() => { throw new Error(`HEARTBEAT_MINUTES ${minutes} has no cron schedule`); })();
 
-/** One crontab line that runs tick every `minutes`, tagged so install and uninstall find it. `%` is escaped for cron. */
 export function cronLine({ release, store, node, log, path, minutes = HEARTBEAT_MINUTES }) {
   const [bin, entry, ...rest] = argv({ release, store, node });
   const command = `cd ${quote(release)} && PATH=${quote(path)} ${quote(bin)} ${quote(entry)} ${rest.slice(0, 2).join(" ")} ${quote(rest[2])} >> ${quote(log)} 2>&1`;
@@ -133,7 +119,6 @@ function writeCrontab(lines) {
 
 const untagged = text => text.split("\n").filter(line => line && !line.endsWith(CRON_TAG));
 
-/** Install (or replace) the heartbeat. Returns what it did, one line each. */
 export function install(entry, { platform, home = homedir() }) {
   mkdirSync(dirname(entry.log), { recursive: true });
   if (platform === "launchd") {
@@ -149,7 +134,6 @@ export function install(entry, { platform, home = homedir() }) {
   return ["crontab: one tagged heartbeat line"];
 }
 
-/** Remove the heartbeat; other launchd agents and crontab lines stay. */
 export function uninstall({ platform, home = homedir() }) {
   if (platform === "launchd") {
     run("launchctl", ["bootout", `${domain()}/${LABEL}`]);
@@ -160,7 +144,6 @@ export function uninstall({ platform, home = homedir() }) {
   return ["crontab: heartbeat line removed"];
 }
 
-/** The dry run: both entries, as the scheduler would get them. */
 export function dryRun(entry, { home = homedir() } = {}) {
   return [`# launchd agent, written to ${plistFile(home)} and loaded with launchctl bootstrap ${domain()}`, launchdPlist(entry).trimEnd(),
     "", "# cron line, added to the crontab", cronLine(entry)].join("\n");

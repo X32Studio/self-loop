@@ -207,3 +207,47 @@ test('R49-1 forecast arithmetic resolves same-plan handoff-ID needs equivalently
   assert.deepEqual(rHandoff.forecast.conditionalOn, rPkg.forecast.conditionalOn);
   assert.ok(!rHandoff.forecast.conditionalOn.some(c => /b: readiness and external release/.test(c)));
 });
+
+test('single-pass loadForecastHistory handles intervening commits, add, modify, delete, and merge commits', t => {
+  const f = fixture(t), mainBranch = git(f.repo, 'rev-parse', '--abbrev-ref', 'HEAD');
+  for (let i = 0; i < 6; i++) { f.write(`docs/unrelated-${i}.md`, `note ${i}\n`); f.commit(); }
+  const first = f.publish(f.observation());
+  const baseBranch = git(f.repo, 'rev-parse', 'HEAD');
+  git(f.repo, 'checkout', '-qb', 'branch-a', baseBranch);
+  const oA = f.observation();
+  oA.outlook.basedOn = baseBranch; oA.parents = [f.ref(first)]; oA.outlook.change.reason = 'branch-a';
+  const pathA = f.publish(oA);
+  const tipA = git(f.repo, 'rev-parse', 'HEAD');
+  git(f.repo, 'checkout', '-q', mainBranch);
+  for (let i = 0; i < 4; i++) { f.write(`docs/main-${i}.md`, `main ${i}\n`); f.commit(); }
+  git(f.repo, 'merge', '--no-ff', '-qm', 'merge branch-a', tipA);
+  const merged = git(f.repo, 'rev-parse', 'HEAD');
+  const clean = loadForecastHistory(f.repo, merged, f.plan.id);
+  assert.deepEqual(clean.errors, []);
+  assert.equal(clean.observations.length, 2);
+  assert.deepEqual(clean.observations.map(o => o.ref.path), [first, pathA]);
+  assert.deepEqual(clean.publicationRefs, clean.observations.map(o => o.ref));
+  git(f.repo, 'checkout', '-qb', 'branch-b', merged);
+  f.write('docs/side.md', 'side\n'); f.commit();
+  const tipB = git(f.repo, 'rev-parse', 'HEAD');
+  git(f.repo, 'checkout', '-q', mainBranch);
+  f.write('docs/main-after.md', 'after\n'); f.commit();
+  git(f.repo, 'merge', '--no-ff', '--no-commit', tipB);
+  rmSync(join(f.repo, pathA));
+  git(f.repo, 'add', '-A');
+  git(f.repo, '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'evil merge deleting forecast');
+  const evilDel = loadForecastHistory(f.repo, git(f.repo, 'rev-parse', 'HEAD'), f.plan.id);
+  assert.match(evilDel.errors.join('\n'), /deleted/);
+  git(f.repo, 'checkout', '-qb', 'branch-c', merged);
+  f.write('docs/side-c.md', 'side-c\n'); f.commit();
+  const tipC = git(f.repo, 'rev-parse', 'HEAD');
+  git(f.repo, 'checkout', '-q', mainBranch);
+  git(f.repo, 'reset', '--hard', merged);
+  f.write('docs/main-c.md', 'main-c\n'); f.commit();
+  git(f.repo, 'merge', '--no-ff', '--no-commit', tipC);
+  f.write(pathA, '{"tampered":true}\n');
+  git(f.repo, 'add', '-A');
+  git(f.repo, '-c', 'core.hooksPath=/dev/null', 'commit', '-qm', 'evil merge modifying forecast');
+  const evilMod = loadForecastHistory(f.repo, git(f.repo, 'rev-parse', 'HEAD'), f.plan.id);
+  assert.match(evilMod.errors.join('\n'), /modified/);
+});

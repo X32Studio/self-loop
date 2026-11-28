@@ -4,13 +4,12 @@ import { UsageError } from "./args.mjs";
 import { globMatch } from "./plan-globs.mjs";
 
 export const CADENCE_DEFAULTS = Object.freeze({ adversarial: 3, deliveries: 4, outerGrace: 2 });
-export const FRAME_STEP = /^reviewer-frame(?:-[a-z]+)*$/;
+const FRAME_STEP = /^reviewer-frame(?:-[a-z]+)*$/;
 export const ARCH_STEP = /^reviewer-architecture(?:-[a-z]+)*$/;
-export const DISTILL_STEP = /^reviewer-distill(?:-[a-z]+)*$/;
 export const JUDGE_FRAME_STEP = /^judge-frame(?:-[a-z]+)*$/;
-export const PHASE_FRAME_STEP = "reviewer-frame";
+const PHASE_FRAME_STEP = "reviewer-frame";
 // design/generative-engine-b.md#the-advancing-round
-export const ADVANCING_CALLS = Object.freeze([
+const ADVANCING_CALLS = Object.freeze([
   { name: "blind frame", role: "reviewer", step: "reviewer-frame-blind", kind: /^reviewer-frame-blind(?:-[a-z]+)*$/ },
   { name: "frame", role: "reviewer", step: "reviewer-frame", kind: /^reviewer-frame(?!-blind(?:-|$))(?:-[a-z]+)*$/ },
   { name: "judge-frame", role: "judge", step: "judge-frame", kind: JUDGE_FRAME_STEP },

@@ -2,7 +2,8 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { git, gitOk } from './git-plumbing.mjs';
+import { blobs, git } from './git-plumbing.mjs';
+import { isAncestorFast, parentsOfFast } from './dag.mjs';
 import { snapshot, parsePlan, plansFrom, validatePlan, releaseOf, planPackageMap } from './plan.mjs';
 import { parseHandoffs } from './handoff.mjs';
 import { evaluateTimeEvidence } from './plan-time-evidence.mjs';
@@ -20,27 +21,48 @@ const strings = value => Array.isArray(value) && value.every(v => typeof v === '
 const identity = ref => ref ? JSON.stringify([ref.repository, ref.path, ref.sha256]) : '';
 const refOf = (state, path) => ({ repository: state.records, commit: state.revision, path, sha256: hash(state.bytes(path)) });
 const publicPath = path => typeof path === 'string' && !path.split('/').some(p => !p || p === '.' || p === '..' || /(?:private|sealed|auth|transcript|session)/i.test(p)) && (/^(?:plans|forecasts|decisions|purpose|blueprint|rounds|reviews|design|docs|evidence)\//.test(path) || /^metrics\/(?:handoffs|trajectory|blueprint)\.jsonl$/.test(path)) && !/\.(?:gz|log)$/.test(path);
-const ancestor = (repo, a, b) => sha.test(a ?? '') && sha.test(b ?? '') && gitOk(repo, 'merge-base', '--is-ancestor', a, b);
+const ancestor = (repo, a, b) => sha.test(a ?? '') && sha.test(b ?? '') && isAncestorFast(repo, a, b);
 
-function checkRef(ref, state, errors, label = 'ref') {
+function forecastChanges(repo, revision) {
+  const raw = git(repo, '--no-replace-objects', 'log', '--reverse', '--topo-order', '-m', '--root', '--raw', '--no-abbrev', '--no-renames', '-z', '--format=%x01%H', revision, '--', 'forecasts/');
+  const out = [], byCommit = new Map(), tokens = raw.split('\0');
+  let cur = null;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i].replace(/^\n+/, '');
+    if (!t) continue;
+    if (t.startsWith('\x01')) {
+      const c = t.slice(1);
+      cur = byCommit.get(c);
+      if (!cur) { cur = { commit: c, changes: new Map() }; byCommit.set(c, cur); out.push(cur); }
+    } else if (t.startsWith(':') && cur) {
+      const parts = t.slice(1).split(' '), path = tokens[++i];
+      if (path !== undefined) cur.changes.set(path, { regular: parts[1] === '100644' || parts[1] === '100755', oid: parts[3] });
+    }
+  }
+  return out;
+}
+
+function checkRef(ref, state, errors, label = 'ref', snapCache = null) {
   try {
     if (!obj(ref) || !isAbsolute(ref.repository ?? '') || realpathSync(ref.repository) !== ref.repository || !sha.test(ref.commit ?? '') || !digest.test(ref.sha256 ?? '') || !publicPath(ref.path)) throw new Error('invalid public pinned reference');
     if (ref.repository === state.records && !ancestor(state.records, ref.commit, state.revision)) throw new Error('reference is not an ancestor of cut');
-    const cut = snapshot(ref.repository, ref.commit);
+    const key = `${ref.repository}\0${ref.commit}`;
+    const cut = snapCache?.get(key) ?? snapshot(ref.repository, ref.commit);
+    if (snapCache && !snapCache.has(key)) snapCache.set(key, cut);
     if (!cut.files.has(ref.path) || hash(cut.bytes(ref.path)) !== ref.sha256) throw new Error('missing regular blob or hash mismatch');
     return cut;
   } catch (e) { errors.push(`${label}: ${e.message}`); return null; }
 }
-function refs(value, state, errors, label, required = false) {
+function refs(value, state, errors, label, required = false, snapCache = null) {
   if (!Array.isArray(value) || required && !value.length) { errors.push(`${label}: evidence refs required`); return; }
-  for (const ref of value) checkRef(ref, state, errors, label);
+  for (const ref of value) checkRef(ref, state, errors, label, snapCache);
 }
-function promises(value, state, errors) {
+function promises(value, state, errors, snapCache = null) {
   if (!Array.isArray(value)) { errors.push('promises must be a list'); return; }
   const ids = new Set();
   for (const p of value) {
     if (!obj(p) || typeof p.id !== 'string' || !p.id || ids.has(p.id) || utc(p.dueAt) === null) { errors.push('invalid or duplicate promise'); continue; }
-    ids.add(p.id); refs(p.criteriaRefs, state, errors, 'promise criteria', true); refs(p.authorityRefs, state, errors, 'promise authority', true);
+    ids.add(p.id); refs(p.criteriaRefs, state, errors, 'promise criteria', true, snapCache); refs(p.authorityRefs, state, errors, 'promise authority', true, snapCache);
   }
 }
 function inheritedTime(plan, state) {
@@ -110,13 +132,13 @@ function validateTime(plan, state) {
 const interval = value => obj(value) && ['lowSeconds', 'highSeconds'].every(k => value[k] === null || Number.isSafeInteger(value[k]) && value[k] >= 0) && (value.lowSeconds === null || value.highSeconds === null || value.lowSeconds <= value.highSeconds);
 const maxima = observations => observations.filter(o => !observations.some(n => n.parents?.some(p => identity(p) === identity(o.ref))));
 
-function validateObservation(o, cut, publication) {
+function validateObservation(o, cut, publication, snapCache = null) {
   const errors = [];
   if (o.schema !== 'plan-forecast/v1' || !obj(o.outlook) || !obj(o.estimates)) return ['invalid forecast schema'];
   const x = o.outlook;
   if (!sha.test(x.basedOn ?? '') || !ancestor(cut.records, x.basedOn, publication)) errors.push('basedOn must be full ancestor of publication');
   for (const [name, ref] of [['rootRef', o.rootRef], ['planRef', o.planRef]]) {
-    checkRef(ref, cut, errors, name);
+    checkRef(ref, cut, errors, name, snapCache);
     if (ref?.repository !== cut.records || !/^plans\/PL-\d{4}\.md$/.test(ref?.path ?? '') || !cut.files.has(ref.path) || hash(cut.bytes(ref.path)) !== ref.sha256) errors.push(`${name}: cut does not contain anchored plan`);
   }
   try {
@@ -127,54 +149,71 @@ function validateObservation(o, cut, publication) {
   } catch (e) { errors.push(`plan unavailable: ${e.message}`); }
   const a = utc(x.asOf), observed = utc(x.observation?.observedAt), recorded = utc(x.observation?.recordedAt), checkpoint = utc(x.checkpointAt);
   if ([a, observed, recorded, checkpoint].includes(null) || observed > recorded || a > recorded || checkpoint <= a) errors.push('invalid observation time ordering');
-  refs(x.observation?.evidenceRefs, cut, errors, 'observation evidence', true);
-  refs(x.inputs, cut, errors, 'inputs', true);
+  refs(x.observation?.evidenceRefs, cut, errors, 'observation evidence', true, snapCache);
+  refs(x.inputs, cut, errors, 'inputs', true, snapCache);
   if (!strings(x.releasePackages) || !x.releasePackages.length) errors.push('releasePackages required');
   if (!interval(x.reserve?.remaining) || !strings(x.reserve?.covers) || !strings(x.reserve?.assumptions)) errors.push('invalid reserve');
-  refs(x.reserve?.basisRefs, cut, errors, 'reserve basis', true);
+  refs(x.reserve?.basisRefs, cut, errors, 'reserve basis', true, snapCache);
   if (!x.change?.reason || !strings(x.change?.deferredPackages)) errors.push('change reason/deferredPackages missing');
-  refs(x.change?.authorityRefs, cut, errors, 'change authority', true);
+  refs(x.change?.authorityRefs, cut, errors, 'change authority', true, snapCache);
   if (!['active', 'cancelled', 'delivered'].includes(x.outcome?.state)) errors.push('invalid outcome');
-  refs(x.outcome?.evidenceRefs, cut, errors, 'outcome evidence');
+  refs(x.outcome?.evidenceRefs, cut, errors, 'outcome evidence', false, snapCache);
   if (x.outcome?.deliveredAt !== null && utc(x.outcome?.deliveredAt) === null) errors.push('invalid delivery time');
   for (const [id, e] of Object.entries(o.estimates)) {
     if (!obj(e) || utc(e.asOf) !== a || !interval(e.remaining) || !interval(e.availableAfter) || !strings(e.assumptions) || !strings(e.unknowns)) errors.push(`${id}: invalid estimate`);
-    refs(e?.basisRefs, cut, errors, `${id} basis`, true);
+    refs(e?.basisRefs, cut, errors, `${id} basis`, true, snapCache);
   }
-  refs(o.parents, cut, errors, 'parents');
-  promises(o.promisesAdded, cut, errors);
+  refs(o.parents, cut, errors, 'parents', false, snapCache);
+  promises(o.promisesAdded, cut, errors, snapCache);
   return errors;
 }
 export function loadForecastHistory(recordsRepository, queryCommit, rootPlan) {
   const result = { observations: [], publicationRefs: [], snapshots: {}, errors: [] };
   try {
     const repo = realpathSync(recordsRepository), q = snapshot(repo, queryCommit);
-    const commits = git(repo, 'rev-list', '--reverse', '--topo-order', q.revision).split('\n').filter(Boolean);
+    const snapCache = new Map([[`${repo}\0${q.revision}`, q]]);
+    const getSnap = rev => { const k = `${repo}\0${rev}`; let s = snapCache.get(k); if (!s) snapCache.set(k, s = snapshot(repo, rev)); return s; };
     if (git(repo, 'rev-parse', '--is-shallow-repository') === 'true') result.errors.push('history-incomplete: shallow repository');
+    const events = forecastChanges(repo, q.revision);
+    const oids = [...new Set(events.flatMap(e => [...e.changes.values()].filter(v => v.regular).map(v => v.oid)))];
+    const blobMap = new Map();
+    for (let i = 0; i < oids.length; i += 256) {
+      const slice = oids.slice(i, i + 256);
+      blobs(repo, slice).forEach((b, j) => blobMap.set(slice[j], b));
+    }
     const seen = new Map();
-    for (const commit of commits) {
-      const tree = snapshot(repo, commit);
-      for (const path of tree.files) {
+    for (const { commit, changes } of events) {
+      for (const [path, info] of changes) {
         if (!path.startsWith('forecasts/')) continue;
-        const bytes = tree.bytes(path), h = hash(bytes);
-        if (seen.has(path)) { if (seen.get(path).hash !== h) result.errors.push(`history-incomplete: modified ${path}`); continue; }
-        seen.set(path, { hash: h, commit });
+        if (!info.regular) {
+          const first = seen.get(path);
+          if (first && first.commits.some(c => ancestor(repo, c, commit))) result.errors.push(`history-incomplete: deleted ${path} at ${commit}`);
+          continue;
+        }
+        const bytes = blobMap.get(info.oid), h = hash(bytes);
+        if (seen.has(path)) {
+          const first = seen.get(path);
+          if (first.hash !== h) result.errors.push(`history-incomplete: modified ${path}`);
+          else first.commits.push(commit);
+          continue;
+        }
+        seen.set(path, { hash: h, commit, commits: [commit] });
         if (!foPath.test(path) || foPath.exec(path)[1] !== h) { result.errors.push(`history-incomplete: invalid forecast digest ${path}`); continue; }
         let o;
         try { o = JSON.parse(bytes); } catch { result.errors.push(`history-incomplete: malformed ${path}`); continue; }
         if (o.rootRef?.path !== `plans/${rootPlan}.md`) {
           try {
             if (!sha.test(o.outlook?.basedOn ?? '')) throw new Error('unclassifiable root history');
-            const anchor = snapshot(repo, o.outlook.basedOn);
+            const anchor = getSnap(o.outlook.basedOn);
             const anchoredPlan = parsePlan(anchor.read(o.planRef?.path));
             if (anchoredPlan.time?.rootPlan !== rootPlan) continue;
           } catch (e) { result.errors.push(`history-incomplete: ${path}: ${e.message}`); continue; }
         }
-        o = { ...o, ref: refOf(tree, path), publicationCommit: commit, errors: [] };
+        o = { ...o, ref: { repository: repo, commit, path, sha256: h }, publicationCommit: commit, errors: [] };
         try {
           if (!sha.test(o.outlook?.basedOn ?? '')) throw new Error('invalid basedOn');
-          const cut = result.snapshots[o.outlook.basedOn] ??= snapshot(repo, o.outlook.basedOn);
-          o.errors.push(...validateObservation(o, cut, commit));
+          const cut = result.snapshots[o.outlook.basedOn] ??= getSnap(o.outlook.basedOn);
+          o.errors.push(...validateObservation(o, cut, commit, snapCache));
           const prior = result.observations.filter(p => ancestor(repo, p.publicationCommit, o.outlook.basedOn));
           const rootPromises = parsePlan(cut.read(o.rootRef?.path)).time?.baseline?.promises ?? [];
           const usedPromises = new Set([...rootPromises, ...prior.flatMap(p => Array.isArray(p.promisesAdded) ? p.promisesAdded : [])].map(p => p.id));
@@ -182,16 +221,14 @@ export function loadForecastHistory(recordsRepository, queryCommit, rootPlan) {
           const expected = maxima(prior).map(p => identity(p.ref)).sort();
           if (JSON.stringify(expected) !== JSON.stringify((o.parents ?? []).map(identity).sort())) o.errors.push('parents must cite all maxima at basedOn');
           for (const p of o.parents ?? []) if (!prior.some(v => identity(v.ref) === identity(p))) o.errors.push('parent missing from root history');
-          const pubParents = git(repo, 'rev-list', '--parents', '-n', '1', commit).split(' ').slice(1);
-          for (const parent of pubParents) {
-            const ps = snapshot(repo, parent), pp = plansFrom(ps);
+          for (const parent of parentsOfFast(repo, commit) ?? []) {
+            const ps = getSnap(parent), pp = plansFrom(ps);
             const anchored = pp.find(p => `plans/${p.id}.md` === o.planRef?.path);
             if (!anchored || pp.some(p => p.supersedes === anchored.id)) o.errors.push('execution superseded before publication');
           }
         } catch (e) { o.errors.push(`history-incomplete: ${e.message}`); }
         result.observations.push(o); result.publicationRefs.push(o.ref);
       }
-      for (const [path, first] of seen) if (ancestor(repo, first.commit, commit) && !tree.files.has(path)) result.errors.push(`history-incomplete: deleted ${path} at ${commit}`);
     }
     result.errors.push(...result.observations.flatMap(o => o.errors.map(e => `${o.ref.path}: ${e}`)));
   } catch (e) { result.errors.push(`history-incomplete: ${e.message}`); }

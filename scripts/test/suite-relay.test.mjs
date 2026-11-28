@@ -373,3 +373,111 @@ test("relay ignores dirty working tree bytes and isolates --vary-version checkpo
   assert.equal(varied.relay.relayedCount, 0);
 });
 
+test("per-file watchdog timeout fails fast and kills spawned grandchild process group without hanging pipes", () => {
+  const stateDir = temp("suite-relay-watchdog-");
+  const pidFile = join(stateDir, "grandchild.pid");
+  const grandchildScript = `const fs=require("node:fs");fs.writeFileSync(${JSON.stringify(pidFile)},String(process.pid));setTimeout(()=>{},30000);`;
+  const dir = repo({
+    VERSION: "1.0.0\n",
+    "scripts/test/hang.test.mjs": [
+      'import { spawn } from "node:child_process";',
+      'import { existsSync } from "node:fs";',
+      'import test from "node:test";',
+      `test("hangs with grandchild", async () => {`,
+      `  const child = spawn(process.execPath, ["-e", ${JSON.stringify(grandchildScript)}], { stdio: ["ignore", "inherit", "inherit"] });`,
+      `  while (!existsSync(${JSON.stringify(pidFile)})) await new Promise(r => setTimeout(r, 15));`,
+      `  await new Promise(() => {});`,
+      `  child.kill();`,
+      `});`,
+      "",
+    ].join("\n"),
+  });
+  const head = git(dir, "rev-parse", "HEAD");
+  const started = Date.now();
+  const res = suiteGreen({ repo: dir, sha: head, command: "node --test scripts/test", format: "node-test", fileTimeoutMs: 500 });
+  const elapsed = Date.now() - started;
+  assert.equal(res.green, false);
+  assert.ok(elapsed < 8000, `watchdog took ${elapsed}ms (expected < 8000ms)`);
+  assert.match(res.text, /relay file timed out after 500ms/);
+  assert.equal(existsSync(pidFile), true, "grandchild must have started before timeout");
+  const grandchildPid = Number(readFileSync(pidFile, "utf8").trim());
+  assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0);
+  if (process.platform !== "win32") {
+    let alive = true;
+    for (let i = 0; i < 20; i++) {
+      try { process.kill(grandchildPid, 0); } catch (e) { if (e.code === "ESRCH") { alive = false; break; } }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    }
+    assert.equal(alive, false, `grandchild pid ${grandchildPid} survived process-group kill`);
+  }
+
+  const cliBad = spawnSync(process.execPath, [join(scripts, "suite-green.mjs"), "--repo", dir, "--sha", head, "--command", "node --test scripts/test", "--format", "node-test", "--file-timeout-sec", "0"], { encoding: "utf8" });
+  assert.equal(cliBad.status, 64);
+
+  const cliTimeout = spawnSync(
+    process.execPath,
+    [join(scripts, "suite-green.mjs"), "--repo", dir, "--sha", head, "--command", "node --test scripts/test", "--format", "node-test", "--relay", "--file-timeout-sec", "0.5"],
+    { encoding: "utf8", env: { ...process.env } },
+  );
+  assert.equal(cliTimeout.status, 2);
+  assert.match(cliTimeout.stderr, /relay file timed out after 500ms/);
+});
+
+test("LPT scheduling runs slower cached files before faster files while preserving deterministic output order", () => {
+  const stateDir = temp("suite-relay-lpt-");
+  const relayDir = temp("suite-relay-lpt-cache-");
+  const orderFile = join(stateDir, "order.log");
+  const slowFlag = join(stateDir, "slow.flag");
+  writeFileSync(slowFlag, "1");
+  const mkFast = name => [
+    'import assert from "node:assert/strict";',
+    'import { appendFileSync } from "node:fs";',
+    'import test from "node:test";',
+    `test(${JSON.stringify(name)}, () => { appendFileSync(${JSON.stringify(orderFile)}, ${JSON.stringify(`${name}\n`)}); assert.equal(1, 1); });`,
+    "",
+  ].join("\n");
+  const mkSlow = name => [
+    'import assert from "node:assert/strict";',
+    'import { appendFileSync, existsSync, rmSync } from "node:fs";',
+    'import test from "node:test";',
+    `test(${JSON.stringify(name)}, async () => {`,
+    `  appendFileSync(${JSON.stringify(orderFile)}, ${JSON.stringify(`${name}\n`)});`,
+    `  if (existsSync(${JSON.stringify(slowFlag)})) { rmSync(${JSON.stringify(slowFlag)}, { force: true }); await new Promise(r => setTimeout(r, 350)); }`,
+    `  assert.equal(1, 1);`,
+    `});`,
+    "",
+  ].join("\n");
+  const dir = repo({
+    VERSION: "1.0.0\n",
+    "prod.mjs": "export const v = 1;\n",
+    "scripts/test/a.test.mjs": mkFast("a"),
+    "scripts/test/b.test.mjs": mkFast("b"),
+    "scripts/test/z.test.mjs": mkSlow("z"),
+  });
+  const head1 = git(dir, "rev-parse", "HEAD");
+  const env = { ...process.env, SELF_LOOP_RELAY_DIR: relayDir };
+  const cold = runSuiteWithRelay({
+    repo: dir, commit: head1, command: "node --test scripts/test", format: "node-test",
+    execution: { executable: process.execPath, digest: "a".repeat(64) }, concurrency: 1, env,
+  });
+  assert.ok(cold && cold.exit === 0, cold?.log);
+  assert.deepEqual(readFileSync(orderFile, "utf8").trim().split("\n"), ["a", "b", "z"]);
+
+  writeFileSync(orderFile, "");
+  writeFileSync(join(dir, "prod.mjs"), "export const v = 2;\n");
+  git(dir, "add", "prod.mjs");
+  git(dir, "commit", "-qm", "bump prod");
+  const head2 = git(dir, "rev-parse", "HEAD");
+  const warm = runSuiteWithRelay({
+    repo: dir, commit: head2, command: "node --test scripts/test", format: "node-test",
+    execution: { executable: process.execPath, digest: "a".repeat(64) }, concurrency: 1, env,
+  });
+  assert.ok(warm && warm.exit === 0, warm?.log);
+  const warmOrder = readFileSync(orderFile, "utf8").trim().split("\n");
+  assert.equal(warmOrder[0], "z", `expected slowest file z first, got ${JSON.stringify(warmOrder)}`);
+  const idxA = warm.log.indexOf("# relay scripts/test/a.test.mjs");
+  const idxB = warm.log.indexOf("# relay scripts/test/b.test.mjs");
+  const idxZ = warm.log.indexOf("# relay scripts/test/z.test.mjs");
+  assert.ok(idxA > 0 && idxA < idxB && idxB < idxZ, "output chunks must stay in deterministic sorted files order");
+});
+

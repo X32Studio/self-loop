@@ -1,39 +1,21 @@
-// tick: the heartbeat's one run over every registered product (design §2.6, §6.1). For each product it runs `stall` and
-// `next` from its committed records; a stall becomes a durable alarm in that product's records; then it reports what
-// nobody would otherwise see: a registered product without records or without a loop, a product whose records or next
-// steps cannot be computed, and a records repository under the registry's roots that nobody registered (I-0001). It
-// never needs a harness or a hook. Quiet products are counted, not named: the output is what needs attention.
-//
-// Every product is inspected on its own, and within a product the stall decision, the committed alarm and the next
-// steps are computed separately: one failing never hides another (R-0001-judge R1-3, R1-4). `start` reads the same
-// inspection without writing anything.
+// D-0009, D-0010, D-0014, I-0001, R-0001-judge
 import { ALARMS, recordAlarm, stallKey } from "./alarms.mjs";
 import { discoverRecords, hostLoad, loadRegistry, productState } from "./registry.mjs";
 import { stallThreshold } from "./thresholds.mjs";
 import { idleSteps, integrationTarget, liveStall, nextLines, reconcilePlans, recordsOf, stallState } from "../loop.mjs";
 
-/** Capabilities an installed adapter provides on this host. No adapter of this release provides `run-lead`
- * (design §4.1; the Claude Code and T3 adapters are slices 8 and 10), so `onStall: resume` reports that and shows. */
 export const installedCapabilities = () => new Set();
 
 const round2 = n => Math.round(n * 100) / 100;
 
 export { stallThreshold };
 
-/** What `tick` does about a stall under loop.json `tick.onStall` on this host. */
 export function stallAction(onStall) {
   if (onStall !== "resume") return "shown";
   return installedCapabilities().has("run-lead") ? "resume requested"
     : "resume unavailable: no installed adapter provides run-lead; the stall shows at the next start instead";
 }
 
-/**
- * One product as its committed records show it, read-only. `problem` ({ kind, detail }) when the product cannot be
- * clocked at all: its records folder is missing, it has no loop.json, its loop.json cannot be used, or its records cannot
- * be read. Otherwise each part on its own: `stall` (the decision, null if it failed), `alarm` (the committed stall alarm
- * of the current idle period, null if none or the ledger failed), `next` (the next steps, when asked for) and `errors`
- * (one line per part that failed).
- */
 export function inspectState(product, { now = Date.now(), hours = null, next = true, store = null } = {}) {
   const where = { product: product.name, records: product.records };
   const out = { product, where, problem: null, state: null, threshold: null, stall: null, alarm: null, idle: [], unchecked: [], next: null, errors: [] };
@@ -56,7 +38,6 @@ export function inspectState(product, { now = Date.now(), hours = null, next = t
   return out;
 }
 
-/** inspectState for a registry entry; an unexpected failure becomes that product's problem, never the run's. */
 export function inspectProduct(entry, options) {
   try { return inspectState(productState(entry), options); }
   catch (e) {
@@ -75,7 +56,6 @@ export const uncheckedFindings = i => i.unchecked?.length ? [{ kind: "unchecked-
   packages: i.unchecked.map(p => ({ id: p.id, plan: p.plan, handoff: p.handoff, ...p.unchecked })) }] : [];
 const errorFindings = i => i.errors.map(detail => ({ kind: "error", ...i.where, detail }));
 
-/** The stall a decision found, as a finding (without the alarm's outcome). */
 function decidedStall(i) {
   const { cfg, settings } = i.product, { stall } = i;
   return { kind: "stall", ...i.where, phase: cfg.phase, since: stall.last.time, source: stall.last.source, hours: round2(stall.elapsed),
@@ -83,7 +63,6 @@ function decidedStall(i) {
     action: stallAction(settings.onStall) };
 }
 
-/** One product's tick findings; a stall's alarm is committed in its records (idempotently, by its key). */
 function tickFindings(i, now) {
   if (i.problem) return [problemFinding(i)];
   const findings = [];
@@ -102,10 +81,6 @@ function tickFindings(i, now) {
   return [...findings, ...idleFindings(i), ...uncheckedFindings(i), ...errorFindings(i)];
 }
 
-/**
- * Records repositories under the registry's roots nobody registered, and every root or folder the search could not
- * cover. The owner store and the registered loops' work folders are not searched.
- */
 export function discoveryFindings(registry, store, inspected) {
   const exclude = [store.path, ...inspected.map(i => i.product?.cfg?.workDir).filter(Boolean)];
   const { unregistered, problems } = discoverRecords(registry, { exclude });
@@ -118,7 +93,6 @@ export function discoveryFindings(registry, store, inspected) {
   return findings;
 }
 
-/** Run tick over the owner store's registry. `now` is a time in milliseconds; `hours` overrides every threshold. */
 export function tick({ store, now = Date.now(), hours = null }) {
   const registry = loadRegistry(store);
   const inspected = registry.products.map(entry => inspectProduct(entry, { now, hours, store }));
@@ -126,10 +100,6 @@ export function tick({ store, now = Date.now(), hours = null }) {
   return { time: new Date(now).toISOString(), ownerStore: store.path, products: registry.products.length, findings };
 }
 
-/**
- * The stall a reader should see for one product: the committed alarm of its current idle period (live whatever
- * threshold raised it; `raised` is when tick recorded it), else a stall decided now that no tick has recorded.
- */
 export function liveStallFinding(i, now) {
   if (i.problem) return null;
   const { alarm } = i;
@@ -141,7 +111,6 @@ export function liveStallFinding(i, now) {
     action: "no alarm recorded: no tick has run since this product went idle (is the heartbeat installed? self-loop.mjs heartbeat install)" };
 }
 
-/** A finding's first line, shared by tick and start. */
 export function findingLine(f) {
   const label = { stall: "STALL", "no loop": "NO LOOP", missing: "MISSING", error: "ERROR", unregistered: "UNREGISTERED" };
   const who = f.product ? `${f.product} (${f.records})` : f.path;
@@ -155,10 +124,8 @@ export function findingLine(f) {
   return head + ` · alarm ${f.recorded ? "recorded" : f.detail ? "NOT recorded" : "already recorded"} in ${ALARMS} · onStall ${f.onStall}: ${f.action}`;
 }
 
-/** Products a report does not name. */
 export const quietCount = (report) => report.products - new Set(report.findings.filter(f => f.product).map(f => f.product)).size;
 
-/** The report as text: one line per finding, then the next steps of each stalled product. */
 export function tickText(report) {
   const lines = [`tick ${report.time} · owner store ${report.ownerStore} · ${report.products} registered product(s)`];
   for (const f of report.findings) {

@@ -1,7 +1,8 @@
 // P-0006, P-0012, P-0013, F-0012, D-0059, D-0060, D-0063, D-0064, D-0066, design/dispatch.md#ready-state, design/parallel-dispatch.md#3
 import { resolve } from 'node:path';
 import { node as nodeCommand } from './commands.mjs';
-import { git, gitOk } from './git-plumbing.mjs';
+import { isAncestorFast } from './dag.mjs';
+import { git } from './git-plumbing.mjs';
 import { isPreparedRunner } from './paseo.mjs';
 import { fileOverlap } from './plan-globs.mjs';
 
@@ -34,7 +35,7 @@ export function packageOrder(plan) {
 }
 
 export const isCodeJudge = pkg => pkg?.role === 'judge' && !/^R-\d{4}-judge-(?:frame|comments)(?:-|$)/.test(pkg.handoff ?? '');
-const descends = (repo, anc, tip) => Boolean(anc && tip && (anc === tip || gitOk(repo, 'merge-base', '--is-ancestor', anc, tip)));
+const descends = (repo, anc, tip) => Boolean(anc && tip && (anc === tip || isAncestorFast(repo, anc, tip)));
 
 export function planCallCommand(cfg, planId, pkg, { base = null } = {}) {
   const [, round, role, suffix] = HANDOFF_ID.exec(pkg.handoff);

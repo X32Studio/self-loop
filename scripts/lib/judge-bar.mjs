@@ -28,7 +28,7 @@ export function field(line) {
   return { name, word, listed: LOSSES.includes(word) };
 }
 
-export function parseJudgeRecord(text) {
+function parseJudgeRecord(text) {
   const lines = text.split(/\r?\n/);
   const end = lines.findIndex((line, i) => i > 0 && /^## /.test(line));
   const header = lines.slice(0, end === -1 ? lines.length : end);
@@ -40,7 +40,7 @@ export function parseJudgeRecord(text) {
   };
 }
 
-export function blocks(lines, patterns) {
+function blocks(lines, patterns) {
   const names = text => new Set(patterns.filter(([, re]) => re.test(text)).map(([key]) => key));
   const out = [];
   let paragraph = [], named = new Set();
@@ -87,7 +87,7 @@ export function keyProblem(body, key, keys = [key]) {
   return `no block naming it holds both lines: missing ${best.join(" and ")}`;
 }
 
-export function viewsHolding(repo, views, path) {
+function viewsHolding(repo, views, path) {
   const result = new Map(views.map(v => [v, null]));
   if (!views.length || !existsSync(join(repo, ".git"))) return result;
   const input = views.flatMap(v => [`${v}^{commit}`, `${v}:${path}`]).join("\n") + "\n";

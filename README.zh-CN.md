@@ -13,7 +13,7 @@
   <a href="README.md">English</a> · <b>中文</b> · <a href="docs/getting-started.md">快速开始</a> · <a href="docs/architecture.md">架构设计</a> · <a href="docs/METHODOLOGY.md">方法论</a> · <a href="SKILL.md">Skill 规范</a>
 </p>
 
-<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.10</sub>
+<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.11</sub>
 
 </div>
 
@@ -42,7 +42,7 @@
 - **文件不交的并行 Actor 波次（`plan.mjs`、`dispatch.mjs`）**：跨计划全局协同调度（`admitAcrossPlans`），确保同一文件同一时间仅归单个 Actor，最大化并行吞吐并无冲突自动集成。
 - **航天级双五归零（`SKILL.md`）**：每次修复必须定位根因、澄清机理、确定性复现、闭环验证，并强制做**全仓水平横扫（举一反三）**把同根因的兄弟模块一并修净；同时把管理归零反哺回简报与门禁。
 - **无争议直收，告别多余裁判税**：独立 Critic 验收通过且 `0 缺陷 / 0 争议 / 0 审计违规` 时**直接收敛**，无需多余裁判；跨厂商/跨模型 **Judge** 专注于真实争议仲裁、封存用例（`sealed/`）复核与框架推导裁决。
-- **多核并行测试、逐文件 `--relay` 断点接力与 `codeTree` 复用（`suite-green.mjs`）**：跨核心并行执行测试文件，按内容哈希持久化已过文件检查点，复跑仅执行未过/变更文件（macOS 132/133 接力复跑仅需 `17s`）；`VERSION`-only 发版顶提交秒级复用已验证绿灯回执（远端 CI `~11s`）。
+- **多核并行测试、`--relay` 单文件超时/LPT 调度与 `codeTree` 复用（`suite-green.mjs`）**：跨核心按最慢优先（LPT）并行调度测试，内置单文件超时 watchdog、POSIX 进程组与父进程存活围栏（彻底杜绝单文件 60 分钟卡死与孤儿缓存），按内容哈希持久化已过文件检查点（macOS 接力复跑 `17s`，Linux 冷跑从 `5m 07s` 压至 `2m 36s`）；`VERSION`-only 发版顶提交秒级复用绿灯回执（双平台远端 CI `12–14s`）。
 - **隔离工作树原子微补丁（`self-loop.mjs patch --diff`）**：Lead 发起的有界小修（`<= 20` 行、`<= 3` 文件）通过 unified diff 在临时隔离工作树中应用、强制执行 `--verify` 并 fast-forward 落地，零污染主检出。
 
 ### 3. 代码门禁高于提示词祈祷（五层机械化阶梯）
@@ -58,8 +58,8 @@
 经由 55–80+ 轮真实多仓生产长跑淬炼：
 - **有界审计（`<= 1 MiB`）**：单命令去重与预览截断彻底杜绝平方级审计日志爆炸，同时完整保留全部高危安全标记。
 - **自愈清理与加密墓碑（`self-loop.mjs clean` / `records gc`）**：自动回收已完成工作树、LRU 清理过期套件缓存、压缩超限审计与日志，并在裁剪未引用旧证据时写入带 SHA-256 与来源提交的 `prune/PR-NNNN.md` 墓碑，保持全链引用可校验。
-- **共享内存提交图 DAG 与批量 Git 快照（`scripts/lib/dag.mjs`）**：按仓一次加载提交图并批量读取 Git 对象/历史，消除 `provenance`、`dispatch`、`plan`、`ci` 与 `gated-push` 中的 `O(N)` 子进程风暴（57 轮历史推送校验从 `>3 分钟` 降至 `12.5 秒`）。
-- **持久化工程经验与技术选项黑名单（`EXPERIENCE.md`）**：把反复出现的底层踩坑固化为结构化条款（`TB-01`–`TB-10`：禁用朴素选项 → 强制更优选项 → 观测失效模式 → 机械化阶梯），直接接入 `SKILL.md` 与 Actor / Critic / Frame Reviewer 简报，让经验跨轮复利沉淀而不重复踩坑。
+- **共享内存提交图 DAG 与单次 Git 历史扫描（`scripts/lib/dag.mjs`）**：按仓一次加载提交图（全仓除 `dag.mjs` 外零 `merge-base --is-ancestor`，由机械门禁守卫），并以单次 `git log --raw` 取代全历史循环 `ls-tree`/`snapshot`，将 1,100+ 提交记录仓上的 `loop.mjs next` 与每小时 `tick` 从 `>6 分钟` 卡顿压至 `4–9 秒`。
+- **持久化工程经验与 Rung-2 技术选项黑名单（`EXPERIENCE.md`）**：把反复出现的底层踩坑固化为结构化条款（`TB-01`–`TB-12`：禁用朴素选项 → 强制更优选项 → 观测失效模式 → 机械化阶梯），直接接入 `SKILL.md`、三类角色简报与 Rung-2 静态门禁测试（`experience-guard.test.mjs`，全仓 `0` `commentBloat` 文件、全库 `< 500`L）。
 - **可移植记录仓 `pre-commit` 防线**：`self-loop.mjs init` 与 `hooks install --records` 自动安装无私密路径的 `.githooks/pre-commit`，提交前拦截未声明杂散文件及 `INDEX.md`/`BLUEPRINT.md` 漂移。
 - **零模型与零 Harness 绑定**：在 `loop.json` 中自由配置任意 `runner`（`paseo`、`t3`、`claude`、`codex`）、`provider`（`better-paseo-antigravity`、`antigravity`、`claude`、`codex`、`cursor`、`opencode`、`pi` 或自定义插件）、`adapter`、路由前缀模型与独立性策略（`vendor` | `model` | `session`）。
 

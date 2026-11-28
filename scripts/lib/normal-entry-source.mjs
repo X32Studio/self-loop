@@ -1,5 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { realpathSync } from "node:fs";
 
 import { parseRows } from "../trajectory.mjs";
 import { firings } from "./diagnosis.mjs";
@@ -8,6 +9,10 @@ import { parseAlarms, stallKey } from "./alarms.mjs";
 export const ALARM_DETECTOR_REVISION = "32c9634ed2457e47e1e12f4a3d4e59a337a3472a";
 const alarmPath = p => p === "metrics/trajectory.jsonl" || p === "metrics/alarms.jsonl";
 const MANIFEST = "evidence/normal-entry/manifest.json";
+const TIMELINE_CACHE = new Map(), MAX_TIMELINE_CACHE = 16, ZERO_OID = /^0+$/;
+const REGULAR_MODE = m => m === "100644" || m === "100755";
+const repoKey = p => { try { return realpathSync(p); } catch { return p; } };
+const touchCache = (k, v) => { TIMELINE_CACHE.delete(k); if (TIMELINE_CACHE.size >= MAX_TIMELINE_CACHE) TIMELINE_CACHE.delete(TIMELINE_CACHE.keys().next().value); TIMELINE_CACHE.set(k, v); return v; };
 const families = ["owner_word", "answer_clause", "judge_gap", "trial"];
 const sha = x => createHash("sha256").update(x).digest("hex");
 const compare = (a, b) => Buffer.compare(Buffer.from(a), Buffer.from(b));
@@ -24,8 +29,7 @@ const linkPath = p => /^(evidence\/normal-entry\/public-[a-z0-9-]+\.json|decisio
 const taskPath = p => /^(plans\/PL-[0-9]{4}\.md|delegations\/T-[0-9]{4}\.md)$/.test(p);
 const utf8 = (bytes, ignoreBOM = false) => { try { return new TextDecoder("utf-8", { fatal: true, ignoreBOM }).decode(bytes); } catch { fail("bad_span"); } };
 function json(bytes) {
-  const text = utf8(bytes);
-  const tokens = text.match(/"(?:[^"\\]|\\.)*"|[{}\[\]:,]|[^\s{}\[\]:,]+/g) ?? [];
+  const text = utf8(bytes), tokens = text.match(/"(?:[^"\\]|\\.)*"|[{}\[\]:,]|[^\s{}\[\]:,]+/g) ?? [];
   let at = 0;
   function value() {
     const t = tokens[at++];
@@ -34,21 +38,15 @@ function json(bytes) {
       while (tokens[at] !== "}") {
         const key = JSON.parse(tokens[at++]);
         if (seen.has(key) || tokens[at++] !== ":") fail("bad_type");
-        seen.add(key); value();
-        if (tokens[at] !== ",") break;
-        at++;
+        seen.add(key); value(); if (tokens[at] !== ",") break; at++;
       }
       if (tokens[at++] !== "}") fail("bad_type");
     } else if (t === "[") {
       while (tokens[at] !== "]") { value(); if (tokens[at] !== ",") break; at++; }
       if (tokens[at++] !== "]") fail("bad_type");
-    } else {
-      const v = JSON.parse(t);
-      if (typeof v === "number" && !Number.isFinite(v)) fail("bad_type");
-    }
+    } else { const v = JSON.parse(t); if (typeof v === "number" && !Number.isFinite(v)) fail("bad_type"); }
   }
-  value();
-  if (at !== tokens.length) fail("bad_type");
+  value(); if (at !== tokens.length) fail("bad_type");
   return JSON.parse(text);
 }
 
@@ -60,7 +58,10 @@ export function readNormalEntry({ records, revision, phase, cadence, blockers, a
       { family: "inventory", availability: "available", completeness: "bounded", reason: "ok" }],
     diagnostics: [], accountingInput: { inputOccurrences: 0, invalidOccurrences: 0 } };
   const diagnostic = (scope, code, subject, provenance = []) => out.diagnostics.push({ scope, code, subject, provenance });
-  const git = (...args) => execFileSync("git", ["--no-replace-objects", "-C", records, ...args], { encoding: null, stdio: ["ignore", "pipe", "pipe"] });
+  const git = (...args) => {
+    const opts = obj(args[0]) ? args.shift() : {};
+    return execFileSync("git", ["--no-replace-objects", "-C", records, ...args], { encoding: null, maxBuffer: 64 * 1024 * 1024, stdio: [opts.input !== undefined ? "pipe" : "ignore", "pipe", "pipe"], ...opts });
+  };
   let chain, positions, length;
   const commit = x => typeof x === "string" && new RegExp(`^[a-f0-9]{${length}}$`).test(x);
   try {
@@ -81,67 +82,129 @@ export function readNormalEntry({ records, revision, phase, cadence, blockers, a
     out.coverage.find(c => c.family === "inventory").availability = "unavailable";
     return out;
   }
-  const trees = new Map(), content = new Map();
+  const trees = new Map(), content = new Map(), timelines = new Map();
+  const ancestorsOf = p => { const parts = p.split("/"), list = []; for (let i = 1; i < parts.length; i++) list.push(parts.slice(0, i).join("/")); return list; };
+  function rawScan(specs, byIdx) {
+    let raw;
+    try { raw = git("log", "--first-parent", "-m", "--root", "--reverse", "--raw", "--no-abbrev", "--no-renames", "-z", "--format=%x01%H", revision, "--", ...specs).toString("utf8"); }
+    catch { fail("source_unavailable"); }
+    for (let i = 0, idx = -1, tokens = raw.split("\0"); i < tokens.length; i++) {
+      const t = tokens[i].replace(/^\n+/, "");
+      if (!t) continue;
+      if (t.startsWith("\x01")) idx = positions.get(t.slice(1)) ?? -1;
+      else if (t.startsWith(":")) { const parts = t.slice(1).split(" "), p = tokens[++i]; if (idx >= 0 && p !== undefined) (byIdx.get(idx) ?? byIdx.set(idx, []).get(idx)).push({ path: p, mode: parts[1], oid: parts[3] }); }
+    }
+  }
+  function timelineFor(group) {
+    if (timelines.has(group)) return timelines.get(group);
+    const cacheKey = `${repoKey(records)}\0${revision}\0${group}`;
+    if (TIMELINE_CACHE.has(cacheKey)) { const v = touchCache(cacheKey, TIMELINE_CACHE.get(cacheKey)); timelines.set(group, v); return v; }
+    const targets = group === "alarm" ? ["metrics/trajectory.jsonl", "metrics/alarms.jsonl"] : [MANIFEST];
+    const queries = group === "alarm" ? [targets, ["metrics", ":(exclude)metrics/*"]] : [targets, ["evidence", ":(exclude)evidence/*"], ["evidence/normal-entry", ":(exclude)evidence/normal-entry/*"]];
+    const byIdx = new Map();
+    for (const q of queries) rawScan(q, byIdx);
+    const ancMap = new Map(targets.map(t => [t, ancestorsOf(t)])), ancSet = new Set([...ancMap.values()].flat());
+    const nonTree = new Set(), leaf = new Map(), subpaths = new Map(targets.map(t => [t, new Set()]));
+    const result = new Map(targets.map(t => [t, []])), prev = new Map(targets.map(t => [t, { oid: null, error: null }]));
+    for (const idx of [...byIdx.keys()].sort((a, b) => a - b)) {
+      for (const ev of byIdx.get(idx)) {
+        const deleted = ev.mode === "000000" || ZERO_OID.test(ev.oid);
+        if (ancSet.has(ev.path)) { if (deleted) nonTree.delete(ev.path); else nonTree.add(ev.path); }
+        for (const t of targets) {
+          if (ev.path === t) { if (deleted) leaf.delete(t); else leaf.set(t, ev); }
+          else if (ev.path.startsWith(`${t}/`)) { if (deleted) subpaths.get(t).delete(ev.path); else subpaths.get(t).add(ev.path); }
+        }
+      }
+      for (const t of targets) {
+        const l = leaf.get(t);
+        const st = ancMap.get(t).some(a => nonTree.has(a)) || subpaths.get(t).size > 0 ? { oid: null, error: "symlink" } : !l ? { oid: null, error: null } : REGULAR_MODE(l.mode) ? { oid: l.oid, error: null } : { oid: null, error: "symlink" };
+        const p = prev.get(t);
+        if (st.oid !== p.oid || st.error !== p.error) { result.get(t).push({ index: idx, ...st }); prev.set(t, st); }
+      }
+    }
+    timelines.set(group, touchCache(cacheKey, result));
+    return result;
+  }
+  function stateAt(changes, idx) {
+    let lo = 0, hi = changes.length - 1, hit = -1;
+    while (lo <= hi) { const mid = (lo + hi) >> 1; if (changes[mid].index <= idx) { hit = mid; lo = mid + 1; } else hi = mid - 1; }
+    return hit >= 0 ? changes[hit] : { oid: null, error: null };
+  }
+  function preloadBlobs(oids) {
+    const missing = [...new Set(oids.filter(o => o && !content.has(o)))];
+    if (missing.length <= 1) return;
+    for (let i = 0; i < missing.length; i += 256) {
+      const slice = missing.slice(i, i + 256);
+      let raw;
+      try { raw = git({ input: `${slice.join("\n")}\n` }, "cat-file", "--batch"); } catch { return; }
+      for (let j = 0, at = 0; j < slice.length; j++) {
+        const nl = raw.indexOf(10, at), parts = raw.subarray(at, nl).toString().split(" ");
+        if (parts[1] !== "blob") { at = nl + 1; continue; }
+        const size = Number(parts[2]);
+        content.set(slice[j], raw.subarray(nl + 1, nl + 1 + size));
+        at = nl + 2 + size;
+      }
+    }
+  }
   function entry(rev, path) {
+    if (positions.has(rev) && (alarmPath(path) || path === MANIFEST)) {
+      const st = stateAt(timelineFor(alarmPath(path) ? "alarm" : "manifest").get(path), positions.get(rev));
+      if (st.error) fail(st.error);
+      return st.oid;
+    }
     let tree = rev, result;
     for (const [i, part] of path.split("/").entries()) {
       const key = `${tree}:${part}`;
       if (!trees.has(key)) {
-        let bytes;
-        try { bytes = git("ls-tree", "-z", tree, "--", part); } catch { fail("source_unavailable"); }
+        let bytes; try { bytes = git("ls-tree", "-z", tree, "--", part); } catch { fail("source_unavailable"); }
         const row = bytes.toString("utf8").split("\0").find(r => r.slice(r.indexOf("\t") + 1) === part);
         trees.set(key, row ? /^(\d+) (\w+) ([a-f0-9]+)\t/.exec(row)?.slice(1) : null);
       }
       result = trees.get(key);
       if (!result) return null;
-      if (i < path.split("/").length - 1) {
-        if (result[0] !== "040000" || result[1] !== "tree") fail("symlink");
-        tree = result[2];
-      }
+      if (i < path.split("/").length - 1) { if (result[0] !== "040000" || result[1] !== "tree") fail("symlink"); tree = result[2]; }
     }
-    if (!["100644", "100755"].includes(result[0]) || result[1] !== "blob") fail("symlink");
+    if (!REGULAR_MODE(result[0]) || result[1] !== "blob") fail("symlink");
     return result[2];
   }
   function blob(oid) {
     if (!content.has(oid)) { try { content.set(oid, git("cat-file", "blob", oid)); } catch { fail("source_unavailable"); } }
     return content.get(oid);
   }
-  // evidence/0012/alarm-response/proposal.md#response-001
-  const ledgers = new Map();
-  function ledger(cut, origin) {
-    const path = origin === "trajectory" ? "metrics/trajectory.jsonl" : "metrics/alarms.jsonl";
-    const oid = entry(cut, path);
-    if (!oid) return { raw: [], rows: [], groups: new Map(), absent: true };
+  const ledgers = new Map(), emptyLedger = { raw: [], rows: [], groups: new Map(), absent: true };
+  function ledgerForOid(oid, origin) {
+    if (!oid) return emptyLedger;
     const cacheKey = `${origin}:${oid}`;
     if (ledgers.has(cacheKey)) return ledgers.get(cacheKey);
-    const text = utf8(blob(oid), true);
-    const raw = text.split("\n").filter(Boolean).map(l => l.endsWith("\r") ? l.slice(0, -1) : l);
+    const text = utf8(blob(oid), true), raw = text.split("\n").filter(Boolean).map(l => l.endsWith("\r") ? l.slice(0, -1) : l);
     let rows, list;
-    try {
-      rows = origin === "trajectory" ? parseRows(text) : parseAlarms(text);
-      list = origin === "trajectory" ? firings(rows) : rows.map((r, row) => ({ ...r, row }));
-    } catch { fail("alarm_source_invalid"); }
+    try { rows = origin === "trajectory" ? parseRows(text) : parseAlarms(text); list = origin === "trajectory" ? firings(rows) : rows.map((r, row) => ({ ...r, row })); }
+    catch { fail("alarm_source_invalid"); }
     const groups = new Map();
     for (const a of list) groups.set(a.key, [...(groups.get(a.key) ?? []), a]);
     const result = { raw, rows, groups, list };
     ledgers.set(cacheKey, result); return result;
   }
+  const ledger = (cut, origin) => ledgerForOid(entry(cut, origin === "trajectory" ? "metrics/trajectory.jsonl" : "metrics/alarms.jsonl"), origin);
   const identities = new Map();
   function alarmIdentity(cut, origin, key, line) {
     const cacheKey = canonical([cut, origin, key, line]);
     if (identities.has(cacheKey)) return identities.get(cacheKey);
+    const path = origin === "trajectory" ? "metrics/trajectory.jsonl" : "metrics/alarms.jsonl";
+    const changes = timelineFor("alarm").get(path), cutIdx = positions.get(cut);
+    preloadBlobs(changes.filter(ch => ch.index <= cutIdx && ch.oid).map(ch => ch.oid));
     let episode = null, fingerprint = null, seen = false, gone = false, ambiguous = false;
-    for (const c of chain.slice(0, positions.get(cut) + 1)) {
+    for (const ch of changes) {
+      if (ch.index > cutIdx) break;
       let l;
-      try { l = ledger(c, origin); } catch (error) { if (error.reason === "source_unavailable") throw error; l = null; }
-      const copies = l?.raw.filter(r => r === line).length ?? 0;
-      const group = l?.groups.get(key) ?? [];
+      if (ch.error) { if (ch.error === "source_unavailable") fail("source_unavailable"); l = null; }
+      else { try { l = ledgerForOid(ch.oid, origin); } catch (error) { if (error.reason === "source_unavailable") throw error; l = null; } }
+      const copies = l?.raw.filter(r => r === line).length ?? 0, group = l?.groups.get(key) ?? [];
       const continuous = origin === "trajectory" ? copies === 1 : copies > 0 && group.every(a => l.raw[a.row] === line);
       if (!continuous) { episode = null; fingerprint = null; seen = false; gone = false; ambiguous = false; continue; }
-      episode ??= c;
+      episode ??= chain[ch.index];
       if (origin === "trajectory") {
-        const selects = group.some(a => l.raw[a.row] === line);
-        if (selects) {
+        if (group.some(a => l.raw[a.row] === line)) {
           const f = canonical(group[0]);
           if (group.length !== 1 || gone || (fingerprint !== null && fingerprint !== f)) ambiguous = true;
           fingerprint ??= f; seen = true;
@@ -236,46 +299,38 @@ export function readNormalEntry({ records, revision, phase, cadence, blockers, a
   function poison(code) {
     for (const values of latest.values()) for (const e of values) { e.validation = "unknown"; e.reason = code; }
   }
-  for (const [index, publication] of chain.entries()) {
-    let oid;
-    try { oid = entry(publication, MANIFEST); }
-    catch (e) { snapshotDiagnostic("manifest", e.reason, "inventory", prov(publication, "")); poison(e.reason); continue; }
+  const manifestChanges = (() => { try { return timelineFor("manifest").get(MANIFEST); } catch (e) { return { error: e.reason ?? "source_unavailable" }; } })();
+  if (!manifestChanges.error) preloadBlobs(manifestChanges.filter(ch => ch.oid).map(ch => ch.oid));
+  for (let index = 0, ci = -1; index < chain.length; index++) {
+    const publication = chain[index];
+    if (manifestChanges.error) { snapshotDiagnostic("manifest", manifestChanges.error, "inventory", prov(publication, "")); poison(manifestChanges.error); continue; }
+    while (ci + 1 < manifestChanges.length && manifestChanges[ci + 1].index <= index) ci++;
+    const st = ci >= 0 ? manifestChanges[ci] : { oid: null, error: null };
+    if (st.error) { snapshotDiagnostic("manifest", st.error, "inventory", prov(publication, "")); poison(st.error); continue; }
+    const oid = st.oid;
     if (oid === lastOid) continue;
     lastOid = oid;
-    if (!oid) {
-      if (published) { snapshotDiagnostic("manifest", "manifest_deleted", "inventory", prov(publication, "")); poison("manifest_deleted"); }
-      continue;
-    }
+    if (!oid) { if (published) { snapshotDiagnostic("manifest", "manifest_deleted", "inventory", prov(publication, "")); poison("manifest_deleted"); } continue; }
     published = true;
     let m;
     try {
       m = json(blob(oid));
-      if (v2 && m?.schema === "normal-entry-manifest/v1") {
-        snapshotDiagnostic("manifest", "unsupported_downgrade", "inventory", prov(publication, "/schema")); poison("unsupported_downgrade"); continue;
-      }
-      if (!keys(m, "schema repo baseline phase inventory dispositions") || !["normal-entry-manifest/v1", "normal-entry-manifest/v2"].includes(m.schema) || typeof m.phase !== "string" || !m.phase || m.phase !== phase ) fail("malformed_manifest");
+      if (v2 && m?.schema === "normal-entry-manifest/v1") { snapshotDiagnostic("manifest", "unsupported_downgrade", "inventory", prov(publication, "/schema")); poison("unsupported_downgrade"); continue; }
+      if (!keys(m, "schema repo baseline phase inventory dispositions") || !["normal-entry-manifest/v1", "normal-entry-manifest/v2"].includes(m.schema) || typeof m.phase !== "string" || !m.phase || m.phase !== phase) fail("malformed_manifest");
       if (m.repo !== out.repo) fail("external_repo");
       if (!commit(m.baseline) || !positions.has(m.baseline) || positions.get(m.baseline) >= index) fail("bad_cut");
       if (baseline && baseline !== m.baseline) fail("baseline_reset");
       if (m.schema === "normal-entry-manifest/v2" && (!Array.isArray(m.inventory) || !Array.isArray(m.dispositions))) fail("bad_type");
       if (m.schema === "normal-entry-manifest/v2") { v2 = true; out.schema = "normal-entry-facts/v2"; }
-      baseline ??= m.baseline;
-      out.previousCut = baseline;
+      baseline ??= m.baseline; out.previousCut = baseline;
     } catch (e) {
-      const reason = e.reason ?? "malformed_manifest";
-      const invalidCut = ["bad_cut", "baseline_reset", "external_repo"].includes(reason);
+      const reason = e.reason ?? "malformed_manifest", invalidCut = ["bad_cut", "baseline_reset", "external_repo"].includes(reason);
       (invalidCut ? diagnostic : snapshotDiagnostic)("manifest", reason, "inventory", prov(publication, "")); poison(reason);
-      if (invalidCut) out.cutStatus = "invalid";
-      continue;
+      if (invalidCut) out.cutStatus = "invalid"; continue;
     }
-    if (!Array.isArray(m.inventory)) {
-      snapshotDiagnostic("manifest", "bad_type", "inventory", prov(publication, "/inventory")); poison("bad_type"); continue;
-    }
+    if (!Array.isArray(m.inventory)) { snapshotDiagnostic("manifest", "bad_type", "inventory", prov(publication, "/inventory")); poison("bad_type"); continue; }
     snapshotDiagnostics = [];
-    if (!Array.isArray(m.dispositions)) {
-      snapshotDiagnostic("disposition", "bad_type", "dispositions", prov(publication, "/dispositions"));
-      m.dispositions = [];
-    }
+    if (!Array.isArray(m.dispositions)) { snapshotDiagnostic("disposition", "bad_type", "dispositions", prov(publication, "/dispositions")); m.dispositions = []; }
     const next = new Map();
     for (const [i, row] of m.inventory.entries()) {
       out.accountingInput.inputOccurrences++;
@@ -283,35 +338,21 @@ export function readNormalEntry({ records, revision, phase, cadence, blockers, a
       const keyed = obj(row) && id(row.kind) && typeof row.path === "string" && (sourcePath(row.path) || v2 && alarmPath(row.path)) && id(row.entryId) && id(row.clauseId);
       const logicalKey = keyed ? canonical([out.repo, row.kind, row.path, row.entryId, row.clauseId]) : null;
       let reason = "ok", version, source = null, proof = null;
-      const previous = latest.get(logicalKey) ?? [];
-      const same = previous.find(e => e.operation === row?.operation && canonical(e.source) === canonical(row?.source));
+      const previous = latest.get(logicalKey) ?? [], same = previous.find(e => e.operation === row?.operation && canonical(e.source) === canonical(row?.source));
       try {
         if (!keys(row, "kind entryId clauseId path operation source predecessor") || !keyed) fail("bad_type");
         if (!(families.includes(row.kind) || v2 && row.kind === "alarm")) fail("unknown_kind");
         const kindPath = { owner_word: /^owner\/words\.jsonl$/, answer_clause: /^owner\/answers\.jsonl$/, judge_gap: /^reviews\//, alarm: /^metrics\/(trajectory|alarms)\.jsonl$/, trial: /^decisions\// };
         if (!kindPath[row.kind].test(row.path)) fail("bad_pointer");
         if (!["upsert", "delete"].includes(row.operation) || (row.predecessor !== null && !digest(row.predecessor))) fail("bad_type");
-        if (same) {
-          if (row.predecessor !== same.predecessor) fail("broken_chain");
-          version = same.version;
-        } else if (previous.length ? previous.length !== 1 || row.predecessor !== previous[0].version : row.predecessor !== null) fail("broken_chain");
-        if (row.operation === "delete") {
-          if (row.source !== null || !previous.length) fail("broken_chain");
-        } else {
-          if (row.source?.path !== row.path) fail("bad_pointer");
-          pointer(row.source, "source", index);
-          source = row.source;
-        }
+        if (same) { if (row.predecessor !== same.predecessor) fail("broken_chain"); version = same.version; }
+        else if (previous.length ? previous.length !== 1 || row.predecessor !== previous[0].version : row.predecessor !== null) fail("broken_chain");
+        if (row.operation === "delete") { if (row.source !== null || !previous.length) fail("broken_chain"); }
+        else { if (row.source?.path !== row.path) fail("bad_pointer"); pointer(row.source, "source", index); source = row.source; }
         if (row.kind === "alarm") {
           if (row.clauseId !== "alarm") fail("bad_pointer");
-          if (row.operation === "delete") {
-            proof = proofs.get(row.predecessor);
-            if (!proof || proof.occurrenceId !== row.entryId) fail("broken_chain");
-          } else {
-            const p = row.source;
-            proof = alarmIdentity(p.revision, p.selector.origin, p.selector.key, utf8(blob(entry(p.revision, p.path)).subarray(...p.entryRange)));
-            if (proof.occurrenceId !== row.entryId) fail("bad_pointer");
-          }
+          if (row.operation === "delete") { proof = proofs.get(row.predecessor); if (!proof || proof.occurrenceId !== row.entryId) fail("broken_chain"); }
+          else { const p = row.source; proof = alarmIdentity(p.revision, p.selector.origin, p.selector.key, utf8(blob(entry(p.revision, p.path)).subarray(...p.entryRange))); if (proof.occurrenceId !== row.entryId) fail("bad_pointer"); }
         }
         version ??= hash([logicalKey, publication, row.operation === "delete" ? row.predecessor : source, row.operation]);
       } catch (e) { reason = e.reason ?? "bad_type"; out.accountingInput.invalidOccurrences++; }
@@ -321,26 +362,15 @@ export function readNormalEntry({ records, revision, phase, cadence, blockers, a
       const existing = events.get(version);
       const fact = { logicalKey, version, current: true, publication: existing?.publication ?? publication,
         publicationIndex: existing?.publicationIndex ?? index, operation: row.operation === "delete" ? "delete" : "upsert",
-        predecessor: digest(row.predecessor) ? row.predecessor : null, source,
-        validation: reason === "ok" ? "valid" : "invalid", reason, provenance };
-      if (existing && reason === "ok") {
-        for (const prior of out.events.filter(e => e.version === version)) { prior.validation = "valid"; prior.reason = "ok"; }
-      }
+        predecessor: digest(row.predecessor) ? row.predecessor : null, source, validation: reason === "ok" ? "valid" : "invalid", reason, provenance };
+      if (existing && reason === "ok") for (const prior of out.events.filter(e => e.version === version)) { prior.validation = "valid"; prior.reason = "ok"; }
       if (!originalValidity.has(version)) originalValidity.set(version, { validation: fact.validation, reason: fact.reason });
-      out.events.push(fact);
-      events.set(version, fact);
+      out.events.push(fact); events.set(version, fact);
       if (!next.has(logicalKey)) next.set(logicalKey, []);
       if (!next.get(logicalKey).some(e => e.version === version)) next.get(logicalKey).push(fact);
     }
-    for (const [key, previous] of latest) {
-      if (!next.has(key)) {
-        for (const e of previous) { e.validation = "unknown"; e.reason = "inventory_omission"; }
-        next.set(key, previous);
-      }
-    }
-    for (const [key, values] of next) if (values.length > 1) {
-      for (const e of values) { e.validation = "unknown"; e.reason = "duplicate_identity"; }
-    }
+    for (const [key, previous] of latest) if (!next.has(key)) { for (const e of previous) { e.validation = "unknown"; e.reason = "inventory_omission"; } next.set(key, previous); }
+    for (const values of next.values()) if (values.length > 1) for (const e of values) { e.validation = "unknown"; e.reason = "duplicate_identity"; }
     latest.clear(); for (const [k, v] of next) latest.set(k, v);
     out.dispositions = m.dispositions.map((d, i) => {
       let reason = "ok";
@@ -417,7 +447,6 @@ export function readNormalEntry({ records, revision, phase, cadence, blockers, a
   return out;
 }
 
-// evidence/0012/alarm-response/contracts.json#AE-CONTEXT
 export function buildAlarmContext(input) {
   const { records, revision, phase, detectorRevision, trajectory, stall } = input;
   let source;

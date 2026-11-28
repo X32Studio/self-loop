@@ -7,7 +7,8 @@ import { MAX_AUDIT_JSON_BYTES, serializeBoundedAudit } from "../audit-access.mjs
 import { indexOfTree } from "../records-check.mjs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 import { FEATURE_EVENTS } from "./blueprint.mjs";
-import { blobs, git, gitOk, run } from "./git-plumbing.mjs";
+import { hasCommitFast, isAncestorFast } from "./dag.mjs";
+import { blobs, git, run } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
 import { installRecordsPreCommitHook } from "./init.mjs";
 import { commitRecords } from "./records-commit.mjs";
@@ -73,14 +74,10 @@ export function verifyPruneTombstones(repo, checks, failures, screening) {
     screening.push({ rule: "prune-shallow", path: HANDOFFS, detail: `shallow checkout: skipped Git verification for ${checks.length} pruned hand-off tombstone(s)` });
     return;
   }
-  const ancestorCache = new Map();
-  const isAncestor = c => {
-    if (!ancestorCache.has(c)) ancestorCache.set(c, gitOk(repo, "--no-replace-objects", "merge-base", "--is-ancestor", c, "HEAD"));
-    return ancestorCache.get(c);
-  };
+  const headSha = hasCommitFast(repo, "HEAD");
   const validChecks = [];
   for (const item of checks) {
-    if (!isAncestor(item.entry.originCommit)) {
+    if (!headSha || !isAncestorFast(repo, item.entry.originCommit, headSha)) {
       failures.push({ rule: "handoff", path: HANDOFFS, detail: `${item.h.id} names ${item.f}, whose prune tombstone ${item.entry.prId} originCommit ${item.entry.originCommit} is not an ancestor of HEAD` });
     } else validChecks.push(item);
   }

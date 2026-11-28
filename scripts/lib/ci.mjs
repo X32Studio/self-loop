@@ -1,7 +1,7 @@
 // D-0014, D-0052, D-0060, design/codecommit-forge-ci.md#forges-registry-contract, design/mandatory-control-plane.md#1
 import "./unbind-git.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 import { ciWord, parseRequired, requiredChecks } from "./check-runs.mjs";
 import { fetchCodeBuildRuns, resolveAwsRegion } from "./ci-codebuild.mjs";
@@ -17,6 +17,11 @@ import { recordsSnapshot } from "./records-commit.mjs";
 import { checkSsot, formatSsotRefusal, ssotDriftWarnings } from "./ssot.mjs";
 import { tipCovers, tipProblem } from "./tip.mjs";
 import { validateJudgeIndependence, validateModelVendors } from "./vendor.mjs";
+
+const SCOPED_RELEASE_URL = new URL("./scoped-release.mjs", import.meta.url);
+const { verifyScopedRelease } = existsSync(SCOPED_RELEASE_URL)
+  ? await import("./scoped-release.mjs")
+  : { verifyScopedRelease: () => ({ ok: false, error: "SCOPED_RELEASE_UNAVAILABLE" }) };
 
 export { DestinationError, parseDestination, shownUrl };
 
@@ -352,7 +357,8 @@ export function hasConvergence(repo, records, full, cfg = null) {
 }
 
 // design/version-tip.md#the-protected-push, D-0060, design/mandatory-control-plane.md#1
-export function pushCommit({ repo, records, remote = "origin", sha, branch, suite, protectedBranches = [], require = null, fetchRuns, dry = false, ssot, configFile, cfg = null }) {
+export function pushCommit({ repo, records, remote = "origin", sha, branch, suite, protectedBranches = [], require = null, fetchRuns, dry = false, releaseAdmission, transaction, ssot, configFile, cfg = null }) {
+  if (releaseAdmission !== undefined || transaction !== undefined) return { pushed: false, refused: "ATOMIC_REQUIRED: use scoped version-gate release", scoped: verifyScopedRelease(transaction?.request) };
   const full = fullSha(repo, sha);
   const problem = receiptProblem(suite, repo, full);
   if (problem) return { pushed: false, refused: problem };

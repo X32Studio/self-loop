@@ -32,7 +32,7 @@ export const preparationScope = cfg => [canonical(cfg.records), canonical(cfg.pr
 const commonDir = repo => canonical(git(repo, "rev-parse", "--path-format=absolute", "--git-common-dir"));
 const hasReviewerWorkspace = ws => existsSync(join(ws, "purpose")) && existsSync(join(ws, "records")) && existsSync(join(ws, "out"));
 
-export function preparedPhase(ctx, ws) {
+function preparedPhase(ctx, ws) {
   if (ctx.phase) return ctx.phase;
   const prompt = join(ws, "prompt.md");
   return existsSync(prompt) ? /, phase (.+?)\. Your working folder is /m.exec(readFileSync(prompt, "utf8"))?.[1] ?? null : null;

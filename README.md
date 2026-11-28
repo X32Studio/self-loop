@@ -13,7 +13,7 @@
   <b>English</b> · <a href="README.zh-CN.md">中文</a> · <a href="docs/getting-started.md">Getting Started</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/METHODOLOGY.md">Methodology</a> · <a href="SKILL.md">Skill Spec</a>
 </p>
 
-<sub>By <a href="https://x32studio.com">X32 Studio</a> · MIT Licensed · Zero Dependencies (Node.js &gt;= 22 + Git) · v0.9.10</sub>
+<sub>By <a href="https://x32studio.com">X32 Studio</a> · MIT Licensed · Zero Dependencies (Node.js &gt;= 22 + Git) · v0.9.11</sub>
 
 </div>
 
@@ -42,7 +42,7 @@ Human attention is the scarcest resource in AI engineering. Before escalating a 
 - **Parallel Actor Waves (`plan.mjs`, `dispatch.mjs`)**: Decoupled features split automatically into file-disjoint parallel Actor packages reconciled across all active plans (`admitAcrossPlans`), with conflict-free wave integration.
 - **Dual-Five Zeroing (`SKILL.md`)**: Every fix pinpoints root cause, reproduces deterministically, verifies cleanly, and performs a mandatory **whole-repo horizontal grep sweep** so sibling consumers and state machines sharing the same bug are fixed in the same wave — then feeds management lessons back into briefs and gates.
 - **Zero-Waste Convergence**: When an independent Critic passes with zero open defects, zero disputes, and zero audit violations, the wave **converges directly without a redundant Judge**. The cross-vendor/cross-model **Judge** is reserved for real disputes, held-out `sealed/` verification, and derivation rulings.
-- **Multi-Core Parallel Suites, Per-File `--relay` & `codeTree` Reuse (`suite-green.mjs`)**: Runs test files concurrently across CPU cores, caches per-file checkpoints by content hash so reruns only execute failed/changed files (macOS 132/133 relay finish in `17s`), and reuses exact `(codeTree, runtime)` receipts across `VERSION`-only release tips (`~11s` CI).
+- **Multi-Core Parallel Suites, Per-File `--relay` Watchdog/LPT & `codeTree` Reuse (`suite-green.mjs`)**: Runs test files concurrently across CPU cores with Longest-Processing-Time-First (LPT) scheduling, per-file watchdog timeouts + POSIX process-group & parent-fenced cleanup (eliminating 60-minute single-file hangs and orphan checkpoints), content-hashed per-file checkpoints (`17s` relay reruns; `2m 36s` cold Linux CI), and exact `(codeTree, runtime)` receipt reuse across `VERSION`-only release tips (`12–14s` dual-platform CI).
 - **Atomic Isolated-Worktree Lead Patches (`self-loop.mjs patch --diff`)**: Bounded Lead micro-fixes (`<= 20` lines, `<= 3` files) apply unified diffs in a clean temporary worktree, run mandatory `--verify`, and fast-forward land — zero unverified edits in the main checkout.
 
 ### 3. Code Gates Over Prompt Obedience (The 5-Rung Enforcement Ladder)
@@ -58,8 +58,8 @@ Prompts decay under context load. Every rule in `self-loop` lives on the highest
 Forged across 55–80+ round production loops on real multi-repo codebases:
 - **Bounded Audits (`<= 1 MiB`)**: Per-command deduplication and preview truncation prevent quadratic audit JSON blowups while preserving all Tier-0 security flags.
 - **Self-Healing Cleanup & Cryptographic Tombstones (`self-loop.mjs clean` / `records gc`)**: Reclaims finished worktrees, prunes LRU suite caches, compacts oversized logs/audits, and prunes uncited historical evidence while recording SHA-256 + origin-commit tombstones (`prune/PR-NNNN.md`) that keep citation integrity verifiable.
-- **Shared In-Memory Commit DAG & Batched Git Snapshots (`scripts/lib/dag.mjs`)**: Loads commit ancestry once per repo and batches Git object/log reads, eliminating `O(N)` subprocess storms across `provenance`, `dispatch`, `plan`, `ci`, and `gated-push` (`>3m → 12.5s` on 57-round histories).
-- **Persistent Engineering Experience & Technical Option Blacklist (`EXPERIENCE.md`)**: Codifies recurring low-level failure classes (`TB-01`–`TB-10`, Forbidden Naive Option → Mandatory Better Option → Enforcement Rung) directly into `SKILL.md` and Actor/Critic/Frame-Reviewer briefs so hard-won lessons compound instead of repeating.
+- **Shared In-Memory Commit DAG & Single-Pass Git History Scans (`scripts/lib/dag.mjs`)**: Loads commit ancestry once per repo (zero `merge-base --is-ancestor` outside `dag.mjs`, mechanically enforced) and replaces per-commit `ls-tree`/`snapshot` loops with single-pass `git log --raw` timelines, slashing `loop.mjs next` and hourly `tick` on 1,100+ commit ledgers from `>6m` hangs down to `4–9s`.
+- **Persistent Engineering Experience & Rung-2 Technical Option Blacklist (`EXPERIENCE.md`)**: Codifies recurring low-level failure classes (`TB-01`–`TB-12`, Forbidden Naive Option → Mandatory Better Option → Enforcement Rung) directly into `SKILL.md`, role briefs, and automated Rung-2 static guards (`experience-guard.test.mjs`, `0` `commentBloat` files, `< 500`L library modules).
 - **Portable Records `pre-commit` Guard**: `self-loop.mjs init` and `hooks install --records` install a secret-free `.githooks/pre-commit` that blocks undeclared stray files and `INDEX.md`/`BLUEPRINT.md` drift before commit.
 - **Zero Model or Harness Lock-In**: Configure any `runner` (`paseo`, `t3`, `claude`, `codex`), `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `cursor`, `opencode`, `pi`, or custom plugins), `adapter`, router-prefixed models, and independence policy (`vendor` | `model` | `session`) in `loop.json`.
 

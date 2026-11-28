@@ -1,6 +1,6 @@
 // R-0008-judge-frame, R-0007-judge, D-0024, D-0064, D-0067, design/round9-b.md#one-ruling-one-transition
 export const FIELDS = ["opened", "closed", "shelved", "carried"];
-export const LABELS = { opened: "OPENED", closed: "CLOSED", shelved: "SHELVED", carried: "CARRIED" };
+const LABELS = { opened: "OPENED", closed: "CLOSED", shelved: "SHELVED", carried: "CARRIED" };
 const FIELD_OF = Object.fromEntries(FIELDS.map(f => [LABELS[f], f]));
 const HEADER = /^(VERDICT|SHA|AREA|SUITE|OPENED|CLOSED|SHELVED|CARRIED|ACCEPTANCE):[ \t]*(.*?)\s*$/;
 // design/round9-b.md#complete-tokens
@@ -8,7 +8,7 @@ const RUN = /[^\s,`*()\[\]{}"'<>|;]+/gu;
 const NONE = /^(?:-|–|—|none|n\/a)?$/i;
 const FORBIDDEN = [["opened", "carried"], ["opened", "shelved"], ["closed", "shelved"]];
 
-export const tokens = text => [...String(text).matchAll(RUN)].map(m => m[0].replace(/[.:]+$/u, "")).filter(Boolean);
+const tokens = text => [...String(text).matchAll(RUN)].map(m => m[0].replace(/[.:]+$/u, "")).filter(Boolean);
 
 export function isKey(text) {
   return /^[^\s,:]+:[^\s,]+$/u.test(String(text)) && !String(text).endsWith(":");
@@ -72,7 +72,7 @@ function outsideGroups(text) {
   return depth ? text : out;
 }
 
-export function fieldKeys(value) {
+function fieldKeys(value) {
   const keys = [], unreadable = [];
   for (const item of splitTop(value)) {
     const bare = outsideGroups(item).replace(/[`*"']+(?=\s|$)|(?<=^|\s)[`*"']+/gu, " ").trim();
@@ -116,7 +116,7 @@ export function readRuling(path, text) {
   return { path, phase: value("phase") || null, sha, structured, fields, unreadable, tokens: new Set(tokens(body.join("\n"))) };
 }
 
-export function named(key, rulings) {
+function named(key, rulings) {
   if (rulings.some(r => r.tokens.has(key))) return true;
   const id = idOf(key);
   if (!rulings.some(r => r.tokens.has(id))) return false;

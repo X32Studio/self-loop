@@ -1,8 +1,8 @@
-// self-loop-records@d66cdb5:evidence/0010/continuation-response/contracts.json; b694377:public.md.
+// D-0016, F-0012, F-0018
 import { readFileSync } from 'node:fs';
 import { hostname } from 'node:os';
-import { spawnSync } from 'node:child_process';
 import { bytesHash, sameBinding, identity, raw, exact, text, demand, reference, claimantValid, generationOf, obligationOf, isTerminal, reduceRows, transaction } from './continuation-store.mjs';
+import { isAncestorFast } from './dag.mjs';
 
 function processIdentity(pid) {
   try {
@@ -10,9 +10,7 @@ function processIdentity(pid) {
     return {host:hostname(),bootId:readFileSync('/proc/sys/kernel/random/boot_id','utf8').trim(),pid,startId:stat.slice(stat.lastIndexOf(')')+2).split(' ')[19]};
   } catch { return null; }
 }
-function ancestor(repo, a, b) {
-  return spawnSync('git',['-C',repo,'merge-base','--is-ancestor',a,b],{encoding:'utf8'}).status === 0;
-}
+const ancestor = (repo, a, b) => isAncestorFast(repo, a, b);
 function refAt(state,path) {
   demand(state.files.has(path),`missing canonical reference ${path}`);
   return {repository:state.records,commit:state.revision,path,sha256:bytesHash(state.bytes(path))};

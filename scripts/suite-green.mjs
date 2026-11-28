@@ -10,6 +10,7 @@ import { fileURLToPath } from "node:url";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { fullSha, ORIGINAL_OBJECTS } from "./lib/ci.mjs";
+import { isAncestorFast } from "./lib/dag.mjs";
 import { pruneSuiteStore } from "./lib/suite-prune.mjs";
 import { parseSummary, purgeRelayForTree, RELAY_DIR, runSuiteWithRelay, withGitNoMaintenance } from "./lib/suite-relay.mjs";
 import { tipProblem } from "./lib/tip.mjs";
@@ -92,7 +93,7 @@ function isVersionOnlyReuseValid(repo, run, full, targetTree, targetCodeTree) {
   if (storedCodeTree !== targetCodeTree) return null;
   if (!isVersionOnlyTreeDiff(repo, run.tree, targetTree)) return null;
   if (typeof run.sha === "string" && /^[0-9a-f]{40}$/.test(run.sha) && run.sha !== full) {
-    const isAnc = spawnSync("git", ["-C", repo, ORIGINAL_OBJECTS, "merge-base", "--is-ancestor", run.sha, full], { stdio: "ignore" }).status === 0;
+    const isAnc = isAncestorFast(repo, run.sha, full);
     if (isAnc && tipProblem(repo, run.sha, full) !== null) return null;
   }
   return targetVersion;
@@ -335,7 +336,7 @@ function acquireOrJoin(storeDir, tree, keyHash, timeoutMs, format, lookupGreen) 
   }
 }
 
-export function suiteGreen({ repo, sha, command, install = null, format = "auto", timeoutMin = 60, varyVersion = null, relay = true, concurrency = null }) {
+export function suiteGreen({ repo, sha, command, install = null, format = "auto", timeoutMin = 60, fileTimeoutMs = null, varyVersion = null, relay = true, concurrency = null }) {
   repo = resolve(repo);
   install = normInstall(install);
   const full = fullSha(repo, sha);
@@ -377,7 +378,7 @@ export function suiteGreen({ repo, sha, command, install = null, format = "auto"
     const started = Date.now(), release = holdLease(repo, full), useRelay = relay !== false && process.env.SELF_LOOP_NO_RELAY !== "1";
     let ran;
     try {
-      ran = (useRelay ? runSuiteWithRelay({ repo, commit: tested.commit, tree: tested.tree, codeTree, repository: dirname(storeDir), command, install, format, timeoutMin, execution, varyVersion, noRelay: !useRelay, concurrency }) : null)
+      ran = (useRelay ? runSuiteWithRelay({ repo, commit: tested.commit, tree: tested.tree, codeTree, repository: dirname(storeDir), command, install, format, timeoutMin, fileTimeoutMs, execution, varyVersion, noRelay: !useRelay, concurrency }) : null)
         ?? runIn(repo, tested.commit, { command, install, timeoutMin, execution });
     } finally { release(); }
     const v = verdict({ exit: ran.exit, output: ran.log, format, installExit: ran.installExit });
@@ -476,8 +477,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) cli(() => {
   if (args.out && (existsSync(`${args.out}.json`) || existsSync(`${args.out}.log.gz`))) throw new UsageError(`${args.out}.json or .log.gz exists; evidence is never overwritten`);
   if ("vary-version" in args) need(args, "vary-version");
   const relay = "no-relay" in args ? false : ("relay" in args ? true : process.env.SELF_LOOP_NO_RELAY !== "1");
+  const fileTimeoutSec = "file-timeout-sec" in args ? Number(args["file-timeout-sec"]) : null;
+  if (fileTimeoutSec !== null && (!Number.isFinite(fileTimeoutSec) || fileTimeoutSec <= 0)) throw new UsageError("--file-timeout-sec must be a positive number");
   let receipt;
-  try { receipt = suiteGreen({ repo: args.repo, sha: args.sha, command: args.command, install: args.install || null, format, timeoutMin: Number(args["timeout-min"] || 60), varyVersion: args["vary-version"] ?? null, relay }); }
+  try { receipt = suiteGreen({ repo: args.repo, sha: args.sha, command: args.command, install: args.install || null, format, timeoutMin: Number(args["timeout-min"] || 60), fileTimeoutMs: fileTimeoutSec !== null ? Math.floor(fileTimeoutSec * 1000) : null, varyVersion: args["vary-version"] ?? null, relay }); }
   catch (e) { throw e instanceof UsageError ? e : new UsageError(e.message); }
   const { text, ...shown } = receipt;
   if (shown.reusedFrom) console.error(`reused ${shown.reusedFrom}`);

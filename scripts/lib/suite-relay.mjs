@@ -20,6 +20,10 @@ const TEST_FILE_RE = /\.test\.(?:js|mjs|cjs)$/;
 const IGNORED_DIR_RE = /(?:^|\/)(?:\.git|node_modules)\//;
 const SUMMARY_LINE_RE = /^(?:ℹ|#) (?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b.*$/gm;
 const MAX_VERBATIM_EXCERPT = 8192;
+const DEFAULT_FILE_TIMEOUT_MS = 300_000;
+const KILL_GRACE_MS = 1500;
+const TIMINGS_FILE = ".timings";
+const MAX_TIMINGS = 512;
 
 const sha256 = text => createHash("sha256").update(text).digest("hex");
 
@@ -57,7 +61,7 @@ export function withGitNoMaintenance(env = process.env) {
 }
 
 const childEnvOf = (env = process.env) => withGitNoMaintenance(
-  Object.fromEntries(Object.entries(env).filter(([k]) => k !== "NODE_TEST_CONTEXT" && k !== "SELF_LOOP_RELAY_DIR")),
+  Object.fromEntries(Object.entries(env).filter(([k]) => !["NODE_TEST_CONTEXT", "SELF_LOOP_RELAY_DIR", "SELF_LOOP_RELAY_FILE_TIMEOUT_MS", "SELF_LOOP_RELAY_CONCURRENCY"].includes(k))),
 );
 const commonDirOf = repo => realpathSync(git(resolve(repo), ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim());
 const isTestFile = relPath => !IGNORED_DIR_RE.test(relPath) && relPath.slice(relPath.lastIndexOf("/") + 1) !== "index.js" && TEST_FILE_RE.test(relPath);
@@ -219,28 +223,86 @@ function finalizeFileResult(item, meta, exitCode, signal, output) {
   return { relPath: item.relPath, passed: false, exitCode: exitCode !== 0 ? exitCode : 1, signal, output };
 }
 
-function runOneSync(executable, wt, item, meta, env, timeoutMs) {
-  const r = spawnSync(executable, ["--test", item.relPath], { cwd: wt, env, encoding: "utf8", maxBuffer: 1 << 30, timeout: timeoutMs });
-  return finalizeFileResult(item, meta, r.status ?? -1, r.signal ?? null, `${r.stdout ?? ""}${r.stderr ?? ""}${r.error ? `\n${r.error.message}` : ""}`);
+const posNum = (v, int = false) => { const n = Number(v); return (int ? Number.isInteger(n) : Number.isFinite(n)) && n > 0 ? Math.floor(n) : null; };
+const resolveFileTimeoutMs = (explicit, env) => posNum(explicit) ?? posNum(env?.SELF_LOOP_RELAY_FILE_TIMEOUT_MS) ?? DEFAULT_FILE_TIMEOUT_MS;
+const resolveConcurrency = (explicit, env) => posNum(explicit, true) ?? posNum(env?.SELF_LOOP_RELAY_CONCURRENCY, true) ?? Math.max(1, Math.min(availableParallelism() - 1, process.platform === "darwin" ? 8 : 12));
+
+function readTimings(baseDir) {
+  for (const name of [TIMINGS_FILE, `${TIMINGS_FILE}.json`]) {
+    try {
+      const parsed = JSON.parse(readFileSync(join(baseDir, name), "utf8"));
+      if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) continue;
+      return Object.fromEntries(Object.entries(parsed).filter(([k, v]) => typeof k === "string" && Number.isFinite(v) && v >= 0).map(([k, v]) => [k, Math.round(v)]));
+    } catch {}
+  }
+  return {};
 }
 
-async function runPoolAsync({ executable, wt, pending, meta, env, concurrency, timeoutMs }) {
-  const deadline = Date.now() + timeoutMs, results = new Array(pending.length);
-  let cursor = 0;
+function writeTimings(baseDir, existing, updates) {
+  const entries = new Map(Object.entries(existing));
+  for (const [k, v] of Object.entries(updates)) if (Number.isFinite(v) && v >= 0) { entries.delete(k); entries.set(k, Math.round(v)); }
+  while (entries.size > MAX_TIMINGS) entries.delete(entries.keys().next().value);
+  const tmp = join(baseDir, `.timings-${process.pid}-${randomUUID()}.tmp`);
+  try { mkdirSync(baseDir, { recursive: true }); writeFileSync(tmp, `${JSON.stringify(Object.fromEntries(entries))}\n`); renameSync(tmp, join(baseDir, TIMINGS_FILE)); }
+  catch { try { rmSync(tmp, { force: true }); } catch {} }
+}
+
+const coldStartRank = p => (p.startsWith("acceptance/time-budget/") ? 3 : p.startsWith("acceptance/") ? 2 : p.startsWith("scripts/test/") ? 1 : 0);
+
+function sortPendingLpt(pending, timings) {
+  return [...pending].sort((a, b) => {
+    const da = timings[a.relPath], db = timings[b.relPath], ha = Number.isFinite(da), hb = Number.isFinite(db);
+    if (ha && hb && da !== db) return db - da;
+    if (ha !== hb) return ha ? -1 : 1;
+    const dr = coldStartRank(b.relPath) - coldStartRank(a.relPath);
+    return dr !== 0 ? dr : (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0);
+  });
+}
+
+function terminateGroup(child, sig) {
+  if (process.platform !== "win32" && Number.isInteger(child.pid) && child.pid > 0) { try { process.kill(-child.pid, sig); return; } catch {} }
+  try { child.kill(sig); } catch {}
+}
+
+const parentAlive = pid => !Number.isInteger(pid) || pid <= 0 || ((process.platform === "win32" || process.ppid === pid) && (() => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; } })());
+
+async function runPoolAsync({ executable, wt, pending, meta, env, concurrency, timeoutMs, fileTimeoutMs = DEFAULT_FILE_TIMEOUT_MS, parentPid = null }) {
+  const deadline = Date.now() + timeoutMs, results = new Array(pending.length), active = new Set();
+  let cursor = 0, orphaned = false;
+  const watch = parentPid ? setInterval(() => { if (!parentAlive(parentPid)) { orphaned = true; for (const c of active) { terminateGroup(c, "SIGKILL"); c.stdout?.destroy(); c.stderr?.destroy(); } process.exit(1); } }, 50) : null;
+  watch?.unref();
   async function worker() {
     while (cursor < pending.length) {
-      const idx = cursor++, item = pending[idx], remaining = Math.max(1000, deadline - Date.now());
+      if (orphaned || !parentAlive(parentPid)) break;
+      const idx = cursor++, item = pending[idx], limitMs = Math.max(1, Math.min(fileTimeoutMs, Math.max(1, deadline - Date.now())));
       results[idx] = await new Promise(done => {
-        const child = spawn(executable, ["--test", item.relPath], { cwd: wt, env, stdio: ["ignore", "pipe", "pipe"] });
-        let out = "", timedOut = false;
-        const timer = setTimeout(() => { timedOut = true; try { child.kill("SIGKILL"); } catch {} }, remaining);
+        const startedAt = Date.now();
+        const child = spawn(executable, ["--test", item.relPath], { cwd: wt, env, stdio: ["ignore", "pipe", "pipe"], detached: process.platform !== "win32" });
+        active.add(child);
+        let out = "", timedOut = false, settled = false, grace = null;
+        const finish = (code, sig, text) => {
+          if (settled) return;
+          settled = true; active.delete(child);
+          clearTimeout(timer);
+          if (grace) clearTimeout(grace);
+          done(orphaned || !parentAlive(parentPid) ? { relPath: item.relPath, passed: false, exitCode: 1, signal: "SIGKILL", output: "", durationMs: Date.now() - startedAt } : { ...finalizeFileResult(item, meta, code, sig, text), durationMs: Date.now() - startedAt });
+        };
+        const timer = setTimeout(() => {
+          timedOut = true;
+          terminateGroup(child, "SIGTERM");
+          grace = setTimeout(() => {
+            terminateGroup(child, "SIGKILL");
+            child.stdout?.destroy();
+            child.stderr?.destroy();
+            finish(-1, "SIGKILL", `${out}\nrelay file timed out after ${limitMs}ms`);
+          }, KILL_GRACE_MS);
+          grace.unref();
+        }, limitMs);
+        timer.unref();
         child.stdout.on("data", d => { out += d; });
         child.stderr.on("data", d => { out += d; });
-        child.on("error", err => { clearTimeout(timer); done(finalizeFileResult(item, meta, 1, null, `${out}\n${err.message}`)); });
-        child.on("close", (code, sig) => {
-          clearTimeout(timer);
-          done(finalizeFileResult(item, meta, timedOut ? -1 : (code ?? -1), timedOut ? "SIGKILL" : (sig ?? null), timedOut ? `${out}\nrelay file timed out` : out));
-        });
+        child.on("error", err => finish(1, null, `${out}\n${err.message}`));
+        child.on("close", (code, sig) => finish(timedOut ? -1 : (code ?? -1), timedOut ? (sig ?? "SIGTERM") : (sig ?? null), timedOut ? `${out}\nrelay file timed out after ${limitMs}ms` : out));
       });
     }
   }
@@ -249,14 +311,15 @@ async function runPoolAsync({ executable, wt, pending, meta, env, concurrency, t
 }
 
 export function runSuiteWithRelay(opts) {
-  const { commit, command, install = null, format = "auto", timeoutMin = 60, execution = null, varyVersion = null, noRelay = false, concurrency = null, env = process.env } = opts;
+  const { commit, command, install = null, format = "auto", timeoutMin = 60, fileTimeoutMs = null, execution = null, varyVersion = null, noRelay = false, concurrency = null, env = process.env } = opts;
   if (format !== "node-test" || noRelay || env.SELF_LOOP_NO_RELAY === "1" || !execution) return null;
   const repo = resolve(opts.repo), tree = opts.tree ?? git(repo, ["rev-parse", `${commit}^{tree}`]).trim();
   const files = discoverSuiteFiles(repo, tree, command);
   if (!files || files.length === 0) return null;
   const codeTree = opts.codeTree ?? deriveCodeTree(repo, tree), repository = opts.repository ?? commonDirOf(repo);
   const runtimeKey = relayRuntimeKey({ repository, command, install, executionDigest: execution.digest, varyVersion });
-  const relayDir = relayStoreRoot(repo, codeTree, runtimeKey, env), meta = { repository, codeTree, runtimeKey };
+  const baseDir = relayBaseDir(repo, env);
+  const relayDir = join(baseDir, codeTree, runtimeKey), meta = { repository, codeTree, runtimeKey };
   const checkpoints = new Map(), relayedSet = new Set(), pending = [], failed = [];
   for (const { relPath, fileBlobSha } of files) {
     const cpPath = fileCheckpointPath(relayDir, relPath), cp = readFileCheckpoint(cpPath);
@@ -269,29 +332,29 @@ export function runSuiteWithRelay(opts) {
       const add = spawnSync("git", ["-C", repo, ORIGINAL_OBJECTS, "worktree", "add", "-q", "--detach", wt, commit], { encoding: "utf8" });
       if (add.status !== 0) throw new UsageError(`git worktree add failed: ${add.stderr}`);
       const cEnv = childEnvOf(env), timeoutMs = timeoutMin * 60_000;
-      const defaultConc = Math.max(1, Math.min(availableParallelism() - 1, 8));
-      const workers = Math.max(1, Math.min(Number.isInteger(concurrency) && concurrency > 0 ? concurrency : defaultConc, pending.length));
-      let results;
-      if (workers === 1 || pending.length === 1) {
-        results = pending.map(item => runOneSync(execution.executable, wt, item, meta, cEnv, timeoutMs));
-      } else {
-        const w = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--relay-worker"], {
-          input: JSON.stringify({ executable: execution.executable, wt, pending, meta, env: cEnv, concurrency: workers, timeoutMs }),
-          encoding: "utf8", maxBuffer: 1 << 30, timeout: timeoutMs + 5000,
-        });
-        if (w.status !== 0) throw new Error(`suite-relay worker failed: ${(w.stderr || `exit ${w.status}`).trim()}`);
-        results = JSON.parse(w.stdout);
-      }
+      const perFileTimeoutMs = resolveFileTimeoutMs(fileTimeoutMs, env);
+      const timings = readTimings(baseDir);
+      const scheduled = sortPendingLpt(pending, timings);
+      const workers = Math.max(1, Math.min(resolveConcurrency(concurrency, env), scheduled.length));
+      const w = spawnSync(process.execPath, [fileURLToPath(import.meta.url), "--relay-worker"], {
+        input: JSON.stringify({ executable: execution.executable, wt, pending: scheduled, meta, env: cEnv, concurrency: workers, timeoutMs, fileTimeoutMs: perFileTimeoutMs, parentPid: process.pid }),
+        encoding: "utf8", maxBuffer: 1 << 30, timeout: timeoutMs + KILL_GRACE_MS + 5000,
+      });
+      if (w.status !== 0) throw new Error(`suite-relay worker failed: ${(w.stderr || `exit ${w.status}`).trim()}`);
+      const results = JSON.parse(w.stdout), timingUpdates = {};
       const blobByPath = new Map(pending.map(p => [p.relPath, p.fileBlobSha]));
       for (const res of results) {
+        if (Number.isFinite(res.durationMs)) timingUpdates[res.relPath] = res.durationMs;
         if (res.passed && verifyFileCheckpoint(res.cp, { ...meta, relPath: res.relPath, fileBlobSha: blobByPath.get(res.relPath) })) checkpoints.set(res.relPath, res.cp);
         else failed.push(res);
       }
+      writeTimings(baseDir, timings, timingUpdates);
     } finally {
       spawnSync("git", ["-C", repo, "worktree", "remove", "--force", wt], { stdio: "ignore" });
       rmSync(dir, { recursive: true, force: true });
     }
   }
+  failed.sort((a, b) => (a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0));
   const relay = { enabled: true, totalFiles: files.length, relayedCount: relayedSet.size, executedCount: pending.length };
   const chunks = [`$ ${command}`];
   for (const { relPath } of files) {

@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { DestinationError, ORIGINAL_OBJECTS, pushDestination, receiptProblem, shownTree } from "./lib/ci.mjs";
 import { grcEndpointProblem } from "./lib/ci-destination.mjs";
+import { isAncestorFast } from "./lib/dag.mjs";
 import { closeReleaseFinding, observeReleaseTips, rememberGatedPush, rememberReleaseTips } from "./lib/release-receipts.mjs";
 import { compareVersions, FORMS, parseVersion } from "./lib/version.mjs";
 import { suiteGreen, withVersion } from "./suite-green.mjs";
@@ -121,7 +122,7 @@ function release(repo, remote, branch) {
   const old = refs.get(ref), remoteTag = remoteTagCommit(refs, tag);
   if (old && !commitOf(repo, old) && git(repo, "fetch", "-q", "--no-tags", "--", url, ref).status !== 0)
     throw new Error(`could not fetch ${ref} from the push destination`);
-  if (old && git(repo, "merge-base", "--is-ancestor", old, sha).status !== 0)
+  if (old && !isAncestorFast(repo, old, sha))
     throw new Refused(`${ref}: release would not fast-forward the destination`);
   if (remoteTag && remoteTag !== sha) throw new Refused(`${tag} already names another commit at the destination`);
   const localTag = output(repo, "rev-parse", "--verify", "--quiet", tag);
@@ -184,7 +185,7 @@ export function tip(repo, { version, on, branch }) {
   const made = git(repo, "commit-tree", tree, "-p", parent, "-m", `${wanted.text}\n\nVERSION-only commit on ${parent} (version-gate.mjs tip).`);
   if (made.status !== 0) throw new Error(`git commit-tree: ${made.stderr.trim()}`);
   const sha = made.stdout.trim();
-  if (head && git(repo, "merge-base", "--is-ancestor", head, sha).status !== 0)
+  if (head && !isAncestorFast(repo, head, sha))
     return { sha, refused: `${name} is at ${head.slice(0, 7)}, which ${sha.slice(0, 7)} does not follow; ${name} was not moved. Build the VERSION commit on its head with --on ${name}, or merge` };
   const moved = git(repo, "update-ref", "-m", `version-gate tip ${wanted.text}`, ref, sha, head ?? "0".repeat(sha.length));
   if (moved.status !== 0) return { sha, refused: `${name} changed while the VERSION commit was written; ${name} was not moved (${moved.stderr.trim()})` };

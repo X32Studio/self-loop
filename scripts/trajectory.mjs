@@ -9,7 +9,7 @@ import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { CI_WORDS } from "./lib/check-runs.mjs";
 import { ledgerRecords, notGreen, readCi, readingCause, recordsLoop, saveReceipt } from "./lib/ci-receipt.mjs";
 import { admit, blockerState, dispositions, FIELDS as LISTS, isKey, isRuling, readRuling, rulingRows, transition, withStatus } from "./lib/blockers.mjs";
-import { gitOk } from "./lib/git-plumbing.mjs";
+import { isAncestorFast } from "./lib/dag.mjs";
 import { JUDGE_RECORD } from "./lib/judge-bar.mjs";
 import { checkSsot, defaultShaFor, formatSsotRefusal, ssotDriftAlarms } from "./lib/ssot.mjs";
 import { tipProblem } from "./lib/tip.mjs";
@@ -23,7 +23,7 @@ function isCommitAncestor(repo, ancestor, descendant, cache) {
   if (!SHA.test(ancestor) || !SHA.test(descendant)) return false;
   const key = `${ancestor}\0${descendant}`;
   if (cache.has(key)) return cache.get(key);
-  const ok = gitOk(repo, "merge-base", "--is-ancestor", ancestor, descendant);
+  const ok = isAncestorFast(repo, ancestor, descendant);
   cache.set(key, ok);
   return ok;
 }

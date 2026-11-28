@@ -1141,16 +1141,16 @@ test("MCP-09 (D-0061/R26-2): concurrent host ensure calls on the same cold tree 
   assert.equal(staleRec.tree, c1Tree);
 });
 
-test("MCP-10 (D-0061/R26-3): real .github/workflows/test.yml subscribes to ci/<handoff-id> push refs alongside main for both required platform checks; loss: false-verdict/stuck", () => {
+test("MCP-10 (D-0061/R26-3): real .github/workflows/test.yml subscribes to ci/<handoff-id> push refs alongside loop/v1 and master for both required platform checks; loss: false-verdict/stuck", () => {
   const yml = readFileSync(join(REPO_ROOT, ".github", "workflows", "test.yml"), "utf8");
   const branches = parseWorkflowPushBranches(yml);
-  assert.equal(branches.some(p => matchBranchGlob(p, "main")), true, `missing main in ${JSON.stringify(branches)}`);
+  assert.equal(branches.some(p => matchBranchGlob(p, "loop/v1")), true, `missing loop/v1 in ${JSON.stringify(branches)}`);
+  assert.equal(branches.some(p => matchBranchGlob(p, "master")), true, `missing master in ${JSON.stringify(branches)}`);
   assert.equal(branches.some(p => matchBranchGlob(p, "ci/R-0026-critic-tb-product")), true, `missing ci/<handoff-id> match in ${JSON.stringify(branches)}`);
   assert.equal(branches.some(p => matchBranchGlob(p, "ci/R-0002-critic")), true, `missing ci/R-0002-critic match in ${JSON.stringify(branches)}`);
-  assert.match(yml, /name:\s*unit \(\$\{\{\s*matrix\.os\s*\}\}\)/);
-  assert.match(yml, /name:\s*acceptance \(\$\{\{\s*matrix\.os\s*\}\}\)/);
-  assert.match(yml, /ubuntu-latest/);
-  assert.match(yml, /macos-latest/);
+  assert.match(yml, /name:\s*suite \(\$\{\{\s*matrix\.platform\s*\}\}\)/);
+  assert.match(yml, /platform:\s*self-hosted-linux-arm64/);
+  assert.match(yml, /platform:\s*self-hosted-macos-arm64/);
 });
 
 test("MCP-11 (D-0061/R26-2): concurrent cold red preparations (critic-final + judge-final) share one failed execution without staging receipts, and a subsequent sequential retry re-executes cleanly; loss: stuck/wrong-result", async t => {

@@ -1,9 +1,9 @@
-// F-0014, D-0057: Isolated Git plumbing for SSOT checks.
-// Every Git read uses --no-replace-objects, --literal-pathspecs, and core.quotepath=false on an explicit commit SHA.
+// F-0014, D-0057, D-0016
 import { spawnSync } from "node:child_process";
 import { lstatSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { isAncestorFast } from "./dag.mjs";
 import { globMatch } from "./plan-globs.mjs";
 
 export const GIT_MAX_BUFFER = 1 << 28;
@@ -25,14 +25,10 @@ export function fullShaNoReplace(repo, rev) {
   return r.stdout.trim();
 }
 
-export const isAncestor = (repo, a, b) => a === b || gitRaw(repo, ["merge-base", "--is-ancestor", a, b]).status === 0;
+export const isAncestor = (repo, a, b) => a === b || isAncestorFast(repo, a, b);
 
 const normalizeOsRoot = p => (process.platform === "darwin" ? p.replace(/^\/(tmp|var)(?=\/|$)/, "/private/$1") : p);
 
-/**
- * Resolve an external SSOT repo strictly relative to `configDir` (the directory holding loop.json).
- * Refuses missing paths, non-directories, non-Git dirs, and symbolic links anywhere along relative or absolute paths.
- */
 export function resolveExternalRepo(name, rawPath, configDir) {
   const candidate = isAbsolute(rawPath) ? resolve(rawPath) : resolve(configDir, rawPath);
   let lst;
@@ -90,11 +86,6 @@ export function assertCleanDocInWorktree(gitTop, treePath, label) {
 
 const matchesWatch = (p, watch, ignore) => watch.some(g => globMatch(g, p)) && !ignore.some(g => globMatch(g, p));
 
-/**
- * Compute watched (non-ignored) changes in `fromSha..toSha` (or up to `toSha` when `fromSha` is null).
- * Uses `-c` (--diff-merges=combined) so ordinary `--no-ff` merges that carry a doc+code commit produce 0 false drift,
- * while side-branch missed docs and evil merges modifying watched files relative to all parents are caught.
- */
 export function changedWatchWindow(product, fromSha, toSha, watch, ignore) {
   if (fromSha && fromSha === toSha) return { behindCommits: 0, changedPaths: [] };
   const range = fromSha ? `${fromSha}..${toSha}` : toSha;
@@ -113,11 +104,6 @@ export function changedWatchWindow(product, fromSha, toSha, watch, ignore) {
 
 const cleanEnv = extra => ({ ...Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT")), ...extra });
 
-/**
- * Execute an entry's custom `check` command against clean detached worktrees at the committed SHAs.
- * Both the product repo (at `sha`) and any external doc repo (at `docHeadSha`) are checked out cleanly; live dirty
- * working trees are never exposed. Prunes stale worktree registrations before and after execution.
- */
 export function runEntryCheck(entry, { product, sha, docGitTop, docHeadSha, docPrefix }) {
   const dir = mkdtempSync(join(tmpdir(), "self-loop-ssot-"));
   const productWt = join(dir, "product");

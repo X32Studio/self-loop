@@ -16,6 +16,7 @@ import { ARCH_STEP, JUDGE_FRAME_STEP } from "./lib/cadence.mjs";
 import { archBaselineFacts, lastOuterBaselineSha, refuseExhaustedWindow, refuseOuterLoopOverdue, refuseUndiagnosed, refuseUndistilledOwnerWords, viewHandoffs } from "./lib/call-gates.mjs";
 import { node as nodeCommand } from "./lib/commands.mjs";
 import { addedProse, commentResolutions } from "./lib/comments.mjs";
+import { isAncestorFast } from "./lib/dag.mjs";
 import { validateDispatchCall } from "./lib/dispatch.mjs";
 import { blobs, git, gitOk, regularFiles, writeFiles } from "./lib/git-plumbing.mjs";
 import { HANDOFFS, hasPhaseFrame, idOf, parseHandoffs, recordOf, ROLES, validateHandoff } from "./lib/handoff.mjs";
@@ -643,7 +644,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
         : `${branch} moved meanwhile, so it was not moved (the commit is ${product.commit})`);
     if (integration) {
       const head = git(cfg.product, "rev-parse", `refs/heads/${integration}`);
-      moved.push(!gitOk(cfg.product, "merge-base", "--is-ancestor", head, product.commit)
+      moved.push(!isAncestorFast(cfg.product, head, product.commit)
         ? `${integration} at ${head.slice(0, DISPLAY_SHA_LEN)} was not moved: ${product.commit.slice(0, DISPLAY_SHA_LEN)} does not descend from it (next names both heads)`
         : moveBranch(cfg, integration, head, product.commit) ? `${integration} fast-forwarded to ${product.commit.slice(0, DISPLAY_SHA_LEN)}`
         : `${integration} moved meanwhile, so it was not moved (the commit is ${product.commit})`);

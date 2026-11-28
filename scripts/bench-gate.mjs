@@ -1,20 +1,4 @@
 #!/usr/bin/env node
-// Gate: is the candidate commit at most `--max-ratio` times slower than the base commit on one benchmark? Both commits
-// are checked out as fresh detached worktrees in a temporary folder (nothing uncommitted, untracked or ignored takes
-// part), the install command runs in each, then the benchmark command runs in alternating pairs: warm-up pairs first
-// (discarded), then measured pair k runs base-then-candidate when k is odd and candidate-then-base when k is even. Each
-// run must exit 0 and print one JSON object whose `--metric` field (dotted path) is a positive number and which meets
-// every `--require` condition; any other run stops the gate red. The statistic is the per-pair ratio candidate/base;
-// the gate is the distribution-free one-sided upper confidence bound of its median (an order statistic chosen by the
-// binomial distribution, no assumption on the shape of the timings): green only if that bound is at most --max-ratio.
-//
-// node bench-gate.mjs --repo <dir> --base <rev> --candidate <rev> --command "<benchmark>" --metric <field>
-//   [--install "<command>"] [--require "f=v,g<=w,..."] [--pairs 24] [--warmup 1] [--max-ratio 1.10]
-//   [--confidence 0.95] [--timeout-min 30] [--out <path prefix>]
-// Prints the receipt { repository, base, candidate, command, install, metric, require, pairs, warmup, maxRatio,
-// confidence, order, ratios, medianRatio, lower, upper, medianDiff, stats, host, durationMs, green, reasons, runs }.
-// With --out it also writes <prefix>.json and <prefix>.runs.jsonl.gz (never overwriting) for the lead to commit as
-// evidence. Exit 0 green, 2 not green, 64 usage.
 import "./lib/unbind-git.mjs";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -26,7 +10,6 @@ import { gzipSync } from "node:zlib";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { fullSha } from "./lib/ci.mjs";
 
-// Accumulate the binomial tail in log space, where 2**(-n) does not underflow at large n.
 function* binomialHalfLogCdf(n) {
   let term = -n * Math.LN2, sum = -Infinity;
   for (let i = 0; i <= n; i++) {
@@ -36,14 +19,12 @@ function* binomialHalfLogCdf(n) {
   }
 }
 
-/** P(X <= k) for X ~ Binomial(n, 1/2). */
 export function binomialHalfCdf(k, n) {
   if (k < 0) return 0;
   if (k >= n) return 1;
   for (const logCdf of binomialHalfLogCdf(n)) if (k-- < 1) return Math.exp(logCdf);
 }
 
-/** One-sided ranks and their nominal coverage for independent paired values. */
 export function medianBoundRanks(n, confidence) {
   const threshold = Math.log1p(-confidence);
   let lower = 0, coverage = null;
@@ -58,7 +39,6 @@ export function medianBoundRanks(n, confidence) {
 const median = xs => { const s = [...xs].sort((a, b) => a - b), m = s.length >> 1; return s.length % 2 ? s[m] : (s[m - 1] + s[m]) / 2; };
 const field = (obj, path) => path.split(".").reduce((o, k) => (o != null && typeof o === "object" ? o[k] : undefined), obj);
 
-/** `f=v,g<=w,h>=x` → conditions; values compare as numbers when both sides are numeric, otherwise as strings. */
 export function parseRequire(text) {
   if (!text) return [];
   return text.split(",").map(s => s.trim()).filter(Boolean).map(s => {
@@ -68,7 +48,6 @@ export function parseRequire(text) {
   });
 }
 
-/** Every reason one run's result does not count: no JSON, no positive metric, a condition not met. */
 export function runReasons(result, metric, conditions) {
   if (!result || typeof result !== "object") return ["the output is not one JSON object"];
   const reasons = [];
@@ -84,10 +63,6 @@ export function runReasons(result, metric, conditions) {
   return reasons;
 }
 
-/**
- * The verdict on recorded runs ({ version: "base" | "candidate", pair, metric }): measured pairs are those with
- * pair >= 1 (pair 0 and below are warm-up). Every measured pair must hold exactly one run of each version.
- */
 export function judgeRuns(runs, { pairs, maxRatio, confidence }) {
   const reasons = [];
   const byPair = new Map();
@@ -117,7 +92,6 @@ export function judgeRuns(runs, { pairs, maxRatio, confidence }) {
   };
 }
 
-/** The benchmark's entire stdout is its result channel. */
 export function parseResult(stdout) {
   try {
     const result = JSON.parse(stdout);
@@ -125,14 +99,12 @@ export function parseResult(stdout) {
   } catch { return null; }
 }
 
-// NODE_TEST_CONTEXT, set when this runs inside a node --test process, would change an inner node --test's output.
 const ENV = Object.fromEntries(Object.entries(process.env).filter(([k]) => k !== "NODE_TEST_CONTEXT"));
 const sh = (command, cwd, timeoutMin) => {
   const r = spawnSync("sh", ["-c", command], { cwd, env: ENV, encoding: "utf8", maxBuffer: 1 << 30, timeout: timeoutMin * 60_000 });
   return { exit: r.status ?? -1, stdout: r.stdout ?? "", stderr: `${r.stderr ?? ""}${r.error ? `\n${r.error.message}` : ""}` };
 };
 
-/** Run the paired benchmark of `repo`: `base` against `candidate`, each in a clean detached worktree. */
 export function benchGate({ repo, base, candidate, command, metric, install = null, require = "", pairs = 24, warmup = 1,
   maxRatio = 1.1, confidence = 0.95, timeoutMin = 30, onRun = () => {} }) {
   repo = resolve(repo);
@@ -200,7 +172,6 @@ function withEvidence(prefix, measure) {
     const preparedRuns = join(lock, "runs.gz"), preparedReceipt = join(lock, "receipt.json");
     writeFileSync(preparedRuns, gzipSync(text));
     writeFileSync(preparedReceipt, `${JSON.stringify(shown, null, 1)}\n`);
-    // Publishing the receipt last makes it the marker of a complete pair. Links cannot overwrite either file.
     linkSync(preparedRuns, runs);
     try { linkSync(preparedReceipt, receipt); }
     catch (error) { rmSync(runs); throw error; }
@@ -211,8 +182,8 @@ function withEvidence(prefix, measure) {
 if (process.argv[1] === fileURLToPath(import.meta.url)) cli(() => {
   const args = parseArgs(process.argv.slice(2));
   need(args, "repo", "base", "candidate", "command", "metric");
-  const num = (key, fallback) => {
-    if (args[key] === undefined || args[key] === "") return fallback;
+  const num = (key, defaultValue) => {
+    if (args[key] === undefined || args[key] === "") return defaultValue;
     const n = Number(args[key]);
     if (!Number.isFinite(n)) throw new UsageError(`--${key} must be a number`);
     return n;
