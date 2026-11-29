@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// F-0002, F-0009, D-0007, D-0052, R-0032-reviewer-architecture
+// F-0002, F-0009, F-0019, P-0021, D-0007, D-0052, R-0032-reviewer-architecture
 import "./lib/unbind-git.mjs";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -8,7 +8,8 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "./lib/args.mjs";
 import { extractHookDirs, isAntigravityHook } from "./lib/antigravity.mjs";
 import { antigravityHookSession, antigravitySessionState } from "./lib/antigravity-words.mjs";
-import { claudeHookSession, delegatedThread, pendingKey, pendingOwnerPrompts, projectRoots, syncPromptSession } from "./lib/owner-words.mjs";
+import { revokeForceLease } from "./lib/force-lease.mjs";
+import { claudeAgentSession, claudeHookSession, delegatedThread, pendingKey, pendingOwnerPrompts, projectRoots, syncPromptSession } from "./lib/owner-words.mjs";
 import { loadHookStore, matchHookProduct } from "./lib/registry.mjs";
 import { openWords } from "./records-check.mjs";
 
@@ -20,11 +21,19 @@ function antigravityStopBlocked(input) {
   return Boolean(input?.terminationReason && input.terminationReason !== "NO_TOOL_CALL" && !String(input.terminationReason).endsWith("_NO_TOOL_CALL"));
 }
 
+function isClaudeDelegated(input) {
+  if (input?.agent_id || input?.agent_transcript_path) return true;
+  if (typeof input?.transcript_path === "string" && input.transcript_path) {
+    try { return claudeAgentSession(input.transcript_path); } catch { return true; }
+  }
+  return false;
+}
+
 export function sessionOpenWords(input, { records, projects, env, harness = null, warn = console.error }) {
   const isAg = isAntigravityHook(input, harness);
   if (isAg) {
     if (antigravityStopBlocked(input) || !antigravityHookSession(input, projects, env)) return { open: [], pending: [] };
-  } else if (!claudeHookSession(input, projects, env)) return { open: [], pending: [] };
+  } else if (isClaudeDelegated(input) || !claudeHookSession(input, projects, env)) return { open: [], pending: [] };
   const sessionId = isAg ? input.conversationId : input.session_id;
   if (typeof sessionId !== "string" || !sessionId) return { open: [], pending: [] };
   try { syncPromptSession(isAg ? "antigravity" : "claude", records, projects, input); }
@@ -64,10 +73,13 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const sessionId = isAg ? input.conversationId : input.session_id;
     const max = Number(args["max-blocks"] || 3);
     let emitted = false, recordsPath = null, projects = null, storeError = null;
+    const skip = (isAg && antigravityStopBlocked(input)) || delegatedThread(process.env) || (!isAg && isClaudeDelegated(input))
+      || (isAg && ((typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0)
+        || (input?.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId }).state === "confirmed-child")));
+    if (!skip && typeof sessionId === "string" && sessionId) {
+      revokeForceLease(sessionId, { mode: "turn", reason: "turn-stop" });
+    }
     if (hasOwnerStore) {
-      const skip = (isAg && antigravityStopBlocked(input)) || delegatedThread(process.env)
-        || (isAg && ((typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0)
-          || (input?.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId }).state === "confirmed-child")));
       if (!skip) {
         const hookDirs = isAg ? extractHookDirs(input) : (typeof input?.cwd === "string" && input.cwd ? [input.cwd] : []);
         if (hookDirs.length) {
@@ -91,7 +103,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           emitted = true;
         } else console.error(`word-gate: ${storeError} (still failing after ${max} refusals)`);
       } else console.error(`word-gate: ${storeError}`);
-    } else if (recordsPath) {
+    } else if (!skip && recordsPath) {
       const { open, pending } = sessionOpenWords(input, { records: recordsPath, projects, harness: harnessFlag });
       if ((open.length || pending.length) && typeof sessionId === "string" && sessionId) {
         const file = gateStateFile(sessionId), state = readGateState(file);

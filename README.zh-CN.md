@@ -13,7 +13,7 @@
   <a href="README.md">English</a> · <b>中文</b> · <a href="docs/getting-started.md">快速开始</a> · <a href="docs/architecture.md">架构设计</a> · <a href="docs/METHODOLOGY.md">方法论</a> · <a href="SKILL.md">Skill 规范</a>
 </p>
 
-<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.11</sub>
+<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.12</sub>
 
 </div>
 
@@ -43,7 +43,7 @@
 - **航天级双五归零（`SKILL.md`）**：每次修复必须定位根因、澄清机理、确定性复现、闭环验证，并强制做**全仓水平横扫（举一反三）**把同根因的兄弟模块一并修净；同时把管理归零反哺回简报与门禁。
 - **无争议直收，告别多余裁判税**：独立 Critic 验收通过且 `0 缺陷 / 0 争议 / 0 审计违规` 时**直接收敛**，无需多余裁判；跨厂商/跨模型 **Judge** 专注于真实争议仲裁、封存用例（`sealed/`）复核与框架推导裁决。
 - **多核并行测试、`--relay` 单文件超时/LPT 调度与 `codeTree` 复用（`suite-green.mjs`）**：跨核心按最慢优先（LPT）并行调度测试，内置单文件超时 watchdog、POSIX 进程组与父进程存活围栏（彻底杜绝单文件 60 分钟卡死与孤儿缓存），按内容哈希持久化已过文件检查点（macOS 接力复跑 `17s`，Linux 冷跑从 `5m 07s` 压至 `2m 36s`）；`VERSION`-only 发版顶提交秒级复用绿灯回执（双平台远端 CI `12–14s`）。
-- **隔离工作树原子微补丁（`self-loop.mjs patch --diff`）**：Lead 发起的有界小修（`<= 20` 行、`<= 3` 文件）通过 unified diff 在临时隔离工作树中应用、强制执行 `--verify` 并 fast-forward 落地，零污染主检出。
+- **隔离工作树原子微补丁（`self-loop.mjs patch --diff`）与宿主钩子铸币 `/force` 显式旁路（`scripts/lib/force-lease.mjs`）**：常规有界小修（`<= 20` 行、`<= 3` 文件）在临时隔离工作树中经 `--verify` 原子落地；当所有者本人显式输入 `/force`（默认单回合 `Stop` 自动吊销，支持 `/force <1..60>m` 与 `/force off`）时，仅由宿主捕获钩子签发绑定当前会话、防伪造、全程留痕的旁路租约，放行主 Agent 直接改代码，同时始终保留直推 `git push` 硬拦截、子代理严格隔离与租约目录防篡改。
 
 ### 3. 代码门禁高于提示词祈祷（五层机械化阶梯）
 提示词在长上下文下必然衰减。每条规矩都尽量升到它能达到的最高机械层，且**脚本绝不替代工程判断**（见下方 [教训 `L-0002`](#来自真实生产循环的经验教训)）：
@@ -59,7 +59,7 @@
 - **有界审计（`<= 1 MiB`）**：单命令去重与预览截断彻底杜绝平方级审计日志爆炸，同时完整保留全部高危安全标记。
 - **自愈清理与加密墓碑（`self-loop.mjs clean` / `records gc`）**：自动回收已完成工作树、LRU 清理过期套件缓存、压缩超限审计与日志，并在裁剪未引用旧证据时写入带 SHA-256 与来源提交的 `prune/PR-NNNN.md` 墓碑，保持全链引用可校验。
 - **共享内存提交图 DAG 与单次 Git 历史扫描（`scripts/lib/dag.mjs`）**：按仓一次加载提交图（全仓除 `dag.mjs` 外零 `merge-base --is-ancestor`，由机械门禁守卫），并以单次 `git log --raw` 取代全历史循环 `ls-tree`/`snapshot`，将 1,100+ 提交记录仓上的 `loop.mjs next` 与每小时 `tick` 从 `>6 分钟` 卡顿压至 `4–9 秒`。
-- **持久化工程经验与 Rung-2 技术选项黑名单（`EXPERIENCE.md`）**：把反复出现的底层踩坑固化为结构化条款（`TB-01`–`TB-12`：禁用朴素选项 → 强制更优选项 → 观测失效模式 → 机械化阶梯），直接接入 `SKILL.md`、三类角色简报与 Rung-2 静态门禁测试（`experience-guard.test.mjs`，全仓 `0` `commentBloat` 文件、全库 `< 500`L）。
+- **持久化工程经验、Rung-2 技术选项黑名单与全仓反腐化硬棘轮（`EXPERIENCE.md`、`scripts/lib/anti-rot-gate.mjs`）**：把反复出现的底层踩坑固化为结构化条款（`TB-01`–`TB-13`：禁用朴素选项 → 强制更优选项 → 观测失效模式 → 机械化阶梯），直接接入 `SKILL.md`、角色简报与 Rung-2 静态门禁（`experience-guard.test.mjs` + `anti-rot-gate.mjs`），每次发版硬阻断全仓 `commentBloat`、`>= 500`L 库文件与测试腐化，彻底终结“推给阶段收尾”的无限期拖延。
 - **可移植记录仓 `pre-commit` 防线**：`self-loop.mjs init` 与 `hooks install --records` 自动安装无私密路径的 `.githooks/pre-commit`，提交前拦截未声明杂散文件及 `INDEX.md`/`BLUEPRINT.md` 漂移。
 - **零模型与零 Harness 绑定**：在 `loop.json` 中自由配置任意 `runner`（`paseo`、`t3`、`claude`、`codex`）、`provider`（`better-paseo-antigravity`、`antigravity`、`claude`、`codex`、`cursor`、`opencode`、`pi` 或自定义插件）、`adapter`、路由前缀模型与独立性策略（`vendor` | `model` | `session`）。
 

@@ -18,6 +18,7 @@ batches and answers, interventions, lessons, `metrics/trajectory.jsonl` and `met
   instead of guessing; the lead decides whether to answer it and call you again.
 - **Ubiquitous domain language (`GLOSSARY.md`, `F-0016`)**: use the canonical domain terms from [`GLOSSARY.md`](../GLOSSARY.md) consistently across proposals, blueprints, and plans; introduce new terms only when a distinct domain concept lacks a name, and route them into `GLOSSARY.md`.
 - **Technical Option Blacklist (`EXPERIENCE.md`, `P-0019`)**: consult [`EXPERIENCE.md`](../EXPERIENCE.md) to ban applicable `TB-*` naive options in frame specs, and append new entries whenever diagnosing a recurring low-level defect or performance cliff while climbing the Enforcement Ladder.
+- **Release-Level Anti-Rot Hard Ratchet (`P-0022`, `TB-13`)**: enforce whole-repo anti-rot invariants (`scripts/lib/anti-rot-gate.mjs` + `scripts/test/experience-guard.test.mjs`: zero `commentBloat`, zero unwaived `>= 500`L `scripts/lib/*.mjs` breaches, zero `hardcodedLiterals`/`testRot`, and zero un-swept `TB-*` siblings) per release — never defer pre-existing rot indefinitely to future phase-close `reviewer-subtraction`.
 - **Deep-module decomposition & zero-ceremony push-right briefs (`F-0016`)**: decompose features around **deep modules** behind narrow public seams (collapsing shallow pass-through wrappers and duplicate registries) before partitioning `2–4` file-disjoint parallel packages; keep briefs and proposals short, pointer-driven, and decision-ready, and never mandate structural ceremony that lacks demonstrated value.
 - **First principles**: the purpose and its scarcest resource; the product's entities × standing concerns (where it
   lives, who owns it, how it is found, how its truth is proven at use, lifecycle, who may change it and whether code
@@ -61,10 +62,11 @@ batches and answers, interventions, lessons, `metrics/trajectory.jsonl` and `met
   2. **Abstraction & Single-Control-Plane Convergence (`P2`/`P3`/`P4`)**: inspect `largestFiles`, `growthFiles`,
      `churnHotspots`, `importHubs`, and `parallelSiblings`; collapse duplicate registries, state machines, and scattered
      defaults into one owner module and one control plane.
-  3. **Anti-Rot Cleanup (`P5` / Prohibition List)**: audit `arch-facts.json` `antiRot` (`compatRemnants`, `deadExports`,
+  3. **Anti-Rot Cleanup (`P5` / Prohibition List, `P-0022`, `TB-13`)**: audit `arch-facts.json` `antiRot` (`compatRemnants`, `deadExports`,
      `hardcodedLiterals`, `testRot`, `commentBloat`) and route every remnant to deletion; reject bulky narrative comments
      in code because explanations belong exclusively in document-level SSOT (`design/*.md`) while stale code comments
-     mislead agents.
+     mislead agents. Enforce the release-level Anti-Rot Hard Ratchet (`anti-rot-gate.mjs`, `TB-13`) within the next
+     release instead of deferring pre-existing rot indefinitely to phase close.
   4. **Code-to-Design Liveness QA & Occam Reflexive Audit (`P0`/`P6`)**: verify declared design/SSOT requirements and
      features resolve to live reachable code (no dead/unwired promises), and apply Occam's razor (*"what breaks if this
      is deleted?"*) to every new module, abstraction, config key, and flag; emit concrete `ANTI-ROT / SUBTRACT` items

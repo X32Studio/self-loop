@@ -57,6 +57,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
   node scripts/self-loop.mjs patch --records <dir> --diff <file|-> --reason "<why>" --verify "<cmd>"
   ```
   Applies the unified diff atomically, enforces `0` added prose comments and `--verify` exit 0 before fast-forwarding `cfg.branch`, records `role: "lead-patch"` (`LP-NNNN`), and never weakens `lead-guard` or protected-branch convergence.
+- **Owner `/force` escape hatch (`P-0021`)**: real human prompts starting with `/force` (default single-turn auto-revoked on `Stop`, optional `/force <1..60>m`, `/force off`) mint a hook-protected Lead edit lease (`lib/force-lease.mjs`) while keeping `git push` gates, secret hygiene (`D-0069`), and child isolation enforced.
 - **Multi-round refactors**: open a Bounded Horizon Window (`window.mjs open --horizon <2..12>`) when intermediate Critic/CI checks are unproductive; `reviewer-architecture` runs asynchronously on `T1`/`T3` and only blocks packages intersecting breaching hotspots.
 
 ### Step 3 — Dual-Five Zeroing (双五归零, `D-0067`)
@@ -72,6 +73,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
 ### Step 4 — Independent Verification & No-Dispute Convergence (`D-0064` T10)
 
 - **Living domain acceptance suites & Dual-Axis Critic review (D-0063, F-0016, P-0019)**: independent Critic writes seam-first black-box cases in domain-organized suites (`< 500`L, `0` prose; bans implementation-coupled/tautological/round-numbered/`-attack` files) and reviews across **Axis 1 (Spec/Behavior)** and **Axis 2 (Standards/Subtraction/Zeroing, rejecting blacklisted `EXPERIENCE.md` `TB-*` patterns)**; Actors check `EXPERIENCE.md` before coding. Post-actor Critic runs once per substantive wave; small (`<= 20–30`L) RED-to-GREEN fixes skip recursive Critics (T7).
+- **Release-Level Anti-Rot Ratchet (`P-0022`, `TB-13`)**: whole-repo `commentBloat`, `>= 500`L lib breaches (`scripts/lib/*.mjs`), `hardcodedLiterals`, `testRot`, and `TB-*` siblings are enforced per release via `scripts/lib/anti-rot-gate.mjs` (`loop.json` `antiRotRatchet`) and `experience-guard.test.mjs`, never deferred indefinitely to phase close.
 - **Deterministic zero-comment admission**: `lib/lexers*.mjs` and `lib/directives.mjs` verify JS/TS/JSX, Python, Swift, Shell, YAML, CSS, HTML, SQL, Go, Rust, C/C++, Java, Kotlin, and TOML in `< 1ms`. Comment-free, pointer-only, and tool-directive files pass immediately with zero `judge-comments` LLM audits; added prose fails deterministically with line diagnostics.
 - **No-Dispute No-Judge Convergence**: when an independent Critic passes with these exact headers and `audit.violations === 0` covering all unjudged wave Actors -> **converged directly without a redundant Judge** (honored uniformly by `ci.mjs`, `provenance.mjs`, `window-state.mjs`, `trajectory.mjs`, `facts.mjs`, and `loop.mjs`):
   ```text
@@ -121,7 +123,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
 | Rung | Mechanism | Enforced by |
 |---|---|---|
 | 1 Construction | Isolated worktrees/views, allow-listed public records, nonce-bound delegation, `codeTree` suite cache, `lead-guard` & confined reviewer | `call.mjs`, `decisions.mjs`, `gated-push.mjs`, `suite-green.mjs`, `version-gate.mjs`, `.githooks/` |
-| 2 Hard gates | Exact-SHA green suite & CI receipts, `G1–G7` plan/package/lineage gates, deterministic comment lexing, `judgeIndependence`, alarm & open-word gates | `call.mjs`, `gated-push.mjs`, `trajectory.mjs`, `plan.mjs`, `dispatch.mjs`, `records-check.mjs`, `ssot-check.mjs`, `lead-guard.mjs`, `lib/comments.mjs` |
+| 2 Hard gates | Exact-SHA green suite & CI receipts, `G1–G7` plan/package/lineage gates, deterministic comment lexing, `judgeIndependence`, alarm & open-word gates, anti-rot ratchet | `call.mjs`, `gated-push.mjs`, `trajectory.mjs`, `plan.mjs`, `dispatch.mjs`, `records-check.mjs`, `ssot-check.mjs`, `lead-guard.mjs`, `lib/comments.mjs`, `lib/anti-rot-gate.mjs` |
 | 3 Screening | Trajectory alarms, idle-package & unchecked-release screening, host load bounds, advancing cadence, `arch-facts` anti-rot, stall alarms, owner metrics | `loop.mjs`, `self-loop.mjs`, `trajectory.mjs`, `plan.mjs`, `owner-words.mjs`, `audit-access.mjs`, `records-check.mjs` |
 | 4 Model judgment | Task authoring, parallel track scheduling, dispute arbitration, reviewer diagnoses & reframes | `SKILL.md`, `assets/brief-*.md` |
 | 5 Prose | Unmechanized rules tracked explicitly and shrunk each phase | `DEBT.md` |
@@ -150,7 +152,7 @@ A claim without its gate output on the exact commit you name is not made (detail
   - Never spawn `judge-comments` micro-audits on comment-free or deterministically lexed files.
   - Never ship a symptom fix without Dual-Five Technical Zeroing's whole-repo horizontal grep sweep (举一反三).
   - Never hardcode unavailable models or harnesses; always configure via `loop.json`.
-  - Never edit product code directly outside a planned Actor or bounded `self-loop.mjs patch`, and never pass `--no-verify` to bypass hooks.
+  - Never edit product code directly outside a planned Actor, bounded `self-loop.mjs patch`, or an active hook-minted owner `/force` lease (`P-0021`), and never pass `--no-verify` to bypass hooks.
   - Never claim convergence, closure, or green CI without exact-commit gate output, and never record owner words or answers the owner did not give.
   - Never ask the owner what an agent can investigate, derive via the Generation Engine (`P-NNNN` + `reviewer-frame`/`reviewer-distill` + `judge-frame`, `I-0005`), or execute.
 
@@ -158,7 +160,7 @@ A claim without its gate output on the exact commit you name is not made (detail
 
 - [`assets/reference-cli-and-gates.md`](assets/reference-cli-and-gates.md) — Complete CLI flag reference, JSON envelopes (`continuation-entry/v1`, `plan-time/v2`, `plan-forecast/v1`, `scoped-release`), dispatch gates `G1–G7`, Paseo/Antigravity/`better-paseo-antigravity` protocols, comment admission v2, SSOT checks, owner-word metrics, supervision/cadence/window mechanics, `suite-green`/`gated-push`/`bench-gate`, and full Enforcement Ladder details.
 - [`GLOSSARY.md`](GLOSSARY.md) — Ubiquitous domain vocabulary (engines, tree/relay checkpoints, deep modules, seam-first testing, Dual-Axis Review).
-- [`EXPERIENCE.md`](EXPERIENCE.md) — Living Technical Option Blacklist (`TB-01`…`TB-10`) and engineering lessons checked by Actors, Critics, and Frame Reviewers (`P-0019`).
+- [`EXPERIENCE.md`](EXPERIENCE.md) — Living Technical Option Blacklist (`TB-01`…`TB-13`) and engineering lessons checked by Actors, Critics, and Frame Reviewers (`P-0019`, `P-0022`).
 - [`RECORDS.md`](RECORDS.md) — Records repository layout, schemas, and commit discipline.
 - [`REQUIREMENTS.md`](REQUIREMENTS.md) — First-principles requirements and rationale behind every rule.
 - [`DEBT.md`](DEBT.md) — Rules still left to judgment or prose.

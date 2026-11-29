@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// F-0003, F-0015, P-0014, P-0015, D-0015, D-0016, D-0058, D-0060, D-0064, D-0066, D-0067, R-0055-judge-frame-hygiene
+// F-0003, F-0015, F-0019, P-0014, P-0015, P-0022, D-0015, D-0016, D-0058, D-0060, D-0064, D-0066, D-0067, R-0055-judge-frame-hygiene
 import { createHash } from "node:crypto";
 import { normalOpportunities } from "./lib/normal-entry.mjs";
 import { ALARM_DETECTOR_REVISION, buildAlarmContext, readNormalEntry } from "./lib/normal-entry-source.mjs";
@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { HEAVY_ROLES, load, preparedIn, Stop } from "./call.mjs";
 import { ANSWERS, batchesFrom } from "./decisions.mjs";
 import { ALARMS, currentStall, parseAlarms } from "./lib/alarms.mjs";
+import { evaluateAntiRotRatchet, formatAntiRotFindings, normalizeRatchetConfig } from "./lib/anti-rot-gate.mjs";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { collectArchFacts } from "./lib/arch-facts.mjs";
 import { blockerState as foldRulings, withStatus } from "./lib/blockers.mjs";
@@ -121,7 +122,7 @@ function gateCommands(cfg, sha, round, managed) {
     suite: suiteCommand + " --command " + (suite ? shell(suite) : env("FULL_SUITE_COMMAND", "set the full suite command")) };
 }
 
-function convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords, prose, cadence, ssot, win }) {
+function convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords, prose, cadence, ssot, win, antiRotRatchet }) {
   const reasons = [];
   if (!frame) reasons.push(`phase frame (${HANDOFFS})`);
   if (win?.active) reasons.push(`open bounded window ${win.active.id} (${win.mode}) must be closed before phase convergence (${WINDOWS})`);
@@ -146,6 +147,8 @@ function convergence({ words, state, rows, cfg, target, integration, ci, suite, 
     reasons.push(`records-check.mjs: ${checkRecords.failures.map(f => `${f.path} (${f.rule})`).join(", ")}`);
   if (prose.subtraction && (!prose.lines || prose.lines.length))
     reasons.push(`${prose.lines ? prose.lines.length : "unknown"} prose comment lines in the product tree at ${prose.sha ?? "the integration SHA"} (D-0016, since ${prose.subtraction.id})`);
+  if (antiRotRatchet && !antiRotRatchet.ok)
+    reasons.push(`anti-rot ratchet (${antiRotRatchet.violations.length}): ${formatAntiRotFindings(antiRotRatchet)}`);
   if (ssot?.convergenceReason) reasons.push(ssot.convergenceReason);
 
   const judge = ruling?.role === "judge" ? judges.findLast(h => h.round === ruling.round && h.product?.base === ruling.commit) : null;
@@ -301,6 +304,8 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   }
   let currentFacts = null;
   if (target) try { currentFacts = collectArchFacts(product, target, { baselineSha: validArchBase }); } catch {}
+  const ratchetCfg = normalizeRatchetConfig(cfg.antiRotRatchet);
+  const antiRotRatchet = currentFacts ? evaluateAntiRotRatchet(product, target, { ...ratchetCfg, facts: currentFacts }) : null;
   const outer = outerLoopState({
     handoffs, rows, currentFacts, baselineFacts, prepared: pending.filter(p => !p.phase || p.phase === phase),
     deliveries: outerSetting.deliveries, outerGrace: outerSetting.outerGrace, phase, targetSha: target,
@@ -347,6 +352,11 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   lines.push(...measuresLines({ metrics, problem: metricsProblem, reconciled, cadence, ...clock }));
   lines.push(...cadenceLines(cadence, `${TRAJECTORY}, ${HANDOFFS}`));
   lines.push(...outerLoopLines(outer));
+  if (antiRotRatchet && !antiRotRatchet.ok) {
+    lines.push(ratchetCfg.enabled
+      ? `Anti-rot ratchet (blocking; ${antiRotRatchet.violations.length} violation(s)): ${formatAntiRotFindings(antiRotRatchet)} (P-0022, lib/anti-rot-gate.mjs)`
+      : `Anti-rot ratchet (screening; enable antiRotRatchet in loop.json to block): ${formatAntiRotFindings(antiRotRatchet)} (P-0022, lib/anti-rot-gate.mjs)`);
+  }
   if (win.active) {
     lines.push(`Window: ${win.active.id} (${win.mode} · ${win.usedActorRounds}/${win.active.horizon} actor rounds · end round ${win.endRound}) · goal: ${win.active.goal} (${WINDOWS})`,
       `  Invariants: ${win.active.invariants.join("; ")}`);
@@ -605,7 +615,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     action(`records pre-commit hook inactive (${hookReason}, screening)`, "F-0015, lib/init.mjs",
       node("self-loop.mjs", "hooks", "install", "--records", records));
 
-  const reasons = convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win });
+  const reasons = convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win, antiRotRatchet: ratchetCfg.enabled ? antiRotRatchet : null });
   if (stallError) lines.splice(header, 0, "", `- the alarm ledger cannot be read: ${stallError.message} [${ALARMS}]`, `  ${node("records-check.mjs", "--repo", records)}`);
   if (stalled)
     lines.splice(header, 0, "", `- stall alarm raised ${stalled.time}: no recorded phase activity since ${stalled.since} (${stalled.source}) [${ALARMS}]`,

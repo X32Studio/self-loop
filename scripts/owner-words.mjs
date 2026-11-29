@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// F-0002, F-0009, F-0015, D-0052, R-0032-reviewer-architecture
+// F-0002, F-0009, F-0015, F-0019, P-0021, D-0052, R-0032-reviewer-architecture
 import "./lib/unbind-git.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -7,6 +7,7 @@ import { appendJsonLines, commitRecords, recordsSnapshot } from "./lib/records-c
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { extractHookDirs, isAntigravityHook, resolveAuthoritativeTranscript, unwrapAntigravityUserText } from "./lib/antigravity.mjs";
 import { antigravityHookSession, checkAntigravityTurnConfirmation } from "./lib/antigravity-words.mjs";
+import { mintForceLease, parseForceDirective, revokeForceLease } from "./lib/force-lease.mjs";
 import { appendWords, captureOwnerText, claudeHookSession, CLASSES, committedWords, discardOwnerPrompt, findVerbatimQuoteMatches,
   hasPendingForSession, isRoutineCheckInCandidate, LINKS, MARKS, markProblem, parseWords, pendingOwnerPrompts, projectRoots,
   queueOwnerPrompt, reconcileOwnerPrompts, sameClass, sha, syncPromptSession, transcriptStoreWordsReport, transcriptWordsReport,
@@ -61,6 +62,29 @@ export function hookWord(input, projects, _records, env = process.env, harness =
     event: input.prompt_id ?? input.promptId ?? input.message_id ?? input.uuid ?? null };
 }
 
+function applyForceHook(prompt, harness, records, env = process.env) {
+  const directive = parseForceDirective(prompt.text);
+  if (directive?.action === "grant") {
+    const lease = mintForceLease({
+      sessionId: prompt.session,
+      harness,
+      mode: directive.mode,
+      ttlMs: directive.ttlMs,
+      promptText: prompt.text,
+      records,
+      reason: directive.reason,
+      env,
+    });
+    return `force-lease: active (${directive.mode}, expires ${lease.expiresAt}) — lead-guard product-edit bypass granted for this owner-authorized turn; direct git push and lease-dir protection remain enforced`;
+  }
+  if (directive?.action === "revoke") {
+    revokeForceLease(prompt.session, { reason: "owner-off", env });
+    return "force-lease: revoked for session";
+  }
+  revokeForceLease(prompt.session, { mode: "turn", reason: "new-non-force-prompt", env });
+  return null;
+}
+
 function captureAntigravity(input, projects, records, env = process.env) {
   const invocationNum = typeof input?.invocationNum === "number" ? input.invocationNum : null;
   if (invocationNum !== null && invocationNum > 0) {
@@ -72,12 +96,13 @@ function captureAntigravity(input, projects, records, env = process.env) {
   }
   const prompt = hookWord(input, projects, records, env, "antigravity");
   if (!prompt) return "{}";
+  const forceNotice = applyForceHook(prompt, "antigravity", records, env);
   const actual = input.transcriptPath ? resolveAuthoritativeTranscript(input.transcriptPath) : null;
   const synced = actual && existsSync(actual) ? syncPromptSession("antigravity", records, projects, input) : { words: [], echoes: [] };
   const { confirmed, event, latestUserStep } = checkAntigravityTurnConfirmation({
     transcriptPath: actual, text: prompt.text, initialNumSteps: input.initialNumSteps, words: synced.words, echoes: synced.echoes,
   });
-  if (confirmed) return "{}";
+  if (confirmed) return forceNotice ? agInject(forceNotice) : "{}";
   const activePending = pendingOwnerPrompts(records, prompt.session);
   if (activePending.length) {
     const latest = activePending.reduce((a, b) => {
@@ -85,7 +110,8 @@ function captureAntigravity(input, projects, records, env = process.env) {
       if (sa !== sb) return sb > sa ? b : a;
       return String(b.time ?? "") >= String(a.time ?? "") ? b : a;
     });
-    if (latest.text === prompt.text && (latestUserStep === null || latestUserStep <= pendingStepBound(latest))) return "{}";
+    if (latest.text === prompt.text && (latestUserStep === null || latestUserStep <= pendingStepBound(latest)))
+      return forceNotice ? agInject(forceNotice) : "{}";
   }
   const anchorStep = Number.isInteger(input.initialNumSteps) && input.initialNumSteps >= 1 ? input.initialNumSteps - 1 : null;
   const pendingEvent = event ?? (anchorStep !== null ? `step-${anchorStep}` : null);
@@ -96,15 +122,18 @@ function captureAntigravity(input, projects, records, env = process.env) {
     ...(anchorStep !== null ? { anchorStep } : Number.isInteger(latestUserStep) ? { observedUserStep: latestUserStep } : {}),
     pendingKey: key,
   });
-  return agInject("owner-words: prompt saved pending transcript confirmation; run owner-words.mjs sync if it is still pending after the turn");
+  const pendingNotice = "owner-words: prompt saved pending transcript confirmation; run owner-words.mjs sync if it is still pending after the turn";
+  return agInject(forceNotice ? `${forceNotice}\n${pendingNotice}` : pendingNotice);
 }
 
 function runCaptureScoped(input, isAg, projects, records) {
   if (isAg) { console.log(captureAntigravity(input, projects, records)); return; }
   const prompt = hookWord(input, projects, records);
   if (!prompt) return;
+  const forceNotice = applyForceHook(prompt, "claude", records);
   const queued = queueOwnerPrompt(records, { ...prompt, text: input.prompt });
   const { pending, words } = input.transcript_path ? syncPromptSession("claude", records, projects, input) : { pending: [queued], words: [] };
+  if (forceNotice) console.log(forceNotice);
   if (queued && pending.includes(queued) && !words.some(word => word.text === prompt.text))
     console.log("owner-words: prompt saved pending transcript confirmation; run owner-words.mjs sync if it is still pending after the turn");
 }

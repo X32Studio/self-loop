@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// F-0004, F-0008, F-0009, D-0052, D-0060, R-0032-reviewer-architecture, design/mandatory-control-plane.md#2
+// F-0004, F-0008, F-0009, F-0019, P-0021, D-0052, D-0060, R-0032-reviewer-architecture, design/mandatory-control-plane.md#2
 import "./lib/unbind-git.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -11,7 +11,9 @@ import {
   decodeToolCallArgs, extractHookDirs, extractStructuredToolPaths, isAntigravityHook, PRE_TOOL_USE_PASSTHROUGH, T3_MCP_TOOL_PREFIX,
 } from "./lib/antigravity.mjs";
 import { antigravitySessionState } from "./lib/antigravity-words.mjs";
+import { activeForceLease, appendForceAudit, isForceLeaseTarget, shellTouchesForceLease } from "./lib/force-lease.mjs";
 import { hasGitPush } from "./lib/git-push-command.mjs";
+import { claudeAgentSession, delegatedThread } from "./lib/owner-words.mjs";
 import { canonical, commonGitDir } from "./lib/path-canonical.mjs";
 import { DEFAULT_HOOK_ALLOW, loadHookStore, real } from "./lib/registry.mjs";
 
@@ -218,9 +220,25 @@ export function isLeadPatchCommand(command) {
   return typeof command === "string" && LEAD_PATCH_CMD_RE.test(command);
 }
 
-export function refusal(input, { product = null, workspaces = [], allow = null, records = null, ownerStore = null, format = null, gitTimeoutMs = GIT_TIMEOUT_MS } = {}) {
+function isDelegatedSession(input, format, env) {
+  if (delegatedThread(env)) return true;
+  if (format === "antigravity") {
+    if (typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0) return true;
+    if (typeof input?.transcriptPath === "string" && input.transcriptPath)
+      return antigravitySessionState(input.transcriptPath, { conversationId: input?.conversationId ?? null }).state === "confirmed-child";
+    return false;
+  }
+  if (input?.agent_id || input?.agent_transcript_path) return true;
+  if (typeof input?.transcript_path === "string" && input.transcript_path) {
+    try { return claudeAgentSession(input.transcript_path); } catch { return true; }
+  }
+  return false;
+}
+
+export function refusal(input, { product = null, workspaces = [], allow = null, records = null, ownerStore = null, format = null, gitTimeoutMs = GIT_TIMEOUT_MS, env = process.env } = {}) {
   const { format: hookFormat, tool, args, cwd, argError } = normalizeHookInput(input, format);
   if (argError) return argError;
+  const sessionId = hookFormat === "antigravity" ? input?.conversationId : input?.session_id;
   const allProducts = [], rawWorkspaces = [...workspaces], rawRecords = Array.isArray(records) ? [...records] : records ? [records] : [];
   const explicitAllow = Array.isArray(allow) ? allow : null;
   if (ownerStore !== null && ownerStore !== undefined) {
@@ -248,7 +266,10 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
     const childScope = resolveChildWriteScope(input, hookFormat, allWorkspaces);
     for (const file of files) {
       if (!isAbsolute(file) && !cwd) return `relative write path "${file}" requires hook cwd`;
-      const path = canonical(resolve(cwd ?? "/", file));
+      const rawPath = resolve(cwd ?? "/", file);
+      const path = canonical(rawPath);
+      if (isForceLeaseTarget(rawPath, env) || isForceLeaseTarget(path, env))
+        return `${path} is inside the protected force-lease directory; the agent may never create, edit, or forge a /force lease.`;
       if (childScope) {
         if (allowedByChildScope(path, childScope)) continue;
         return childScopeRefusal(path, childScope);
@@ -267,12 +288,24 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
       if (targetProd.allow.some(a => (a.endsWith("/") ? rel.startsWith(a) : rel === a))) continue;
       const why = productCode(repo.top, rel, { timeoutMs: gitTimeoutMs });
       if (!why) continue;
+      if (!childScope && typeof sessionId === "string" && sessionId) {
+        const lease = activeForceLease(sessionId, { env });
+        if (lease && !isDelegatedSession(input, hookFormat, env)) {
+          appendForceAudit({
+            event: "allow-write", time: new Date().toISOString(), sessionId, harness: hookFormat,
+            mode: lease.mode, repo: repo.top, path: rel, promptSha256: lease.promptSha256,
+          }, env);
+          continue;
+        }
+      }
       return `${rel} is product code in ${repo.top} (${why}). The lead does not write product code: a self-loop actor does, in its workspace (call.mjs actor --prepare, then record). The lead edits only ${targetProd.allow.join(", ")} and files Git ignores.`;
     }
     return null;
   }
   if (SHELL_TOOLS.has(tool)) {
     const cmd = String(args.command ?? args.CommandLine ?? "");
+    if (shellTouchesForceLease(cmd, env))
+      return "shell command targets protected force-lease storage; only the host owner-words capture hook may mint or revoke /force leases.";
     if (hasGitPush(cmd))
       return "A direct git push. Every push goes through gated-push.mjs (suite-green receipt, CI and protected branches checked).";
     if (isLeadPatchCommand(cmd)) return null;
