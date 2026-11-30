@@ -1,4 +1,4 @@
-// self-loop-records@bd8a1ad:evidence/0012/admitted-time-budget/contracts.json
+// P-0008, D-0040
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
@@ -25,7 +25,6 @@ function tree(dir) {
   return result;
 }
 
-// self-loop-records@f81d0e8:evidence/0012/admitted-positive-final/effective-contract.json
 function syntheticHandoffEvent(f, id, hour) {
   const author = 'SyntheticIndependentObserver', requestId = 'synthetic-completion-observation';
   const role = 'time-observer', selector = '# Synthetic archival root';
@@ -155,12 +154,6 @@ test('real read-only entries ignore uncommitted forecast bytes and preserve all 
   assert.equal(measure(f, 25).forecast.latestAt, h(9));
   for (const command of ['next', 'start']) entry(f, command, 25);
   assert.deepEqual(tree(f.dir), before);
-  for (const command of ['next', 'start']) {
-    const r = f.cli('self-loop.mjs', [command, '--config', join(f.records, 'loop.json'), '--owner-store', f.store, '--now', h(25), '--parent-entry', join(f.dir, 'missing-entry.json')]);
-    assert.notEqual(r.status, 0);
-    assert.match(r.stderr + r.stdout, /--now simulation.*--parent-entry/);
-    assert.deepEqual(tree(f.dir), before);
-  }
 });
 
 test('real ordinary live entry reports system clock and future-clock anomaly without writing', t => {

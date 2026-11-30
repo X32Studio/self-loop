@@ -12,8 +12,8 @@ import { auditAccess, canonical, eventsOf, FILE_TOOLS, serializeBoundedAudit } f
 import { collectArchFacts, structuralBreaches } from "./lib/arch-facts.mjs";
 import { parseArgs } from "./lib/args.mjs";
 import { taskFeatures } from "./lib/blueprint.mjs";
-import { ARCH_STEP, JUDGE_FRAME_STEP } from "./lib/cadence.mjs";
-import { archBaselineFacts, lastOuterBaselineSha, refuseExhaustedWindow, refuseOuterLoopOverdue, refuseUndiagnosed, refuseUndistilledOwnerWords, viewHandoffs } from "./lib/call-gates.mjs";
+import { ARCH_STEP, docAlignCadenceOf, JUDGE_FRAME_STEP } from "./lib/cadence.mjs";
+import { archBaselineFacts, lastOuterBaselineSha, refuseDocAlignOverdue, refuseExhaustedWindow, refuseOuterLoopOverdue, refuseUndiagnosed, refuseUndistilledOwnerWords, viewHandoffs } from "./lib/call-gates.mjs";
 import { node as nodeCommand } from "./lib/commands.mjs";
 import { addedProse, commentResolutions } from "./lib/comments.mjs";
 import { isAncestorFast } from "./lib/dag.mjs";
@@ -21,17 +21,18 @@ import { validateDispatchCall } from "./lib/dispatch.mjs";
 import { blobs, git, gitOk, regularFiles, writeFiles } from "./lib/git-plumbing.mjs";
 import { HANDOFFS, hasPhaseFrame, idOf, parseHandoffs, recordOf, ROLES, validateHandoff } from "./lib/handoff.mjs";
 import { ADAPTERS, isAdapter, isPreparedRunner, resolveAdapter } from "./lib/paseo.mjs";
-import { snapshot as planSnapshot } from "./lib/plan.mjs";
+import { plansFrom, snapshot as planSnapshot } from "./lib/plan.mjs";
 import { globMatch } from "./lib/plan-globs.mjs";
 import { verifyProvenance } from "./lib/provenance.mjs";
 import { appendJsonLines, commitRecords, RecordsConflict } from "./lib/records-commit.mjs";
 import { parsePruneManifests } from "./lib/records-prune.mjs";
-import { DISPLAY_SHA_LEN, renderSsotStatusMarkdown } from "./lib/ssot.mjs";
-import { cancelPreparedCall, preparationFile, preparationScope, preparedIn, readPreparation, resolveChildSession, t3Prompt, transcriptEvents } from "./lib/t3-child.mjs";
+import { DISPLAY_SHA_LEN, parseSyncRows, renderSsotStatusMarkdown, SSOT_SYNC } from "./lib/ssot.mjs";
+import { cancelPreparedCall, childPrompt, preparationFile, preparationScope, preparedIn, readPreparation, resolveChildSession, transcriptEvents } from "./lib/paseo-child.mjs";
 import { validateJudgeIndependence, validateModelVendors } from "./lib/vendor.mjs";
 import { collectCleanOutFiles, reclaimWorkspacePayloads } from "./lib/work-hygiene.mjs";
 import { classify, DEFAULT_LAYOUT, inspect, isPublicKind, parseLayout, renderIndex } from "./records-check.mjs";
 import { purgeTreeReceipts, stageSuiteWorkspace } from "./suite-green.mjs";
+import { parseRows, TRAJECTORY } from "./trajectory.mjs";
 
 export { archBaselineFacts, viewHandoffs };
 
@@ -40,7 +41,7 @@ export const HEAVY_ROLES = ["critic", "actor", "judge"];
 export const LOAD_ENV = "SELF_LOOP_LOAD_DIR";
 export const loadDir = (env = process.env, home = homedir()) => env[LOAD_ENV] ? resolve(env[LOAD_ENV]) : join(home, ".self-loop", "load");
 export { PUBLIC_KINDS } from "./records-check.mjs";
-export { preparedIn } from "./lib/t3-child.mjs";
+export { preparedIn } from "./lib/paseo-child.mjs";
 
 const QUOTED = new Set(["Backtests", "Evidence", "Blueprint evidence", "Sealed"]);
 const JUDGE_COMMENTS_STEP = /^judge-comments(?:-[a-z]+)*$/;
@@ -118,7 +119,7 @@ export function argv(agent, { confined, cwd, addDirs }) {
     ...(agent.model ? ["-m", agent.model] : []), ...(agent.effort ? ["-c", `model_reasoning_effort="${agent.effort}"`] : []), "-"]];
   if (isPreparedRunner(agent.runner)) {
     if (typeof agent.provider !== "string" || !agent.provider.trim()) {
-      throw new Stop(EXIT.usage, "a t3/paseo agent needs a non-empty provider string");
+      throw new Stop(EXIT.usage, "a paseo agent needs a non-empty provider string");
     }
     if (agent.adapter !== undefined && agent.adapter !== null && !isAdapter(agent.adapter)) {
       throw new Stop(EXIT.usage, `unknown adapter ${JSON.stringify(agent.adapter)} (expected ${ADAPTERS.join(", ")})`);
@@ -129,7 +130,7 @@ export function argv(agent, { confined, cwd, addDirs }) {
     if (process.env.SELF_LOOP_TEST !== "1") throw new Stop(EXIT.usage, "the cmd runner is a test stand-in and is refused unless SELF_LOOP_TEST=1; use claude or codex");
     return [agent.cmd[0], agent.cmd.slice(1)];
   }
-  throw new Stop(EXIT.usage, `unknown runner ${agent.runner} (claude, codex, t3, paseo or cmd)`);
+  throw new Stop(EXIT.usage, `unknown runner ${agent.runner} (claude, codex, paseo or cmd)`);
 }
 
 function prompt({ role, step = role, round, phase, ws, view, base, owns, sealed, wt = null, ssotHint = null, suiteHint = null }) {
@@ -212,13 +213,13 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
   if (typeof task !== "string" || !task.trim()) throw new Stop(EXIT.usage, "--task must name a non-empty file: the lead's instructions for this call");
   const agent = cfg.agents[role];
   if (!agent) throw new Stop(EXIT.usage, `config needs agents.${role}`);
+  argv(agent, { confined: true, cwd: ".", addDirs: [] });
   if (role === "reviewer" && agent.runner === "codex") throw new Stop(EXIT.usage, "the frame reviewer cannot run on codex: its sandbox does not confine reads (DEBT.md)");
   if (role === "reviewer" && isPreparedRunner(agent.runner) && resolveAdapter(agent) === "codex")
     throw new Stop(EXIT.usage, `the frame reviewer cannot run on ${agent.runner}:codex: Codex transcripts use shell command_execution rather than structured file-only tools and cannot be strictly file-confined`);
   if (isPreparedRunner(agent.runner) !== Boolean(prepare) && !dry) throw new Stop(EXIT.usage, isPreparedRunner(agent.runner)
-    ? `agents.${role} runs as a ${agent.runner === "paseo" ? "Paseo child agent" : "T3 child thread"}: prepare it with --prepare, start the child with the printed prompt, then \`record --ws\``
-    : "--prepare is only for a role whose runner is t3 or paseo");
-  argv(agent, { confined: true, cwd: ".", addDirs: [] });
+    ? `agents.${role} runs as a Paseo child agent: prepare it with --prepare, start the child with the printed prompt, then \`record --ws\``
+    : "--prepare is only for a role whose runner is paseo");
   const id = idOf(round, step);
   const record = recordOf(round, step);
   if (gitOk(cfg.records, "cat-file", "-e", `HEAD:${record}`) || existsSync(join(cfg.records, record)))
@@ -258,16 +259,29 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
   if (requiresPlan(role, step) && !planId)
     throw new Stop(EXIT.records, `${role} (${step}) requires --plan PL-NNNN --package <id> (D-0060; only reviewer, judge-frame*, and judge-comments* are exempt)`);
   const win = role === "actor" ? refuseExhaustedWindow(cfg, view, viewPaths, round, { Stop, EXIT }) : null;
-  let dispatchMeta = null;
+  let dispatchMeta = null, headSnap = null;
   if (planId && packageId) {
+    headSnap = planSnapshot(cfg.records, "HEAD");
     const check = validateDispatchCall({
-      cfg, state: planSnapshot(cfg.records, "HEAD"), planId, packageId, role, step, round, base,
+      cfg, state: headSnap, planId, packageId, role, step, round, base,
       prepared: preparedIn(cfg), window: win,
     });
     if (!check.ok) throw new Stop(EXIT.records, check.errors.join("\n"));
     dispatchMeta = { plan: planId, package: packageId, files: check.scopeFiles, peerFiles: check.peerFiles };
   }
   if (role === "actor") refuseOuterLoopOverdue(cfg, view, viewPaths, base, round, win, dispatchMeta?.files ?? null, { Stop, EXIT, preparedIn });
+  if (role === "actor" && docAlignCadenceOf(cfg).configured) {
+    const docSnap = headSnap && headSnap.revision === view ? headSnap : planSnapshot(cfg.records, view);
+    let allPlans = [], ssotSyncRows = [], docRows = [];
+    try { allPlans = plansFrom(docSnap).filter(p => !p.phase || p.phase === cfg.phase); } catch {}
+    const docPlans = allPlans.filter(p => !allPlans.some(o => o.supersedes === p.id));
+    try { if (viewPaths.has(SSOT_SYNC)) ssotSyncRows = parseSyncRows(git(cfg.records, "show", `${view}:${SSOT_SYNC}`)); } catch {}
+    try { if (viewPaths.has(TRAJECTORY)) docRows = parseRows(git(cfg.records, "show", `${view}:${TRAJECTORY}`)).filter(r => r.phase === cfg.phase); } catch {}
+    refuseDocAlignOverdue(cfg, view, {
+      handoffs: viewHandoffs(cfg, view, viewPaths), rows: docRows, plans: docPlans, ssotSyncRows,
+      activeWindow: win, role, pkgFiles: dispatchMeta?.files ?? null, productRepo: cfg.product, Stop, EXIT,
+    });
+  }
 
   const extra = recordsConfig(cfg, view);
   const extraKinds = extra.extraKinds ?? [];
@@ -346,18 +360,17 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       ...(suiteReceipt ? { suiteReceipt } : {}) };
     if (prepare) {
       const nonce = createHash("sha256").update(`${ws}\n${now().toISOString()}\n${Math.random()}`).digest("hex").slice(0, 16);
-      const childPrompt = t3Prompt({ id, nonce, wt, ws, text, runner: agent.runner });
+      const renderedPrompt = childPrompt({ id, nonce, wt, ws, text });
       const manifest = `${JSON.stringify({ version: 2, ...ctx, nonce, preparedAt: now().getTime() }, null, 1)}\n`;
       const snapshot = preparationFile(cfg, ws);
       mkdirSync(dirname(snapshot), { recursive: true, mode: 0o700 });
-      writeFileSync(snapshot, JSON.stringify({ manifest: digest(manifest), prompt: digest(childPrompt), task: digest(task), scope: preparationScope(cfg) }),
+      writeFileSync(snapshot, JSON.stringify({ manifest: digest(manifest), prompt: digest(renderedPrompt), task: digest(task), scope: preparationScope(cfg) }),
         { mode: 0o600, flag: "wx" });
-      writeFileSync(join(ws, "t3-prompt.md"), childPrompt);
+      writeFileSync(join(ws, "child-prompt.md"), renderedPrompt);
       writeFileSync(join(ws, "call.json"), manifest);
       keep = true;
-      const childLabel = agent.runner === "paseo" ? "Paseo child" : "T3 child";
-      return { code: EXIT.done, message: `${id} prepared for a ${childLabel} in ${ws}; start it with t3-prompt.md, then: call.mjs <config> record --ws ${ws}`,
-        prepared: { id, ws, wt, nonce, prompt: childPrompt, target: { provider: agent.provider, model: agent.model ?? null, effort: agent.effort ?? null, ...(agent.adapter ? { adapter: agent.adapter } : {}) }, ...(suiteReceipt ? { suiteReceipt } : {}) } };
+      return { code: EXIT.done, message: `${id} prepared for a Paseo child in ${ws}; start it with child-prompt.md, then: call.mjs <config> record --ws ${ws}`,
+        prepared: { id, ws, wt, nonce, prompt: renderedPrompt, target: { provider: agent.provider, model: agent.model ?? null, effort: agent.effort ?? null, ...(agent.adapter ? { adapter: agent.adapter } : {}) }, ...(suiteReceipt ? { suiteReceipt } : {}) } };
     }
     const confined = role === "reviewer";
     const cwd = confined ? ws : wt;
@@ -460,9 +473,10 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
       if (gitOk(cfg.records, "cat-file", "-e", `HEAD:${record}`)) throw new Stop(EXIT.records, `${record} already exists: this call was recorded`);
     }
     const { ctx, expected, binding } = readPreparation(cfg, ws);
+    if (!isPreparedRunner(ctx.agent?.runner))
+      throw new Stop(EXIT.usage, `unknown runner ${ctx.agent?.runner} (claude, codex, paseo or cmd)`);
     const runner = ctx.agent.provider;
     const adapter = resolveAdapter(ctx.agent);
-    const runnerPrefix = isPreparedRunner(ctx.agent.runner) ? ctx.agent.runner : "t3";
     const bound = existsSync(binding) ? readFileSync(binding, "utf8") : null;
     if (bound && session && bound !== session) throw new Stop(EXIT.records, "the call is already bound to a different provider session");
     session ??= bound;
@@ -470,7 +484,7 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
     const t = transcriptEvents(ctx.id, { ...match, adapter, session });
     if (t.nonAuthoritative || t.truncated)
       throw new Stop(EXIT.records, t.refusalReason ?? `the transcript is not authoritative (${match.file})`);
-    if (!t.firstPrompt.includes(expected)) throw new Stop(EXIT.records, `the child's first prompt does not hold t3-prompt.md verbatim: start the child with exactly that text (${match.file})`);
+    if (!t.firstPrompt.includes(expected)) throw new Stop(EXIT.records, `the child's first prompt does not hold child-prompt.md verbatim: start the child with exactly that text (${match.file})`);
     if (!t.session || t.forked || (session && session !== t.session))
       throw new Stop(EXIT.records, `the transcript is not from the prepared ${runner} child session (${match.file})`);
     const resolvedSession = session ?? match.session ?? t.session;
@@ -481,12 +495,12 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
     }
     if (t.status === "pending") throw new Stop(EXIT.failure, `the child's transcript has no terminal event yet; its ${ctx.wt ? "worktree" : "workspace"} is still available`);
     const run = { status: t.status === "failed" ? 1 : 0, error: null, log: t.text, events: t.events, cwd: t.cwd ?? ctx.wt ?? null,
-      facts: { runner: `${runnerPrefix}:${runner}`, session: resolvedSession, model: ctx.agent.model ?? null, effort: ctx.agent.effort ?? null,
+      facts: { runner: `paseo:${runner}`, session: resolvedSession, model: ctx.agent.model ?? null, effort: ctx.agent.effort ?? null,
         ...(ctx.agent.vendor ? { vendor: ctx.agent.vendor } : {}),
         ...(ctx.agent.adapter ? { adapter: ctx.agent.adapter } : {}),
         observedModel: t.observedModel, ...(t.observedModels ? { observedModels: t.observedModels } : {}),
         costUsd: null, seconds: t.seconds } };
-    log(`${ctx.id}: recording the ${runnerPrefix === "paseo" ? "Paseo" : "T3"} child's transcript ${match.file}`);
+    log(`${ctx.id}: recording the Paseo child's transcript ${match.file}`);
     return finish(cfg, ctx, run, { log, now, reclaim: true });
   } catch (e) {
     if (e instanceof Stop || Number.isInteger(e?.code)) return { code: e.code, message: e.message };
@@ -559,7 +573,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
   let done;
   try {
     done = commitRecords(cfg.records, (candidate) => {
-      const { files, read, add } = candidate;
+      const { files, shas, read, add } = candidate;
       const exists = path => files.has(path) || existsSync(join(cfg.records, path));
       const pruned = parsePruneManifests(files.keys(), read);
       const evDir = role === "judge" ? `sealed/judge/${pad(round)}` : `evidence/${pad(round)}`;
@@ -592,7 +606,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
           if ((parent && !parent.isDirectory()) || (dest && (!dest.isFile() || !files.has(path))))
             throw new Stop(EXIT.records, `${path} has local changes or is not a regular records path; resolve it before recording the design`);
           const previous = git(cfg.records, "ls-tree", view, "--", path).split(/\s+/)[2];
-          if (previous !== files.get(path)) {
+          if (previous !== shas.get(path)) {
             const current = files.has(path) ? digest(read(path)) : null;
             if (current !== digest(bytes)) {
               const changed = git(cfg.records, "log", "-1", "--format=%H", candidate.head, "--", path) || candidate.head;

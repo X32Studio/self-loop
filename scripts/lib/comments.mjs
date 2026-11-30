@@ -10,7 +10,7 @@ import { blobs, git, regularFiles, run } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
 import { establishedJs, LEXERS, lexJs, lexicalCoverage } from "./lexers.mjs";
 
-export { DIRECTIVES, directiveOf, isPointer, REFERENCE } from "./directives.mjs";
+export { DIRECTIVES, isPointer } from "./directives.mjs";
 export { LEXERS, SQL_READINGS } from "./lexers.mjs";
 
 const EXTENSIONS = {
@@ -38,7 +38,7 @@ export function languageOf(path, text = "") {
   return interpreter(text);
 }
 
-export const commentCandidate = path => {
+const commentCandidate = path => {
   const name = path.split("/").pop();
   const dot = name.lastIndexOf(".");
   return dot <= 0 || Boolean(EXTENSIONS[name.slice(dot + 1).toLowerCase()]);

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// D-0015, D-0016, D-0064, D-0067, F-0015, F-0016, R-0055-judge-frame-hygiene, R-0055-judge-frame-alphax
+// D-0015, D-0016, D-0064, D-0067, F-0015, F-0016, F-0020, F-0021, P-0024, P-0025, R-0055-judge-frame-hygiene, R-0055-judge-frame-alphax, R-0060-judge-frame-doc-system
 import "./lib/unbind-git.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -12,10 +12,12 @@ import { HANDOFFS, LEAD_PATCH_ROLE, parseHandoffs } from "./lib/handoff.mjs";
 import { BLUEPRINT, FEATURE_EVENTS, FEATURE_FILE, inspectBlueprint, renderBlueprint } from "./lib/blueprint.mjs";
 import { blueprintAlarms, ownerAlarms } from "./lib/blueprint-alarms.mjs";
 import { rowReceiptProblem } from "./lib/ci-receipt.mjs";
-import { blobs, regularFiles, run } from "./lib/git-plumbing.mjs";
+import { run } from "./lib/git-plumbing.mjs";
 import { BAR, judgeBarFindings } from "./lib/judge-bar.mjs";
 import { MARKS, parseWords, wordClasses, WORDS } from "./lib/owner-words.mjs";
-import { isPrunablePath, parsePruneManifests, pruneAndCompactRecords, verifyPruneTombstones } from "./lib/records-prune.mjs";
+import { parsePruneManifests, resolvePrunedEntry, verifyPruneTombstones } from "./lib/prune-tombstones.mjs";
+import { recordsSnapshot } from "./lib/records-commit.mjs";
+import { isPrunableDesignPath, isPrunableHistoryPath, isPrunablePath, pruneAndCompactRecords } from "./lib/records-prune.mjs";
 import { ssotRecordsFindings } from "./lib/ssot.mjs";
 import { parseWindows, WINDOWS } from "./lib/window-state.mjs";
 import { parseRows, TRAJECTORY } from "./trajectory.mjs";
@@ -134,19 +136,16 @@ const idRegexOf = layout => new RegExp(`(?<![\\w-])(?:${layout.filter(k => k.idP
 const OWNER_EXTRA = path => path === HANDOFFS || path === ANSWERS || path === "loop.json" || /^owner\/B-\d{4}\.md$/.test(path);
 
 function ownerTree(repo, rev, { extra = () => false } = {}) {
-  rev = execFileSync("git", ["-C", repo, "rev-parse", "--verify", `${rev}^{commit}`], { encoding: "utf8", env: gitEnv() }).trim();
-  const all = regularFiles(repo, rev);
-  const config = all.find(f => f.path === "records.json");
-  const layout = parseLayout(readFileSync(DEFAULT_LAYOUT, "utf8"), config ? JSON.parse(blobs(repo, [config.sha])[0]).extraKinds : []);
-  const classified = all.map(f => ({ ...f, record: classify(layout, f.path) }));
+  const snap = recordsSnapshot(repo, rev, { commit: true });
+  const layout = parseLayout(readFileSync(DEFAULT_LAYOUT, "utf8"), snap.files.has("records.json") ? JSON.parse(snap.read("records.json")).extraKinds : []);
+  const classified = snap.entries.map(f => ({ ...f, record: classify(layout, f.path) }));
   const ids = new Map(classified.filter(f => f.record?.id).map(f => [f.record.id, f.path]));
   const interventions = classified.filter(f => f.record?.kind === "Interventions" && TEXT.test(f.path));
   const selected = classified.filter(f => f.path === WORDS || f.path === MARKS || ownerCitation(f.path, f.record) || f.record?.kind === "Interventions" || extra(f.path));
-  const content = new Map(blobs(repo, selected.map(f => f.sha)).map((bytes, i) => [selected[i].path, bytes.toString("utf8")]));
-  const read = path => content.get(path) ?? "";
-  const citations = selected.filter(f => f.path !== WORDS && f.path !== MARKS && ownerCitation(f.path, f.record)).map(f => read(f.path));
-  const state = ownerWordState(read, citations, id => ids.has(id));
-  return { ...state, rev, layout, ids, read, interventions: interventions.map(f => ({ path: f.path, id: f.record.id, text: read(f.path) })) };
+  snap.preload(selected.map(f => f.path));
+  const citations = selected.filter(f => f.path !== WORDS && f.path !== MARKS && ownerCitation(f.path, f.record)).map(f => snap.read(f.path));
+  const state = ownerWordState(snap.read, citations, id => ids.has(id));
+  return { ...state, rev: snap.head, layout, ids, read: snap.read, interventions: interventions.map(f => ({ path: f.path, id: f.record.id, text: snap.read(f.path) })) };
 }
 
 // SL-01
@@ -326,10 +325,11 @@ export function inspect(repo, { layoutText, config = {}, files, own, screenOnly,
   for (const path of untracked) screening.push({ rule: "untracked", path, detail: `not committed or staged, so not in the index${classify(layout, path) ? "" : "; no declared kind either"}` });
   const idRegex = idRegexOf(layout), has = new Set(files), prunedByPath = parsePruneManifests(files, read);
   let handoffs = [];
+  const tombstoneChecks = [], compactedChecks = [];
   if (has.has(HANDOFFS)) {
     try {
       handoffs = parseHandoffs(read(HANDOFFS));
-      const seen = new Set(), seenLeadPatch = new Set(), tombstoneChecks = [];
+      const seen = new Set(), seenLeadPatch = new Set();
       for (const h of handoffs) {
         if (h.role === LEAD_PATCH_ROLE) {
           if (seenLeadPatch.has(h.id)) failures.push({ rule: "handoff", path: HANDOFFS, detail: `two hand-offs for ${h.id}` });
@@ -338,16 +338,27 @@ export function inspect(repo, { layoutText, config = {}, files, own, screenOnly,
         }
         if (seen.has(h.record)) failures.push({ rule: "handoff", path: HANDOFFS, detail: `two hand-offs for ${h.record}` });
         seen.add(h.record);
+        if ("filesCompacted" in h) {
+          const fc = h.filesCompacted;
+          if (!fc || typeof fc !== "object" || Array.isArray(fc) || !Number.isInteger(fc.count) || fc.count < Math.max(1, h.files.length)
+              || typeof fc.sha256 !== "string" || !/^[0-9a-f]{64}$/.test(fc.sha256)
+              || typeof fc.tombstone !== "string" || !/^PR-\d{4}$/.test(fc.tombstone) || !has.has(`prune/${fc.tombstone}.md`)) {
+            failures.push({ rule: "handoff", path: HANDOFFS, detail: `${h.id} has invalid or missing filesCompacted tombstone` });
+          } else compactedChecks.push({ h, prId: fc.tombstone });
+        }
         for (const f of h.files) {
           if (has.has(f)) continue;
-          const entry = prunedByPath.get(f);
-          if (entry && entry.action === "pruned" && isPrunablePath(f)) tombstoneChecks.push({ h, f, entry });
+          const entry = resolvePrunedEntry(prunedByPath, f);
+          const okDesign = isPrunableDesignPath(f) && (entry?.action === "archive-design" || entry?.action === "prune-tree");
+          const okHistory = isPrunableHistoryPath(f) && (entry?.action === "archive-history" || entry?.action === "prune-tree");
+          const okPruned = isPrunablePath(f) && !isPrunableDesignPath(f) && (entry?.action === "pruned" || entry?.action === "prune-tree");
+          if (okDesign || okHistory || okPruned) tombstoneChecks.push({ h, f, entry });
           else failures.push({ rule: "handoff", path: HANDOFFS, detail: `${h.id} names ${f}, which the records do not hold` });
         }
       }
-      verifyPruneTombstones(repo, tombstoneChecks, failures, screening);
     } catch (e) { failures.push({ rule: "handoff", path: HANDOFFS, detail: e.message }); }
   }
+  verifyPruneTombstones(repo, tombstoneChecks, failures, screening, { prunedByPath, compactedChecks });
   if (has.has(WINDOWS)) try { parseWindows(read(WINDOWS), WINDOWS); } catch (e) { failures.push({ rule: "window", path: WINDOWS, detail: e.message }); }
   const roleView = new Set([...handoffs.map(h => h.record).filter(Boolean), ...(config.publicImports ?? [])]);
   const isPublicMaterial = record => record.kind !== "Sealed" && (roleView.has(record.path) || isPublicKind(record.kind));
@@ -379,6 +390,22 @@ export function inspect(repo, { layoutText, config = {}, files, own, screenOnly,
   }
   if (!fast) {
     const screened = screenOnly ? new Set(screenOnly) : null;
+    const archivedIds = new Set();
+    const hasGit = existsSync(join(repo, ".git"));
+    for (const [p, entry] of prunedByPath) {
+      if (entry.action === "archive-history" || entry.action === "archive-design") {
+        const id = classify(layout, p)?.id;
+        if (id) archivedIds.add(id);
+      } else if (entry.action === "prune-tree" && hasGit && /^(?:rounds|plans|delegations)$/.test(entry.dirPath)) {
+        for (const t of entry.allTrees ?? [entry]) {
+          try {
+            const names = execFileSync("git", ["-C", repo, "--no-replace-objects", "ls-tree", "--name-only", "-z", `${t.originCommit}:${t.dirPath}`], { encoding: "utf8", env: gitEnv(), stdio: ["ignore", "pipe", "ignore"] }).split("\0").filter(Boolean);
+            for (const n of names) { const id = classify(layout, `${t.dirPath}/${n}`)?.id; if (id) archivedIds.add(id); }
+          } catch {}
+        }
+      }
+    }
+    const blobShaCache = new Map();
     for (const record of records) {
       const text = texts.get(record.path);
       if (text === undefined || screened && !screened.has(record.path)) continue;
@@ -399,8 +426,8 @@ export function inspect(repo, { layoutText, config = {}, files, own, screenOnly,
       }
       if (!TEXT.test(record.path) || QUOTED.has(record.kind) || record.kind === "Prune") continue;
       for (const m of text.matchAll(idRegex))
-        if (!ids.has(m[0]) && m[0] !== record.id) screening.push({ rule: "dangling-id", path: record.path, line: lineOf(m.index), detail: `cites ${m[0]}, which no record carries` });
-      screen(repo, record, text, lineOf, ids, screening, prunedByPath);
+        if (!ids.has(m[0]) && !archivedIds.has(m[0]) && m[0] !== record.id) screening.push({ rule: "dangling-id", path: record.path, line: lineOf(m.index), detail: `cites ${m[0]}, which no record carries` });
+      screen(repo, record, text, lineOf, ids, screening, prunedByPath, blobShaCache);
     }
     screenChanged(repo, records, screening);
   }
@@ -483,7 +510,22 @@ const SECRET = [
 ];
 const SCRATCH = /(?:^|[\s(\[`'"])((?:\/private)?\/tmp\/[^\s)\]`'"]+|\/var\/folders\/[^\s)\]`'"]+)/g;
 
-function screen(repo, record, text, lineOf, ids, screening, prunedByPath) {
+function blobSha256At(repo, originCommit, relPath, cache) {
+  const key = `${originCommit}:${relPath}`;
+  if (cache?.has(key)) return cache.get(key);
+  let digest;
+  if (!existsSync(join(repo, ".git"))) digest = undefined;
+  else {
+    try {
+      const buf = execFileSync("git", ["-C", repo, "--no-replace-objects", "cat-file", "blob", key], { env: gitEnv(), maxBuffer: 1 << 28, stdio: ["ignore", "pipe", "ignore"] });
+      digest = createHash("sha256").update(buf).digest("hex");
+    } catch { digest = null; }
+  }
+  cache?.set(key, digest);
+  return digest;
+}
+
+function screen(repo, record, text, lineOf, ids, screening, prunedByPath, blobShaCache) {
   const add = (rule, index, detail) => screening.push({ rule, path: record.path, line: lineOf(index), detail });
   for (const m of text.matchAll(/(?<![\w@/.-])((?:\/|\.{0,2}\/)?[\w.@-]+(?:\/[\w.@-]+)*\.[A-Za-z]{1,8}):(\d+)\b/g))
     if (!/@[0-9a-f]{7,40}$/.test(m[1]) && !/^\d+\.\d+$/.test(m[1])) add("bare-line-citation", m.index, `${m[1]}:${m[2]} names a line without a commit`);
@@ -494,16 +536,27 @@ function screen(repo, record, text, lineOf, ids, screening, prunedByPath) {
     try { execFileSync("git", ["-C", repo, "cat-file", "-e", `${commit}:${path}`], { env: gitEnv(), stdio: "ignore" }); }
     catch { add("commit-citation", m.index, `${path}@${commit} does not resolve in the records repository`); }
   }
-  for (const m of text.matchAll(/(evidence\/\d{4}\/[^\s)`'"]+)\s+sha256:([0-9a-f]{64})/g)) {
+  for (const m of text.matchAll(/(evidence\/\d{4}\/[^\s)`'"]+|design\/[A-Za-z0-9][A-Za-z0-9._-]*\.md|(?:rounds|reviews|delegations|plans)\/[^\s)`'"]+\.md)\s+sha256:([0-9a-f]{64})/g)) {
     const file = join(repo, m[1]);
     if (!existsSync(file)) {
-      const pruned = prunedByPath?.get(m[1]);
-      if (pruned) { if (pruned.sha256 !== m[2]) add("digest", m.index, `${m[1]} (${pruned.prId}) has sha256 ${pruned.sha256.slice(0, 12)}…, cited ${m[2].slice(0, 12)}…`); }
-      else add("digest", m.index, `${m[1]} cited by digest does not exist`);
+      const pruned = resolvePrunedEntry(prunedByPath, m[1]);
+      const validPruned = pruned && (isPrunableDesignPath(m[1]) ? (pruned.action === "archive-design" || pruned.action === "prune-tree")
+        : isPrunableHistoryPath(m[1]) ? (pruned.action === "archive-history" || pruned.action === "prune-tree")
+        : pruned.action === "pruned" || pruned.action === "prune-tree");
+      if (validPruned) {
+        if (pruned.action === "prune-tree") {
+          const actuals = (pruned.allTrees ?? [pruned]).map(t => blobSha256At(repo, t.originCommit, m[1], blobShaCache));
+          const present = actuals.find(a => a);
+          if (!actuals.includes(m[2])) {
+            if (present) add("digest", m.index, `${m[1]} (${pruned.prId}) has sha256 ${present.slice(0, 12)}…, cited ${m[2].slice(0, 12)}…`);
+            else if (actuals.every(a => a === null)) add("digest", m.index, `${m[1]} cited by digest does not exist in ${pruned.originCommit}`);
+          }
+        } else if (pruned.sha256 !== m[2]) add("digest", m.index, `${m[1]} (${pruned.prId}) has sha256 ${pruned.sha256.slice(0, 12)}…, cited ${m[2].slice(0, 12)}…`);
+      } else add("digest", m.index, `${m[1]} cited by digest does not exist`);
       continue;
     }
     const actual = createHash("sha256").update(readFileSync(file)).digest("hex");
-    const compacted = prunedByPath?.get(m[1]);
+    const compacted = resolvePrunedEntry(prunedByPath, m[1]);
     if (actual !== m[2] && !(compacted?.action === "compacted" && compacted.sha256 === m[2]))
       add("digest", m.index, `${m[1]} has sha256 ${actual.slice(0, 12)}…, cited ${m[2].slice(0, 12)}…`);
   }
@@ -511,6 +564,18 @@ function screen(repo, record, text, lineOf, ids, screening, prunedByPath) {
   if (record.kind === "Design")
     for (const m of text.matchAll(/^#{1,6}\s.*(?:\bRound\s+\d+|第\s*\d+\s*轮)/gmi)) add("history-in-design", m.index, `history heading in a design file: ${m[0].trim()}`);
 }
+
+const MAX_INDEX_ROUNDS = 10;
+const MAX_INDEX_PLANS = 10;
+const MAX_INDEX_TITLE = 64;
+const MAX_INDEX_STATUS = 40;
+const SUMMARY_FOLDER_KINDS = new Set(["Backtests", "Evidence", "Blueprint evidence"]);
+const NORMATIVE_INDEX_KINDS = new Set(["Purpose", "Blueprint", "Constraints", "Lessons", "Interventions", "Engines", "Research", "Repository"]);
+const compactCell = (text, max) => text.length > max ? `${text.slice(0, max - 1)}…` : text;
+const rangeLabel = items => {
+  const first = items[0].id ?? items[0].path, last = items.at(-1).id ?? items.at(-1).path;
+  return items.length === 1 ? `\`${first}\`` : `\`${first}\`..\`${last}\``;
+};
 
 export function renderIndex(state, { legacyLogIds = false } = {}) {
   const { layout, records, supersededBy } = state;
@@ -522,23 +587,53 @@ export function renderIndex(state, { legacyLogIds = false } = {}) {
     if (!mine.length) continue;
     lines.push(`## ${kind.kind}`, "");
     if (kind.kind === "Sealed") { lines.push(`${mine.length} sealed file(s); readable only by the judge and the lead.`, ""); continue; }
-    if (["Backtests", "Evidence"].includes(kind.kind)) {
-      const dirs = new Map();
-      for (const r of mine) { const d = r.path.split("/").slice(0, 2).join("/"); dirs.set(d, (dirs.get(d) ?? 0) + 1); }
-      lines.push("| Folder | Files |", "|---|---|", ...[...dirs].map(([d, n]) => `| \`${d}/\` | ${n} |`), "");
+    if (SUMMARY_FOLDER_KINDS.has(kind.kind)) {
+      const dirs = [...new Set(mine.map(r => r.path.split("/").slice(0, 2).join("/")))].sort();
+      const root = mine[0].path.split("/")[0];
+      const summary = dirs.length === 1 ? `\`${dirs[0]}/\`` : `\`${root}/\` (${dirs.length} folders: \`${dirs[0]}/\`..\`${dirs.at(-1)}/\`)`;
+      lines.push("| Folder | Files |", "|---|---|", `| ${summary} | ${mine.length} |`, "");
+      continue;
+    }
+    if (kind.kind === "Prune") {
+      lines.push("| Folder | Files |", "|---|---|", `| \`prune/\` (${rangeLabel(mine)}) | ${mine.length} |`, "");
       continue;
     }
     lines.push("| ID | Path | Title | Status |", "|---|---|---|---|");
-    for (const r of mine) {
+    let rows = mine;
+    if (kind.kind === "Plan" && mine.length > MAX_INDEX_PLANS) {
+      const sup = mine.filter(r => supersededBy.has(r.id ?? r.path));
+      const active = mine.filter(r => !supersededBy.has(r.id ?? r.path));
+      if (sup.length) lines.push(`| — | \`plans/\` (${sup.length} superseded) | ${rangeLabel(sup)} | superseded |`);
+      if (active.length > MAX_INDEX_PLANS) {
+        const older = active.slice(0, active.length - MAX_INDEX_PLANS);
+        lines.push(`| — | \`plans/\` (${older.length} earlier) | ${rangeLabel(older)} | summarized |`);
+        rows = active.slice(-MAX_INDEX_PLANS);
+      } else rows = active;
+    } else if (kind.kind === "Owner batches" && mine.length > MAX_INDEX_PLANS) {
+      const open = mine.filter(r => !state.answered.has(r.id) && !state.replaced?.has(r.id));
+      const closed = mine.filter(r => state.answered.has(r.id) || state.replaced?.has(r.id));
+      if (closed.length > 5) {
+        const older = closed.slice(0, closed.length - 5);
+        lines.push(`| — | \`owner/\` (${older.length} earlier closed) | ${rangeLabel(older)} | closed |`);
+        rows = [...closed.slice(-5), ...open].sort((a, b) => a.path.localeCompare(b.path));
+      }
+    } else if (!NORMATIVE_INDEX_KINDS.has(kind.kind) && mine.length > MAX_INDEX_ROUNDS) {
+      const older = mine.slice(0, mine.length - MAX_INDEX_ROUNDS);
+      const root = mine[0].path.includes("/") ? `${mine[0].path.split("/")[0]}/` : kind.kind;
+      lines.push(`| — | \`${root}\` (${older.length} earlier) | ${rangeLabel(older)} | summarized |`);
+      rows = mine.slice(-MAX_INDEX_ROUNDS);
+    }
+    for (const r of rows) {
       let title = "", status = "";
       if (/\.md$/.test(r.path)) {
         const text = state.read(r.path);
-        title = firstHeading(text).replace(/\|/g, "\\|");
+        title = compactCell(firstHeading(text).replace(/\|/g, "\\|"), MAX_INDEX_TITLE);
         if (r.kind === "Owner batches") status = state.answered.has(r.id) ? "answered" : state.replaced?.has(r.id) ? `replaced by ${state.replaced.get(r.id)}` : "open";
         else if (r.kind !== "Blueprint") status = ownStatus(text);
       }
       const by = supersededBy.get(r.id ?? r.path);
       if (by) status = `superseded by ${by}`;
+      status = compactCell(status, MAX_INDEX_STATUS);
       const id = legacyLogIds && JSONL.test(r.path) ? classify(layout, r.path, { legacyLogIds }).id : r.id;
       lines.push(`| ${id ?? "—"} | \`${r.path}\` | ${title} | ${status} |`);
     }
@@ -548,13 +643,12 @@ export function renderIndex(state, { legacyLogIds = false } = {}) {
 }
 
 export function indexOfTree(repo, treeish, { layoutText = readFileSync(DEFAULT_LAYOUT, "utf8") } = {}) {
-  const all = regularFiles(repo, treeish).filter(e => e.path !== "INDEX.md");
-  const configEntry = all.find(e => e.path === "records.json");
-  const config = configEntry ? JSON.parse(blobs(repo, [configEntry.sha])[0].toString("utf8")) : {};
+  const snap = recordsSnapshot(repo, treeish);
+  const all = [...snap.files].filter(p => p !== "INDEX.md");
+  const config = snap.files.has("records.json") ? JSON.parse(snap.read("records.json")) : {};
   const layout = parseLayout(layoutText, config.extraKinds ?? []);
-  const shown = all.filter(e => e.path === ANSWERS || (/\.md$/.test(e.path) && !QUOTED.has(classify(layout, e.path)?.kind)));
-  const contents = new Map(blobs(repo, shown.map(e => e.sha)).map((bytes, i) => [shown[i].path, bytes.toString("utf8")]));
-  return renderIndex(inspect(repo, { layoutText, config, files: all.map(e => e.path), screenOnly: [], blueprint: false, fast: true, read: p => contents.get(p) ?? "" }));
+  snap.preload(all.filter(p => p === ANSWERS || (/\.md$/.test(p) && !QUOTED.has(classify(layout, p)?.kind) && classify(layout, p)?.kind !== "Prune")));
+  return renderIndex(inspect(repo, { layoutText, config, files: all, screenOnly: [], blueprint: false, fast: true, read: snap.read }));
 }
 
 export function checkStaged(repo, { layoutText = readFileSync(DEFAULT_LAYOUT, "utf8") } = {}) {
@@ -571,42 +665,41 @@ export function checkStaged(repo, { layoutText = readFileSync(DEFAULT_LAYOUT, "u
   }
   if (!stagedCount) return { ok: true, failures: [], stagedCount: 0 };
 
-  const stagedFiles = new Map();
+  const stagedEntries = [];
   for (const entry of run("git", ["-C", repo, "ls-files", "--stage", "-z"], { encoding: "utf8" }).split("\0")) {
     const tab = entry.indexOf("\t");
     if (tab < 0) continue;
     const [mode, sha] = entry.slice(0, tab).split(" ");
-    if (mode === "100644" || mode === "100755") stagedFiles.set(entry.slice(tab + 1), sha);
+    if (mode === "100644" || mode === "100755") stagedEntries.push({ path: entry.slice(tab + 1), sha });
   }
-  const config = stagedFiles.has("records.json") ? JSON.parse(blobs(repo, [stagedFiles.get("records.json")])[0].toString("utf8")) : {};
+  const snap = recordsSnapshot(repo, null, { entries: stagedEntries });
+  const config = snap.files.has("records.json") ? JSON.parse(snap.read("records.json")) : {};
   const layout = parseLayout(layoutText, config.extraKinds ?? []);
   const failures = [];
   for (const p of stagedAcmr) {
     if (INVALID_STAGED_PATH.test(p) || !classify(layout, p))
       failures.push({ rule: "staged-stray-file", path: p, detail: `staged path is outside declared RECORDS.md kinds and records.json extraKinds (unstage with: git reset HEAD -- ${JSON.stringify(p)})` });
   }
-  const allPaths = [...stagedFiles.keys()].sort();
+  const allPaths = [...snap.files].sort();
   const hasBp = allPaths.some(p => p === BLUEPRINT || p === FEATURE_EVENTS || FEATURE_FILE.test(p));
-  const toRead = allPaths.filter(p => p === "INDEX.md" || p === BLUEPRINT || p === ANSWERS || p === "loop.json"
-    || (hasBp && (p === FEATURE_EVENTS || p === HANDOFFS)) || (/\.md$/.test(p) && !QUOTED.has(classify(layout, p)?.kind)));
-  const content = new Map(blobs(repo, toRead.map(p => stagedFiles.get(p))).map((b, i) => [toRead[i], b.toString("utf8")]));
-  if (hasBp && content.has(FEATURE_EVENTS)) {
+  snap.preload(allPaths.filter(p => p === "INDEX.md" || p === BLUEPRINT || p === ANSWERS || p === "loop.json"
+    || (hasBp && (p === FEATURE_EVENTS || p === HANDOFFS)) || (/\.md$/.test(p) && !QUOTED.has(classify(layout, p)?.kind) && classify(layout, p)?.kind !== "Prune")));
+  if (hasBp && snap.files.has(FEATURE_EVENTS)) {
     const ciPaths = [];
-    for (const line of content.get(FEATURE_EVENTS).split(/\r?\n/)) {
-      try { const ci = JSON.parse(line)?.evidence?.ci; if (ci && stagedFiles.has(ci) && !content.has(ci)) ciPaths.push(ci); } catch {}
+    for (const line of snap.read(FEATURE_EVENTS).split(/\r?\n/)) {
+      try { const ci = JSON.parse(line)?.evidence?.ci; if (ci && snap.files.has(ci)) ciPaths.push(ci); } catch {}
     }
-    if (ciPaths.length) blobs(repo, ciPaths.map(p => stagedFiles.get(p))).forEach((b, i) => content.set(ciPaths[i], b.toString("utf8")));
+    snap.preload(ciPaths);
   }
-  const read = p => content.get(p) ?? "";
-  const state = inspect(repo, { layoutText, config, files: allPaths.filter(p => p !== "INDEX.md"), screenOnly: [], blueprint: false, fast: true, read });
-  const actualIdx = content.has("INDEX.md") ? content.get("INDEX.md") : null;
+  const state = inspect(repo, { layoutText, config, files: allPaths.filter(p => p !== "INDEX.md"), screenOnly: [], blueprint: false, fast: true, read: snap.read });
+  const actualIdx = snap.files.has("INDEX.md") ? snap.read("INDEX.md") : null;
   if (actualIdx !== renderIndex(state) && actualIdx !== renderIndex(state, { legacyLogIds: true })) {
     failures.push({ rule: "staged-index-drift", path: "INDEX.md", detail: `INDEX.md out of sync with staged records. Run: node ${join(here, "records-check.mjs")} --repo ${repo} --write && git add INDEX.md${hasBp ? " BLUEPRINT.md" : ""}` });
   }
   if (hasBp) {
-    const bp = inspectBlueprint(repo, { files: allPaths, read });
+    const bp = inspectBlueprint(repo, { files: allPaths, read: snap.read });
     const alarms = ownerAlarms(bp).map(a => a.detail);
-    const actualBp = content.has(BLUEPRINT) ? content.get(BLUEPRINT) : null;
+    const actualBp = snap.files.has(BLUEPRINT) ? snap.read(BLUEPRINT) : null;
     if (actualBp !== renderBlueprint(bp, alarms) && actualBp !== renderBlueprint(bp, alarms, { legacyCount: true })) {
       failures.push({ rule: "staged-index-drift", path: BLUEPRINT, detail: `BLUEPRINT.md out of sync with staged records. Run: node ${join(here, "records-check.mjs")} --repo ${repo} --write && git add INDEX.md BLUEPRINT.md` });
     }
@@ -649,9 +742,25 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) cli(() => {
     if ("apply" in args && "dry-run" in args) throw new UsageError("cannot pass both --apply and --dry-run");
     const retainRounds = args["retain-rounds"] !== undefined ? Number(args["retain-rounds"]) : 5;
     if (!Number.isInteger(retainRounds) || retainRounds < 0) throw new UsageError(`--retain-rounds must be a non-negative integer, got ${args["retain-rounds"]}`);
-    const res = pruneAndCompactRecords(repo, { retainRounds, apply: "apply" in args });
+    const retainLogRounds = args["retain-log-rounds"] !== undefined ? Number(args["retain-log-rounds"]) : undefined;
+    if (retainLogRounds !== undefined && (!Number.isInteger(retainLogRounds) || retainLogRounds < 0)) throw new UsageError(`--retain-log-rounds must be a non-negative integer, got ${args["retain-log-rounds"]}`);
+    const res = pruneAndCompactRecords(repo, {
+      retainRounds,
+      ...(retainLogRounds !== undefined ? { retainLogRounds } : {}),
+      apply: "apply" in args,
+      ...("deep" in args ? { deep: true } : {}),
+      ...("archive-history" in args ? { archiveHistory: true } : {}),
+    });
     if ("json" in args) console.log(JSON.stringify(res, null, 2));
-    else console.log(`${res.apply ? "applied" : "dry-run"}: ${res.prunedFiles.length} pruned, ${res.compactedAudits.length} compacted, ${res.bytesSaved} bytes saved${res.tombstonePath ? ` (${res.tombstonePath})` : ""}`);
+    else {
+      const extra = [
+        ...(res.prunedTrees?.length ? [`${res.prunedTrees.length} tree(s)`] : []),
+        ...(res.archivedHistory?.length ? [`${res.archivedHistory.length} archived-history`] : []),
+        ...(res.compactedManifests?.length ? [`${res.compactedManifests.length} compacted-manifest`] : []),
+        ...(res.compactedHandoffs ? [`${res.compactedHandoffs} compacted-handoff`] : []),
+      ];
+      console.log(`${res.apply ? "applied" : "dry-run"}: ${res.prunedFiles.length} pruned, ${res.archivedDesigns.length} archived-design, ${res.compactedAudits.length} compacted${extra.length ? `, ${extra.join(", ")}` : ""}, ${res.bytesSaved} bytes saved${res.tombstonePath ? ` (${res.tombstonePath})` : ""}`);
+    }
     return 0;
   }
   const state = check(repo, { layoutText, config: loadConfig(repo), write: "write" in args, fast: "fast" in args });

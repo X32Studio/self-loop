@@ -20,15 +20,9 @@ const DELEGATION_CASES = [
   { tool: "invoke_subagent", makeArgs: p => ({ TypeName: "self", Role: "Actor", Prompt: p }) },
   { tool: "run_workflow", makeArgs: p => ({ Description: "run", Script: p }) },
   { tool: "swarm", makeArgs: p => ({ action: "add", name: "actor-a", brief: p }) },
-  { tool: "delegate_task", makeArgs: p => ({ task: p }) },
-  { tool: "t3_thread_launch", makeArgs: p => ({ title: "actor-a", message: p }) },
-  { tool: "create_threads", makeArgs: p => ({ threads: [{ title: "actor-a", prompt: p }] }) },
-  { tool: "mcp_t3-code_delegate_task", makeArgs: p => ({ task: p }) },
-  { tool: "mcp__t3-code__delegate_task", makeArgs: p => ({ task: p }) },
-  { tool: "mcp_t3-code_t3_thread_launch", makeArgs: p => ({ title: "actor-a", message: p }) },
-  { tool: "mcp__t3-code__t3_thread_launch", makeArgs: p => ({ title: "actor-a", message: p }) },
-  { tool: "mcp_t3-code_create_threads", makeArgs: p => ({ threads: [{ title: "actor-a", prompt: p }] }) },
-  { tool: "mcp__t3-code__create_threads", makeArgs: p => ({ threads: [{ title: "actor-a", prompt: p }] }) },
+  { tool: "create_agent", makeArgs: p => ({ initialPrompt: p }) },
+  { tool: "mcp_paseo_create_agent", makeArgs: p => ({ initialPrompt: p }) },
+  { tool: "mcp__paseo__create_agent", makeArgs: p => ({ initialPrompt: p }) },
   { tool: "Agent", makeArgs: p => ({ description: "actor", prompt: p }) },
   { tool: "spawn_agent", makeArgs: p => ({ message: p }) },
 ];
@@ -129,14 +123,14 @@ function assertAllow(res, label) {
   assert.equal(res.stdout, "", `${label}: expected empty pass-through stdout, got ${JSON.stringify(res.stdout)}`);
 }
 
-test("AG-ARG-01 [toolcall-args, fresh] (loss: false-verdict / stuck): cli-1.5.14 argumentsJson across all 14 delegation tools admits live nonces and denies missing/fabricated/recorded/cancelled", t => {
+test("AG-ARG-01 [toolcall-args, fresh] (loss: false-verdict / stuck): cli-1.5.14 argumentsJson across all 8 delegation tools admits live nonces and denies missing/fabricated/recorded/cancelled", t => {
   const s = setup(t);
   const liveActor = s.makePrepared("0032-actor-live", { role: "actor", step: "actor-a", nonce: "a1b2c3d4e5f60718" });
   const liveReviewer = s.makePrepared("0032-reviewer-live", { role: "reviewer", step: "reviewer-a", nonce: "0123456789abcdef" });
   const rec = s.makePrepared("0032-actor-rec", { nonce: "1111222233334444", recorded: true });
   const canc = s.makePrepared("0032-actor-canc", { nonce: "5555666677778888", cancelled: true });
 
-  assert.equal(DELEGATION_CASES.length, 14);
+  assert.equal(DELEGATION_CASES.length, 8);
   for (const { tool, makeArgs } of DELEGATION_CASES) {
     assertAllow(
       s.agCall({ id: "call_1", name: tool, argumentsJson: JSON.stringify(makeArgs(liveActor.prompt)) }),
@@ -160,12 +154,12 @@ test("AG-ARG-01 [toolcall-args, fresh] (loss: false-verdict / stuck): cli-1.5.14
   }
 
   assertAllow(
-    s.agCall({ id: "call_1", name: "mcp_t3-code_delegate_task", argumentsJson: JSON.stringify({ task: liveActor.prompt }) }, { harnessFlag: false }),
+    s.agCall({ id: "call_1", name: "mcp_paseo_create_agent", argumentsJson: JSON.stringify({ initialPrompt: liveActor.prompt }) }, { harnessFlag: false }),
     "auto-detect live argumentsJson"
   );
   assertAgDeny(
-    s.agCall({ id: "call_1", name: "create_threads", argumentsJson: JSON.stringify({ threads: [{ title: "ok", prompt: liveActor.prompt }, { title: "bad", prompt: "no nonce" }] }) }),
-    "mixed create_threads argumentsJson"
+    s.agCall({ id: "call_1", name: "mcp__paseo__create_agent", argumentsJson: JSON.stringify({ title: "bad", initialPrompt: "no nonce" }) }),
+    "nonceless create_agent argumentsJson"
   );
 });
 
@@ -240,7 +234,7 @@ test("AG-ARG-03 [toolcall-args, fresh] (loss: wrong-result / stuck): dual-field 
     "empty args must not shadow argumentsJson git push"
   );
   assertAllow(
-    s.agCall({ id: "call_a3", name: "mcp_t3-code_delegate_task", args: {}, argumentsJson: JSON.stringify({ task: live.prompt }) }),
+    s.agCall({ id: "call_a3", name: "mcp_paseo_create_agent", args: {}, argumentsJson: JSON.stringify({ initialPrompt: live.prompt }) }),
     "empty args must not shadow argumentsJson live nonce"
   );
   assertAllow(
@@ -268,8 +262,8 @@ test("AG-ARG-03 [toolcall-args, fresh] (loss: wrong-result / stuck): dual-field 
     "identical dual fields allowed"
   );
 
-  assertAllow(s.agCall({ id: "1", name: "mcp_t3-code_preview_status" }), "zero-arg read-only without argumentsJson");
-  assertAllow(s.agCall({ id: "2", name: "mcp_t3-code_preview_status", argumentsJson: "{}" }), "zero-arg read-only with empty argumentsJson");
+  assertAllow(s.agCall({ id: "1", name: "mcp_paseo_list_agents" }), "zero-arg read-only without argumentsJson");
+  assertAllow(s.agCall({ id: "2", name: "mcp_paseo_list_agents", argumentsJson: "{}" }), "zero-arg read-only with empty argumentsJson");
   assertAgDeny(s.agCall({ id: "3", name: "invoke_subagent" }), "zero-arg delegation denied");
 });
 
@@ -388,10 +382,10 @@ test("AG-ARG-05 [audit-access & owner-words, fresh] (loss: disclosure / wrong-re
   const wrap = body => `<USER_REQUEST>\n${body}\n</USER_REQUEST>`;
   const rows = [
     { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T03:00:00Z", content: wrap("initial prompt") },
-    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T03:00:05Z", tool_calls: [{ name: "mcp_t3-code_t3_thread_send", argumentsJson: JSON.stringify({ message: "echoed via argumentsJson" }) }] },
-    { step_index: 4, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T03:00:07Z", content: wrap("echoed via argumentsJson") },
-    { step_index: 6, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T03:00:09Z", content: wrap("echoed via argumentsJson") },
-    { step_index: 8, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T03:00:11Z", tool_calls: [{ name: "mcp_t3-code_t3_thread_send", argumentsJson: "{bad" }] },
+    { step_index: 2, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T03:00:05Z", tool_calls: [{ name: "mcp_paseo_list_agents", argumentsJson: JSON.stringify({ includeBackground: true }) }] },
+    { step_index: 4, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T03:00:07Z", content: wrap('<paseo-system version="1" kind="agent-message" source-agent-id="lead-1">\nsent by paseo\n</paseo-system>') },
+    { step_index: 6, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T03:00:09Z", content: wrap("genuine owner message") },
+    { step_index: 8, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T03:00:11Z", tool_calls: [{ name: "mcp_paseo_list_agents", argumentsJson: "{bad" }] },
     { step_index: 10, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T03:00:12Z", content: wrap("after malformed send") },
   ];
   const transcriptFile = put(appDir, `brain/${convId}/.system_generated/logs/transcript_full.jsonl`, jsonl(...rows));
@@ -399,11 +393,8 @@ test("AG-ARG-05 [audit-access & owner-words, fresh] (loss: disclosure / wrong-re
   const parsed = antigravityTranscript(transcriptFile, [project], convId);
   assert.deepEqual(parsed.words.map(item => [item.event, item.text]), [
     ["step-0", "initial prompt"],
-    ["step-6", "echoed via argumentsJson"],
+    ["step-6", "genuine owner message"],
     ["step-10", "after malformed send"],
-  ]);
-  assert.deepEqual(parsed.echoes.map(item => [item.event, item.text]), [
-    ["step-4", "echoed via argumentsJson"],
   ]);
 
   const syncEnv = {
@@ -417,17 +408,15 @@ test("AG-ARG-05 [audit-access & owner-words, fresh] (loss: disclosure / wrong-re
     GIT_COMMITTER_EMAIL: "test@example.test",
     ANTIGRAVITY_APP_DATA_DIR: appDir,
     GEMINI_HOME: join(w.dir, "empty-gemini"),
-    T3CODE_HOME: "",
     CLAUDE_CONFIG_DIR: join(w.dir, "empty-claude"),
     CODEX_HOME: join(w.dir, "empty-codex"),
-    T3CODE_THREAD_ID: "",
     LC_ALL: "C",
   };
   const syncRes = spawnSync(process.execPath, [OWNER_WORDS, "sync", "--records", records, "--project", project], { ...options, env: syncEnv });
   assert.equal(syncRes.status, 0, syncRes.stderr);
   assert.deepEqual(committedWords(records).map(item => [item.event, item.text]), [
     ["step-0", "initial prompt"],
-    ["step-6", "echoed via argumentsJson"],
+    ["step-6", "genuine owner message"],
     ["step-10", "after malformed send"],
   ]);
 });

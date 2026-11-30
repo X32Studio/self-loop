@@ -1,9 +1,13 @@
-// D-0032, D-0030, D-0058, D-0060, design/generative-engine-b.md#the-cadence, design/mandatory-control-plane.md#3
+// D-0032, D-0030, D-0058, D-0060, F-0020, R-0060-judge-frame-doc-system, design/generative-engine-b.md#the-cadence, design/mandatory-control-plane.md#3
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { compareArchFacts, structuralBreaches } from "./arch-facts.mjs";
 import { UsageError } from "./args.mjs";
 import { globMatch } from "./plan-globs.mjs";
 
-export const CADENCE_DEFAULTS = Object.freeze({ adversarial: 3, deliveries: 4, outerGrace: 2 });
+export const CADENCE_DEFAULTS = Object.freeze({ adversarial: 3, deliveries: 4, outerGrace: 2, docAlign: 6, docAlignGrace: 2 });
+const DOC_ALIGN_STEP = /doc-align|mono-ssot|doc-system/i;
 const FRAME_STEP = /^reviewer-frame(?:-[a-z]+)*$/;
 export const ARCH_STEP = /^reviewer-architecture(?:-[a-z]+)*$/;
 export const JUDGE_FRAME_STEP = /^judge-frame(?:-[a-z]+)*$/;
@@ -35,10 +39,16 @@ export function cadenceOf(cfg) {
     throw new UsageError(`${where}: cadence.deliveries must be a positive whole number, got ${JSON.stringify(given.deliveries)}`);
   if ("outerGrace" in given && !(Number.isInteger(given.outerGrace) && given.outerGrace >= 0))
     throw new UsageError(`${where}: cadence.outerGrace must be a non-negative whole number, got ${JSON.stringify(given.outerGrace)}`);
-  const hasAny = "adversarial" in given || "deliveries" in given || "outerGrace" in given;
+  if ("docAlign" in given && !(Number.isInteger(given.docAlign) && given.docAlign >= 1))
+    throw new UsageError(`${where}: cadence.docAlign must be a positive whole number, got ${JSON.stringify(given.docAlign)}`);
+  if ("docAlignGrace" in given && !(Number.isInteger(given.docAlignGrace) && given.docAlignGrace >= 0))
+    throw new UsageError(`${where}: cadence.docAlignGrace must be a non-negative whole number, got ${JSON.stringify(given.docAlignGrace)}`);
+  const hasAny = "adversarial" in given || "deliveries" in given || "outerGrace" in given || "docAlign" in given || "docAlignGrace" in given;
   const out = { adversarial: given.adversarial ?? CADENCE_DEFAULTS.adversarial, source: hasAny ? "loop.json" : "default" };
   if ("deliveries" in given) out.deliveries = given.deliveries;
   if ("outerGrace" in given) out.outerGrace = given.outerGrace;
+  if ("docAlign" in given) out.docAlign = given.docAlign;
+  if ("docAlignGrace" in given) out.docAlignGrace = given.docAlignGrace;
   return out;
 }
 
@@ -50,6 +60,19 @@ export function outerCadenceOf(cfg) {
     deliveries: given.deliveries ?? CADENCE_DEFAULTS.deliveries,
     outerGrace: given.outerGrace ?? CADENCE_DEFAULTS.outerGrace,
     source: "deliveries" in given || "outerGrace" in given ? "loop.json" : "default",
+  };
+}
+
+// P-0023, F-0020, R-0060-judge-frame-doc-system
+export function docAlignCadenceOf(cfg = {}) {
+  cadenceOf(cfg);
+  const given = cfg.cadence ?? {};
+  const configured = Boolean(cfg.ssot?.entries?.some(e => e?.monoContract) || given.docAlign !== undefined);
+  return {
+    docAlign: given.docAlign ?? CADENCE_DEFAULTS.docAlign,
+    docAlignGrace: given.docAlignGrace ?? CADENCE_DEFAULTS.docAlignGrace,
+    configured,
+    source: "docAlign" in given || "docAlignGrace" in given ? "loop.json" : "default",
   };
 }
 
@@ -268,4 +291,98 @@ export function outerLoopLines(outer) {
     lines.push(`  T3 ${b.kind}: ${b.path} (${b.detail})`);
   }
   return lines;
+}
+
+function docCommitsOf(productRepo, monoDocs) {
+  const out = new Set();
+  if (!productRepo || !monoDocs.size || !existsSync(join(productRepo, ".git"))) return out;
+  try {
+    const raw = execFileSync("git", ["-C", productRepo, "--no-replace-objects", "log", "--format=%H", "--", ...monoDocs],
+      { encoding: "utf8", env: { GIT_TERMINAL_PROMPT: "0", ...process.env }, stdio: ["ignore", "pipe", "ignore"] });
+    for (const line of raw.split(/\r?\n/)) if (line.trim()) out.add(line.trim());
+  } catch {}
+  return out;
+}
+
+function compareBaselines(a, b) {
+  if (!a) return -1;
+  if (a.round !== null && b.round !== null && a.round !== b.round) return a.round - b.round;
+  if (a.time && b.time && a.time !== b.time) return String(a.time).localeCompare(String(b.time));
+  if (a.round !== null && b.round === null) return 1;
+  if (a.round === null && b.round !== null) return -1;
+  return 0;
+}
+
+// P-0023, F-0020, R-0060-judge-frame-doc-system
+export function docAlignState({ cfg = {}, handoffs = [], rows = [], plans = [], ssotSyncRows = [], productRepo = null, activeWindow = null } = {}) {
+  const setting = docAlignCadenceOf(cfg);
+  const threshold = setting.docAlign, grace = setting.docAlignGrace;
+  const deferredByWindow = Boolean(activeWindow && (activeWindow.mode === "slack" || activeWindow.mode === "converging"));
+  if (!setting.configured) return { enabled: false, completedProposals: 0, threshold, grace, due: false, overdue: false, deferredByWindow, baseline: null };
+  const monoEntries = (cfg.ssot?.entries ?? []).filter(e => e?.monoContract);
+  const monoIds = new Set(["mono", "doc-align", ...monoEntries.map(e => e.id).filter(Boolean)]);
+  const monoDocs = new Set([...monoEntries.map(e => e.doc).filter(Boolean), ...(monoEntries.length ? [] : ["docs/MONO.md"])]);
+  const docCommits = docCommitsOf(productRepo, monoDocs);
+
+  let baseline = null;
+  const consider = cand => { if (!baseline || compareBaselines(baseline, cand) <= 0) baseline = cand; };
+  for (const r of Array.isArray(ssotSyncRows) ? ssotSyncRows : []) {
+    if (!r || (!monoIds.has(r.id) && r.type !== "doc-align")) continue;
+    consider({ kind: "ssot-sync", id: r.id ?? "doc-align", round: Number.isInteger(r.round) ? r.round : null, time: r.time ?? null, productSha: r.productSha ?? null });
+  }
+  const scopedHandoffs = Array.isArray(handoffs) ? handoffs : [];
+  for (let i = 0; i < scopedHandoffs.length; i++) {
+    const h = scopedHandoffs[i];
+    if (!h) continue;
+    const touchesDoc = (h.files ?? []).some(f => monoDocs.has(f))
+      || (h.dispatch?.files ?? []).some(f => monoDocs.has(f))
+      || (h.role === "actor" && h.product?.commit && h.product.commit !== h.product.base && docCommits.has(h.product.commit));
+    if (!touchesDoc && !DOC_ALIGN_STEP.test(h.step ?? "")) continue;
+    consider({ kind: "handoff", id: h.id ?? h.step ?? "handoff", round: Number.isInteger(h.round) ? h.round : null, time: h.time ?? null, productSha: h.product?.commit ?? null, handoffIdx: i });
+  }
+
+  const isAfterBaseline = (round, time, idx = null) => {
+    if (!baseline) return true;
+    if (baseline.round !== null && Number.isInteger(round) && round > 0) {
+      if (round !== baseline.round) return round > baseline.round;
+      if (time && baseline.time && time !== baseline.time) return String(time) > String(baseline.time);
+      return idx !== null && baseline.handoffIdx !== undefined ? idx > baseline.handoffIdx : false;
+    }
+    return baseline.time && time ? String(time) > String(baseline.time) : baseline.round === null && !baseline.time;
+  };
+
+  const completed = new Set();
+  const planList = Array.isArray(plans) ? plans : [];
+  if (planList.length > 0) {
+    const byId = new Map(), byPlanPkg = new Map();
+    for (let i = 0; i < scopedHandoffs.length; i++) {
+      const h = scopedHandoffs[i];
+      if (h?.id) byId.set(h.id, { h, idx: i });
+      if (h?.dispatch?.plan && h?.dispatch?.pkg) byPlanPkg.set(`${h.dispatch.plan}:${h.dispatch.pkg}`, { h, idx: i });
+    }
+    for (const plan of planList) {
+      const pkgs = Array.isArray(plan?.packages) ? plan.packages : [];
+      const matched = [];
+      const slots = pkgs.length ? pkgs : (Array.isArray(plan?.handoffs) ? plan.handoffs : []);
+      if (!slots.length) continue;
+      const allDone = pkgs.length
+        ? pkgs.every(pkg => { const hit = (pkg?.handoff && byId.get(pkg.handoff)) || (plan.id && pkg?.id && byPlanPkg.get(`${plan.id}:${pkg.id}`)) || null; if (hit) matched.push(hit); return Boolean(hit); })
+        : slots.every(id => { const hit = byId.get(id) ?? null; if (hit) matched.push(hit); return Boolean(hit); });
+      if (!allDone || !matched.length || (baseline?.kind === "handoff" && matched.some(m => m.h.id === baseline.id))) continue;
+      const planRound = Math.max(0, ...matched.map(m => Number.isInteger(m.h.round) ? m.h.round : 0));
+      const planTime = matched.map(m => m.h.time ?? "").filter(Boolean).sort().at(-1) ?? null;
+      const planIdx = Math.max(...matched.map(m => m.idx));
+      if (isAfterBaseline(planRound, planTime, planIdx)) completed.add(plan.id ?? `plan-${planIdx}`);
+    }
+  } else {
+    for (const r of Array.isArray(rows) ? rows : []) {
+      if (!r || (r.verdict !== "CONVERGED" && r.verdict !== "PASS") || (cfg.phase && r.phase && r.phase !== cfg.phase)) continue;
+      if (!isAfterBaseline(r.round, r.time ?? null)) continue;
+      completed.add(r.commit ? `${r.round}:${r.commit}:${r.area ?? ""}` : `${r.round}:${r.area ?? ""}:${r.time ?? ""}`);
+    }
+  }
+
+  const completedProposals = completed.size;
+  const cleanBaseline = baseline ? (({ handoffIdx: _, ...rest }) => rest)(baseline) : null;
+  return { enabled: true, completedProposals, threshold, grace, due: completedProposals >= threshold, overdue: completedProposals >= threshold + grace, deferredByWindow, baseline: cleanBaseline };
 }

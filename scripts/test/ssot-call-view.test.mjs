@@ -24,7 +24,7 @@ const commitFile = (r, rel, text, msg) => {
   return git(r, "rev-parse", "HEAD");
 };
 
-function makeCallFixture(t, { ssot, productFiles = {}, t3 = false } = {}) {
+function makeCallFixture(t, { ssot, productFiles = {}, paseo = false } = {}) {
   const root = temp("self-loop-ssot-call-");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const product = mkRepo({ "README.md": "# product\n", ...productFiles }, join(root, "product"));
@@ -63,7 +63,7 @@ function makeCallFixture(t, { ssot, productFiles = {}, t3 = false } = {}) {
     "metrics/handoffs.jsonl": `${JSON.stringify(frameHandoff)}\n`,
   }, join(root, "records"));
 
-  const heavyAgent = t3 ? { runner: "t3", provider: "codex", model: "gpt-5" } : { runner: "cmd", cmd: ["true"] };
+  const heavyAgent = paseo ? { runner: "paseo", provider: "codex", model: "gpt-5.4" } : { runner: "cmd", cmd: ["true"] };
   const cfgObj = {
     product, records, workDir: join(root, "work"), phase: "v1", branch: "loop/v1", protected: ["main"],
     purpose: ["README.md"],
@@ -88,7 +88,7 @@ function makeCallFixture(t, { ssot, productFiles = {}, t3 = false } = {}) {
 const runCallCli = (args, env = isolatedEnv({ SELF_LOOP_TEST: "1" })) =>
   spawnSync(process.execPath, [join(scripts, "call.mjs"), ...args], { encoding: "utf8", env });
 
-test("1. Configured ssot injects read-only ssot-status.md + prompt pointer for actor/critic/judge (CLI --dry-run and T3 --prepare), never runs custom check or reads dirty tree", t => {
+test("1. Configured ssot injects read-only ssot-status.md + prompt pointer for actor/critic/judge (CLI --dry-run and Paseo --prepare), never runs custom check or reads dirty tree", t => {
   const markerRoot = temp("self-loop-ssot-marker-");
   t.after(() => rmSync(markerRoot, { recursive: true, force: true }));
   const markerFile = join(markerRoot, "check-ran.txt");
@@ -147,8 +147,8 @@ test("1. Configured ssot injects read-only ssot-status.md + prompt pointer for a
     assert.doesNotMatch(readFileSync(join(r.ws, "prompt.md"), "utf8"), /ssot-status\.md|SSOT status/i);
   }
 
-  const t3Fx = makeCallFixture(t, {
-    ssot, t3: true,
+  const paseoFx = makeCallFixture(t, {
+    ssot, paseo: true,
     productFiles: {
       "src/api/handler.mjs": "export const v = 1;\n",
       "docs/API.md": "# API v1\n",
@@ -158,21 +158,21 @@ test("1. Configured ssot injects read-only ssot-status.md + prompt pointer for a
       "docs/CLEAN.md": "# Clean\n",
     },
   });
-  const t3Base = commitFile(t3Fx.product, "src/api/handler.mjs", "export const v = 2;\n", "drift api");
+  const paseoBase = commitFile(paseoFx.product, "src/api/handler.mjs", "export const v = 2;\n", "drift api");
   for (const [role, verb] of [["actor", "editing"], ["critic", "reviewing"], ["judge", "ruling"]]) {
     const planId = role === "judge" ? "PL-0002" : "PL-0001";
-    const cliRes = runCallCli([t3Fx.config, role, "--round", "2", "--plan", planId, "--package", role, "--task", t3Fx.taskFile, "--base", t3Base, "--prepare"]);
+    const cliRes = runCallCli([paseoFx.config, role, "--round", "2", "--plan", planId, "--package", role, "--task", paseoFx.taskFile, "--base", paseoBase, "--prepare"]);
     assert.equal(cliRes.status, 0, cliRes.stderr);
     const prepared = JSON.parse(cliRes.stdout);
     const statusPath = join(prepared.ws, "ssot-status.md");
     assert.equal(existsSync(statusPath), true);
     assert.equal(statSync(statusPath).mode & 0o777, 0o444);
     assert.match(readFileSync(statusPath, "utf8"), /api-drift.*src\/api\/handler\.mjs/);
-    for (const file of ["prompt.md", "t3-prompt.md"]) {
+    for (const file of ["prompt.md", "child-prompt.md"]) {
       const txt = readFileSync(join(prepared.ws, file), "utf8");
-      assert.match(txt, new RegExp(`SSOT status at ${t3Base.slice(0, 7)}: read ssot-status\\.md before ${verb} \\(1 ssot-drift: api-drift; 2 clean\\)\\.`));
+      assert.match(txt, new RegExp(`SSOT status at ${paseoBase.slice(0, 7)}: read ssot-status\\.md before ${verb} \\(1 ssot-drift: api-drift; 2 clean\\)\\.`));
     }
-    git(t3Fx.product, "worktree", "remove", "--force", prepared.wt);
+    git(paseoFx.product, "worktree", "remove", "--force", prepared.wt);
   }
   assert.equal(existsSync(markerFile), false);
 });
@@ -195,7 +195,9 @@ test("2. Zero impact when loop.json has no ssot key, graceful error summary, and
   const errMd = readFileSync(join(errCall.ws, "ssot-status.md"), "utf8");
   assert.equal(statSync(join(errCall.ws, "ssot-status.md")).mode & 0o777, 0o444);
   assert.match(errMd, /## Evaluation Error/);
-  assert.match(errMd, /configFile must be an absolute path/);
+  assert.match(errMd, /configFile/);
+  assert.match(errMd, /absolute path/);
+  assert.match(errMd, /loop\.json/);
   assert.match(readFileSync(join(errCall.ws, "prompt.md"), "utf8"), /evaluation error:/);
 
   const aliasDir = temp("self-loop-ssot-alias-");

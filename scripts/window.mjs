@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// D-0064
+// D-0064, F-0023, P-0027
 import "./lib/unbind-git.mjs";
 import { lstatSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
@@ -10,7 +10,7 @@ import { HANDOFFS, parseHandoffs } from "./lib/handoff.mjs";
 import { RecordsConflict, recordsSnapshot } from "./lib/records-commit.mjs";
 import {
   CLOSE_VERDICTS, closeWindow, defaultStartRound, MAX_HORIZON, MIN_HORIZON, openWindow,
-  parseWindows, WindowRefusalError, WINDOWS, windowState,
+  parseWindows, retireWindow, WindowRefusalError, WINDOWS, windowState,
 } from "./lib/window.mjs";
 import { parseRows, TRAJECTORY } from "./trajectory.mjs";
 
@@ -18,12 +18,14 @@ const USAGE = [
   "window.mjs open --records <dir> --phase <p> --horizon <N> --goal <text> --invariant <text> [--invariant ...] [--start-round <R>] [--by <who>] [--json]",
   "window.mjs status --records <dir> [--phase <p>] [--json]",
   "window.mjs close --records <dir> --id <W-NNNN> --verdict verified|reframed [--commit <sha>] [--config <loop.json>] [--by <who>] [--note <text>] [--json]",
+  "window.mjs retire --records <dir> --id <W-NNNN> --note <text> [--config <loop.json>] [--phase <currentPhase>] [--by <who>] [--json]",
 ].join("\n");
 
 const FLAGS = {
   open: { value: new Set(["records", "config", "phase", "horizon", "goal", "start-round", "by"]), multi: new Set(["invariant"]), bool: new Set(["json"]) },
   status: { value: new Set(["records", "config", "phase"]), multi: new Set(), bool: new Set(["json"]) },
   close: { value: new Set(["records", "config", "id", "phase", "verdict", "commit", "by", "note"]), multi: new Set(), bool: new Set(["json"]) },
+  retire: { value: new Set(["records", "config", "id", "phase", "by", "note"]), multi: new Set(), bool: new Set(["json"]) },
 };
 
 function parseWindowArgs(argv) {
@@ -120,10 +122,20 @@ export function main(argv, { cwd = process.cwd() } = {}) {
       else console.log(formatStatusText(state, phase));
       return 0;
     }
+    if (sub === "retire") {
+      if (!opts.id) throw new UsageError("missing --id");
+      const res = retireWindow(records, {
+        id: opts.id, currentPhase: opts.phase ?? null, by: opts.by ?? "lead", note: opts.note ?? null, cfg,
+      });
+      if (opts.json) console.log(JSON.stringify(res, null, 2));
+      else console.log(`retired ${res.event.id} (${res.event.phase}) -> ${res.commit.slice(0, 12)}`);
+      return 0;
+    }
     if (!opts.id) throw new UsageError("missing --id");
     if (!opts.verdict) throw new UsageError("missing --verdict");
+    if (opts.verdict === "retired") throw new UsageError("use window.mjs retire to retire a prior-phase window");
     if (!CLOSE_VERDICTS.includes(opts.verdict))
-      throw new UsageError(`--verdict must be one of ${CLOSE_VERDICTS.join(", ")}, got ${JSON.stringify(opts.verdict)}`);
+      throw new UsageError(`--verdict must be one of verified, reframed, got ${JSON.stringify(opts.verdict)}`);
     const res = closeWindow(records, {
       id: opts.id, phase: opts.phase ?? null, commit: opts.commit ?? null,
       verdict: opts.verdict, by: opts.by ?? "lead", note: opts.note ?? null, cfg,

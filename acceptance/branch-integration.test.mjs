@@ -30,7 +30,7 @@ test("R6-B1-01 both next entries recover a judged SHA and its protected VERSION 
     has(text, judged);
     has(text, tip);
     assert.match(text, /merge --ff-only/);
-    assert.doesNotMatch(text, /no judge ruling on/);
+    assert.equal(/\bcall\.mjs\b[^\n]*\bjudge\b/.test(text), false, text);
     assert.equal(head(w, p), before, "next is a read");
   }
 });
@@ -134,7 +134,7 @@ test("R6-B1-06 a source-changing branch ahead of the latest ruling cannot replac
   const before = readQueries(w).length;
   const text = next(w, p);
   assert.deepEqual(readQueries(w).slice(before), [p.initial], text);
-  assert.doesNotMatch(text, /no judge ruling on/);
+  assert.equal(/\bcall\.mjs\b[^\n]*\bjudge\b/.test(text), false, text);
 });
 
 test("R6-B1-07 a same-second hand-off recorded before the ruling does not advance it", t => {
@@ -148,7 +148,7 @@ test("R6-B1-07 a same-second hand-off recorded before the ruling does not advanc
   const before = readQueries(w).length;
   const text = next(w, p);
   assert.deepEqual(readQueries(w).slice(before), [p.initial], text);
-  assert.doesNotMatch(text, /no judge ruling on/);
+  assert.equal(/\bcall\.mjs\b[^\n]*\bjudge\b/.test(text), false, text);
 });
 
 test("R6-B1-08 a diverged local branch gets a merge command for the newest judgement", t => {
@@ -168,6 +168,6 @@ test("R6-B1-08 a diverged local branch gets a merge command for the newest judge
   assert.match(text, /diverg/i);
   const merge = text.split("\n").find(line => /\bgit\b.*\bmerge\b/.test(line) && line.includes(judged));
   assert.ok(merge, text);
-  assert.doesNotMatch(merge, /--ff-only/);
+  assert.equal(merge.includes("--ff-only"), false, merge);
   assert.equal(head(w, p), diverged);
 });

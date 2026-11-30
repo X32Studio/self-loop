@@ -1,7 +1,9 @@
 // P-0006, F-0012, D-0060, D-0063, D-0064, D-0069, design/dispatch.md#file-ownership, design/dispatch.md#ready-state, design/mandatory-control-plane.md#4
-import { existsSync, readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { blobs, git, regularFiles, run } from './git-plumbing.mjs';
+import { gunzipSync } from 'node:zlib';
+import { withVerifiedArchivedHistory } from './ci.mjs';
+import { recordsSnapshot } from './records-commit.mjs';
 import { canonical } from './path-canonical.mjs';
 import { HEAVY_ROLES, normalize, preparedIn } from '../call.mjs';
 import { HANDOFFS, parseHandoffs, ROLES } from './handoff.mjs';
@@ -11,7 +13,6 @@ import { hostLoad, resolveOwnerStore } from './registry.mjs';
 import { fileOverlap, globOverlap } from './plan-globs.mjs';
 import { criticCausalBase, HANDOFF_ID, isCodeJudge, judgeCoverageProblems, judgeJoinProblems, judgeLineageProblems, packageOrder, planCallCommand, planPackageMap, reviewCoverage } from './plan-lineage.mjs';
 import { parseWindows, WINDOWS, windowState } from './window-state.mjs';
-import { gunzipSync } from 'node:zlib';
 import { classify, DEFAULT_LAYOUT, parseLayout } from '../records-check.mjs';
 import { parseRows, TRAJECTORY } from '../trajectory.mjs';
 
@@ -19,25 +20,11 @@ export { criticCausalBase, HANDOFF_ID, isCodeJudge, judgeCoverageProblems, judge
 
 const text = value => typeof value === 'string' && value.trim().length > 0;
 const object = value => value !== null && typeof value === 'object' && !Array.isArray(value);
+const historyOf = state => state?.records ? withVerifiedArchivedHistory(state.records, state) : state;
 export const PLAN_ID = /^PL-\d{4}$/;
 const recordPointer = /^(?:PL|D|P|F|B|I|L)-\d{4}$|^R-\d{4}-[a-z]+(?:-[a-z]+)*$/;
 
-const batchKey = p => { const s = p.indexOf('/'), d = s > 0 ? p.slice(0, s) : ''; return d === 'evidence' ? (p.endsWith('.json') ? 'ev' : null) : /^(?:decisions|plans|purpose|blueprint|rounds|interventions|metrics|owner|prune|design)$/.test(d) ? d : null; };
-export function snapshot(records, revision = 'HEAD') {
-  records = realpathSync(resolve(records));
-  const head = git(records, 'rev-parse', `${revision}^{commit}`), entries = regularFiles(records, head), files = new Set(entries.map(f => f.path)), cache = new Map(), byKey = new Map(), done = new Set();
-  for (const e of entries) { const k = batchKey(e.path); if (k) (byKey.get(k) ?? byKey.set(k, []).get(k)).push(e); }
-  const bytes = p => {
-    if (!files.has(p)) return null;
-    if (!cache.has(p)) {
-      const k = batchKey(p);
-      if (k && !done.has(k)) { done.add(k); const list = (byKey.get(k) ?? []).filter(e => !cache.has(e.path)); for (let i = 0; i < list.length; i += 256) { const s = list.slice(i, i + 256); blobs(records, s.map(e => e.sha)).forEach((b, j) => cache.set(s[j].path, b)); } }
-      if (!cache.has(p)) cache.set(p, run('git', ['-C', records, 'show', `${head}:${p}`]));
-    }
-    return cache.get(p);
-  };
-  return { records, revision: head, files, bytes, read: path => bytes(path)?.toString('utf8') ?? '' };
-}
+export const snapshot = (records, revision = 'HEAD') => recordsSnapshot(records, revision, { commit: true });
 
 const jsonList = value => { try { const parsed = JSON.parse(value); return Array.isArray(parsed) ? parsed : null; } catch { return null; } };
 
@@ -119,18 +106,14 @@ function openSubstantiveWords(state) {
     if (path !== WORDS && path !== MARKS && TEXT_RECORD.test(path) && (DISTILL_KINDS.has(rec?.kind) || rec?.settlesOwnerWords === true))
       for (const m of state.read(path).matchAll(WORD_CITE)) cited.add(m[0]);
   }
-  return words.filter(w => {
-    if (!isSubstantiveOwnerWord(w.text)) return false;
-    const mark = marks.get(w.id) ?? null;
-    return !(mark ? (mark.as !== 'direction' || ids.has(mark.intervention)) : cited.has(w.id));
-  });
+  return words.filter(w => isSubstantiveOwnerWord(w.text) && !(marks.has(w.id) ? (marks.get(w.id).as !== 'direction' || ids.has(marks.get(w.id).intervention)) : cited.has(w.id)));
 }
 
 // D-0060, design/mandatory-control-plane.md#4
 function decisionAuthorityProblem(id, state, { batches, handoffIds, hasHandoffs }) {
-  const doc = state.read(recordPath(id)), by = /^by:\s*(.*)$/mi.exec(doc)?.[1]?.trim() ?? '';
+  const hist = historyOf(state), doc = hist.read(recordPath(id)), by = /^by:\s*(.*)$/mi.exec(doc)?.[1]?.trim() ?? '';
   const answeredBatch = bid => Boolean(batches.find(b => b.id === bid)?.answered);
-  const committedHandoff = hid => Boolean(recordPath(hid) && state.files.has(recordPath(hid)) && (!hasHandoffs || handoffIds.has(hid)));
+  const committedHandoff = hid => Boolean(recordPath(hid) && hist.files.has(recordPath(hid)) && (!hasHandoffs || handoffIds.has(hid)));
   if (/^owner\b/i.test(by)) {
     const byBatches = [...new Set([...by.matchAll(BATCH_CITE)].map(m => m[0]))];
     return byBatches.length && !byBatches.some(answeredBatch) ? `${id} claims owner batch ${byBatches.join(', ')} with no verbatim answer in owner/answers.jsonl` : null;
@@ -145,8 +128,8 @@ function decisionAuthorityProblem(id, state, { batches, handoffIds, hasHandoffs 
 // P-0012, D-0059, D-0060, design/parallel-dispatch.md#3
 export function readPlanWindow(state, phase, nextRound = 1, { handoffs = null, rows = null } = {}) {
   if (!state.files.has(WINDOWS)) return { mode: 'normal', active: null, actorBlocked: false };
-  const windows = parseWindows(state.read(WINDOWS), WINDOWS);
-  const phaseHandoffs = (handoffs ?? (state.files.has(HANDOFFS) ? parseHandoffs(state.read(HANDOFFS)) : [])).filter(h => h.phase === phase && state.files.has(h.record));
+  const hist = historyOf(state), windows = parseWindows(state.read(WINDOWS), WINDOWS);
+  const phaseHandoffs = (handoffs ?? (state.files.has(HANDOFFS) ? parseHandoffs(state.read(HANDOFFS)) : [])).filter(h => h.phase === phase && hist.files.has(h.record));
   const phaseRows = (rows ?? (state.files.has(TRAJECTORY) ? parseRows(state.read(TRAJECTORY)) : [])).filter(r => r.phase === phase);
   return windowState({ windows, handoffs: phaseHandoffs, rows: phaseRows, phase, nextRound });
 }
@@ -165,10 +148,9 @@ export function validatePlan(plan, state) {
   for (const key of ['scope', 'phase']) if (!text(plan[key])) fail(`plan needs ${key}`);
   if (!Array.isArray(plan.packages)) return [...errors, 'plan needs a packages list'];
   for (const w of openSubstantiveWords(state)) fail(`open substantive owner word ${w.id} must be distilled or marked before planning (0-turn grace)`);
-  const hasHandoffs = state.files.has(HANDOFFS), handoffs = hasHandoffs ? parseHandoffs(state.read(HANDOFFS)) : [];
-  const handoffIds = new Set(handoffs.map(h => h.id)), batches = batchesFrom([...state.files], state.read);
-  const packages = new Map(), handoffsSeen = new Set();
-  const hasRecord = id => recordPath(id) && state.files.has(recordPath(id));
+  const hist = historyOf(state), hasHandoffs = state.files.has(HANDOFFS), handoffs = hasHandoffs ? parseHandoffs(state.read(HANDOFFS)) : [];
+  const handoffIds = new Set(handoffs.map(h => h.id)), batches = batchesFrom([...state.files], state.read), packages = new Map(), handoffsSeen = new Set();
+  const hasRecord = id => recordPath(id) && hist.files.has(recordPath(id));
   const reference = (id, at) => { if (!hasRecord(id)) fail(`${at}: missing committed record ${id}`); };
   for (const p of plan.packages) {
     if (!text(p.id) || !/^[\w.-]+$/.test(p.id)) fail('package needs a simple id');
@@ -223,7 +205,8 @@ export function validatePlan(plan, state) {
       if (overlap) fail(`${a.id} and ${b.id} share overlapping files: ${overlap.left} / ${overlap.right}`);
     }
   }
-  const all = plansFrom(state).filter(p => p.id !== plan.id), prior = all.find(p => p.id === plan.supersedes);
+  const all = plansFrom(state).filter(p => p.id !== plan.id);
+  const prior = all.find(p => p.id === plan.supersedes) ?? (PLAN_ID.test(plan.supersedes ?? '') && hist.files.has(`plans/${plan.supersedes}.md`) ? parsePlan(hist.read(`plans/${plan.supersedes}.md`)) : null);
   if (plan.supersedes) {
     reference(plan.supersedes, 'supersedes');
     if (plan.supersedes === plan.id) fail('supersedes cycle');
@@ -251,8 +234,7 @@ export function validatePlan(plan, state) {
 
 export function loadPlan(state, id) {
   if (!PLAN_ID.test(id) || !state.files.has(`plans/${id}.md`)) throw new Error(`missing committed plan ${id}`);
-  const plan = parsePlan(state.read(`plans/${id}.md`));
-  const errors = validatePlan(plan, state);
+  const plan = parsePlan(state.read(`plans/${id}.md`)), errors = validatePlan(plan, state);
   if (errors.length) throw new Error(errors.join('\n'));
   return plan;
 }
@@ -265,8 +247,8 @@ function indexAuditFiles(files) {
   for (const f of files) {
     const m = AUDIT_STEP_RE.exec(f);
     if (!m) continue;
-    const key = `${m[1]}/${m[2]}`, list = byStep.get(key) ?? [];
-    list.push(f); byStep.set(key, list);
+    const key = `${m[1]}/${m[2]}`;
+    (byStep.get(key) ?? byStep.set(key, []).get(key)).push(f);
   }
   return byStep;
 }
@@ -348,12 +330,12 @@ const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d
 export const RELEASE_IN_WORDS = 'release in words: cannot be checked; name a record ID, an owner batch ID, capacity or an ISO time to make it computable';
 
 export function releaseOf(release, { state, batches, host, now = Date.now() }) {
-  const parts = String(release ?? '').split(',').map(part => part.trim()).filter(Boolean);
+  const hist = historyOf(state), parts = String(release ?? '').split(',').map(part => part.trim()).filter(Boolean);
   const conditions = parts.map(part => {
     if (part === 'capacity') return { part, met: Boolean(host?.admits) };
     if (ISO_TIME.test(part) && Number.isFinite(Date.parse(part))) return { part, met: now >= Date.parse(part) };
     if (/^B-\d{4}$/.test(part)) return { part, met: Boolean(batches.find(b => b.id === part)?.answered) };
-    if (recordPointer.test(part) && recordPath(part)) return { part, met: state.files.has(recordPath(part)) };
+    if (recordPointer.test(part) && recordPath(part)) return { part, met: hist.files.has(recordPath(part)) };
     return null;
   });
   if (!parts.length || conditions.includes(null)) return { computed: false, met: false, conditions: [] };
@@ -364,7 +346,7 @@ export function readyPlan(state, plan, { context = planContext(state, plan), hos
   const { cfg, handoffs, batches, plans, prepared } = context;
   if (plans.some(p => p.supersedes === plan.id)) throw new Error(`${plan.id} is superseded; request the current plan`);
   host ??= hostLoad({ cfg, store: resolveOwnerStore() });
-  const phaseHandoffs = handoffs.filter(h => h.phase === plan.phase && state.files.has(h.record));
+  const hist = historyOf(state), phaseHandoffs = handoffs.filter(h => h.phase === plan.phase && hist.files.has(h.record));
   const win = window ?? readPlanWindow(state, plan.phase, 1, { handoffs: phaseHandoffs, rows: context.trajectory });
   const completed = id => phaseHandoffs.some(h => h.id === id);
   const pending = prepared.filter(p => (!p.phase || p.phase === plan.phase) && !completed(p.id));
@@ -442,9 +424,7 @@ export function readyPlan(state, plan, { context = planContext(state, plan), hos
 
 function summarize(result) {
   for (const row of result.packages) row.idle = isIdle(row);
-  result.ready = result.packages.filter(r => r.status === 'ready').map(r => r.id);
-  result.idle = result.packages.filter(r => r.idle).map(r => r.id);
-  result.unchecked = result.packages.filter(r => r.unchecked).map(r => r.id);
+  Object.assign(result, { ready: result.packages.filter(r => r.status === 'ready').map(r => r.id), idle: result.packages.filter(r => r.idle).map(r => r.id), unchecked: result.packages.filter(r => r.unchecked).map(r => r.id) });
   return result;
 }
 

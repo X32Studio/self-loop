@@ -129,7 +129,7 @@ export function createPredicates({ stallState = null, reconcilePlans = defaultRe
     "partly-closed": trajectoryAlarm("partly-closed"), "ci-not-green": trajectoryAlarm("ci-not-green"), "ci-absent": trajectoryAlarm("ci-absent"),
   });
 }
-export const PREDICATES = createPredicates();
+const PREDICATES = createPredicates();
 export const citedPredicates = text => Object.keys(PREDICATES).filter(id => new RegExp(`(?<![\\w-])${id}(?![\\w-])`).test(text ?? ""));
 
 const TRACKED_EXACT = new Set(["loop.json", TRAJECTORY, HANDOFFS]);

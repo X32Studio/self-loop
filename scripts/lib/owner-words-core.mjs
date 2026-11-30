@@ -11,12 +11,9 @@ export const MARKS = "owner/word-marks.jsonl";
 const LEAD_MARKERS = ["self-loop call ", "[lead", "Your task is the file "];
 const HANDOFF = /^Context handoff \([a-z_]+\):(?:\r?\n|$)/;
 const SLASH_COMMAND = /^<command-name>(\/[^<]+)<\/command-name>\s*<command-message>[\s\S]*?<\/command-message>\s*<command-args>([\s\S]*)<\/command-args>$/;
-export const SEND = /^(?:mcp__t3[-_]code__|mcp_t3[-_]code_)t3_thread_send(?:_attachments)?$/;
 export const DELEGATED = /^Act as the [\w -]+ sub-agent for this task\./;
-export const T3_AGENT_NOTICE = /^\[T3 Code: (?:the agent in T3 thread "[^"\r\n]+"(?: on linked environment "[^"\r\n]+")? sent this message, not the user|this message came through T3 Code's tools, not from the user typing in this chat)\.\](?:\r?\n|$)/;
-export const T3_SCHEDULED_TASK_NOTICE = /^\[T3 Code: scheduled task "[^"\r\n]+"\](?:[ \t]*\r?\n[\s\S]*|[ \t]*)$/;
 export const DELEGATED_NOTICE = /^Delegated task (?:node:|thread:)?delegated-task:\S+(?: \([^\r\n]*\))?(?: in child thread \S+)? (?:\[(?:completed|failed|cancelled|interrupted)\](?::|\. Use task_status\b)|asked a question and is still working\.)/;
-export const HARNESS_ENVELOPE = /^\s*(?:Delegated task node:delegated-task:|\[T3 Code:\s*the agent in T3 thread\b|<CONTEXT_SUMMARY>|<SYSTEM_MESSAGE>)/;
+export const HARNESS_ENVELOPE = /^\s*(?:Delegated task node:delegated-task:|<CONTEXT_SUMMARY>|<SYSTEM_MESSAGE>)/;
 export const ROUTINE_CHECKIN_RE = /^(?:进展如何|进度如何|进度|如何了|怎么样了|到哪了|继续|继续吧|继续跑|继续跑吧|去做|去做吧|跑吧|好|好的|可以|行|收到|明白|ok|okay|go ahead|continue|status|progress)[!！。？?，,~～.\s]*$/iu;
 
 const ROUTINE_ACKS = new Set([
@@ -32,7 +29,6 @@ export const textOf = content => typeof content === "string" ? content : Array.i
   ? content.filter(p => p?.type === "text" || p?.type === "input_text").map(p => p.text ?? "").join("\n") : "";
 
 export const projectRoots = value => String(value ?? "").split(",").map(s => s.trim()).filter(Boolean).map(p => resolve(p));
-export const delegatedThread = (env = process.env) => /delegated-task/.test(env.T3CODE_THREAD_ID ?? "");
 
 export const isLeadPrompt = text => DELEGATED.test(text.trimStart()) || LEAD_MARKERS.some(m => text.trimStart().startsWith(m));
 export const codexAgentSession = meta => meta.thread_source === "subagent" || Boolean(meta.source?.subagent)
@@ -77,7 +73,6 @@ export function ownerPrompt(text, { claude = false } = {}) {
   if (!content
     || (claude && /^\[Request interrupted by user(?: for tool use)?\]$/.test(content))
     || /^(?:\[Historical (?:user|assistant); [^\]\r\n]*\]|<codex_internal_context\b)/.test(content)
-    || T3_AGENT_NOTICE.test(content) || T3_SCHEDULED_TASK_NOTICE.test(content)
     || DELEGATED_NOTICE.test(content) || HARNESS_ENVELOPE.test(content)
     || isPaseoSystemEnvelope(content)
     || /^<(task-notification|system-reminder|local-command-stdout)>[\s\S]*<\/\1>$/.test(content)
@@ -98,8 +93,7 @@ export function captureOwnerText(text) {
 export function isSubstantiveOwnerWord(text) {
   if (typeof text !== "string") return false;
   const trimmed = stripChatHistorySummary(text).trim();
-  if (!trimmed || HARNESS_ENVELOPE.test(trimmed) || T3_AGENT_NOTICE.test(trimmed)
-    || T3_SCHEDULED_TASK_NOTICE.test(trimmed) || DELEGATED_NOTICE.test(trimmed)
+  if (!trimmed || HARNESS_ENVELOPE.test(trimmed) || DELEGATED_NOTICE.test(trimmed)
     || isPaseoSystemEnvelope(trimmed)) return false;
   if (/[?？]/.test(trimmed)) return true;
   const norm = trimmed.replace(/[.!。！~～,，]+$/u, "").trim().toLowerCase();
@@ -110,30 +104,6 @@ export function isRoutineCheckInCandidate(text) {
   if (typeof text !== "string") return false;
   const trimmed = text.trim();
   return Boolean(trimmed) && trimmed.length <= 24 && ROUTINE_CHECKIN_RE.test(trimmed);
-}
-
-export class LeadSends {
-  recent = [];
-
-  add(name, input, time) {
-    if (typeof name !== "string" || !SEND.test(name) || typeof input?.message !== "string") return;
-    this.recent.push({ text: input.message, attachments: name.endsWith("_attachments"), time });
-  }
-
-  matches(text, time) {
-    const i = this.recent.findIndex(send => {
-      const elapsed = Date.parse(time) - Date.parse(send.time);
-      if (Number.isFinite(elapsed) && (elapsed < 0 || elapsed > 30_000)) return false;
-      return text === send.text || (send.attachments && text.startsWith(send.text)
-        && /^(?:\s*\[Attached file "[^"\r\n]+" is saved at: [^\r\n]+\])+\s*$/.test(text.slice(send.text.length)));
-    });
-    if (i !== -1) {
-      this.recent.splice(i, 1);
-      return true;
-    }
-    this.recent = [];
-    return false;
-  }
 }
 
 export function numberWords(session, items, source) {

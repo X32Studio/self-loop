@@ -27,7 +27,7 @@ function fixture() {
   mkdirSync(join(roleDir, "out"), { recursive: true });
   git(product, "worktree", "add", "-q", "--detach", wt);
   const forceDir = temp("force-leases-");
-  const env = { ...process.env, [FORCE_DIR_ENV]: forceDir, T3CODE_THREAD_ID: "", TMPDIR: join(records, ".git") };
+  const env = { ...process.env, [FORCE_DIR_ENV]: forceDir, TMPDIR: join(records, ".git") };
   const opts = { product, workspaces: [workspaces], allow: ["docs/", "AGENTS.md", "CLAUDE.md", "README.md"], env };
   return { product, records, workspaces, roleDir, wt, forceDir, env, opts };
 }
@@ -247,10 +247,11 @@ test("adversarial: anti-tampering, git push, role workspaces, cross-session, and
 
   assert.match(refusal({
     session_id: sid,
+    agent_id: "child-1",
     tool_name: "Edit",
     cwd: s.product,
     tool_input: { file_path: prodFile },
-  }, { ...s.opts, env: { ...s.env, T3CODE_THREAD_ID: "delegated-task:child-1" } }), /product code/);
+  }, s.opts), /product code/);
 
   const childCap = runHook("owner-words.mjs", ["capture", "--harness", "antigravity", "--records", s.records, "--project", s.product], {
     conversationId: "child-conv-no-mint",

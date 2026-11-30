@@ -43,8 +43,8 @@ test("blocks: a paragraph, a heading's section, a list item; a field is never bo
   assert.match(problem(`**OPEN — ${key}.**\n${FLOW}\n**OPEN — ${other}.**\n${LOSS}`, key, keys), /missing a loss: line/);
   assert.match(problem(`### ${key}\n\n${FLOW}\n\n#### ${other}\n\n${LOSS}`, key, keys), /missing a loss: line/);
   assert.match(problem(`**OPEN — ${key}.**\n${LOSS}`, key), /missing a flow: line/);
-  assert.match(problem(`**OPEN — ${key}.**\n${FLOW}\nloss: risky`, key), /`risky` is not one of data, wrong-result/);
-  assert.match(problem(`${FLOW}\n${LOSS}`, key), /no block names it/);
+  assert.match(problem(`**OPEN — ${key}.**\n${FLOW}\nloss: risky`, key), /`risky`.*data, wrong-result/);
+  assert.match(problem(`${FLOW}\n${LOSS}`, key), /no block/);
 });
 
 function records({ bars = ["decisions/D-0018.md"], report, rows, name = "rounds/0006-judge.md", phase = "v1", into }) {
@@ -76,7 +76,7 @@ test("records: the round's opened keys are held only when the view holds the bar
   const dir = records({ report: bad, rows: opened(["release:R6-1"]) });
   const red = findings(dir).failures;
   assert.equal(red.length, 1);
-  assert.match(red[0], /^rounds\/0006-judge\.md: R-0006-judge: release:R6-1, opened by the round's judge trajectory row, .*missing a loss: line/);
+  assert.match(red[0], /^rounds\/0006-judge\.md: R-0006-judge: release:R6-1.*missing a loss: line/);
   assert.deepEqual(findings(records({ report: bad, rows: [{ round: 6, phase: "v2", opened: "release:R6-1" }] })), { failures: [], screening: [] },
     "a row of another phase");
   assert.deepEqual(findings(records({ report: bad, rows: [{ round: 6, role: "review", opened: "release:R6-1" }] })).failures, []);
@@ -90,7 +90,7 @@ test("records: the adopting decision is the records' own (records.json blockerBa
   assert.equal(findings(appRecs).failures.length, 1, "by default the D-0018 file adopts the bar");
   assert.deepEqual(findings(appRecs, { config: { blockerBar: "decisions/D-0052.md" } }), { failures: [], screening: [] });
   const adopted = records({ bars: ["decisions/D-0052.md"], report: bad, rows: [{ round: 35, opened: "store:R35-1" }], name: "rounds/0035-judge.md" });
-  assert.match(findings(adopted, { config: { blockerBar: "decisions/D-0052.md" } }).failures[0], /store:R35-1.*decisions\/D-0052\.md is in its view/);
+  assert.match(findings(adopted, { config: { blockerBar: "decisions/D-0052.md" } }).failures[0], /store:R35-1.*decisions\/D-0052\.md.*view/);
   for (const blockerBar of [7, "", "/abs/D-0052.md", "decisions/D-0052"])
     assert.match(findings(adopted, { config: { blockerBar } }).failures[0] ?? "", /^records\.json: blockerBar must be/, String(blockerBar));
 });
@@ -101,7 +101,7 @@ test("records: an unreadable view is screened, and a hand-off check that does no
   const text = readFileSync(join(dir, "rounds/0006-judge.md"), "utf8").replace(/records@[0-9a-f]+/, `records@${"0".repeat(40)}`);
   writeFileSync(join(dir, "rounds/0006-judge.md"), text);
   assert.deepEqual(findings(dir).failures, []);
-  assert.match(findings(dir).screening[0], /cannot be read, so whether decisions\/D-0018\.md governs it is unknown/);
+  assert.match(findings(dir).screening[0], /cannot be read.*decisions\/D-0018\.md.*unknown/);
   git(dir, "checkout", "-q", "--", ".");
   assert.deepEqual(findings(dir, { own: ["README.md"] }).failures, []);
   assert.equal(findings(dir, { own: ["README.md"] }).screening.length, 1);

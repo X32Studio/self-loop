@@ -1,5 +1,5 @@
 // F-0003, F-0015, D-0064, D-0067, R-0054-reviewer-architecture
-import { criticContradictedByTrajectory, criticConvergedAccepted, fullSha } from "./ci.mjs";
+import { criticContradictedByTrajectory, criticConvergedAccepted, fullSha, withVerifiedArchivedHistory } from "./ci.mjs";
 import { isAncestorFast } from "./dag.mjs";
 import { git, gitOk, run } from "./git-plumbing.mjs";
 import { HANDOFFS } from "./handoff.mjs";
@@ -86,14 +86,16 @@ export function integrationOf(cfg, state, handoffs, rows) {
   return { ...result, sha, source, tips, relation };
 }
 
-// D-0064, D-0067
+// D-0064, D-0067, F-0021
 export function certifiedCriticOn({ cfg, state, rows, actors, judges, critics, target, integration, covers }) {
   if (!target) return null;
-  const files = new Set(state.files);
+  const fallbackFiles = state.files instanceof Set || state.files instanceof Map ? state.files : new Set(state.files);
+  const hist = cfg?.records ? withVerifiedArchivedHistory(cfg.records, state) : { files: fallbackFiles, read: state.read, revision: state.revision };
+  const files = hist.files, read = hist.read;
   const SHA = /^[0-9a-f]{40}$/;
   const PLAN_ID = /^PL-\d{4}$/;
   let committedBaseline = null;
-  const rawLoop = state.read("loop.json");
+  const rawLoop = read("loop.json");
   if (rawLoop) {
     try { committedBaseline = JSON.parse(rawLoop)?.provenanceBaseline ?? null; } catch { return null; }
   }
@@ -105,10 +107,10 @@ export function certifiedCriticOn({ cfg, state, rows, actors, judges, critics, t
     if (!certSha || !SHA.test(certSha) || !covers(certSha)) continue;
     if (ch.product?.base && ch.product?.commit && ch.product.base !== ch.product.commit
       && !integration.ancestor(ch.product.base, ch.product.commit)) continue;
-    if (!criticConvergedAccepted(ch, { has: path => files.has(path), read: state.read })) continue;
+    if (!criticConvergedAccepted(ch, { has: path => files.has(path), read })) continue;
     if (criticContradictedByTrajectory(rows, ch, [certSha, target])) continue;
     const cov = evaluateCertifiedWaveCoverage({
-      repo: cfg.product, records: cfg.records, revision: state.revision, files, read: state.read,
+      repo: cfg.product, records: cfg.records, snap: cfg?.records ? hist : null, revision: state.revision, files, read,
       cfg, phase: cfg.phase, targetCommit: certSha, judge: ch, judges, critics, actors, rows,
       allHandoffs: state.handoffs, allRows: state.rows, isAncestor: integration.ancestor, requireActor: false,
     });

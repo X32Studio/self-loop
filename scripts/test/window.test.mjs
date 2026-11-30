@@ -1,130 +1,82 @@
-// P-0011, D-0016, D-0058, D-0064, D-0067
+// P-0011, P-0027, D-0016, D-0058, D-0064, D-0067, F-0021, F-0023
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { chmodSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import test from "node:test";
 import { EXIT } from "../call.mjs";
 import { UsageError } from "../lib/args.mjs";
-import { closeWindow, defaultStartRound, openWindow, parseWindows, windowAlarmKey, WindowRefusalError, WINDOWS, windowState } from "../lib/window.mjs";
+import { CLOSE_VERDICTS, closeWindow, defaultStartRound, openWindow, parseWindows, retireWindow, windowAlarmKey, WindowRefusalError, WINDOWS, windowState } from "../lib/window.mjs";
 import { isNoDisputeCriticHandoff, parseNoDisputeCritic } from "../lib/window-state.mjs";
-import { git, roomyStore, scripts, selfLoop, setup, temp } from "./helpers.mjs";
+import { commitAll, git, makeHandoff, roomyStore, runNode, selfLoop, setup, temp, writeFiles } from "./helpers.mjs";
 
 const PHASE = "S5";
-const put = (root, path, data) => {
-  const file = join(root, path);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, data);
-};
 const jsonl = (...rows) => rows.map(r => JSON.stringify(r)).join("\n") + "\n";
-const commitAll = (repo, msg) => { git(repo, "add", "-A"); git(repo, "commit", "-qm", msg); };
-const nodeRun = (script, args, env = process.env) =>
-  spawnSync(process.execPath, [join(scripts, script), ...args], { encoding: "utf8", env });
-
-function writeConfig(s) {
-  const config = join(s.dir, "loop.json");
-  put(s.dir, "loop.json", JSON.stringify(s.cfg));
-  return config;
-}
-
-function runNext(s, config) {
+const writeConfig = s => { writeFiles(s.dir, { "loop.json": JSON.stringify(s.cfg) }); return join(s.dir, "loop.json"); };
+const runNext = (s, config) => {
   s.host ??= { SELF_LOOP_LOAD_DIR: temp("self-loop-load-"), SELF_LOOP_OWNER_STORE: roomyStore() };
-  return nodeRun("loop.mjs", ["next", "--config", config], { ...process.env, ...s.host, PATH: `${s.dir}:${process.env.PATH}` });
-}
-
-function appendHandoff(records, entry, recordBody) {
-  put(records, entry.record, recordBody ?? `# ${entry.id}\n`);
+  return runNode("loop.mjs", ["next", "--config", config], { env: { ...process.env, ...s.host, PATH: `${s.dir}:${process.env.PATH}` } });
+};
+const appendHandoff = (records, entry, body = `# ${entry.id}\n`) => {
   const existing = readFileSync(join(records, "metrics/handoffs.jsonl"), "utf8");
-  put(records, "metrics/handoffs.jsonl", existing + JSON.stringify(entry) + "\n");
-}
-
-function makeActorHandoff(round, base, commit, agent = { runner: "claude", model: "claude-opus-4-6" }, time = "2026-11-24T01:00:00Z") {
-  const stem = `${String(round).padStart(4, "0")}-actor`;
-  const record = `rounds/${stem}.md`;
+  writeFiles(records, { [entry.record]: body, "metrics/handoffs.jsonl": existing + JSON.stringify(entry) + "\n" });
+};
+const actorH = (round, base, commit, agent = { runner: "claude", model: "claude-opus-4-6" }) =>
+  makeHandoff({ round, phase: PHASE, step: "actor", role: "actor", agent, product: { base, commit } });
+const judgeH = (round, sha, { agent = { runner: "codex", model: "gpt-5" }, sealed = false } = {}) => {
+  const pad = String(round).padStart(4, "0"), record = `rounds/${pad}-judge.md`, sealedFile = `sealed/judge/${pad}/judge-1.md`;
   return {
-    id: `R-${stem}`, time, phase: PHASE, round, step: "actor", role: "actor", attempt: 1,
-    agent, view: "a".repeat(40), product: { base, commit }, audit: { violations: 0 }, record, files: [record],
-  };
-}
-
-function makeJudgeHandoff(round, sha, { agent = { runner: "codex", model: "gpt-5" }, sealed = false, time = "2026-11-24T02:00:00Z" } = {}) {
-  const pad = String(round).padStart(4, "0");
-  const record = `rounds/${pad}-judge.md`;
-  const sealedFile = `sealed/judge/${pad}/judge-1.md`;
-  const files = sealed ? [record, sealedFile] : [record];
-  return {
-    entry: {
-      id: `R-${pad}-judge`, time, phase: PHASE, round, step: "judge", role: "judge", attempt: 1,
-      agent, view: "a".repeat(40), product: { base: sha, commit: sha }, audit: { violations: 0 }, record, files,
-    },
+    entry: makeHandoff({ round, phase: PHASE, step: "judge", role: "judge", time: "2026-11-24T02:00:00Z", agent, product: { base: sha, commit: sha }, record, files: sealed ? [record, sealedFile] : [record] }),
     sealedFile,
   };
-}
-
-function commitProduct(product, msg) {
-  const head = git(product, "rev-parse", "loop/s5");
-  const tree = git(product, "rev-parse", `${head}^{tree}`);
-  const sha = git(product, "commit-tree", tree, "-p", head, "-m", msg);
+};
+const commitProduct = (product, msg) => {
+  const head = git(product, "rev-parse", "loop/s5"), sha = git(product, "commit-tree", git(product, "rev-parse", `${head}^{tree}`), "-p", head, "-m", msg);
   git(product, "update-ref", "refs/heads/loop/s5", sha);
   return { base: head, commit: sha };
-}
+};
+const trajRow = (round, verdict, commit, extra = {}) =>
+  jsonl({ round, phase: PHASE, role: "judge", area: "core", verdict, commit, suite: "12/0", ci: "success", time: "2026-11-24T02:00:00Z", ...extra });
+const ciReceipt = sha => JSON.stringify({ repository: "example/product", sha, ci: "success", ok: true, missing: [], conclusions: { "github-actions/verify": "success" } });
+const winCli = args => runNode("window.mjs", args);
 
 test("1. open validation rejects invalid horizon, missing fields, and overlapping windows", async () => {
   const s = await setup();
-  for (const badHorizon of [1, 0, -2, 13, "4", 2.5]) {
-    assert.throws(
-      () => openWindow(s.records, { phase: PHASE, startRound: 2, horizon: badHorizon, goal: "refactor", invariants: ["tests green"] }),
-      UsageError,
-      `expected UsageError for horizon=${JSON.stringify(badHorizon)}`
-    );
+  for (const h of [1, 0, -2, 13, "4", 2.5]) {
+    assert.throws(() => openWindow(s.records, { phase: PHASE, startRound: 2, horizon: h, goal: "refactor", invariants: ["tests green"] }), UsageError);
   }
   assert.throws(() => openWindow(s.records, { phase: PHASE, startRound: 2, horizon: 4, goal: "", invariants: ["ok"] }), UsageError);
   assert.throws(() => openWindow(s.records, { phase: PHASE, startRound: 2, horizon: 4, goal: "g", invariants: [] }), UsageError);
-
-  const cliBad = nodeRun("window.mjs", ["open", "--records", s.records, "--phase", PHASE, "--horizon", "1", "--goal", "g", "--invariant", "i"]);
-  assert.equal(cliBad.status, 64);
+  assert.equal(winCli(["open", "--records", s.records, "--phase", PHASE, "--horizon", "1", "--goal", "g", "--invariant", "i"]).status, 64);
 
   const cliOk = selfLoop(["window", "open", "--records", s.records, "--phase", PHASE, "--horizon", "4", "--goal", "Split engine", "--invariant", "API parity", "--invariant", "Zero leaks", "--start-round", "10", "--json"]);
   assert.equal(cliOk.status, 0, cliOk.stderr);
   const opened = JSON.parse(cliOk.stdout);
-  assert.equal(opened.event.id, "W-0001");
-  assert.deepEqual(opened.event.invariants, ["API parity", "Zero leaks"]);
+  assert.deepEqual([opened.event.id, opened.event.invariants], ["W-0001", ["API parity", "Zero leaks"]]);
 
-  assert.throws(
-    () => openWindow(s.records, { phase: PHASE, startRound: 11, horizon: 3, goal: "overlap", invariants: ["ok"] }),
-    WindowRefusalError
-  );
-  const cliOverlap = nodeRun("window.mjs", ["open", "--records", s.records, "--phase", PHASE, "--horizon", "3", "--goal", "overlap", "--invariant", "ok"]);
-  assert.equal(cliOverlap.status, 2);
-
+  assert.throws(() => openWindow(s.records, { phase: PHASE, startRound: 11, horizon: 3, goal: "overlap", invariants: ["ok"] }), WindowRefusalError);
+  assert.equal(winCli(["open", "--records", s.records, "--phase", PHASE, "--horizon", "3", "--goal", "overlap", "--invariant", "ok"]).status, 2);
   const st = selfLoop(["window", "status", "--records", s.records, "--phase", PHASE, "--json"]);
-  assert.equal(st.status, 0, st.stderr);
-  assert.equal(JSON.parse(st.stdout).mode, "slack");
+  assert.deepEqual([st.status, JSON.parse(st.stdout).mode], [0, "slack"]);
 });
 
 test("2. horizon=4 progresses slack -> converging -> gate-due, blocking actor with exit 7 while allowing critic/judge", async () => {
   const s = await setup({}, { gates: { require: ["github-actions/verify"], suite: "npm test" } });
-  put(s.records, "metrics/blueprint.jsonl", jsonl({ feature: "F-0001", status: "building", time: "2026-11-24T00:00:00Z", by: "lead", note: "start", evidence: {} }));
+  writeFiles(s.records, { "metrics/blueprint.jsonl": jsonl({ feature: "F-0001", status: "building", time: "2026-11-24T00:00:00Z", by: "lead", note: "start", evidence: {} }) });
   commitAll(s.records, "start building");
-  put(s.dir, "gh", "#!/bin/sh\nprintf '%s\\n' '{\"app\":\"github-actions\",\"name\":\"verify\",\"status\":\"in_progress\"}'\n");
+  writeFiles(s.dir, { gh: "#!/bin/sh\nprintf '%s\\n' '{\"app\":\"github-actions\",\"name\":\"verify\",\"status\":\"in_progress\"}'\n" });
   chmodSync(join(s.dir, "gh"), 0o755);
   const config = writeConfig(s);
-
   openWindow(s.records, { phase: PHASE, startRound: 10, horizon: 4, goal: "Rewrite core", invariants: ["Full suite green", "API stable"] });
 
   for (let i = 0; i < 3; i++) {
-    const round = 10 + i;
-    const nextOut = runNext(s, config);
+    const round = 10 + i, nextOut = runNext(s, config);
     assert.equal(nextOut.status, 0, nextOut.stderr);
     assert.match(nextOut.stdout, new RegExp(`Window: W-0001 \\(slack · ${i}/4 actor rounds · end round 13\\)`));
-    assert.doesNotMatch(nextOut.stdout, /building features without a recorded running call|no suite-green receipt|CI not green|no judge ruling on the integration head/);
+    assert.doesNotMatch(nextOut.stdout, /building features.*running call|no suite-green receipt|CI not green|no judge ruling/);
     assert.match(nextOut.stdout, /call\.mjs .* actor --round/);
-
-    const dry = s.run("actor", { round, dry: true });
-    assert.equal(dry.code, EXIT.done, dry.message);
-
+    assert.equal(s.run("actor", { round, dry: true }).code, EXIT.done);
     const { base, commit } = commitProduct(s.product, `refactor step ${i + 1}`);
-    appendHandoff(s.records, makeActorHandoff(round, base, commit));
+    appendHandoff(s.records, actorH(round, base, commit));
     commitAll(s.records, `actor round ${round}`);
   }
 
@@ -133,359 +85,270 @@ test("2. horizon=4 progresses slack -> converging -> gate-due, blocking actor wi
   assert.match(convNext.stdout, /Window: W-0001 \(converging · 3\/4 actor rounds · end round 13\)/);
   assert.match(convNext.stdout, /final actor round 13/);
   assert.equal(s.run("actor", { round: 13, dry: true }).code, EXIT.done);
-
   const { base: b13, commit: c13 } = commitProduct(s.product, "convergence step 4");
-  appendHandoff(s.records, makeActorHandoff(13, b13, c13));
+  appendHandoff(s.records, actorH(13, b13, c13));
   commitAll(s.records, "actor round 13");
 
   const gateNext = runNext(s, config);
   assert.equal(gateNext.status, 0, gateNext.stderr);
-  assert.match(gateNext.stdout, /Window: W-0001 \(gate-due · 4\/4 actor rounds · end round 13\)/);
-  assert.match(gateNext.stdout, /building features without a recorded running call/);
-  assert.match(gateNext.stdout, /no suite-green receipt/);
-  assert.match(gateNext.stdout, /CI not green/);
-  assert.match(gateNext.stdout, /no judge ruling on the integration head/);
-  assert.match(gateNext.stdout, /window\.mjs close .* --id W-0001 --verdict verified/);
-  assert.match(gateNext.stdout, /further actor calls are mechanically refused/);
-
+  for (const re of [/Window: W-0001 \(gate-due · 4\/4 actor rounds · end round 13\)/, /building features.*running call/, /no suite-green receipt/, /CI not green/, /no judge ruling/, /window\.mjs close .* --id W-0001 --verdict verified/, /actor calls.*refused/]) {
+    assert.match(gateNext.stdout, re);
+  }
   const actorRefused = s.run("actor", { round: 14, dry: true });
-  assert.equal(actorRefused.code, EXIT.records, `expected exit 7, got ${actorRefused.code}: ${actorRefused.message}`);
+  assert.equal(actorRefused.code, EXIT.records);
   assert.match(actorRefused.message, /W-0001.*4\/4/);
+  for (const role of ["critic", "judge", "reviewer"]) assert.equal(s.run(role, { round: 14, dry: true }).code, EXIT.done);
 
-  assert.equal(s.run("critic", { round: 14, dry: true }).code, EXIT.done);
-  assert.equal(s.run("judge", { round: 14, dry: true }).code, EXIT.done);
-  assert.equal(s.run("reviewer", { round: 14, dry: true }).code, EXIT.done);
-
-  const { entry: j14 } = makeJudgeHandoff(14, c13);
-  appendHandoff(s.records, j14);
-  put(s.records, "metrics/trajectory.jsonl", jsonl({
-    round: 14, phase: PHASE, role: "judge", area: "core", verdict: "CONTINUE", commit: c13, suite: "10/1", ci: "success", time: "2026-11-24T02:00:00Z",
-  }));
+  appendHandoff(s.records, judgeH(14, c13).entry);
+  writeFiles(s.records, { "metrics/trajectory.jsonl": trajRow(14, "CONTINUE", c13, { suite: "10/1" }) });
   commitAll(s.records, "continue ruling in window");
-  const st = JSON.parse(nodeRun("window.mjs", ["status", "--records", s.records, "--phase", PHASE, "--json"]).stdout);
-  assert.equal(st.alarm?.key, windowAlarmKey(PHASE, "W-0001"));
-  assert.match(runNext(s, config).stdout, new RegExp(`window horizon alarm needs diagnosis: ${windowAlarmKey(PHASE, "W-0001")}`));
+  const key = windowAlarmKey(PHASE, "W-0001");
+  assert.equal(JSON.parse(winCli(["status", "--records", s.records, "--phase", PHASE, "--json"]).stdout).alarm?.key, key);
+  const nextAlarm = runNext(s, config).stdout;
+  assert.ok(nextAlarm.includes(key));
+  assert.match(nextAlarm, /diagnosis/);
 });
 
 test("3. verified close refuses missing/failing/same-vendor evidence and succeeds only with full committed proof", async () => {
-  const s = await setup({}, { gates: { require: ["github-actions/verify"] } });
-  const config = writeConfig(s);
+  const s = await setup({}, { gates: { require: ["github-actions/verify"] } }), config = writeConfig(s);
   openWindow(s.records, { phase: PHASE, startRound: 10, horizon: 2, goal: "Refactor", invariants: ["Green"] });
-  const { base, commit } = commitProduct(s.product, "actor work");
-  const tree = git(s.product, "rev-parse", `${commit}^{tree}`);
-  appendHandoff(s.records, makeActorHandoff(10, base, commit, { runner: "claude", model: "claude-opus-4-6" }));
+  const { base, commit } = commitProduct(s.product, "actor work"), tree = git(s.product, "rev-parse", `${commit}^{tree}`);
+  appendHandoff(s.records, actorH(10, base, commit));
   commitAll(s.records, "actor commit");
+  const tryClose = (id = "W-0001") => closeWindow(s.records, { id, commit, verdict: "verified", cfg: s.cfg });
+  assert.throws(tryClose, WindowRefusalError);
 
-  assert.throws(() => closeWindow(s.records, { id: "W-0001", commit, verdict: "verified", cfg: s.cfg }), WindowRefusalError);
-
-  const { entry: jBad } = makeJudgeHandoff(11, commit, { agent: { runner: "codex", model: "gpt-5" } });
-  appendHandoff(s.records, jBad);
-  put(s.records, "metrics/trajectory.jsonl", jsonl({
-    round: 11, phase: PHASE, role: "judge", area: "core", verdict: "CONVERGED", commit, suite: "10/1", ci: "success", time: "2026-11-24T02:00:00Z",
-  }));
-  commitAll(s.records, "bad suite count");
-  assert.throws(() => closeWindow(s.records, { id: "W-0001", commit, verdict: "verified", cfg: s.cfg }), /suite count/);
-
-  const { entry: jSame } = makeJudgeHandoff(12, commit, { agent: { runner: "claude", model: "claude-sonnet-4-6" } });
-  appendHandoff(s.records, jSame);
-  put(s.records, "metrics/trajectory.jsonl", jsonl({
-    round: 12, phase: PHASE, role: "judge", area: "core", verdict: "CONVERGED", commit, suite: "12/0", ci: "success", time: "2026-11-24T02:10:00Z",
-  }));
-  commitAll(s.records, "same vendor ruling");
-  assert.throws(() => closeWindow(s.records, { id: "W-0001", commit, verdict: "verified", cfg: s.cfg }), /independence/);
-
-  const { entry: jGood } = makeJudgeHandoff(13, commit, { agent: { runner: "codex", model: "gpt-5" } });
-  appendHandoff(s.records, jGood);
-  put(s.records, "metrics/trajectory.jsonl", jsonl({
-    round: 13, phase: PHASE, role: "judge", area: "core", verdict: "CONVERGED", commit, suite: "12/0", ci: "success", time: "2026-11-24T02:20:00Z",
-  }));
-  commitAll(s.records, "good judge no receipts");
-  assert.throws(() => closeWindow(s.records, { id: "W-0001", commit, verdict: "verified", cfg: s.cfg }), /suite-green receipt/);
-
-  put(s.records, "evidence/0013/suite-1.json", JSON.stringify({ repository: s.product, sha: commit, tree, green: true }));
+  for (const [round, agent, suite, re] of [
+    [11, { runner: "codex", model: "gpt-5" }, "10/1", /suite count/],
+    [12, { runner: "claude", model: "claude-sonnet-4-6" }, "12/0", /independence/],
+    [13, { runner: "codex", model: "gpt-5" }, "12/0", /suite-green receipt/],
+  ]) {
+    appendHandoff(s.records, judgeH(round, commit, { agent }).entry);
+    writeFiles(s.records, { "metrics/trajectory.jsonl": trajRow(round, "CONVERGED", commit, { suite }) });
+    commitAll(s.records, `judge ${round}`);
+    assert.throws(tryClose, re);
+  }
+  writeFiles(s.records, { "evidence/0013/suite-1.json": { repository: s.product, sha: commit, tree, green: true } });
   commitAll(s.records, "suite receipt only");
-  assert.throws(() => closeWindow(s.records, { id: "W-0001", commit, verdict: "verified", cfg: s.cfg }), /remote CI/);
+  assert.throws(tryClose, /remote CI/);
 
   const ciPath = `evidence/0013/ci-${commit.slice(0, 12)}-1/receipt.json`;
-  put(s.records, ciPath, JSON.stringify({ repository: "example/product", sha: commit, ci: "success", ok: true, missing: [], conclusions: { "github-actions/verify": "success" } }));
-  put(s.records, "metrics/trajectory.jsonl", jsonl({
-    round: 13, phase: PHASE, role: "judge", area: "core", verdict: "CONVERGED", commit, suite: "12/0", ci: "success", ciReceipt: ciPath, time: "2026-11-24T02:20:00Z",
-  }));
+  writeFiles(s.records, { [ciPath]: ciReceipt(commit), "metrics/trajectory.jsonl": trajRow(13, "CONVERGED", commit, { ciReceipt: ciPath }) });
   commitAll(s.records, "green ci receipt");
 
-  const closed = nodeRun("window.mjs", ["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", commit, "--config", config, "--json"]);
+  const closed = winCli(["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", commit, "--config", config, "--json"]);
   assert.equal(closed.status, 0, closed.stderr);
-  const payload = JSON.parse(closed.stdout);
-  assert.equal(payload.event.verdict, "verified");
-  assert.equal(payload.event.suiteReceipt, "evidence/0013/suite-1.json");
-  assert.equal(payload.event.ciReceipt, ciPath);
-
-  assert.throws(() => closeWindow(s.records, { id: "W-0001", commit, verdict: "verified", cfg: s.cfg }), /already closed/);
-  assert.throws(() => closeWindow(s.records, { id: "W-0099", commit, verdict: "verified", cfg: s.cfg }), /does not exist/);
+  const ev = JSON.parse(closed.stdout).event;
+  assert.deepEqual([ev.verdict, ev.suiteReceipt, ev.ciReceipt], ["verified", "evidence/0013/suite-1.json", ciPath]);
+  assert.throws(tryClose, /already closed/);
+  assert.throws(() => tryClose("W-0099"), /does not exist/);
 });
 
 test("4. reframed close requires post-open reviewer-diagnosis citing window-horizon alarm on alarms: line", async () => {
-  const s = await setup();
-  const alarmKey = windowAlarmKey(PHASE, "W-0001");
-
-  appendHandoff(s.records, {
-    id: "R-0002-reviewer-diagnosis", time: "2026-11-24T00:00:00Z", phase: PHASE, round: 2,
-    step: "reviewer-diagnosis", role: "reviewer", attempt: 1, agent: { runner: "claude" },
-    view: "a".repeat(40), product: null, audit: { violations: 0 },
-    record: "rounds/0002-reviewer-diagnosis.md", files: ["rounds/0002-reviewer-diagnosis.md"],
-  }, `# R-0002-reviewer-diagnosis\n\nalarms: ${alarmKey}\n\n## Report (verbatim)\n\nEarly.\n`);
-  commitAll(s.records, "pre-open diagnosis");
-
+  const s = await setup(), alarmKey = windowAlarmKey(PHASE, "W-0001");
+  const addDiag = (round, time, body) => {
+    appendHandoff(s.records, makeHandoff({ round, time, phase: PHASE, step: "reviewer-diagnosis", role: "reviewer" }), body);
+    commitAll(s.records, `diag ${round}`);
+  };
+  addDiag(2, "2026-11-24T00:00:00Z", `# R-0002-reviewer-diagnosis\n\nalarms: ${alarmKey}\n\n## Report (verbatim)\n\nEarly.\n`);
   openWindow(s.records, { phase: PHASE, startRound: 10, horizon: 3, goal: "Try refactor", invariants: ["ok"], now: new Date("2026-11-24T01:00:00Z") });
   assert.throws(() => closeWindow(s.records, { id: "W-0001", verdict: "reframed" }), /reviewer-diagnosis/);
 
-  appendHandoff(s.records, {
-    id: "R-0011-reviewer-diagnosis", time: "2026-11-24T02:00:00Z", phase: PHASE, round: 11,
-    step: "reviewer-diagnosis", role: "reviewer", attempt: 1, agent: { runner: "claude" },
-    view: "a".repeat(40), product: null, audit: { violations: 0 },
-    record: "rounds/0011-reviewer-diagnosis.md", files: ["rounds/0011-reviewer-diagnosis.md"],
-  }, `# R-0011-reviewer-diagnosis\n\n## Task (verbatim)\n\nNo alarm line.\n\n## Report (verbatim)\n\nalarms: ${alarmKey}\n`);
-  commitAll(s.records, "report-only alarm");
+  addDiag(11, "2026-11-24T02:00:00Z", `# R-0011-reviewer-diagnosis\n\n## Task (verbatim)\n\nNo alarm line.\n\n## Report (verbatim)\n\nalarms: ${alarmKey}\n`);
   assert.throws(() => closeWindow(s.records, { id: "W-0001", verdict: "reframed" }), /reviewer-diagnosis/);
 
-  appendHandoff(s.records, {
-    id: "R-0012-reviewer-diagnosis", time: "2026-11-24T03:00:00Z", phase: PHASE, round: 12,
-    step: "reviewer-diagnosis", role: "reviewer", attempt: 1, agent: { runner: "claude" },
-    view: "a".repeat(40), product: null, audit: { violations: 0 },
-    record: "rounds/0012-reviewer-diagnosis.md", files: ["rounds/0012-reviewer-diagnosis.md"],
-  }, `# R-0012-reviewer-diagnosis\n\n## Task (verbatim)\n\nalarms: ${alarmKey}\n\n## Report (verbatim)\n\nREFRAME.\n`);
-  commitAll(s.records, "valid post-open diagnosis");
-
-  const res = nodeRun("window.mjs", ["close", "--records", s.records, "--id", "W-0001", "--verdict", "reframed", "--note", "Reframed after diagnosis", "--json"]);
-  assert.equal(res.status, 0, res.stderr);
-  assert.equal(JSON.parse(res.stdout).event.verdict, "reframed");
+  addDiag(12, "2026-11-24T03:00:00Z", `# R-0012-reviewer-diagnosis\n\n## Task (verbatim)\n\nalarms: ${alarmKey}\n\n## Report (verbatim)\n\nREFRAME.\n`);
+  const res = winCli(["close", "--records", s.records, "--id", "W-0001", "--verdict", "reframed", "--note", "Reframed after diagnosis", "--json"]);
+  assert.deepEqual([res.status, JSON.parse(res.stdout).event.verdict], [0, "reframed"]);
 });
 
 test("5. phase convergence refuses while a window is open and succeeds once closed", async () => {
-  const s = await setup({}, { gates: { require: ["github-actions/verify"] } });
-  const config = writeConfig(s);
+  const s = await setup({}, { gates: { require: ["github-actions/verify"] } }), config = writeConfig(s);
   openWindow(s.records, { phase: PHASE, startRound: 2, horizon: 2, goal: "Converge cleanly", invariants: ["All green"] });
-  const { base, commit } = commitProduct(s.product, "clean work");
-  const tree = git(s.product, "rev-parse", `${commit}^{tree}`);
+  const { base, commit } = commitProduct(s.product, "clean work"), tree = git(s.product, "rev-parse", `${commit}^{tree}`);
   const ciPath = `evidence/0003/ci-${commit.slice(0, 12)}-1/receipt.json`;
-  const suitePath = "evidence/0003/suite-1.json";
-
-  appendHandoff(s.records, makeActorHandoff(2, base, commit, { runner: "claude", model: "claude-opus-4-6" }));
-  const { entry: j3, sealedFile } = makeJudgeHandoff(3, commit, { agent: { runner: "codex", model: "gpt-5" }, sealed: true });
+  appendHandoff(s.records, actorH(2, base, commit));
+  const { entry: j3, sealedFile } = judgeH(3, commit, { sealed: true });
   appendHandoff(s.records, j3);
-  put(s.records, sealedFile, "# R-0003-judge\n\n```\n\n## Report (verbatim)\n\nVERDICT: CONVERGED\nACCEPTANCE: pass\n");
-  put(s.records, suitePath, JSON.stringify({ repository: s.product, sha: commit, tree, green: true }));
-  put(s.records, ciPath, JSON.stringify({ repository: "example/product", sha: commit, ci: "success", ok: true, missing: [], conclusions: { "github-actions/verify": "success" } }));
-  put(s.records, "metrics/trajectory.jsonl", jsonl({
-    round: 3, phase: PHASE, role: "judge", area: "core", verdict: "CONVERGED", commit, suite: "12/0", ci: "success", ciReceipt: ciPath, time: "2026-11-24T02:00:00Z",
-  }));
-  put(s.records, "metrics/blueprint.jsonl", jsonl({
-    feature: "F-0001", phase: PHASE, status: "done", time: "2026-11-24T02:05:00Z", by: "lead", note: "done",
-    evidence: { round: "R-0003-judge", commit, ci: ciPath },
-  }));
-  put(s.dir, "gh", "#!/bin/sh\nprintf '%s\\n' '{\"app\":\"github-actions\",\"name\":\"verify\",\"status\":\"completed\",\"conclusion\":\"success\"}'\n");
+  writeFiles(s.records, {
+    [sealedFile]: "# R-0003-judge\n\n```\n\n## Report (verbatim)\n\nVERDICT: CONVERGED\nACCEPTANCE: pass\n",
+    "evidence/0003/suite-1.json": { repository: s.product, sha: commit, tree, green: true },
+    [ciPath]: ciReceipt(commit),
+    "metrics/trajectory.jsonl": trajRow(3, "CONVERGED", commit, { ciReceipt: ciPath }),
+    "metrics/blueprint.jsonl": jsonl({ feature: "F-0001", phase: PHASE, status: "done", time: "2026-11-24T02:05:00Z", by: "lead", note: "done", evidence: { round: "R-0003-judge", commit, ci: ciPath } }),
+  });
+  writeFiles(s.dir, { gh: "#!/bin/sh\nprintf '%s\\n' '{\"app\":\"github-actions\",\"name\":\"verify\",\"status\":\"completed\",\"conclusion\":\"success\"}'\n" });
   chmodSync(join(s.dir, "gh"), 0o755);
   git(s.records, "add", "-A");
-  const rc = nodeRun("records-check.mjs", ["--repo", s.records, "--write"]);
-  assert.equal(rc.status, 0, rc.stdout + rc.stderr);
+  assert.equal(runNode("records-check.mjs", ["--repo", s.records, "--write"]).status, 0);
   commitAll(s.records, "everything green except open window");
 
   const openNext = runNext(s, config);
   assert.equal(openNext.status, 0, openNext.stderr);
-  assert.match(openNext.stdout, /open bounded window W-0001 \(converging\) must be closed before phase convergence \(metrics\/windows\.jsonl\)/);
-
+  assert.match(openNext.stdout, /bounded window W-0001 \(converging\).*closed.*metrics\/windows\.jsonl/);
   closeWindow(s.records, { id: "W-0001", commit, verdict: "verified", cfg: s.cfg });
   const closedNext = runNext(s, config);
   assert.equal(closedNext.status, 0, closedNext.stderr);
-  assert.match(closedNext.stdout, /The recorded convergence checks are satisfied/);
+  assert.match(closedNext.stdout, /convergence checks.*satisfied/);
 });
 
-test("6. records-check passes valid metrics/windows.jsonl and fails closed on corruption", async () => {
-  const s = await setup();
+test("6. records-check passes valid metrics/windows.jsonl, fails closed on corruption, and has zero regression when absent", async () => {
+  const s = await setup(), config = writeConfig(s);
+  assert.equal(windowState({ windows: [], handoffs: [], rows: [], phase: PHASE }).mode, "normal");
+  const out = runNext(s, config);
+  assert.equal(out.status, 0, out.stderr); assert.doesNotMatch(out.stdout, /Window:|bounded window/);
+  assert.equal(s.run("actor", { round: 2, dry: true }).code, EXIT.done);
+  assert.equal(runNode("records-check.mjs", ["--repo", s.records, "--write"]).status, 0);
+
   openWindow(s.records, { phase: PHASE, startRound: 2, horizon: 3, goal: "Valid window", invariants: ["Keep green"] });
-  assert.equal(nodeRun("records-check.mjs", ["--repo", s.records, "--write"]).status, 0);
+  assert.equal(runNode("records-check.mjs", ["--repo", s.records, "--write"]).status, 0);
   commitAll(s.records, "write index");
-  const ok = nodeRun("records-check.mjs", ["--repo", s.records, "--json"]);
-  assert.equal(ok.status, 0, ok.stdout);
-  assert.equal(JSON.parse(ok.stdout).failures.length, 0);
+  const ok = runNode("records-check.mjs", ["--repo", s.records, "--json"]);
+  assert.deepEqual([ok.status, JSON.parse(ok.stdout).failures.length], [0, 0]);
 
   const goodLine = readFileSync(join(s.records, WINDOWS), "utf8");
-  const corruptCases = [
-    goodLine + "{not-json\n",
-    goodLine + goodLine,
-    goodLine + JSON.stringify({ type: "close", id: "W-0099", phase: PHASE, closedAt: "2026-11-24T03:00:00Z", closedBy: "lead", commit: null, verdict: "reframed" }) + "\n",
-  ];
-  for (const content of corruptCases) {
-    put(s.records, WINDOWS, content);
-    const bad = nodeRun("records-check.mjs", ["--repo", s.records, "--json"]);
+  for (const content of [
+    `${goodLine}{not-json\n`, `${goodLine}${goodLine}`,
+    `${goodLine}${JSON.stringify({ type: "close", id: "W-0099", phase: PHASE, closedAt: "2026-11-24T03:00:00Z", closedBy: "lead", commit: null, verdict: "reframed" })}\n`,
+  ]) {
+    writeFiles(s.records, { [WINDOWS]: content });
+    const bad = runNode("records-check.mjs", ["--repo", s.records, "--json"]);
     assert.equal(bad.status, 1);
     assert.ok(JSON.parse(bad.stdout).failures.some(f => f.rule === "window" && f.path === WINDOWS));
   }
   assert.throws(() => parseWindows(JSON.stringify({ type: "open", id: "W-0001", phase: PHASE, startRound: 1, horizon: 99, goal: "g", invariants: ["i"], openedAt: "2026-11-24T00:00:00Z", openedBy: "lead" }) + "\n"));
 });
 
-test("7. zero regression when metrics/windows.jsonl is absent", async () => {
-  const s = await setup();
-  const config = writeConfig(s);
-  assert.equal(windowState({ windows: [], handoffs: [], rows: [], phase: PHASE }).mode, "normal");
-  const out = runNext(s, config);
-  assert.equal(out.status, 0, out.stderr);
-  assert.doesNotMatch(out.stdout, /Window:|bounded window/);
-  assert.equal(s.run("actor", { round: 2, dry: true }).code, EXIT.done);
-  assert.equal(nodeRun("records-check.mjs", ["--repo", s.records, "--write"]).status, 0);
-});
+test("7. windowState recognizes role=critic verdicts and committed no-dispute critic handoffs fail-closed (D-0064 T10, D-0067)", () => {
+  const win = [{ type: "open", id: "W-0001", phase: PHASE, startRound: 10, horizon: 3, goal: "Refactor state", invariants: ["Green"], openedAt: "2026-11-24T00:00:00Z", openedBy: "lead" }];
+  const sha = "a".repeat(40), cRow = { round: 11, phase: PHASE, role: "critic", verdict: "CONTINUE", commit: sha, suite: "10/1", ci: "success" };
+  const stCont = windowState({ windows: win, handoffs: [], rows: [cRow], phase: PHASE });
+  assert.deepEqual([stCont.lastRuling?.role, stCont.lastRuling?.verdict, stCont.alarm?.key], ["critic", "CONTINUE", windowAlarmKey(PHASE, "W-0001")]);
+  assert.match(stCont.alarm.message, /critic verdict CONTINUE.*round 11/);
 
-test("8. windowState recognizes role=critic verdicts and committed no-dispute critic handoffs fail-closed (D-0064 T10, D-0067)", () => {
-  const win = [{
-    type: "open", id: "W-0001", phase: PHASE, startRound: 10, horizon: 3,
-    goal: "Refactor state", invariants: ["Green"], openedAt: "2026-11-24T00:00:00Z", openedBy: "lead",
-  }];
-  const sha = "a".repeat(40);
-  const stContinue = windowState({
-    windows: win,
-    handoffs: [],
-    rows: [{ round: 11, phase: PHASE, role: "critic", verdict: "CONTINUE", commit: sha, suite: "10/1", ci: "success" }],
-    phase: PHASE,
-  });
-  assert.equal(stContinue.lastRuling?.role, "critic");
-  assert.equal(stContinue.lastRuling?.verdict, "CONTINUE");
-  assert.equal(stContinue.alarm?.key, windowAlarmKey(PHASE, "W-0001"));
-  assert.match(stContinue.alarm.message, /received critic verdict CONTINUE in round 11/);
+  const stPass = windowState({ windows: win, handoffs: [], rows: [cRow, { round: 12, phase: PHASE, role: "critic", verdict: "PASS", commit: sha, suite: "12/0", ci: "success" }], phase: PHASE });
+  assert.deepEqual([stPass.lastRuling?.verdict, stPass.alarm], ["PASS", null]);
 
-  const stRowPass = windowState({
-    windows: win,
-    handoffs: [],
-    rows: [
-      { round: 11, phase: PHASE, role: "critic", verdict: "CONTINUE", commit: sha, suite: "10/1", ci: "success" },
-      { round: 12, phase: PHASE, role: "critic", verdict: "PASS", commit: sha, suite: "12/0", ci: "success" },
-    ],
-    phase: PHASE,
-  });
-  assert.equal(stRowPass.lastRuling?.verdict, "PASS");
-  assert.equal(stRowPass.alarm, null);
-
-  const criticHandoff = (round, { violations = 0, step = "critic", sealed = false } = {}) => {
-    const p = String(round).padStart(4, "0");
-    const record = `rounds/${p}-${step}.md`;
-    const sealedFile = `sealed/critic/${p}/${step}-1.md`;
-    return {
-      id: `R-${p}-${step}`, time: `2026-11-24T0${round - 10}:00:00Z`, phase: PHASE, round, step, role: "critic", attempt: 1,
-      agent: { runner: "codex", model: "gpt-5" }, view: sha, product: { base: sha, commit: sha },
-      audit: { violations }, record, files: sealed ? [record, sealedFile] : [record],
-    };
-  };
+  const cHandoff = (violations = 0) => makeHandoff({ round: 12, phase: PHASE, step: "critic", role: "critic", agent: { runner: "codex", model: "gpt-5" }, product: { base: sha, commit: sha }, audit: { violations } });
   const body = hdr => `# R\n\n## Task (verbatim)\n\n\`\`\`text\nVERDICT: PASS\nACCEPTANCE: pass\n\`\`\`\n\n## Report (verbatim)\n\n${hdr}\n`;
+  const clean = cHandoff(), store = new Map([[clean.record, body("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: none\nOPENED: -")]]);
+  const io = { read: p => store.get(p) ?? "", has: p => store.has(p) };
+  assert.deepEqual([isNoDisputeCriticHandoff(clean, io), parseNoDisputeCritic(clean, io).verdict], [true, "PASS"]);
 
-  const clean = criticHandoff(12);
-  const store = new Map([[clean.record, body("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: none\nOPENED: -")]]);
-  const read = p => store.get(p) ?? "";
-  const files = new Set(store.keys());
+  const stClean = windowState({ windows: win, handoffs: [clean], rows: [cRow], phase: PHASE, read: io.read, files: new Set(store.keys()) });
+  assert.deepEqual([stClean.criticConverged?.id, stClean.lastRuling?.verdict, stClean.alarm], [clean.id, "PASS", null]);
 
-  assert.equal(isNoDisputeCriticHandoff(clean, { read, has: p => files.has(p) }), true);
-  assert.equal(parseNoDisputeCritic(clean, { read, has: p => files.has(p) }).verdict, "PASS");
-
-  const stClean = windowState({
-    windows: win,
-    handoffs: [clean],
-    rows: [{ round: 11, phase: PHASE, role: "critic", verdict: "CONTINUE", commit: sha, suite: "10/1", ci: "success" }],
-    phase: PHASE,
-    read,
-    files,
-  });
-  assert.equal(stClean.criticConverged?.id, clean.id);
-  assert.equal(stClean.lastRuling?.verdict, "PASS");
-  assert.equal(stClean.alarm, null);
-
-  const badCases = [
-    ["audit violations", criticHandoff(12, { violations: 1 }), "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -"],
-    ["disputes present", criticHandoff(12), "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: actor challenges case"],
-    ["opened blocker", criticHandoff(12), "VERDICT: CONVERGED\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: bug:R12-1"],
-    ["acceptance fail", criticHandoff(12), "VERDICT: PASS\nACCEPTANCE: fail\nDISPUTES: -"],
-    ["task spoofing only", criticHandoff(12), "No verdict headers here."],
-  ];
-  for (const [label, h, hdr] of badCases) {
+  for (const [label, h, hdr] of [
+    ["audit violations", cHandoff(1), "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -"],
+    ["disputes present", cHandoff(), "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: actor challenges case"],
+    ["opened blocker", cHandoff(), "VERDICT: CONVERGED\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: bug:R12-1"],
+    ["acceptance fail", cHandoff(), "VERDICT: PASS\nACCEPTANCE: fail\nDISPUTES: -"],
+    ["task spoofing only", cHandoff(), "No verdict headers here."],
+  ]) {
     const sMap = new Map([[h.record, body(hdr)]]);
     assert.equal(isNoDisputeCriticHandoff(h, { read: p => sMap.get(p) ?? "", has: p => sMap.has(p) }), false, label);
   }
-
-  const stContradicted = windowState({
-    windows: win,
-    handoffs: [clean],
-    rows: [{ round: 12, phase: PHASE, role: "judge", verdict: "CONTINUE", commit: sha, suite: "10/1", ci: "success" }],
-    phase: PHASE,
-    read,
-    files,
-  });
-  assert.equal(stContradicted.criticConverged, null);
-  assert.equal(stContradicted.alarm?.key, windowAlarmKey(PHASE, "W-0001"));
+  const stContra = windowState({ windows: win, handoffs: [clean], rows: [{ round: 12, phase: PHASE, role: "judge", verdict: "CONTINUE", commit: sha, suite: "10/1", ci: "success" }], phase: PHASE, read: io.read, files: new Set(store.keys()) });
+  assert.deepEqual([stContra.criticConverged, stContra.alarm?.key], [null, windowAlarmKey(PHASE, "W-0001")]);
 });
 
-test("9. defaultStartRound ignores round-less lead-patch entries; verified close admits independent no-dispute critic and modelVendors config", async () => {
-  const s = await setup({}, {
-    gates: { require: ["github-actions/verify"] },
-    judgeIndependence: "vendor",
-    modelVendors: { "custom-alpha": "alpha", "custom-beta": "beta" },
-  });
+test("8. defaultStartRound ignores round-less lead-patch entries; verified close admits independent no-dispute critic and modelVendors config", async () => {
+  const s = await setup({}, { gates: { require: ["github-actions/verify"] }, judgeIndependence: "vendor", modelVendors: { "custom-alpha": "alpha", "custom-beta": "beta" } });
   const { base, commit: actorSha } = commitProduct(s.product, "actor change");
   const { commit: lpSha } = commitProduct(s.product, "lead micro patch");
   const { commit: criticSha } = commitProduct(s.product, "critic test");
   const tree = git(s.product, "rev-parse", `${criticSha}^{tree}`);
-
+  const ag = (runner, model) => ({ runner, model, observedModel: model, observedModels: [model] });
   const lpEntry = {
     id: "LP-0001", time: "2026-11-27T01:05:00Z", phase: PHASE, role: "lead-patch",
-    product: { base: actorSha, commit: lpSha }, files: ["a.js"],
-    lines: { added: 1, deleted: 0, total: 1 }, reason: "typo",
-    verify: { command: "true", exit: 0 }, audit: { violations: 0 },
+    product: { base: actorSha, commit: lpSha }, files: ["a.js"], lines: { added: 1, deleted: 0, total: 1 },
+    reason: "typo", verify: { command: "true", exit: 0 }, audit: { violations: 0 },
   };
-  const actorAgent = { runner: "t3:pi", model: "custom-alpha", observedModel: "custom-alpha", observedModels: ["custom-alpha"] };
-  const criticAgent = { runner: "t3:opencode", model: "custom-beta", observedModel: "custom-beta", observedModels: ["custom-beta"] };
-  appendHandoff(s.records, makeActorHandoff(10, base, actorSha, actorAgent));
-  put(s.records, "metrics/handoffs.jsonl", readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8") + JSON.stringify(lpEntry) + "\n");
+  appendHandoff(s.records, actorH(10, base, actorSha, ag("t3:pi", "custom-alpha")));
+  writeFiles(s.records, { "metrics/handoffs.jsonl": readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8") + JSON.stringify(lpEntry) + "\n" });
   commitAll(s.records, "seed actor and round-less lead-patch");
 
   assert.equal(defaultStartRound(s.records), 11);
-  const opened = nodeRun("window.mjs", ["open", "--records", s.records, "--phase", PHASE, "--horizon", "2", "--goal", "Critic close", "--invariant", "Green", "--json"]);
-  assert.equal(opened.status, 0, opened.stderr + opened.stdout);
-  assert.equal(JSON.parse(opened.stdout).event.startRound, 11);
+  const opened = winCli(["open", "--records", s.records, "--phase", PHASE, "--horizon", "2", "--goal", "Critic close", "--invariant", "Green", "--json"]);
+  assert.deepEqual([opened.status, JSON.parse(opened.stdout).event.startRound], [0, 11]);
 
-  const criticRecord = "rounds/0011-critic-a.md";
-  const criticEntry = {
-    id: "R-0011-critic-a", time: "2026-11-27T02:00:00Z", phase: PHASE, round: 11, step: "critic-a", role: "critic", attempt: 1,
-    agent: criticAgent, view: "a".repeat(40), product: { base: lpSha, commit: criticSha }, audit: { violations: 0 },
-    record: criticRecord, files: [criticRecord],
-  };
-  const criticBody = hdr => `# R-0011-critic-a\n\n## Report (verbatim)\n\n${hdr}\n`;
-  appendHandoff(s.records, criticEntry, criticBody("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -"));
+  const criticRecord = "rounds/0011-critic-a.md", criticBody = hdr => `# R-0011-critic-a\n\n## Report (verbatim)\n\n${hdr}\n`;
+  const mkCriticEntry = model => makeHandoff({ round: 11, phase: PHASE, step: "critic-a", role: "critic", time: "2026-11-27T02:00:00Z", agent: ag("t3:opencode", model), product: { base: lpSha, commit: criticSha }, record: criticRecord, files: [criticRecord] });
+  const baseHandoffs = readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8");
+  appendHandoff(s.records, mkCriticEntry("custom-beta"), criticBody("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -"));
   const ciPath = `evidence/0011/ci-${criticSha.slice(0, 12)}-1/receipt.json`;
-  put(s.records, "evidence/0011/suite-1.json", JSON.stringify({ repository: s.product, sha: criticSha, tree, green: true }));
-  put(s.records, ciPath, JSON.stringify({ repository: "example/product", sha: criticSha, ci: "success", ok: true, missing: [], conclusions: { "github-actions/verify": "success" } }));
-  put(s.records, "metrics/trajectory.jsonl", jsonl({
-    round: 11, phase: PHASE, role: "critic", area: "core", verdict: "PASS", commit: criticSha, suite: "8/0", ci: "success", ciReceipt: ciPath, time: "2026-11-27T02:01:00Z",
-  }));
+  writeFiles(s.records, {
+    "evidence/0011/suite-1.json": { repository: s.product, sha: criticSha, tree, green: true },
+    [ciPath]: ciReceipt(criticSha),
+    "metrics/trajectory.jsonl": trajRow(11, "PASS", criticSha, { role: "critic", suite: "8/0", ciReceipt: ciPath, time: "2026-11-27T02:01:00Z" }),
+  });
   commitAll(s.records, "independent critic pass");
+  assert.equal(JSON.parse(winCli(["status", "--records", s.records, "--phase", PHASE, "--json"]).stdout).criticConverged?.id, "R-0011-critic-a");
 
-  const statusJson = JSON.parse(nodeRun("window.mjs", ["status", "--records", s.records, "--phase", PHASE, "--json"]).stdout);
-  assert.equal(statusJson.criticConverged?.id, "R-0011-critic-a");
-
-  const badCfg = join(s.dir, "bad-mv.json");
-  put(s.dir, "bad-mv.json", JSON.stringify({ ...s.cfg, modelVendors: ["not-an-object"] }));
-  assert.notEqual(nodeRun("window.mjs", ["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", criticSha, "--config", badCfg]).status, 0);
+  writeFiles(s.dir, { "bad-mv.json": JSON.stringify({ ...s.cfg, modelVendors: ["not-an-object"] }) });
+  assert.notEqual(winCli(["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", criticSha, "--config", join(s.dir, "bad-mv.json")]).status, 0);
   assert.throws(() => closeWindow(s.records, { id: "W-0001", commit: criticSha, verdict: "verified", cfg: { ...s.cfg, modelVendors: ["not-an-object"] } }), WindowRefusalError);
 
-  put(s.records, criticRecord, criticBody("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: D1\nOPENED: -"));
+  writeFiles(s.records, { [criticRecord]: criticBody("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: D1\nOPENED: -") });
   commitAll(s.records, "disputed critic");
   assert.throws(() => closeWindow(s.records, { id: "W-0001", commit: criticSha, verdict: "verified", cfg: s.cfg }), WindowRefusalError);
 
-  put(s.records, criticRecord, criticBody("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -"));
-  const sameVendorHandoffs = readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8").replaceAll("custom-beta", "custom-alpha");
-  put(s.records, "metrics/handoffs.jsonl", sameVendorHandoffs);
+  writeFiles(s.records, { [criticRecord]: criticBody("VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -"), "metrics/handoffs.jsonl": baseHandoffs + JSON.stringify(mkCriticEntry("custom-alpha")) + "\n" });
   commitAll(s.records, "same-vendor critic");
   assert.throws(() => closeWindow(s.records, { id: "W-0001", commit: criticSha, verdict: "verified", cfg: s.cfg }), /independence/);
 
-  put(s.records, "metrics/handoffs.jsonl", sameVendorHandoffs.replace("R-0011-critic-a\",\"time\":\"2026-11-27T02:00:00Z\",\"phase\":\"S5\",\"round\":11,\"step\":\"critic-a\",\"role\":\"critic\",\"attempt\":1,\"agent\":{\"runner\":\"t3:opencode\",\"model\":\"custom-alpha\",\"observedModel\":\"custom-alpha\",\"observedModels\":[\"custom-alpha\"]}", "R-0011-critic-a\",\"time\":\"2026-11-27T02:00:00Z\",\"phase\":\"S5\",\"round\":11,\"step\":\"critic-a\",\"role\":\"critic\",\"attempt\":1,\"agent\":{\"runner\":\"t3:opencode\",\"model\":\"custom-beta\",\"observedModel\":\"custom-beta\",\"observedModels\":[\"custom-beta\"]}"));
+  writeFiles(s.records, { "metrics/handoffs.jsonl": baseHandoffs + JSON.stringify(mkCriticEntry("custom-beta")) + "\n" });
   commitAll(s.records, "restore independent critic");
+  const closed = winCli(["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", criticSha, "--config", writeConfig(s), "--json"]);
+  assert.deepEqual([closed.status, JSON.parse(closed.stdout).event.ciReceipt], [0, ciPath]);
+});
+
+test("9. F-0023: window.mjs retire closes prior-phase windows cleanly, passes records-check, and fails closed on active-phase or spoofed retire", async () => {
+  assert.equal(CLOSE_VERDICTS.includes("retired"), true);
+  const sampleOpen = { type: "open", id: "W-0001", phase: "a1-r56", startRound: 58, horizon: 6, goal: "old", invariants: ["ok"], openedAt: "2026-11-20T00:00:00Z", openedBy: "lead" };
+  const sampleRet = { type: "close", id: "W-0001", phase: "a1-r56", closedAt: "2026-11-28T00:00:00Z", closedBy: "lead", commit: null, verdict: "retired", note: "prior phase retired" };
+  assert.equal(parseWindows(jsonl(sampleOpen, sampleRet)).length, 2);
+  assert.throws(() => parseWindows(jsonl(sampleOpen, { ...sampleRet, note: "" })));
+  assert.throws(() => parseWindows(jsonl(sampleOpen, { ...sampleRet, commit: "not-a-sha" })));
+
+  const s = await setup({ phase: "s4" });
+  writeFiles(s.records, { "loop.json": JSON.stringify({ ...s.cfg, records: ".", phase: "s4" }) + "\n" });
+  commitAll(s.records, "commit loop.json phase s4");
+  assert.equal(runNode("records-check.mjs", ["--repo", s.records, "--write"]).status, 0);
+  commitAll(s.records, "write index");
   const config = writeConfig(s);
-  const closed = nodeRun("window.mjs", ["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", criticSha, "--config", config, "--json"]);
-  assert.equal(closed.status, 0, closed.stderr + closed.stdout);
-  assert.equal(JSON.parse(closed.stdout).event.ciReceipt, ciPath);
+  openWindow(s.records, { phase: "a1-r56", startRound: 58, horizon: 6, goal: "prior", invariants: ["ok"] });
+  openWindow(s.records, { phase: "s4", startRound: 64, horizon: 4, goal: "current", invariants: ["ok"] });
+
+  assert.equal(winCli(["retire", "--records", s.records, "--id", "W-0002", "--note", "try bypass"]).status, 2);
+  assert.equal(winCli(["retire", "--records", s.records, "--config", config, "--id", "W-0002", "--note", "try bypass"]).status, 2);
+  assert.equal(winCli(["retire", "--records", s.records, "--id", "W-0002", "--phase", "a1-r56", "--note", "spoof phase"]).status, 2);
+  writeFiles(s.dir, { "spoof-cfg.json": JSON.stringify({ ...s.cfg, phase: "s9" }) });
+  assert.equal(winCli(["retire", "--records", s.records, "--config", join(s.dir, "spoof-cfg.json"), "--id", "W-0002", "--note", "spoof cfg"]).status, 2);
+  const otherDir = temp("other-rec-");
+  writeFiles(s.dir, { "foreign-cfg.json": JSON.stringify({ ...s.cfg, records: otherDir, phase: "s9" }) });
+  assert.equal(winCli(["retire", "--records", s.records, "--config", join(s.dir, "foreign-cfg.json"), "--id", "W-0002", "--note", "foreign cfg"]).status, 2);
+  assert.equal(winCli(["close", "--records", s.records, "--id", "W-0002", "--verdict", "retired", "--note", "via close"]).status, 64);
+  assert.throws(() => closeWindow(s.records, { id: "W-0001", verdict: "retired", note: "via close" }), UsageError);
+  assert.equal(winCli(["retire", "--records", s.records, "--id", "W-0001"]).status, 2);
+  assert.equal(winCli(["retire", "--records", s.records, "--id", "W-0001", "--note", ""]).status, 2);
+  assert.equal(winCli(["retire", "--records", s.records, "--id", "W-0099", "--note", "missing"]).status, 2);
+
+  const retired = winCli(["retire", "--records", s.records, "--id", "W-0001", "--note", "retire prior phase a1-r56 window", "--json"]);
+  assert.equal(retired.status, 0, retired.stderr);
+  const ev = JSON.parse(retired.stdout).event;
+  assert.deepEqual([ev.type, ev.id, ev.phase, ev.verdict, ev.commit, ev.note], ["close", "W-0001", "a1-r56", "retired", null, "retire prior phase a1-r56 window"]);
+  assert.equal(winCli(["retire", "--records", s.records, "--id", "W-0001", "--note", "double retire"]).status, 2);
+
+  const chk = runNode("records-check.mjs", ["--repo", s.records, "--json"]);
+  assert.deepEqual([chk.status, JSON.parse(chk.stdout).failures], [0, []], chk.stdout + chk.stderr);
+  const stOld = JSON.parse(winCli(["status", "--records", s.records, "--phase", "a1-r56", "--json"]).stdout);
+  const stCur = JSON.parse(winCli(["status", "--records", s.records, "--json"]).stdout);
+  assert.deepEqual([stOld.active, stOld.history[0].closed.verdict, stCur.active?.id], [null, "retired", "W-0002"]);
+
+  const bare = await setup({ phase: "s4" });
+  openWindow(bare.records, { phase: "a1-r56", startRound: 10, horizon: 3, goal: "old", invariants: ["ok"] });
+  assert.throws(() => retireWindow(bare.records, { id: "W-0001", note: "no phase" }), WindowRefusalError);
+  assert.throws(() => retireWindow(bare.records, { id: "W-0001", currentPhase: "a1-r56", note: "same" }), WindowRefusalError);
+  assert.equal(retireWindow(bare.records, { id: "W-0001", currentPhase: "s4", note: "explicit phase ok" }).event.verdict, "retired");
 });

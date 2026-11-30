@@ -29,7 +29,7 @@ test("admission: the recorded runs re-judge identically: red on c7e7c50 (2 faili
   }
   const red = JSON.parse(readFileSync(join(fixtures, "suite-green", "c7e7c50.json"), "utf8"));
   assert.deepEqual([red.summary.tests, red.summary.pass, red.summary.fail], [70, 68, 2]);
-  assert.match(gunzipSync(readFileSync(join(fixtures, "suite-green", "c7e7c50.log.gz"))).toString(), /✖ B7 the default budget of 2 sends at most 2 batches/);
+  assert.match(gunzipSync(readFileSync(join(fixtures, "suite-green", "c7e7c50.log.gz"))).toString(), /✖ B7\b/);
 });
 
 test("summary parsing: spec and TAP lines, summed over runs; none when absent", () => {

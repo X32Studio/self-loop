@@ -29,7 +29,7 @@ function setupWorld(t, forceSub = "custom-force-leases") {
   mkdirSync(join(roleDir, "out"), { recursive: true });
   git(product, "worktree", "add", "-q", "--detach", wt);
   const forceDir = join(dir, forceSub);
-  const env = isolatedEnv({ [FORCE_DIR_ENV]: forceDir, T3CODE_THREAD_ID: "", TMPDIR: join(records, ".git") });
+  const env = isolatedEnv({ [FORCE_DIR_ENV]: forceDir, TMPDIR: join(records, ".git") });
   const run = (script, args, input, extraEnv = {}) => spawnSync(process.execPath, [join(scripts, script), ...args], {
     input: JSON.stringify(input), encoding: "utf8", env: { ...env, ...extraEnv },
   });
@@ -168,7 +168,8 @@ test("FR-04 [force-security-redlines, ordered + fresh] (loss: false-verdict / wr
   }
   const prodFile = join(s.product, "src", "a.js");
   claudeDeny(s.guardClaude({ session_id: "other-session", tool_name: "Edit", cwd: s.product, tool_input: { file_path: prodFile } }), /product code/, "other session denied");
-  claudeDeny(s.guardClaude({ session_id: sid, tool_name: "Edit", cwd: s.product, tool_input: { file_path: prodFile } }, { T3CODE_THREAD_ID: "delegated-task:c1" }), /product code/, "T3 child denied");
+  agDeny(s.guardAg({ conversationId: sid, parentConversationId: "lead-parent", workspacePaths: [s.product], toolCall: { name: "edit_file", arguments: { Path: prodFile } } }), /product code/, "Paseo/Ag parentConversationId child denied");
+  claudeDeny(s.guardClaude({ session_id: sid, agent_id: "sub-1", tool_name: "Edit", cwd: s.product, tool_input: { file_path: prodFile } }), /product code/, "Claude subagent denied");
 
   const childTx = join(s.dir, "ag-child-tx.jsonl");
   writeFileSync(join(s.roleDir, "call.json"), JSON.stringify({ nonce: "abcdef0123456789", role: "actor", ws: s.roleDir, wt: s.wt, recorded: false }));

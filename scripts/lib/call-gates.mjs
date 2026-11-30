@@ -1,14 +1,16 @@
-// F-0008, F-0015, D-0015, D-0016, D-0017, D-0058, D-0060, P-0011, R-0055-judge-frame-hygiene
+// F-0008, F-0015, F-0020, D-0015, D-0016, D-0017, D-0058, D-0060, P-0011, R-0055-judge-frame-hygiene, R-0060-judge-frame-doc-system
 import { collectArchFacts } from "./arch-facts.mjs";
-import { ARCH_STEP, outerCadenceOf, outerLoopState } from "./cadence.mjs";
+import { ARCH_STEP, docAlignState, outerCadenceOf, outerLoopState } from "./cadence.mjs";
+import { withVerifiedArchivedHistory } from "./ci.mjs";
 import { node as nodeCommand } from "./commands.mjs";
 import { undiagnosedAlarms } from "./diagnosis.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs, recordOf } from "./handoff.mjs";
 import { isSubstantiveOwnerWord } from "./owner-words.mjs";
 import { isPreparedRunner } from "./paseo.mjs";
+import { globMatch } from "./plan-globs.mjs";
 import { DISPLAY_SHA_LEN } from "./ssot.mjs";
-import { preparedIn as defaultPreparedIn } from "./t3-child.mjs";
+import { preparedIn as defaultPreparedIn } from "./paseo-child.mjs";
 import { parseWindows, windowAlarmKey, WINDOWS, windowState } from "./window.mjs";
 import { openWords } from "../records-check.mjs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
@@ -16,10 +18,21 @@ import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 const DEFAULT_EXIT = { done: 0, failure: 1, gate: 2, violation: 6, records: 7, usage: 64 };
 const stopError = (deps, code, message) => (deps?.Stop ? new deps.Stop(code, message) : Object.assign(new Error(message), { code }));
 
+const VIEW_HIST_CACHE = new WeakMap();
+
+function viewHistory(cfg, view, viewPaths) {
+  const prev = VIEW_HIST_CACHE.get(viewPaths);
+  if (prev && prev.records === cfg.records && prev.view === view) return prev.hist;
+  const read = p => viewPaths.has(p) ? git(cfg.records, "show", `${view}:${p}`) : "";
+  const hist = withVerifiedArchivedHistory(cfg.records, { head: view, files: viewPaths, read });
+  VIEW_HIST_CACHE.set(viewPaths, { records: cfg.records, view, hist });
+  return hist;
+}
+
 export function viewHandoffs(cfg, view, viewPaths) {
-  return viewPaths.has(HANDOFFS)
-    ? parseHandoffs(git(cfg.records, "show", `${view}:${HANDOFFS}`)).filter(h => h.phase === cfg.phase && viewPaths.has(h.record))
-    : [];
+  if (!viewPaths.has(HANDOFFS)) return [];
+  const hist = viewHistory(cfg, view, viewPaths);
+  return parseHandoffs(hist.read(HANDOFFS)).filter(h => h.phase === cfg.phase && hist.files.has(h.record));
 }
 
 export function lastOuterBaselineSha(cfg, view, viewPaths) {
@@ -128,5 +141,37 @@ export function refuseUndistilledOwnerWords(cfg, view, round, deps = {}) {
     ...pending.map(w => `  ${w.id} (${w.time}): ${w.text.replace(/\s+/g, " ").slice(0, 120)}`),
     "Distill into purpose/decisions/design (citing each ID), mark via owner-words.mjs mark, or run:",
     `  ${nodeCommand("call.mjs", cfg.configFile ?? "<config.json>", "reviewer", "--round", round, "--step", "reviewer-distill", "--task", "<distill task file>", ...prepareFlag)}`,
+  ].join("\n"));
+}
+
+function docAlignTargets(cfg) {
+  const targets = [];
+  for (const entry of cfg?.ssot?.entries ?? []) {
+    if (!entry?.monoContract) continue;
+    if (typeof entry.doc === "string" && entry.doc) targets.push(entry.doc);
+    if (typeof entry.diagram === "string" && entry.diagram) targets.push(entry.diagram);
+  }
+  return targets.length ? [...new Set(targets)] : ["docs/MONO.md", "docs/architecture.drawio"];
+}
+
+export function refuseDocAlignOverdue(cfg, view, {
+  handoffs = [], rows = [], plans = [], ssotSyncRows = [], activeWindow = null,
+  role = "actor", pkgFiles = null, productRepo = null, Stop = null, EXIT = null,
+} = {}, deps = {}) {
+  if (role !== "actor") return;
+  const state = docAlignState({ cfg, handoffs, rows, plans, ssotSyncRows, productRepo: productRepo ?? cfg?.product ?? null, activeWindow });
+  if (!state.enabled || !state.overdue || state.deferredByWindow) return state;
+  const targets = docAlignTargets(cfg);
+  const files = Array.isArray(pkgFiles) ? pkgFiles : [];
+  if (files.some(p => targets.some(t => p === t || globMatch(p, t)))) return state;
+  const errDeps = deps?.Stop ? deps : (Stop ? { Stop } : {});
+  const exit = deps?.EXIT ?? EXIT ?? DEFAULT_EXIT;
+  const targetText = targets.join(" & ");
+  const cmdArgs = cfg?.configFile ? ["--config", cfg.configFile] : cfg?.records ? ["--records", cfg.records] : [];
+  const cmd = nodeCommand("self-loop.mjs", "doc-align", ...cmdArgs, "--apply");
+  const viewText = typeof view === "string" && view ? ` at view ${view.slice(0, DISPLAY_SHA_LEN)}` : "";
+  throw stopError(errDeps, exit.records, [
+    `doc-align is overdue in phase ${cfg?.phase ?? "current"}${viewText}: ${state.completedProposals}/${state.threshold} completed proposals (grace +${state.grace} exceeded); unrelated actor calls are refused until ${targetText} is aligned (no model was called).`,
+    `Run deterministic alignment/pruning (${cmd}) or dispatch an actor package touching ${targetText}.`,
   ].join("\n"));
 }

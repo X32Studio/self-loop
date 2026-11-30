@@ -7,6 +7,7 @@ import test from "node:test";
 import { EXIT, recordCall } from "../call.mjs";
 import { alarmKeys, firings, taskOfRecord, undiagnosedAlarms } from "../lib/diagnosis.mjs";
 import { recordOf } from "../lib/handoff.mjs";
+import { pruneAndCompactRecords } from "../lib/records-prune.mjs";
 import { parseRows } from "../trajectory.mjs";
 import { fixtures, git, repo, scripts, setup, temp } from "./helpers.mjs";
 
@@ -139,7 +140,7 @@ test("call.mjs refuses a critic, actor or judge call, dry run and preparation wh
       assert.match(r.message, /alarms: partly-closed:S5:core:2/);
       assert.match(r.message, /call\.mjs .* reviewer --round 1 --step reviewer-diagnosis --task/);
     }
-    s.cfg.agents[role] = { runner: "t3", provider: "claude" };
+    s.cfg.agents[role] = { runner: "paseo", provider: "claude" };
     const prepared = s.run(role, { prepare: true });
     assert.equal(prepared.code, EXIT.records, prepared.message);
     const snapshots = join(s.cfg.workDir, ".prepared");
@@ -213,11 +214,11 @@ test("loop.mjs next lists exactly the alarms the gate refuses on, with the gate'
   const listed = next();
   assert.match(listed, /alarms need diagnosis: partly-closed:S5:core:2/);
   assert.match(listed, /alarms: partly-closed:S5:core:2/);
-  assert.match(listed, /alarms with no matching diagnosis/);
+  assert.match(listed, /diagnosis \(metrics\/handoffs\.jsonl, metrics\/trajectory\.jsonl\)/);
   assert.equal(s.run("reviewer", { round: 3, step: "reviewer-diagnosis", task: diagnosis("partly-closed:S5:core:2") }).code, EXIT.done);
   assert.equal(s.run("critic", { round: 4, dry: true }).code, EXIT.done);
   const cleared = next();
-  assert.doesNotMatch(cleared, /alarms need diagnosis|alarms with no matching diagnosis/);
+  assert.doesNotMatch(cleared, /alarms need diagnosis|diagnosis \(metrics\/handoffs\.jsonl/);
 });
 
 test("a malformed trajectory at the view refuses the call with the reason, never a silent pass", async () => {
@@ -225,13 +226,16 @@ test("a malformed trajectory at the view refuses the call with the reason, never
   put(s.records, TRAJECTORY, "{\"round\": \"one\"}\n");
   git(s.records, "add", TRAJECTORY);
   git(s.records, "commit", "-qm", "bad row");
+  const badHead = git(s.records, "rev-parse", "HEAD");
   const r = s.run("critic", { dry: true });
   assert.equal(r.code, EXIT.records);
-  assert.match(r.message, /cannot be read for the alarm check/);
+  assert.match(r.message, new RegExp(badHead.slice(0, 7)));
+  assert.match(r.message, /alarm check/);
+  assert.match(r.message, /round/);
 });
 
 test("record is never refused by an alarm: a child prepared before the row is recorded after it", async () => {
-  const s = await setup({}, { agents: { actor: { runner: "t3", provider: "codex", model: "fixture" } } });
+  const s = await setup({}, { agents: { actor: { runner: "paseo", provider: "codex", model: "fixture" } } });
   const { prepared: p } = s.run("actor", { prepare: true });
   const transcript = join(p.ws, "fixture.jsonl");
   put(p.ws, "fixture.jsonl", [
@@ -245,13 +249,13 @@ test("record is never refused by an alarm: a child prepared before the row is re
   assert.equal(result.code, EXIT.done, result.message);
 });
 
-test("alarm-deadlock regression: ci-absent blocks judge --prepare with reviewer --prepare guidance, and t3:antigravity reviewer-diagnosis unblocks it", async () => {
+test("alarm-deadlock regression: ci-absent blocks judge --prepare with reviewer --prepare guidance, and paseo:antigravity reviewer-diagnosis unblocks it", async () => {
   const s = await setup({}, {
     agents: {
-      reviewer: { runner: "t3", provider: "antigravity", model: "gemini-2.5-flash" },
-      judge: { runner: "t3", provider: "codex", model: "gpt-5.4" },
-      critic: { runner: "t3", provider: "codex", model: "gpt-5.4" },
-      actor: { runner: "t3", provider: "antigravity", model: "gemini-2.5-flash" },
+      reviewer: { runner: "paseo", provider: "antigravity", model: "gemini-2.5-flash" },
+      judge: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      critic: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      actor: { runner: "paseo", provider: "antigravity", model: "gemini-2.5-flash" },
     },
   });
   append(s.records, row(30, { ci: "absent" }));
@@ -267,10 +271,9 @@ test("alarm-deadlock regression: ci-absent blocks judge --prepare with reviewer 
   put(ws, "out/report.md", "VERDICT: CONTINUE\nPREMISE: ci was absent in round 30.\n");
 
   const agHome = temp("ag-diag-home-"), convId = "diag-ag-session";
-  const prevAg = process.env.ANTIGRAVITY_APP_DATA_DIR, prevGem = process.env.GEMINI_HOME, prevT3 = process.env.T3CODE_HOME;
+  const prevAg = process.env.ANTIGRAVITY_APP_DATA_DIR, prevGem = process.env.GEMINI_HOME;
   process.env.ANTIGRAVITY_APP_DATA_DIR = agHome;
   process.env.GEMINI_HOME = temp("gemini-diag-home-");
-  process.env.T3CODE_HOME = "";
   try {
     const ts = new Date().toISOString();
     const transcript = join(agHome, "brain", convId, ".system_generated", "logs", "transcript_full.jsonl");
@@ -285,14 +288,53 @@ test("alarm-deadlock regression: ci-absent blocks judge --prepare with reviewer 
     const rec = recordCall(s.cfg, ws, { session: convId });
     assert.equal(rec.code, EXIT.done, rec.message);
     assert.equal(rec.handoff.id, "R-0031-reviewer-diagnosis");
-    assert.equal(rec.handoff.agent.runner, "t3:antigravity");
+    assert.equal(rec.handoff.agent.runner, "paseo:antigravity");
   } finally {
     if (prevAg === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR; else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAg;
     if (prevGem === undefined) delete process.env.GEMINI_HOME; else process.env.GEMINI_HOME = prevGem;
-    if (prevT3 === undefined) delete process.env.T3CODE_HOME; else process.env.T3CODE_HOME = prevT3;
   }
 
   const unblocked = s.run("judge", { round: 31, prepare: true });
   assert.equal(unblocked.code, EXIT.done, unblocked.message);
   assert.ok(unblocked.prepared.wt);
+});
+
+test("F-0021 R64-1: undiagnosedAlarms and call.mjs resolve archived reviewer-diagnosis tombstones and fail closed on tamper", async () => {
+  const s = await setup({});
+  put(s.records, "loop.json", JSON.stringify({ ...s.cfg, ssot: { retainedDesigns: [] } }, null, 2) + "\n");
+  put(s.records, "metrics/blueprint.jsonl", JSON.stringify({ feature: "F-0001", phase: "S5", status: "done", time: "2026-11-21T00:00:00Z", by: "lead", note: "done", evidence: {} }) + "\n");
+  git(s.records, "add", "-A");
+  git(s.records, "commit", "-qm", "enable archiveHistory");
+  append(s.records, ...partly);
+  assert.equal(s.run("reviewer", { round: 3, step: "reviewer-diagnosis", task: diagnosis("partly-closed:S5:core:2") }).code, EXIT.done);
+  assert.deepEqual(undiagnosedAlarms(s.records, "HEAD", "S5"), []);
+  for (let round = 4; round <= 8; round++) {
+    const rec = `rounds/000${round}-reviewer.md`;
+    put(s.records, rec, `# R-000${round}-reviewer\n`);
+    const existing = readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8");
+    const h = { id: `R-000${round}-reviewer`, time: `2026-11-2${round}T00:00:00Z`, phase: "S5", round, step: "reviewer", role: "reviewer", record: rec, files: [rec], view: "a".repeat(40), attempt: 1, agent: { runner: "claude" }, product: null, audit: { violations: 0 } };
+    put(s.records, "metrics/handoffs.jsonl", existing + JSON.stringify(h) + "\n");
+    git(s.records, "add", "-A");
+    git(s.records, "commit", "-qm", `round ${round}`);
+  }
+  const pruned = pruneAndCompactRecords(s.records, { retainRounds: 2, apply: true });
+  assert.equal(pruned.tombstonePath, "prune/PR-0001.md");
+  assert.equal(existsSync(join(s.records, "rounds/0003-reviewer-diagnosis.md")), false);
+  assert.deepEqual(undiagnosedAlarms(s.records, "HEAD", "S5"), []);
+  assert.equal(s.run("critic", { round: 9, dry: true }).code, EXIT.done);
+
+  const goodPr = readFileSync(join(s.records, "prune/PR-0001.md"), "utf8");
+  const badPr = goodPr.replace(/(\| `rounds` \| prune-tree \| `)[0-9a-f]{40}(`)/, `$1${"0".repeat(40)}$2`);
+  assert.notEqual(badPr, goodPr);
+  put(s.records, "prune/PR-0001.md", badPr);
+  git(s.records, "add", "prune/PR-0001.md");
+  git(s.records, "commit", "-qm", "tamper PR-0001");
+  assert.deepEqual(undiagnosedAlarms(s.records, "HEAD", "S5").map(a => a.key), ["partly-closed:S5:core:2"]);
+  assert.equal(s.run("critic", { round: 9, dry: true }).code, EXIT.records);
+
+  put(s.records, "prune/PR-0001.md", goodPr);
+  git(s.records, "add", "prune/PR-0001.md");
+  git(s.records, "commit", "-qm", "restore PR-0001");
+  assert.deepEqual(undiagnosedAlarms(s.records, "HEAD", "S5"), []);
+  assert.equal(s.run("critic", { round: 9, dry: true }).code, EXIT.done);
 });

@@ -75,7 +75,7 @@ test("1. T1 0-bug green streak progresses ok -> async-due -> hard-due (exit 7) a
   const nextAsync = runNext(s, config);
   assert.equal(nextAsync.status, 0, nextAsync.stderr);
   assert.match(nextAsync.stdout, /Outer loop: async-due \(T1\)/);
-  assert.match(nextAsync.stdout, /Outer loop due asynchronously \(T1\)/);
+  assert.match(nextAsync.stdout, /asynchronously \(T1\)[\s\S]*reviewer-architecture/);
   assert.match(nextAsync.stdout, /--step reviewer-architecture/);
 
   assert.equal(s.run("actor", { round: 4, dry: true }).code, EXIT.done);
@@ -181,11 +181,12 @@ test("3. read-only reviewer-architecture gets arch-facts.json + readable wt, mak
   assert.equal(git(s.product, "rev-parse", "loop/s5"), beforeProduct);
 });
 
-test("4. owner-words strips T3/harness noise envelopes and distinguishes routine acks from substantive statements", () => {
+test("4. owner-words strips Paseo/harness noise envelopes and distinguishes routine acks from substantive statements", () => {
   const noise = [
     "Delegated task node:delegated-task:abc123 [completed]: finished",
     "  Delegated task node:delegated-task:xyz999 status update",
-    '[T3 Code: the agent in T3 thread "0dda5e1c" sent this message, not the user.]\n\nAct as actor.',
+    '<paseo-system version="1" kind="agent-notification" source-agent-id="agent-1">Child finished.</paseo-system>',
+    '<paseo-system version="1" kind="agent-message" source-agent-id="lead-1">self-loop call R-0002-actor</paseo-system>',
     "<CONTEXT_SUMMARY>\nPrevious conversation summary\n</CONTEXT_SUMMARY>",
     "  <SYSTEM_MESSAGE>\nReminder: work efficiently.\n</SYSTEM_MESSAGE>",
   ];
@@ -226,7 +227,10 @@ test("5. owner-word distillation gate enforces 0-turn grace on 1st actor turn (e
 
   const nextOut = runNext(s, config);
   assert.equal(nextOut.status, 0, nextOut.stderr);
-  assert.match(nextOut.stdout, /substantive open owner word\(s\) \(W-2222222222\)/);
+  const subLine = nextOut.stdout.split("\n").find(l => l.includes("D-0060"));
+  assert.ok(subLine, nextOut.stdout);
+  assert.match(subLine, /\b1 substantive[\s\S]*\(W-2222222222\)/);
+  assert.doesNotMatch(subLine, /W-1111111111/);
   assert.match(nextOut.stdout, /--step reviewer-distill/);
 
   const refused = s.run("actor", { round: 2, dry: true });
@@ -242,7 +246,7 @@ test("5. owner-word distillation gate enforces 0-turn grace on 1st actor turn (e
   assert.equal(s.run("actor", { round: 2, dry: true }).code, EXIT.done);
 });
 
-test("6. self-loop start surfaces missing Antigravity hooks.json when a T3 instance exists and stays silent when none exists", () => {
+test("6. self-loop start surfaces unhealthy Antigravity hooks.json when present and stays silent when none exists", () => {
   const lead = loopProduct({ activity: "2026-11-24T00:00:00.000Z" });
   const store = ownerStore([{ name: "lead", records: lead.records }]);
 
@@ -257,18 +261,27 @@ test("6. self-loop start surfaces missing Antigravity hooks.json when a T3 insta
   assert.equal(cleanText.status, 0, cleanText.stderr);
   assert.doesNotMatch(cleanText.stdout, /hooks \(antigravity\)/);
 
-  const fakeT3 = temp("fake-t3-home-");
-  mkdirSync(join(fakeT3, "userdata", "providers", "antigravity", "inst-deadbeef", "antigravity-acp"), { recursive: true });
-  const agEnv = isolatedEnv({ SELF_LOOP_OWNER_STORE: store, T3CODE_HOME: fakeT3 });
+  const fakeGemini = temp("fake-gemini-home-");
+  put(fakeGemini, "config/hooks.json", "{}\n");
+  const agEnv = isolatedEnv({ SELF_LOOP_OWNER_STORE: store, GEMINI_HOME: fakeGemini });
 
   const badJson = selfLoop(["start", "--now", "2026-11-24T01:00:00.000Z", "--json"], { cwd: lead.product, env: agEnv });
   assert.equal(badJson.status, 0, badJson.stderr);
   const badReport = JSON.parse(badJson.stdout);
   assert.equal(badReport.hooks.healthy, false);
-  assert.ok(badReport.hooks.findings.some(f => f.includes("inst-deadbeef") && f.includes("hooks.json")), JSON.stringify(badReport.hooks));
+  assert.ok(badReport.hooks.findings.some(f => f.includes("hooks.json")), JSON.stringify(badReport.hooks));
   assert.equal(badReport.session.hooks.healthy, false);
 
   const badText = selfLoop(["start", "--now", "2026-11-24T01:00:00.000Z"], { cwd: lead.product, env: agEnv });
   assert.equal(badText.status, 0, badText.stderr);
-  assert.match(badText.stdout, /hooks \(antigravity\):.*inst-deadbeef.*hooks\.json/);
+  assert.match(badText.stdout, /hooks \(antigravity\):.*hooks\.json/);
+
+  const fakeAgHome = temp("fake-ag-home-");
+  put(fakeAgHome, "config/hooks.json", "{}\n");
+  const agHomeEnv = isolatedEnv({ SELF_LOOP_OWNER_STORE: store, ANTIGRAVITY_HOME: fakeAgHome });
+  const agHomeJson = selfLoop(["start", "--now", "2026-11-24T01:00:00.000Z", "--json"], { cwd: lead.product, env: agHomeEnv });
+  assert.equal(agHomeJson.status, 0, agHomeJson.stderr);
+  const agHomeReport = JSON.parse(agHomeJson.stdout);
+  assert.equal(agHomeReport.hooks.healthy, false);
+  assert.equal(agHomeReport.session.hooks.healthy, false);
 });

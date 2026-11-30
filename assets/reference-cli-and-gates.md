@@ -1,6 +1,6 @@
 # Self-loop · CLI, Protocols & Gates Reference
 
-Complete technical reference for `self-loop` CLI flags, JSON envelopes, dispatch gates (`G1–G7`), Paseo/Antigravity/T3 harness protocols, comment admission v2, SSOT checks, owner-word accounting, time budgets, supervision windows, and publication gates. For the concise Lead operating procedure, see [`SKILL.md`](../SKILL.md); for canonical domain vocabulary, see [`GLOSSARY.md`](../GLOSSARY.md).
+Complete technical reference for `self-loop` CLI flags, JSON envelopes, dispatch gates (`G1–G7`), Paseo/Antigravity harness protocols, comment admission v2, SSOT checks, owner-word accounting, time budgets, supervision windows, and publication gates. For the concise Lead operating procedure, see [`SKILL.md`](../SKILL.md); for canonical domain vocabulary, see [`GLOSSARY.md`](../GLOSSARY.md).
 
 ---
 
@@ -29,11 +29,12 @@ node scripts/ssot-check.mjs attest --config <loop.json> --id <entry-id> --sha <c
 node scripts/records-check.mjs --repo <records> [--write] [--fast] [--staged] [--prune [--retain-rounds N] [--dry-run | --apply]] [--json]
 
 # Unified front-door (self-loop.mjs), hygiene & bounded Lead micro-patch
-node scripts/self-loop.mjs init [--product <dir>] [--records <dir>] [--name <name>] [--branch <branch>] [--harness t3|paseo] [--runner claude|codex|t3|paseo] [--provider <name>] [--adapter antigravity|claude|codex|generic] [--model <id>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--reviewer-model <id>] [--independence vendor|model|session] [--local-exclude] [--register] [--owner-store <dir>] [--json]
-node scripts/self-loop.mjs start [--config <loop.json>] [--parent-entry <public-input.json>] [--hours N] [--now <ISO time>] [--json] [--owner-store <dir>]
-node scripts/self-loop.mjs next [--config <loop.json> | --all] [--full] [--parent-entry <public-input.json>] [--owner-store <dir>]
+node scripts/self-loop.mjs init [--product <dir>] [--records <dir>] [--name <name>] [--branch <branch>] [--harness paseo] [--runner claude|codex|paseo] [--provider <name>] [--adapter antigravity|claude|codex|generic] [--model <id>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--reviewer-model <id>] [--independence vendor|model|session] [--local-exclude] [--register] [--owner-store <dir>] [--json]
+node scripts/self-loop.mjs start [--config <loop.json>] [--full] [--hours N] [--now <ISO time>] [--json] [--owner-store <dir>]
+node scripts/self-loop.mjs next [--config <loop.json> | --all] [--full] [--owner-store <dir>]
 node scripts/self-loop.mjs stall [--hours N] [--config <loop.json> | --all] [--now <ISO time>] [--json] [--owner-store <dir>]
 node scripts/self-loop.mjs tick [--hours N] [--now <ISO time>] [--json] [--owner-store <dir>]
+node scripts/self-loop.mjs doc-align [--config <loop.json> | --records <dir> | --all] [--retain-rounds N] [--dry-run | --apply] [--json] [--owner-store <dir>]
 node scripts/self-loop.mjs clean|prune|records gc|records compact [--config <loop.json> | --records <dir> | --all] [--retain-rounds N] [--dry-run | --apply] [--json] [--owner-store <dir>]
 node scripts/self-loop.mjs patch --records <dir> [--diff <file|->] [--files <p1,p2>] --reason "<why>" --verify "<cmd>" [--dry-run] [--json]
 node scripts/self-loop.mjs ssot [check|attest] [--config <loop.json>] ...
@@ -60,57 +61,9 @@ node scripts/decisions.mjs validate <decisions.json> | send --records R --file F
 node scripts/owner-words.mjs capture|sync|open|pending|mark|metrics --records <records> ...
 ```
 
-### Candidate development commands (supervised incremental release; `D-0041`)
-
-Current development contract only (not in installed `v0.4.4`; operational gate use requires separate root exact-bootstrap admission per `D-0041`):
-
-```bash
-node scripts/version-gate.mjs release --repo <canonical-product> --branch <protected-branch> --sha <tip> --suite-receipt <receipt> --protected <nonempty-pinned-list> --require <exact-app/name-list> --records <records> --remote <pinned-remote> --release-admission <immutable-admission> --transaction <TransactionRequest-file>
-node scripts/scoped-release.mjs --request <file> [--synthetic-blobs <file>]
-SELF_LOOP_REPLAY_INPUT=<private-input-manifest> node scripts/suite-green.mjs --repo <managed-clean-candidate> --sha <tip> --command "node --test scripts/test acceptance/candidate-replay.mjs" --out <proof-prefix>
-```
-
-`scoped-release.mjs` prints JSON `VerifierResult` (exit `0` eligible/resume, `2` refused, `64` usage), accepts no CLI or environment-variable replacement trust root or trust callback, and is **non-authorizing even on `ELIGIBLE`**; production authority binds solely to the root-selected fixed OOB anchor `<authority-state>/self-loop-release-authority/anchor.json` (no `/etc` or `sudo`) under actual root custody. `gated-push.mjs --release-admission ...` shares the pure verifier predicate and refuses `ATOMIC_REQUIRED` for branch-only publication; absent scoped arguments, native `gated-push.mjs` and `version-gate.mjs` stay unchanged, and malformed scoped requests fail closed without falling back to native (`design/scoped-release.md`).
-
 ---
 
-## 2. Parent Entry & Continuation Envelope (`continuation-entry/v1`)
-
-At each actual parent turn (including child completion or recovery turns), use:
-
-```bash
-node scripts/self-loop.mjs start --parent-entry <public-input.json> --owner-store <dir> [--json]
-node scripts/self-loop.mjs next --parent-entry <public-input.json> [selection flags]
-```
-
-This explicitly runs local continuation capture/reconciliation across **every registered product**, even when `next` selects only this session's product. Read each product's canonical next steps, pending owner, next trigger, blockers, and unknowns; local consumption does not finish a package, an unrelated product's completion does not discharge another product's work, and this command never launches a role or sends a message.
-
-Envelope schema (public JSON, not a transcript, auth source, or platform lookup):
-
-```json
-{
-  "schema": "continuation-entry/v1",
-  "products": [
-    {
-      "records": "/absolute/registered/records",
-      "parentBinding": null,
-      "hostObservation": null,
-      "observations": []
-    }
-  ]
-}
-```
-
-- Use canonical registry records paths. Each product entry supplies `parentBinding` and `hostObservation` as accepted by `reconcileAtExistingParentEntry(records, parentBinding, hostObservation)` in `scripts/lib/continuation.mjs`; `observations` are `{publicObservation, bindingRef}` pairs passed unchanged to `capture(publicObservation, bindingRef, records)`.
-- Supply only actual public launch/terminal binding references and explicit caller identity; never invent T3 identity from environment variables, task names, or unrelated runs.
-- Both APIs are async and accept an optional fourth argument `{store}` (`{path, source}` owner-store object). ENTRY forwards the CLI-selected store for registry and host policy without mutating `process.env`.
-- Null/missing `parentBinding` or `hostObservation` remains unknown. Omitted registered products are still visited with null inputs; an unregistered or duplicate `records` path exits `64` before capture.
-- LOCAL validates the binding, canonical plan/attempt/hold references, and claimant identity; the envelope confers no authority. Capture errors remain visible without hiding other products. All LOCAL results (including unknowns and pending obligations) are emitted without collapsing into a success boolean. API/import/read failures exit `1`; malformed input exits `64`. `start --json` includes `continuation`.
-- Plain `start` and `next` remain read-only and do not silently claim consumption. Hourly `tick`, stall alarms, and ordinary monitoring stay in force (not immediate terminal ingress or delivery proof). No hook, timer, receiver, replay executor, or unattended recovery is installed here. Computable external holds and unchecked prose holds remain distinct; security refusals never permit probes or retries. D-0003 stall/no-session and daily resume limits are unchanged.
-
----
-
-## 3. Detailed Gate Semantics
+## 2. Detailed Gate Semantics
 
 ### `call.mjs` (Single Control Plane; `v0.9.0`, D-0060, D-0061)
 
@@ -174,21 +127,19 @@ Prior converged waves are authenticated against the historical `judgeIndependenc
 
 ---
 
-## 4. Runner, Harness & Hook Protocols (T3, Paseo, Antigravity, Claude)
+## 3. Runner, Harness & Hook Protocols (Paseo, Antigravity, Claude, Codex)
 
 ### Decoupled Agent Configuration (`D-0066`, `D-0068`)
 
 Each role in `loop.json` configures:
-`{ "runner": "t3" | "paseo" | "claude" | "codex", "provider": "<any non-empty string>", "adapter": "antigravity" | "claude" | "codex" | "generic" (optional), "model": "<id>", "effort": "<level>", "vendor": "<optional>" }`.
+`{ "runner": "paseo" | "claude" | "codex", "provider": "<any non-empty string>", "adapter": "antigravity" | "claude" | "codex" | "generic" (optional), "model": "<id>", "effort": "<level>", "vendor": "<optional>" }`.
 
 - `resolveAdapter` infers `"antigravity"` (`*antigravity*`, including `better-paseo-antigravity`), `"claude"` (`*claude*`), or `"codex"` (`*codex*`), or falls back to `"generic"` for any other provider (`pi`, `cursor`, `opencode`, `gemini-cli`, custom Paseo plugins). Explicit `agent.adapter` overrides inference.
-- **Frame reviewer confinement**: runs on Claude CLI (`--restricted`, file tools only) or on `t3` / `paseo` with non-`codex` adapters (`antigravity`, `claude`, or explicit `adapter`) with fail-closed confined transcript auditing (`auditAccess([ws])`, file tools only). Codex CLI and any `codex`-adapter prepared role are refused for the frame reviewer.
-- **Prepared child workflow (`runner: "t3" | "paseo"`)**:
-  1. `call.mjs ... --prepare` enforces every gate, builds workspace/worktree, writes `t3-prompt.md` (with nonce) and `call.json`, and prints `{ id, ws, wt, nonce, prompt, target }`.
-  2. Launch one child with `t3-prompt.md` verbatim:
-     - **T3 (`runner: "t3"`)**: `delegate_task` with `target` and `prompt` (full access when running real product tests).
-     - **Paseo (`runner: "paseo"`)**: `create_agent` (`mcp_paseo_create_agent` / `mcp__paseo__create_agent`) passing `provider` and verbatim `t3-prompt.md` as `initialPrompt`.
-  3. Record with `call.mjs <config> record --ws <ws>`. `--session` is optional when the nonce uniquely matches one transcript (`resolveChildSession` fails closed on `0` or `> 1` matches; Codex transcripts auto-discover by nonce under `~/.codex/sessions/`; Antigravity scans `ANTIGRAVITY_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, `GEMINI_HOME`, and T3 instances and requires untruncated `transcript_full.jsonl`; `generic`-adapter providers record via `--transcript <file>` and `--session <id>`).
+- **Frame reviewer confinement**: runs on Claude CLI (`--restricted`, file tools only) or on `paseo` with non-`codex` adapters (`antigravity`, `claude`, or explicit `adapter`) with fail-closed confined transcript auditing (`auditAccess([ws])`, file tools only). Codex CLI and any `codex`-adapter prepared role are refused for the frame reviewer.
+- **Prepared child workflow (`runner: "paseo"`)**:
+  1. `call.mjs ... --prepare` enforces every gate, builds workspace/worktree, writes `child-prompt.md` (with nonce) and `call.json`, and prints `{ id, ws, wt, nonce, prompt, target }`.
+  2. Launch one Paseo child via `create_agent` (`mcp_paseo_create_agent` / `mcp__paseo__create_agent`) passing `provider` and verbatim `child-prompt.md` as `initialPrompt`.
+  3. Record with `call.mjs <config> record --ws <ws>`. `--session` is optional when the nonce uniquely matches one transcript (`resolveChildSession` fails closed on `0` or `> 1` matches; Codex transcripts auto-discover by nonce under `~/.codex/sessions/`; Antigravity scans `ANTIGRAVITY_HOME`, `ANTIGRAVITY_APP_DATA_DIR`, and `GEMINI_HOME`, requiring untruncated `transcript_full.jsonl`; `generic`-adapter providers record via `--transcript <file>` and `--session <id>`).
   4. **Paseo envelope unwrapping**: for Paseo-launched Antigravity children, a single well-formed outermost `<paseo-system ... kind="agent-message">...</paseo-system>` envelope is stripped with single-pass XML entity unescaping (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#39;`); non-`agent-message`, malformed, unclosed, concatenated, or trailing-text envelopes fail closed.
   5. **Authentic provenance**: `metrics/handoffs.jsonl` records `runner: "<runner>:<provider>"` (e.g. `paseo:better-paseo-antigravity`).
   6. **Cancellation**: `call.mjs <config> cancel --ws <ws> --reason "<text>"` removes the worktree and frees `G3` / `Load N`. Unstarted prior-round workspaces with dead PIDs expire automatically from `preparedIn`.
@@ -202,7 +153,7 @@ Each role in `loop.json` configures:
   Global `--owner-store <dir>` binds `SessionStart`, `PreInvocation`, `PreToolUse`, and `Stop` dynamically across all registered products (including products added later via `registry add`).
 - **`lead-guard.mjs` (`PreToolUse`)**:
   - Extracts write targets strictly from tool-defined path fields (`extractStructuredToolPaths`, decoding `file://` URIs without scanning content/body text; fails closed when no structured destination is present or stdin is malformed).
-  - Refuses any structured delegation tool (`delegate_task`, `Agent`, `spawn_agent`, `invoke_subagent`, `t3_thread_launch`, `create_threads`, `run_workflow`, `swarm`, `create_agent`, `mcp_paseo_create_agent`, `mcp__paseo__create_agent`) whose prompt (`initialPrompt` included) lacks a live unrecorded `call.json` nonce (Lead cross-product `mcp_paseo_send_agent_prompt` remains allowed, while `audit-access.mjs` refuses bare `create_agent` and all Paseo MCP tools in non-lead role transcripts).
+  - Refuses any structured delegation tool (`Agent`, `spawn_agent`, `invoke_subagent`, `run_workflow`, `swarm`, `create_agent`, `mcp_paseo_create_agent`, `mcp__paseo__create_agent`) whose prompt (`initialPrompt` included) lacks a live unrecorded `call.json` nonce (Lead cross-product `mcp_paseo_send_agent_prompt` remains allowed, while `audit-access.mjs` refuses bare `create_agent` and all Paseo MCP tools in non-lead role transcripts).
   - Confines confirmed delegated children (including Paseo-wrapped children) to `<ws>/out/**` (plus `<ws>/wt/**` excluding `.git` for `critic`/`actor`).
   - Narrows Lead workspace writes strictly to `<workDir>/tasks/**`, blocks product edits outside `--allow`, and blocks `git push` hook-bypass flags (`--no-verify`).
 - **Claude Code `.claude/settings.local.json` hooks**:
@@ -222,10 +173,10 @@ Each role in `loop.json` configures:
 
 ---
 
-## 5. Comment Admission v2 (`D-0016`, `D-0023`, `D-0064` T1/T10)
+## 4. Comment Admission v2 (`D-0016`, `D-0023`, `D-0064` T1/T10)
 
 `scripts/lib/comments.mjs` owns admission at `critic`/`actor` hand-off and phase close:
-- Whole-source ECMAScript parsing and deterministic multi-language lexers (`scripts/lib/lexers.mjs`, `lexers-cfamily.mjs`, `lexers-extra.mjs` covering JS/TS/JSX, Python, Swift, Shell, YAML, CSS, HTML, SQL, Go, Rust, C/C++, Java, Kotlin, TOML) establish comment spans in `< 1ms`.
+- Whole-source ECMAScript parsing and a single table-driven multi-language lexer (`scripts/lib/lexers.mjs` covering JS/TS/JSX, Python, Swift, Shell, YAML, CSS, HTML, SQL, Go, Rust, C/C++, Java, Kotlin, TOML) establish comment spans in `< 1ms`.
 - Comment-free files, documented tool directives (`scripts/lib/directives.mjs`), and pure record/design pointers (`D-NNNN`, `R-NNNN-*`, `W-<10 hex>`, `design/<file>.md#<anchor>`) admit automatically without spawning LLM micro-audits.
 - Real added prose comments fail deterministically with line/text diagnostics. Unsupported syntax or unavailable parsing falls back fail-closed to independent whole-file review; unknown extensions stay outside `languageOf`.
 - When whole-file review is required, `call.mjs` retains `<step>-<k>-comments.json` and exits `7` while added candidates are pending or judged prose. Dispatch an independent judge with the frozen source and candidates; its `out/comment-resolutions.json` copies every identity field and supplies verdict + authoritative evidence (`RECORDS.md`, Comment resolution), then retry `record --ws` on unchanged source.
@@ -233,7 +184,7 @@ Each role in `loop.json` configures:
 
 ---
 
-## 6. Phase State, Host Load, Advancing Cadence & Measures (`loop.mjs`)
+## 5. Phase State, Host Load, Advancing Cadence & Measures (`loop.mjs`)
 
 - **Integration SHA**: derived from records (D-0015 item 5) as the latest judge/critic trajectory row's `commit`, advanced along a single linear chain to the newest phase hand-off commit recorded after that row. Diverged heads print merge commands; `next` reads and never moves a ref. CI is read on the trajectory row's `VERSION` tip, else `loop/<phase>` tip, else the integration SHA.
 - **Host load bound (`lib/host.mjs`, `lib/thresholds.mjs`, D-0025, D-0029)**:
@@ -247,17 +198,17 @@ Each role in `loop.json` configures:
 
 ---
 
-## 7. Time Budgets (`plan-time/v2`, `plan-forecast/v1`) & Normal-Opportunity Alarms
+## 6. Time Budgets (`plan-time/v2`, `plan-forecast/v1`) & Normal-Opportunity Alarms
 
 - For plans with a `plan-time/v2` baseline, `plan.mjs measure`, `self-loop.mjs next`, and `self-loop.mjs start` render time projections without publishing forecasts or launching work (`RECORDS.md`, Forecast observation). Checkpoints request cadence; they create no autonomous wake.
-- Ordinary entry captures one system UTC clock. `--now <UTC ISO ending in Z>` selects a read-only labelled simulation (cannot combine with `--parent-entry`). Elapsed time is nonnegative or unknown; remaining time is signed (`0` due now, negative overdue); clock anomalies yield unknown rather than resetting budgets.
+- Ordinary entry captures one system UTC clock. `--now <UTC ISO ending in Z>` selects a read-only labelled simulation. Elapsed time is nonnegative or unknown; remaining time is signed (`0` due now, negative overdue); clock anomalies yield unknown rather than resetting budgets.
 - Historical ETAs stay fixed at their pinned `basedOn` cut; later completions may make an old forecast stale without recalculating it. Root clock, deadline, and missed-checkpoint history survive forecast refresh, cancellation, and restart. Deadlines never weaken quality gates.
 - **Positive-evidence contract** (`RECORDS.md`, `f81d0e8:evidence/0012/admitted-positive-final/`): separate Scope assessment, Release assessment (exact candidate + all gates + usable availability), and Event attesting actual occurrence, carried in immutable Evidence paths. Verified availability and verified time are separate; missing evidence stays unknown and never blocks ready work.
 - **Alarm occurrences**: normal-opportunity views display committed alarm occurrences and applicability/diagnosis metadata separately from exact-version disposition status; unknown metadata leaves other ready work visible, and source-null tombstones do not waive live canonical diagnoses.
 
 ---
 
-## 8. Multi-Product Registry, Heartbeat & Setup (`self-loop.mjs`)
+## 7. Multi-Product Registry, Heartbeat & Setup (`self-loop.mjs`)
 
 - **Owner store**: `--owner-store`, else `SELF_LOOP_OWNER_STORE`, else `~/.self-loop/owner-store`, holding `products.json` (`name`, `records`, `aliases`, `roots`).
 - **Config resolution**: `--config`, else `SELF_LOOP_CONFIG`, else `<git-toplevel>/.self-loop/loop.json`, else registered product matching `cwd` (its records, product checkout, or `projects`). None or multiple candidates exit `64`.
@@ -271,7 +222,7 @@ Each role in `loop.json` configures:
 
 ---
 
-## 9. Owner Words, Interventions & Metrics (`owner-words.mjs`)
+## 8. Owner Words, Interventions & Metrics (`owner-words.mjs`)
 
 ```bash
 node scripts/owner-words.mjs capture|sync --records <records> --project <dir>[,<dir>...]
@@ -284,14 +235,14 @@ node scripts/owner-words.mjs mark --records <records> --id <W-id[,W-id2]> | --id
 node scripts/owner-words.mjs metrics --records <records> [--phase <phase>] [--json]
 ```
 
-- **Envelope filtering**: deterministically skips T3/harness relays (`Delegated task node:delegated-task:`, `[T3 Code: the agent in T3 thread`, index-0 `[T3 Code: scheduled task "..."]`, `<CONTEXT_SUMMARY>`, `<SYSTEM_MESSAGE>`, leading `<chat-history-summary>...</chat-history-summary>` blocks, whole-message single/batched `<paseo-system ...>` `agent-notification`/`agent-message` envelopes while keeping Lead sessions open and preserving human prose mentioning them). Antigravity `PreInvocation` deduplicates strictly against active unresolved pending entries at the current transcript user step.
+- **Envelope filtering**: deterministically skips harness relays (`<CONTEXT_SUMMARY>`, `<SYSTEM_MESSAGE>`, leading `<chat-history-summary>...</chat-history-summary>` blocks, whole-message single/batched `<paseo-system ...>` `agent-notification`/`agent-message` envelopes while keeping Lead sessions open and preserving human prose mentioning them). Antigravity `PreInvocation` deduplicates strictly against active unresolved pending entries at the current transcript user step.
 - **Classes (`owner/word-marks.jsonl`)**: `direction` (settled only once `interventions/I-NNNN.md` is committed), `answer` (`--batch B-NNNN`), `routine`, `not-owner`. Supports atomic multi-ID batch marking (`--id a,b`, `--ids a,b`, repeated `--id`) while preserving `UsageError` (`exit 64`) on unknown/conflicting marks; `open` prints read-only verbatim-quote `W-id -> record` hints and routine check-in batch commands without auto-discarding words. Substantive open owner words (`isSubstantiveOwnerWord`) trigger `reviewer-distill` and refuse `plan.mjs validate` and `call.mjs critic|actor` immediately (exit `7`, 0-turn grace per `D-0060`).
 - **Interventions (`interventions/I-NNNN.md`)**: carry `words:`, frame/reframe/general question, `raised-first: <record ID | no>` (checked by `records-check.mjs` against first-adding commit timestamp strictly predating every cited word's capture time), `rung: <construction | hard gate | screening predicate | question bank | owner-only>`, and `carried-by: <mechanism | PREDICATES id | none: why>` (`PREDICATES` in `scripts/loop.mjs`: `stall`, `advancing-round-due`, `idle-packages`, `open-words`, `area-rounds`, `blocker-recurring`, `partly-closed`, `ci-not-green`, `ci-absent`).
 - **`metrics` (`phaseMetrics` in `scripts/lib/owner-metrics.mjs`)**: computes settled counts, `ownerDirections`, `raisedFirst`/`raisedFirstShare`, replay `wouldHaveFired` + false alarms (A2), `batchesSent`/`batchesAnswered`, `ownerWaiting`, `answersByOutcome`/`precision`, and `unclassified`.
 
 ---
 
-## 10. Planning, Dispatch & Integration Engine (`G1–G7`, `P-0012`, `D-0059`, `D-0063`)
+## 9. Planning, Dispatch & Integration Engine (`G1–G7`, `P-0012`, `D-0059`, `D-0063`)
 
 - **Plans (`plans/PL-NNNN.md`)**: one revision-linked plan per phase and scope. Each package declares authority (committed decision or judge ruling; never bare `by:lead` or staged records), goal, `files:` (whole-file paths, trailing-slash dirs, or globs; empty `files:` is read-only), `interface:`, `needs:`, role/settings, acceptance, and hand-off ID.
 - **Ownership & sequential sharing (`D-0063`)**: concurrent/unordered packages (`!reaches(A, B) && !reaches(B, A)` over in-plan `needs:`) must never overlap `files:`, including independent branches at different depths. Transitively `needs:`-ordered packages (e.g. `critic-initial -> actor -> critic-post-actor`) may edit the same living domain file in place, serialized by `writer` holds and `G2`/`G3`.
@@ -312,7 +263,7 @@ node scripts/owner-words.mjs metrics --records <records> [--phase <phase>] [--js
 
 ---
 
-## 11. Supervision, Windows, Outer Loop, SSOT & Phase Close
+## 10. Supervision, Windows, Outer Loop, SSOT & Phase Close
 
 - **Trajectory alarms (`trajectory.mjs alarms`)**: area in `>= 3` rounds; blocker class with `>= 2` distinct openings (carried blockers excluded, D-0024); `partly-closed` (`>= 2` rulings with earlier non-shelved blockers still open, L-0002); `ci-not-green`; `ci-absent`; watched module growth. New or grown alarms require `reviewer-diagnosis` (`PREMISE:` / `OBSERVATION:`) before the next adversarial call.
 - **Bounded Horizon Window (`window.mjs`, `metrics/windows.jsonl`)**: `open --horizon <2..12>` (at most one open window per phase, no silent extension) grants `H - 1` `slack` actor rounds, 1 `converging` round, then `gate-due` (refusing further `actor` calls exit `7` while `critic`/`judge`/`reviewer` remain open). Phase convergence is blocked while open. Close via `window.mjs close --verdict verified` (committed independent Critic or Judge convergence + green suite + green CI) or `--verdict reframed` (after `reviewer-diagnosis` citing `alarms: window-horizon:<phase>:<id>`). A `CONTINUE` ruling inside a window raises `window-horizon:<phase>:<id>`.
@@ -322,11 +273,10 @@ node scripts/owner-words.mjs metrics --records <records> [--phase <phase>] [--js
   - Emits async read-only `reviewer-architecture` (`FILE_TOOLS` on `[ws, wt]`, zero Bash, zero writes to `wt`, Codex refused). After `cadence.outerGrace` (default `2`) deliveries outside a window (or delta-scoped `T3`), `call.mjs actor` refuses exit `7` (narrowed to hotspot-intersecting packages while an async `reviewer-architecture` is active).
 - **SSOT checks (`ssot-check.mjs`, F-0014, D-0057)**: Rung-2 (`missing-doc`, `anchors`, `check` in clean detached worktrees) gates every branch push; Rung-3 `ssot-drift` warns on working branches and blocks protected pushes and `CONVERGED`/`PASS` trajectory appends under `--strict`. Attest entries via `ssot-check.mjs attest`.
 - **Phase close**: (1) `reviewer-subtraction` pass + subtraction rounds until zero prose comments and every requirement retains mechanism + test; (2) protected promotion via `gated-push.mjs`; (3) rule -> code -> test traceability check; (4) converged rules into authoritative docs; (5) `lessons/L-NNNN.md` (`applies-to: skill|product|both`); (6) Owner report quoting `next`'s `Measures` header verbatim.
-- **Supervised incremental release (`4a`, candidate under `D-0041`)**: bounded route alongside native convergence (`design/scoped-release.md`); requires separate root exact-bootstrap admission (`ir-admission/2`), fresh cross-vendor `SCOPE_CONVERGED` (`external-release-certificate/2`), exact full-suite/log, live dual-platform Linux/macOS CI, isolated Linux/macOS `BASE` replay, atomic host authority publication (`version-gate.mjs release`), and pre-switch `DELTA` owner-word replay with no-rewind rollback.
 
 ---
 
-## 12. Owner Interface & Intent Batches (`decisions.mjs`)
+## 11. Owner Interface & Intent Batches (`decisions.mjs`)
 
 - Questions come from Judge and Frame Reviewer in `out/decisions.json` and must pass `decisions.mjs validate` (question, `>= 2` distinct options, recommendation, no duplicates).
 - **Generation-Engine-First Sender Gate (`I-0005`, `F-0015`)**: `decisions.mjs send` hard-refuses (`exit 2`, `refused:`) unless `--from` matches `/^R-\d{4}-(?:reviewer|judge)(?:-[a-z0-9-]+)*$/`, and emits a non-blocking `screening:` notice if `metrics/handoffs.jsonl` lacks that hand-off ID. Never ask the owner derivable engineering questions before running `P-NNNN` + `reviewer-frame` / `reviewer-distill` + `judge-frame`.
@@ -336,11 +286,11 @@ node scripts/owner-words.mjs metrics --records <records> [--phase <phase>] [--js
 
 ---
 
-## 13. Full Enforcement Ladder Details & Portability
+## 12. Full Enforcement Ladder Details & Portability
 
 Every rule sits on the highest rung it can reach. Hard-gate admission requires both directions of proof in `scripts/test/` (turns a recorded real defect red, keeps legitimate historical samples green); un-admitted candidates stay screening.
 
-- **Rung 1 — Construction**: OS-scheduled `tick` from plain `X.Y.Z` release worktree; append-only owner-word capture/sync; fresh isolated workspace per call; allow-listed public views & sealed Judge records; confined frame reviewer (`claude --restricted` or audited `t3`/`paseo` non-`codex`); atomic single-tree hand-off commits; owned product paths only; single-source `loop.json` push config (`protected`, `gates.require`, `gates.remote`, redacted URLs); `version-gate.mjs tip` `VERSION`-only CAS commits; `codeTree` + runtime suite caching and leases; records-derived integration SHA & CAS branch fast-forward; `lib/blockers.mjs` disjoint blocker state lists (`opened`/`closed`/`shelved`/`carried`).
+- **Rung 1 — Construction**: OS-scheduled `tick` from plain `X.Y.Z` release worktree; append-only owner-word capture/sync; fresh isolated workspace per call; allow-listed public views & sealed Judge records; confined frame reviewer (`claude --restricted` or audited `paseo` non-`codex`); atomic single-tree hand-off commits; owned product paths only; single-source `loop.json` push config (`protected`, `gates.require`, `gates.remote`, redacted URLs); `version-gate.mjs tip` `VERSION`-only CAS commits; `codeTree` + runtime suite caching and leases; records-derived integration SHA & CAS branch fast-forward; `lib/blockers.mjs` disjoint blocker state lists (`opened`/`closed`/`shelved`/`carried`).
 - **Rung 2 — Hard gates**: exact-SHA green suite & `codeTree` verification (`--no-replace-objects`); `bench-gate.mjs` paired median bound; live forge-pinned CI (`github.com`, CodeCommit/CodeBuild) with single-destination remote enforcement; protected-branch convergence (Judge `CONVERGED` or independent no-dispute Critic `PASS`/`CONVERGED` under `judgeIndependence`) and strict SSOT; `call.mjs` access audit, frame prerequisite, alarm-diagnosis gate, 0-turn open substantive owner-word gate, `G1–G7` dispatch/lineage gates, and deterministic `lib/comments.mjs` admission; `records-check.mjs` index/blueprint/blocker-bar (`D-0018` `flow:`/`loss:`)/`raised-first:` checks; `decisions.mjs` intent-batch & outcome validation; `plan.mjs validate`; `lead-guard.mjs` `PreToolUse` confinement & nonce gate.
 - **Rung 3 — Screening**: trajectory alarms (`area-rounds`, `blocker-recurring`, `partly-closed`, `ci-not-green`, `ci-absent`, module growth); `loop.mjs` / `self-loop.mjs` host load bounds (`maxLoadRatio`, `minAvailableMemoryGB`), advancing cadence & returns per area, `Measures` header, idle-package & unchecked-release holds, missing intervention dispositions, `arch-facts` anti-rot & shrinking-safe churn, `owner-words.mjs metrics` replay & false-alarm counts, multi-product `tick` stalls & unregistered-repo discovery, `audit-access.mjs` shell-path & `duplicateSuiteRuns` screening.
 - **Rung 4 — Model judgment**: Lead task authoring, parallel track scheduling, and escalation decisions; Frame Reviewer diagnoses & proposals; Judge dispute arbitration & derivation rulings.

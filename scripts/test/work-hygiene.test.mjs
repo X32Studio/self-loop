@@ -132,7 +132,7 @@ test("reclaimWorkspacePayloads deletes heavy children including read-only files 
   put(ws, "brief.md", "brief\n");
   put(ws, "brief-shared.md", "shared\n");
   put(ws, "task.md", "task\n");
-  put(ws, "t3-prompt.md", "prompt\n");
+  put(ws, "child-prompt.md", "prompt\n");
 
   const res = reclaimWorkspacePayloads(ws);
   assert.equal(res.keptManifest, true);
@@ -140,7 +140,7 @@ test("reclaimWorkspacePayloads deletes heavy children including read-only files 
   assert.equal(existsSync(join(ws, "call.json")), true);
   for (const child of [
     "records", "purpose", "out", "wt", "suite.log.gz", "suite-receipt.json",
-    "arch-facts.json", "ssot-status.md", "brief.md", "brief-shared.md", "task.md", "t3-prompt.md",
+    "arch-facts.json", "ssot-status.md", "brief.md", "brief-shared.md", "task.md", "child-prompt.md",
   ]) {
     assert.equal(existsSync(join(ws, child)), false, `${child} should be removed`);
   }

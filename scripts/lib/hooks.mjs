@@ -8,12 +8,12 @@ import { parseArgs, UsageError } from "./args.mjs";
 import { command } from "./commands.mjs";
 import { ensureExcludeEntry, gitIgnoreTarget, removeExcludeEntry } from "./git-exclude.mjs";
 import { gitOk, run } from "./git-plumbing.mjs";
-import { geminiHome, t3AntigravityInstances, VERIFIED_ANTIGRAVITY_LS_VERSION } from "./antigravity.mjs";
+import { geminiHome, VERIFIED_ANTIGRAVITY_LS_VERSION } from "./antigravity.mjs";
 import { canonical, commonGitDir } from "./path-canonical.mjs";
 import { loadHookStore } from "./registry.mjs";
 
-export const HOOK_KEY = "self-loop";
-export const EXCLUDE_MARKER = "# self-loop managed: antigravity hooks";
+const HOOK_KEY = "self-loop";
+const EXCLUDE_MARKER = "# self-loop managed: antigravity hooks";
 export const ANTIGRAVITY_TEMPLATE = fileURLToPath(new URL("../../assets/antigravity/hooks.json", import.meta.url));
 const WORKSPACE_SKILL_DIRS = [".agents", ".agent", "_agents", "_agent"];
 
@@ -138,7 +138,7 @@ export function renderAntigravityHooks({ cfg = null, settings = null, ownerStore
   return { [HOOK_KEY]: renderTemplateValue(data[HOOK_KEY], vars) };
 }
 
-export const HARNESSES = Object.freeze({
+const HARNESSES = Object.freeze({
   antigravity: {
     render: renderAntigravityHooks,
     resolveTarget({ scope = "workspace", target = null, cfg = null, env = process.env, cwd = process.cwd() }) {
@@ -157,10 +157,6 @@ function getHarness(name) {
   const h = HARNESSES[name];
   if (!h) throw new UsageError(`--harness must be one of ${Object.keys(HARNESSES).join(", ")}, got ${JSON.stringify(name)}`);
   return h;
-}
-
-export function resolveHooksTarget({ harness, scope = "workspace", target = null, cfg = null, env = process.env, cwd = process.cwd() }) {
-  return getHarness(harness).resolveTarget({ scope, target, cfg, env, cwd });
 }
 
 function readJsonObject(file) {
@@ -397,12 +393,6 @@ export function checkHooks({ harness, scope = "workspace", target = null, cfg = 
       checkedFiles.add(canonical(agFile));
       checkSecondaryHooksFile(agFile, "ANTIGRAVITY_HOME", findings);
     }
-    for (const inst of t3AntigravityInstances({ env })) {
-      const key = canonical(inst.hooksFile);
-      if (checkedFiles.has(key)) continue;
-      checkedFiles.add(key);
-      checkSecondaryHooksFile(inst.hooksFile, `T3 Antigravity instance ${inst.id}`, findings);
-    }
   }
   if (env?.ANTIGRAVITY_LS_VERSION && env.ANTIGRAVITY_LS_VERSION !== VERIFIED_ANTIGRAVITY_LS_VERSION) {
     findings.push(`runtime version drift: ANTIGRAVITY_LS_VERSION=${env.ANTIGRAVITY_LS_VERSION} differs from verified ${VERIFIED_ANTIGRAVITY_LS_VERSION}; re-verify PreToolUse pass-through probe`);
@@ -416,8 +406,7 @@ export function checkAntigravityHooks({ cfg = null, env = process.env, cwd = pro
   const wsHooks = cfg?.product ? join(cfg.product, ".agents", "hooks.json") : null;
   const globalHooks = join(geminiHome(env), "config", "hooks.json");
   const agHooks = antigravityHomeHooksFile(env);
-  const instances = t3AntigravityInstances({ env });
-  const detected = Boolean((wsHooks && existsSync(wsHooks)) || existsSync(globalHooks) || (agHooks && existsSync(agHooks)) || instances.length > 0);
+  const detected = Boolean((wsHooks && existsSync(wsHooks)) || existsSync(globalHooks) || (agHooks && existsSync(agHooks)));
   if (!detected) return { detected: false, healthy: true, ok: true, harness: "antigravity", scope: null, findings: [] };
   const scope = wsHooks && existsSync(wsHooks) ? "workspace" : "global";
   const target = scope === "global" && !existsSync(globalHooks) && agHooks && existsSync(agHooks) ? agHooks : null;

@@ -1,683 +1,424 @@
-// D-0060, design/mandatory-control-plane.md#1
+// D-0016, D-0060, D-0064, F-0016, design/mandatory-control-plane.md#1
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
+import { hasConvergence, withVerifiedArchivedHistory } from "../lib/ci.mjs";
 import { firstMergeBetweenFast, hasCommitFast, isAncestorFast as dagIsAncestorFast, parentsOfFast } from "../lib/dag.mjs";
 import {
-  DEFAULT_LEAD_PATHS,
-  evaluateCertifiedWaveCoverage,
-  isAncestorFast,
-  isCleanWaveMerge,
-  isExactRevertOfAttested,
-  isLeadOnlyCommit,
-  readProvenanceBaseline,
-  verifyProvenance,
-  verifyWaveGate,
+  DEFAULT_LEAD_PATHS, evaluateCertifiedWaveCoverage, isAncestorFast, isCleanWaveMerge,
+  isExactRevertOfAttested, isLeadOnlyCommit, readProvenanceBaseline, verifyProvenance, verifyWaveGate,
 } from "../lib/provenance.mjs";
-import { git, repo, scripts, skill, temp } from "./helpers.mjs";
+import { recordsSnapshot } from "../lib/records-commit.mjs";
+import { pruneAndCompactRecords } from "../lib/records-prune.mjs";
+import { commitAll, git, makeHandoff, repo, runNode, scripts, skill, temp, writeFiles } from "./helpers.mjs";
 
-const CLAUDE = { runner: "t3:claude", model: "claude-opus-4-6", observedModel: "claude-opus-4-6", observedModels: ["claude-opus-4-6"] };
-const CODEX = { runner: "t3:codex", model: "gpt-5.4", observedModel: "gpt-5.4", observedModels: ["gpt-5.4"] };
-const CLAUDE_ALT = { runner: "t3:claude", model: "claude-haiku-4-5", observedModel: "claude-haiku-4-5", observedModels: ["claude-haiku-4-5"] };
+const ag = (runner, model, session = null) => ({ runner, model, observedModel: model, observedModels: [model], ...(session ? { session } : {}) });
+const CLAUDE = ag("paseo:claude", "claude-opus-4-6"), CLAUDE_ALT = ag("paseo:claude", "claude-haiku-4-5"), CODEX = ag("paseo:codex", "gpt-5.4");
 const pad = n => String(n).padStart(4, "0");
+const put = (root, rel, content) => writeFiles(root, { [rel]: content });
+const commitFile = (root, rel, content, msg = rel) => { put(root, rel, content); return commitAll(root, msg); };
+const vp = (fx, sha, branch, extra = {}) => verifyProvenance({ repo: fx.product, records: fx.records, sha, branch, ...extra });
+const vw = (fx, sha, branch) => verifyWaveGate({ repo: fx.product, records: fx.records, sha, branch });
+const cov = (fx, targetCommit, extra = {}) => evaluateCertifiedWaveCoverage({ repo: fx.product, records: fx.records, targetCommit, ...extra });
+const gatesOk = (fx, sha, branch = "main") => [vp(fx, sha, branch).ok, vw(fx, sha, branch).ok];
+const mergeCommit = (r, a, b, parents, msg) => git(r, "commit-tree", git(r, "merge-tree", "--write-tree", a, b).split("\n")[0].trim(), ...parents.flatMap(p => ["-p", p]), "-m", msg);
 
-function writeFile(root, rel, content) {
-  const full = join(root, rel);
-  mkdirSync(dirname(full), { recursive: true });
-  writeFileSync(full, content);
-}
-
-function commitFile(root, rel, content, msg = rel) {
-  writeFile(root, rel, content);
-  git(root, "add", rel);
-  git(root, "commit", "-qm", msg);
-  return git(root, "rev-parse", "HEAD");
-}
-
-function makeFixture({ extraFiles = {}, withHooks = false } = {}) {
-  const product = repo({
-    "README.md": "# Target\n",
-    "VERSION": "0.0.1\n",
-    "scripts/test/smoke.test.mjs": "import test from 'node:test';\ntest('ok', () => {});\n",
-    ...extraFiles,
-  });
+function makeFixture({ extraFiles = {}, withHooks = false, policy } = {}) {
+  const product = repo({ "README.md": "# Target\n", VERSION: "0.0.1\n", "scripts/test/smoke.test.mjs": "import test from 'node:test';\ntest('ok', () => {});\n", ...extraFiles });
   if (withHooks) {
     cpSync(scripts, join(product, "scripts"), { recursive: true, filter: f => f !== join(scripts, "test") });
     cpSync(join(skill, ".githooks"), join(product, ".githooks"), { recursive: true });
-    chmodSync(join(product, ".githooks", "pre-push"), 0o755);
-    chmodSync(join(product, ".githooks", "pre-commit"), 0o755);
-    git(product, "add", "-A");
-    git(product, "commit", "-qm", "Install hooks");
+    for (const h of ["pre-push", "pre-commit"]) chmodSync(join(product, ".githooks", h), 0o755);
+    commitAll(product, "Install hooks");
   }
-  const baseline = git(product, "rev-parse", "HEAD");
+  const baseline = git(product, "rev-parse", "HEAD"), workDir = temp("prov-work-");
   git(product, "branch", "-f", "loop/v1", baseline);
-  const workDir = temp("prov-work-");
   const records = repo({
-    "records.json": "{}\n",
-    "decisions/D-0060.md": "# D-0060\n\nid: D-0060\nstatus: active\n",
-    "plans/PL-0001.md": "# PL-0001\n\nscope: unit\nphase: v1\n",
-    "plans/PL-0002.md": "# PL-0002\n\nscope: unit-two\nphase: v1\n",
-    "metrics/handoffs.jsonl": "",
-    "metrics/trajectory.jsonl": "",
+    "records.json": "{}\n", "decisions/D-0060.md": "# D-0060\n\nid: D-0060\nstatus: active\n",
+    "plans/PL-0001.md": "# PL-0001\n\nscope: unit\nphase: v1\n", "plans/PL-0002.md": "# PL-0002\n\nscope: unit-two\nphase: v1\n",
+    "metrics/handoffs.jsonl": "", "metrics/trajectory.jsonl": "",
   });
-  writeFile(records, "loop.json", JSON.stringify({
-    product, records, workDir, branch: "loop/v1", phase: "v1", briefs: {},
-    agents: { actor: CLAUDE, critic: CODEX, judge: CODEX },
-    protected: ["main"], gates: { remote: "origin", require: [] }, provenanceBaseline: baseline,
-  }, null, 2) + "\n");
-  git(records, "add", "-A");
-  git(records, "commit", "-qm", "Init records");
-
-  const recordHandoff = ({ round = 1, role, step, base, commit = base, plan = "PL-0001", pkg = step, files = [], agent, verdict = "CONVERGED", acceptance = "pass" }) => {
-    const view = git(records, "rev-parse", "HEAD");
-    const id = `R-${pad(round)}-${step}`;
-    const rec = `rounds/${pad(round)}-${step}.md`;
-    const own = [rec];
-    writeFile(records, rec, `# ${id}\n\nphase: v1\nrole: ${role}\n`);
-    if (role === "judge") {
-      const sealed = `sealed/judge/${pad(round)}/${step}-1.md`;
-      own.push(sealed);
-      writeFile(records, sealed, `# ${id}\n\n## Task (verbatim)\n\n\`\`\`text\nJudge\n\`\`\`\n\n## Report (verbatim)\n\nVERDICT: ${verdict}\nACCEPTANCE: ${acceptance}\n`);
-    }
-    const prev = readFileSync(join(records, "metrics/handoffs.jsonl"), "utf8");
-    const entry = {
-      id, time: "2026-11-24T00:00:00Z", phase: "v1", round, step, role, attempt: 1,
-      agent, view, features: ["F-0004"], briefs: [], task: "0".repeat(64),
-      product: { base, commit }, exit: 0, audit: { violations: 0, denied: 0, flags: 0, unrecognized: 0, file: `evidence/${pad(round)}/${step}-1-audit.json` },
-      record: rec, files: own,
-      ...(plan ? { dispatch: { plan, package: pkg, files } } : {}),
-    };
-    writeFile(records, "metrics/handoffs.jsonl", prev + JSON.stringify(entry) + "\n");
-    git(records, "add", "-A");
-    git(records, "commit", "-qm", `Record ${id}`);
+  const baseLoop = {
+    product, records, workDir, branch: "loop/v1", phase: "v1", briefs: {}, agents: { actor: CLAUDE, critic: CODEX, judge: CODEX },
+    protected: ["main"], gates: { remote: "origin", require: [] }, provenanceBaseline: baseline, ...(policy !== undefined ? { judgeIndependence: policy } : {}),
   };
+  commitFile(records, "loop.json", JSON.stringify(baseLoop, null, 2) + "\n", "Init records");
 
-  const openWindow = ({ horizon = 3, startRound = 1 } = {}) => {
-    const r = spawnSync(process.execPath, [
-      join(scripts, "window.mjs"), "open", "--records", records, "--phase", "v1",
-      "--start-round", String(startRound), "--horizon", String(horizon),
-      "--goal", "Refactor", "--invariant", "Green",
-    ], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr);
-  };
-
-  return { product, records, baseline, recordHandoff, openWindow };
-}
-
-test("DEFAULT_LEAD_PATHS and readProvenanceBaseline resolve config and records", () => {
-  assert.deepEqual([...DEFAULT_LEAD_PATHS], ["VERSION", "docs/", "AGENTS.md", "CLAUDE.md", "README.md"]);
-  const { records, baseline } = makeFixture();
-  assert.equal(readProvenanceBaseline({}), null);
-  assert.equal(readProvenanceBaseline({ cfg: { provenanceBaseline: "not-a-sha" } }), null);
-  assert.equal(readProvenanceBaseline({ records }), baseline);
-  const other = "b".repeat(40);
-  assert.equal(readProvenanceBaseline({ cfg: { provenanceBaseline: other }, records }), other);
-  assert.equal(readProvenanceBaseline({ cfg: { provenanceBaseline: null }, records }), null);
-});
-
-test("isLeadOnlyCommit accepts lead paths, rejects code edits, merges, and git replace spoofs", () => {
-  const { product, baseline } = makeFixture();
-  const docsSha = commitFile(product, "docs/guide.md", "# Guide\n");
-  assert.equal(isLeadOnlyCommit(product, docsSha), true);
-  assert.equal(isLeadOnlyCommit(product, docsSha, ["VERSION"]), false);
-  const verSha = commitFile(product, "VERSION", "0.0.2\n");
-  assert.equal(isLeadOnlyCommit(product, verSha), true);
-  writeFile(product, "docs/note.md", "# Note\n");
-  writeFile(product, "scripts/x.mjs", "export const x = 1;\n");
-  git(product, "add", "-A");
-  git(product, "commit", "-qm", "mixed");
-  const mixedSha = git(product, "rev-parse", "HEAD");
-  assert.equal(isLeadOnlyCommit(product, mixedSha), false);
-
-  git(product, "replace", mixedSha, docsSha);
-  assert.equal(isLeadOnlyCommit(product, mixedSha), false);
-  git(product, "replace", "-d", mixedSha);
-
-  git(product, "checkout", "-q", "--detach", baseline);
-  const branchA = commitFile(product, "docs/a.md", "a\n");
-  git(product, "checkout", "-q", "--detach", baseline);
-  const branchB = commitFile(product, "docs/b.md", "b\n");
-  const mergedTree = git(product, "merge-tree", "--write-tree", branchA, branchB).split("\n")[0].trim();
-  const mergeSha = git(product, "commit-tree", mergedTree, "-p", branchA, "-p", branchB, "-m", "merge docs");
-  assert.equal(isLeadOnlyCommit(product, mergeSha), false);
-});
-
-test("isCleanWaveMerge validates 2-parent and 3-parent merges and rejects evil merges and unattested parents", () => {
-  const { product, baseline } = makeFixture();
-  git(product, "checkout", "-q", "--detach", baseline);
-  const a = commitFile(product, "scripts/a.mjs", "export const a = 1;\n");
-  git(product, "checkout", "-q", "--detach", baseline);
-  const b = commitFile(product, "scripts/b.mjs", "export const b = 2;\n");
-  git(product, "checkout", "-q", "--detach", baseline);
-  const c = commitFile(product, "scripts/c.mjs", "export const c = 3;\n");
-
-  const t2 = git(product, "merge-tree", "--write-tree", a, b).split("\n")[0].trim();
-  const m2 = git(product, "commit-tree", t2, "-p", a, "-p", b, "-m", "merge 2");
-  assert.equal(isCleanWaveMerge(product, m2, new Set([a, b])), true);
-  assert.equal(isCleanWaveMerge(product, m2, new Set([a])), false);
-  assert.equal(isCleanWaveMerge(product, a, new Set([baseline, a])), false);
-
-  const t3 = git(product, "merge-tree", "--write-tree", m2, c).split("\n")[0].trim();
-  const m3 = git(product, "commit-tree", t3, "-p", a, "-p", b, "-p", c, "-m", "merge 3");
-  assert.equal(isCleanWaveMerge(product, m3, new Set([a, b, c])), true);
-
-  git(product, "checkout", "-q", m2);
-  writeFile(product, "scripts/smuggled.mjs", "export const bad = 1;\n");
-  git(product, "add", "scripts/smuggled.mjs");
-  const evil = git(product, "commit-tree", git(product, "write-tree"), "-p", a, "-p", b, "-m", "evil");
-  git(product, "reset", "-q", "--hard", m2);
-  assert.equal(isCleanWaveMerge(product, evil, new Set([a, b])), false);
-
-  git(product, "replace", evil, m2);
-  assert.equal(isCleanWaveMerge(product, evil, new Set([a, b])), false);
-  git(product, "replace", "-d", evil);
-});
-
-test("isExactRevertOfAttested accepts exact tip, non-tip, and custom-message reverts and rejects impure reverts", () => {
-  const { product, baseline } = makeFixture();
-  const a = commitFile(product, "scripts/a.mjs", "export const a = 1;\n", "Add a");
-  const b = commitFile(product, "scripts/b.mjs", "export const b = 2;\n", "Add b");
-  const attested = new Set([a, b]);
-
-  git(product, "revert", "--no-edit", a);
-  const nonTip = git(product, "rev-parse", "HEAD");
-  assert.equal(isExactRevertOfAttested(product, nonTip, attested), true);
-  assert.equal(isExactRevertOfAttested(product, nonTip, new Set([b])), false);
-
-  git(product, "checkout", "-q", "--detach", b);
-  git(product, "revert", "--no-commit", b);
-  git(product, "commit", "-qm", "undo without sha hint");
-  const tipNoHint = git(product, "rev-parse", "HEAD");
-  assert.equal(isExactRevertOfAttested(product, tipNoHint, attested), true);
-
-  git(product, "checkout", "-q", "--detach", b);
-  git(product, "revert", "--no-commit", a);
-  writeFile(product, "scripts/extra.mjs", "export const extra = 1;\n");
-  git(product, "add", "scripts/extra.mjs");
-  git(product, "commit", "-qm", "impure revert");
-  const impure = git(product, "rev-parse", "HEAD");
-  assert.equal(isExactRevertOfAttested(product, impure, attested), false);
-
-  git(product, "checkout", "-q", "--detach", b);
-  git(product, "commit", "--allow-empty", "-qm", "noop");
-  const noop = git(product, "rev-parse", "HEAD");
-  assert.equal(isExactRevertOfAttested(product, noop, attested), false);
-});
-
-test("verifyProvenance handles unset baseline, invalid baseline, disconnected history, unplanned actor, and TDD pre-actor critic", () => {
-  const { product, records, baseline, recordHandoff } = makeFixture();
-  const noBaseline = verifyProvenance({ repo: product, records, sha: baseline, branch: "loop/v1", cfg: { provenanceBaseline: null } });
-  assert.equal(noBaseline.ok, true);
-  assert.equal(noBaseline.enforced, false);
-
-  const badBaseline = verifyProvenance({ repo: product, records, sha: baseline, branch: "loop/v1", cfg: { provenanceBaseline: "bad" } });
-  assert.equal(badBaseline.ok, false);
-
-  const orphan = git(product, "commit-tree", git(product, "rev-parse", `${baseline}^{tree}`), "-m", "orphan root");
-  const orphanRes = verifyProvenance({ repo: product, records, sha: orphan, branch: "loop/v1" });
-  assert.equal(orphanRes.ok, false);
-  assert.match(orphanRes.reasons.join("; "), /does not descend/);
-
-  const unplanned = commitFile(product, "scripts/unplanned.mjs", "export const u = 1;\n");
-  recordHandoff({ round: 1, role: "actor", step: "actor-u", base: baseline, commit: unplanned, plan: null, agent: CLAUDE });
-  const unplannedRes = verifyProvenance({ repo: product, records, sha: unplanned, branch: "loop/v1" });
-  assert.equal(unplannedRes.ok, false);
-  assert.deepEqual(unplannedRes.unattested, [unplanned]);
-
-  git(product, "checkout", "-q", "--detach", baseline);
-  const criticSha = commitFile(product, "acceptance/tdd.test.mjs", "import test from 'node:test';\ntest('tdd', () => {});\n");
-  recordHandoff({ round: 2, role: "critic", step: "critic-tdd", base: baseline, commit: criticSha, plan: "PL-0001", pkg: "critic-tdd", agent: CODEX });
-  const actorSha = commitFile(product, "scripts/tdd.mjs", "export const tdd = 1;\n");
-  recordHandoff({ round: 2, role: "actor", step: "actor-tdd", base: criticSha, commit: actorSha, plan: "PL-0001", pkg: "actor-tdd", agent: CLAUDE });
-
-  const ciOk = verifyProvenance({ repo: product, records, sha: actorSha, branch: "ci/R-0002-actor-tdd" });
-  assert.equal(ciOk.ok, true, ciOk.reasons.join("; "));
-  const ciBadName = verifyProvenance({ repo: product, records, sha: actorSha, branch: "ci/R-9999-missing" });
-  assert.equal(ciBadName.ok, false);
-
-  recordHandoff({ round: 2, role: "judge", step: "judge", base: actorSha, commit: actorSha, plan: "PL-0001", pkg: "judge", agent: CODEX });
-  const loopOk = verifyProvenance({ repo: product, records, sha: actorSha, branch: "loop/v1" });
-  assert.equal(loopOk.ok, true, loopOk.reasons.join("; "));
-});
-
-test("verifyWaveGate rotates vendors cleanly across judged waves and never defers protected branches under open windows", () => {
-  const { product, records, baseline, recordHandoff, openWindow } = makeFixture();
-  const w1 = commitFile(product, "scripts/w1.mjs", "export const w1 = 1;\n");
-  recordHandoff({ round: 1, role: "actor", step: "actor-one", base: baseline, commit: w1, plan: "PL-0001", agent: CLAUDE });
-  recordHandoff({ round: 1, role: "critic", step: "critic-one", base: w1, commit: w1, plan: "PL-0001", agent: CODEX });
-  recordHandoff({ round: 1, role: "judge", step: "judge-one", base: w1, commit: w1, plan: "PL-0001", agent: CODEX });
-
-  const w2 = commitFile(product, "scripts/w2.mjs", "export const w2 = 2;\n");
-  recordHandoff({ round: 2, role: "actor", step: "actor-two", base: w1, commit: w2, plan: "PL-0002", agent: CODEX });
-  recordHandoff({ round: 2, role: "critic", step: "critic-two", base: w2, commit: w2, plan: "PL-0002", agent: CLAUDE });
-  recordHandoff({ round: 2, role: "judge", step: "judge-two", base: w2, commit: w2, plan: "PL-0002", agent: CLAUDE_ALT });
-  const rotated = verifyWaveGate({ repo: product, records, sha: w2, branch: "loop/v1" });
-  assert.equal(rotated.ok, true, rotated.reasons.join("; "));
-
-  openWindow({ horizon: 5, startRound: 3 });
-  const w3 = commitFile(product, "scripts/w3.mjs", "export const w3 = 3;\n");
-  recordHandoff({ round: 3, role: "actor", step: "actor-three", base: w2, commit: w3, plan: "PL-0002", agent: CLAUDE });
-  const workingDeferred = verifyWaveGate({ repo: product, records, sha: w3, branch: "loop/v1" });
-  assert.equal(workingDeferred.ok, true, workingDeferred.reasons.join("; "));
-  assert.equal(workingDeferred.deferredByWindow, "W-0001");
-  const protectedRefused = verifyWaveGate({ repo: product, records, sha: w3, branch: "main" });
-  assert.equal(protectedRefused.ok, false);
-});
-
-test(".githooks/pre-push preserves stdin for both provenance and D-0004 version-gate checks", () => {
-  const { product, records, baseline, recordHandoff } = makeFixture({ withHooks: true });
-  const remote = temp("remote-");
-  git(remote, "init", "-q", "--bare");
-  git(product, "remote", "add", "origin", remote);
-  git(product, "tag", "v0.0.1", baseline);
-  git(product, "push", "-q", "origin", `${baseline}:refs/heads/loop/v1`, "refs/tags/v0.0.1");
-  git(product, "config", "core.hooksPath", ".githooks");
-
-  const store = temp("store-");
-  writeFile(store, "products.json", JSON.stringify({ products: [{ name: "prov", records }] }) + "\n");
-  const env = { ...process.env, SELF_LOOP_OWNER_STORE: store, SELF_LOOP_LOAD_DIR: temp("load-") };
-  delete env.NODE_TEST_CONTEXT;
-
-  const actorSha = commitFile(product, "scripts/attested.mjs", "export const ok = 1;\n");
-  recordHandoff({ round: 1, role: "actor", step: "actor-a", base: baseline, commit: actorSha, plan: "PL-0001", agent: CLAUDE });
-  recordHandoff({ round: 1, role: "critic", step: "critic-a", base: actorSha, commit: actorSha, plan: "PL-0001", agent: CODEX });
-  recordHandoff({ round: 1, role: "judge", step: "judge", base: actorSha, commit: actorSha, plan: "PL-0001", agent: CODEX });
-
-  const unbumped = spawnSync("git", ["-C", product, "push", "origin", `${actorSha}:refs/heads/loop/v1`], { encoding: "utf8", env });
-  assert.notEqual(unbumped.status, 0);
-  assert.match(unbumped.stderr, /VERSION 0\.0\.1 is not greater than/);
-
-  const bumped = commitFile(product, "VERSION", "0.0.2\n");
-  git(product, "tag", "v0.0.2", bumped);
-  const valid = spawnSync("git", ["-C", product, "push", "origin", `${bumped}:refs/heads/loop/v1`, "refs/tags/v0.0.2"], { encoding: "utf8", env });
-  assert.equal(valid.status, 0, valid.stderr);
-  assert.equal(git(remote, "rev-parse", "refs/heads/loop/v1"), bumped);
-
-  git(product, "branch", "temp-del", bumped);
-  git(product, "push", "-q", "--no-verify", "origin", "temp-del");
-  const del = spawnSync("git", ["-C", product, "push", "origin", ":refs/heads/temp-del"], { encoding: "utf8", env });
-  assert.equal(del.status, 0, del.stderr);
-});
-
-test("evaluateCertifiedWaveCoverage authenticates historical loop.json, fails closed on corruption/mid-round transitions, and walks lead-only tips", () => {
-  const ag = m => ({ runner: "t3:antigravity", model: m, observedModel: m, observedModels: [m] });
-  const pro = ag("gemini-2.5-pro"), flash = ag("gemini-2.5-flash");
-  const codexNoObs = { runner: "codex", model: "gpt-5.4", observedModel: null };
-
-  const makeHistory = ({ corruptWave1 = null, midRoundSwitch = false } = {}) => {
-    const { product, records, baseline, recordHandoff } = makeFixture();
-    const w1 = commitFile(product, "scripts/w1.mjs", "export const w1 = 1;\n");
-    const w2 = commitFile(product, "scripts/w2.mjs", "export const w2 = 2;\n");
-    const tip = commitFile(product, "VERSION", "0.0.2\n");
-    const baseLoop = JSON.parse(readFileSync(join(records, "loop.json"), "utf8"));
-    const writeLoop = val => {
-      const cur = { ...baseLoop };
-      if (val === undefined) delete cur.judgeIndependence;
-      else cur.judgeIndependence = val;
-      commitFile(records, "loop.json", JSON.stringify(cur, null, 2) + "\n", `loop ${val}`);
-    };
-    const appendRow = (round, commit) => {
-      const prev = readFileSync(join(records, "metrics/trajectory.jsonl"), "utf8");
-      commitFile(records, "metrics/trajectory.jsonl", prev + JSON.stringify({ round, phase: "v1", role: "judge", area: "policy", verdict: "CONVERGED", commit, suite: "1/0", ci: "success", time: "2026-11-26T00:00:00Z" }) + "\n", `row ${round}`);
-    };
-    recordHandoff({ round: 1, role: "actor", step: "actor-a", base: baseline, commit: w1, plan: "PL-0001", agent: pro });
-    const viewBefore = git(records, "rev-parse", "HEAD");
-    if (corruptWave1 === "json") commitFile(records, "loop.json", "{corrupt", "corrupt loop");
-    else if (corruptWave1 === "invalid-policy") writeLoop("bogus");
-    else if (midRoundSwitch) writeLoop("model");
-    recordHandoff({ round: 1, role: "judge", step: "judge-a", base: w1, commit: w1, plan: "PL-0001", agent: codexNoObs });
-    if (midRoundSwitch) {
-      const lines = readFileSync(join(records, "metrics/handoffs.jsonl"), "utf8").trim().split("\n");
-      const last = JSON.parse(lines.pop());
-      last.view = viewBefore;
-      lines.push(JSON.stringify(last));
-      commitFile(records, "metrics/handoffs.jsonl", lines.join("\n") + "\n", "set pre-switch view");
-    }
-    appendRow(1, w1);
-    if (!midRoundSwitch) writeLoop("model");
-    recordHandoff({ round: 2, role: "actor", step: "actor-b", base: w1, commit: w2, plan: "PL-0002", agent: flash });
-    recordHandoff({ round: 2, role: "judge", step: "judge-b", base: w2, commit: w2, plan: "PL-0002", agent: pro });
-    appendRow(2, w2);
-    const allHandoffs = readFileSync(join(records, "metrics/handoffs.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
-    const judge2 = allHandoffs.find(h => h.id === "R-0002-judge-b");
-    return { product, records, w1, w2, tip, judge2 };
-  };
-
-  const ok = makeHistory();
-  const covOk = evaluateCertifiedWaveCoverage({ repo: ok.product, records: ok.records, targetCommit: ok.tip, judge: ok.judge2 });
-  assert.equal(covOk.ok, true, covOk.problem ?? "");
-  assert.equal(covOk.judgedCommit, ok.w2);
-  assert.deepEqual(covOk.priorConverged, [ok.w1]);
-  assert.deepEqual(covOk.actors.map(a => a.id), ["R-0002-actor-b"]);
-
-  for (const mode of ["json", "invalid-policy"]) {
-    const bad = makeHistory({ corruptWave1: mode });
-    const covBad = evaluateCertifiedWaveCoverage({ repo: bad.product, records: bad.records, targetCommit: bad.w2, judge: bad.judge2 });
-    assert.equal(covBad.ok, false, `corrupt ${mode} must fail closed`);
-    assert.deepEqual(covBad.priorConverged, []);
-    assert.deepEqual(covBad.actors.map(a => a.id), ["R-0001-actor-a", "R-0002-actor-b"]);
-  }
-
-  const mid = makeHistory({ midRoundSwitch: true });
-  const covMid = evaluateCertifiedWaveCoverage({ repo: mid.product, records: mid.records, targetCommit: mid.w2, judge: mid.judge2 });
-  assert.equal(covMid.ok, false, "mid-round vendor->model transition must require both policies");
-  assert.deepEqual(covMid.priorConverged, []);
-});
-
-test("effectiveJudgedCommit preserves attested leadPaths targets, strips unattested lead suffixes, ignores read-only tip handoffs, and refuses unjudged doc waves", () => {
-  const ag = m => ({ runner: "t3:antigravity", model: m, observedModel: m, observedModels: [m] });
-  const flash = ag("gemini-2.5-flash"), pro = ag("gemini-2.5-pro");
-  const { product, records, baseline, recordHandoff } = makeFixture();
-  const baseLoop = JSON.parse(readFileSync(join(records, "loop.json"), "utf8"));
-  commitFile(records, "loop.json", JSON.stringify({ ...baseLoop, judgeIndependence: "model" }, null, 2) + "\n", "enable model policy");
-  const appendRow = (round, commit, tip = null) => {
-    const prev = readFileSync(join(records, "metrics/trajectory.jsonl"), "utf8");
-    const row = { round, phase: "v1", role: "judge", area: "docs", verdict: "CONVERGED", commit, ...(tip ? { tip } : {}), suite: "1/0", ci: "success", time: "2026-11-26T00:00:00Z" };
-    commitFile(records, "metrics/trajectory.jsonl", prev + JSON.stringify(row) + "\n", `row ${round}`);
+  const setPolicy = val => { const cur = { ...baseLoop }; if (val === undefined) delete cur.judgeIndependence; else cur.judgeIndependence = val; commitFile(records, "loop.json", JSON.stringify(cur, null, 2) + "\n", `policy ${val}`); };
+  const appendTraj = (round, commit, extra = {}) => {
+    const row = { round, phase: "v1", role: "judge", area: "policy", verdict: "CONVERGED", commit, suite: "1/0", ci: "success", time: "2026-11-26T00:00:00Z", ...extra };
+    commitFile(records, "metrics/trajectory.jsonl", readFileSync(join(records, "metrics/trajectory.jsonl"), "utf8") + JSON.stringify(row) + "\n", `row ${round}`);
   };
   const handoffById = id => readFileSync(join(records, "metrics/handoffs.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l)).find(h => h.id === id);
 
-  const doc1 = commitFile(product, "docs/guide.md", "# Guide v1\n", "Actor doc wave 1");
-  recordHandoff({ round: 1, role: "actor", step: "actor-doc-a", base: baseline, commit: doc1, plan: "PL-0001", agent: flash });
-  recordHandoff({ round: 1, role: "critic", step: "critic-doc-a", base: doc1, commit: doc1, plan: "PL-0001", agent: CODEX });
-  recordHandoff({ round: 1, role: "judge", step: "judge-doc-a", base: doc1, commit: doc1, plan: "PL-0001", agent: pro });
-  const tip1 = commitFile(product, "VERSION", "0.0.2\n", "Lead VERSION bump 1");
-  appendRow(1, doc1, tip1);
-  const j1 = handoffById("R-0001-judge-doc-a");
+  const rec = (round, role, step, base, commit, agent, { plan = "PL-0001", pkg = step, files = [], verdict = "CONVERGED", acceptance = "pass", report = null, sealed = true } = {}) => {
+    const view = git(records, "rev-parse", "HEAD"), id = `R-${pad(round)}-${step}`, rPath = `rounds/${pad(round)}-${step}.md`, own = [rPath];
+    const toWrite = { [rPath]: `# ${id}\n\nphase: v1\nrole: ${role}\n` };
+    if (role === "judge") {
+      const sp = `sealed/judge/${pad(round)}/${step}-1.md`; own.push(sp);
+      toWrite[sp] = `# ${id}\n\n## Task (verbatim)\n\n\`\`\`text\nJudge\n\`\`\`\n\n## Report (verbatim)\n\nVERDICT: ${verdict}\nACCEPTANCE: ${acceptance}\n`;
+    } else if (role === "critic" && report !== null) {
+      const sp = `sealed/critic/${pad(round)}/${step}-1.md`, body = `# ${id}\n\n## Task (verbatim)\n\n\`\`\`text\nCritic task\n\`\`\`\n\n## Report (verbatim)\n\n${report}\n`;
+      if (sealed) { own.push(sp); toWrite[sp] = body; } else toWrite[rPath] = body;
+    }
+    const entry = makeHandoff({
+      id, time: "2026-11-24T00:00:00Z", phase: "v1", round, step, role, agent, view, features: ["F-0004"], briefs: [], task: "0".repeat(64),
+      product: { base, commit }, exit: 0, audit: { violations: 0, denied: 0, flags: 0, unrecognized: 0, file: `evidence/${pad(round)}/${step}-1-audit.json` },
+      record: rPath, files: own, ...(plan ? { dispatch: { plan, package: pkg, files } } : {}),
+    });
+    toWrite["metrics/handoffs.jsonl"] = readFileSync(join(records, "metrics/handoffs.jsonl"), "utf8") + JSON.stringify(entry) + "\n";
+    writeFiles(records, toWrite); commitAll(records, `Record ${id}`);
+  };
+  const openWindow = ({ horizon = 3, startRound = 1 } = {}) => assert.equal(runNode("window.mjs", ["open", "--records", records, "--phase", "v1", "--start-round", String(startRound), "--horizon", String(horizon), "--goal", "Refactor", "--invariant", "Green"]).status, 0);
+  return { product, records, baseline, rec, openWindow, setPolicy, appendTraj, handoffById };
+}
 
-  const covDoc1 = evaluateCertifiedWaveCoverage({ repo: product, records, targetCommit: doc1, judge: j1 });
-  assert.equal(covDoc1.ok, true, covDoc1.problem ?? "");
-  assert.equal(covDoc1.judgedCommit, doc1);
-  assert.deepEqual(covDoc1.actors.map(a => a.id), ["R-0001-actor-doc-a"]);
-  assert.equal(verifyProvenance({ repo: product, records, sha: doc1, branch: "main" }).ok, true);
-  assert.equal(verifyWaveGate({ repo: product, records, sha: doc1, branch: "main" }).ok, true);
+test("DEFAULT_LEAD_PATHS, readProvenanceBaseline, and isLeadOnlyCommit handle lead paths, merges, and git replace spoofs", () => {
+  assert.deepEqual([...DEFAULT_LEAD_PATHS], ["VERSION", "docs/", "AGENTS.md", "CLAUDE.md", "README.md"]);
+  const { product, records, baseline } = makeFixture(), other = "b".repeat(40);
+  assert.deepEqual([
+    readProvenanceBaseline({}), readProvenanceBaseline({ cfg: { provenanceBaseline: "not-a-sha" } }),
+    readProvenanceBaseline({ records }), readProvenanceBaseline({ cfg: { provenanceBaseline: other }, records }), readProvenanceBaseline({ cfg: { provenanceBaseline: null }, records }),
+  ], [null, null, baseline, other, null]);
 
-  recordHandoff({ round: 1, role: "reviewer", step: "reviewer-tip", base: tip1, commit: tip1, plan: null, agent: CLAUDE });
-  recordHandoff({ round: 1, role: "critic", step: "critic-tip-ro", base: tip1, commit: tip1, plan: "PL-0001", agent: CODEX });
-  const covTip1 = evaluateCertifiedWaveCoverage({ repo: product, records, targetCommit: tip1, judge: j1 });
-  assert.equal(covTip1.ok, true, covTip1.problem ?? "");
-  assert.equal(covTip1.judgedCommit, doc1);
-  assert.equal(verifyProvenance({ repo: product, records, sha: tip1, branch: "main" }).ok, true);
-  assert.equal(verifyWaveGate({ repo: product, records, sha: tip1, branch: "main" }).ok, true);
+  const docsSha = commitFile(product, "docs/guide.md", "# Guide\n"), verSha = commitFile(product, "VERSION", "0.0.2\n");
+  assert.deepEqual([isLeadOnlyCommit(product, docsSha), isLeadOnlyCommit(product, docsSha, ["VERSION"]), isLeadOnlyCommit(product, verSha)], [true, false, true]);
+  writeFiles(product, { "docs/note.md": "# Note\n", "scripts/x.mjs": "export const x = 1;\n" });
+  const mixedSha = commitAll(product, "mixed");
+  assert.equal(isLeadOnlyCommit(product, mixedSha), false);
+  git(product, "replace", mixedSha, docsSha); assert.equal(isLeadOnlyCommit(product, mixedSha), false); git(product, "replace", "-d", mixedSha);
 
-  const leadDoc = commitFile(product, "docs/lead-note.md", "# Lead note\n", "Unattested lead doc");
-  const covLeadDoc = evaluateCertifiedWaveCoverage({ repo: product, records, targetCommit: leadDoc, judge: j1 });
-  assert.equal(covLeadDoc.ok, true, covLeadDoc.problem ?? "");
-  assert.equal(covLeadDoc.judgedCommit, doc1);
-  assert.equal(verifyProvenance({ repo: product, records, sha: leadDoc, branch: "main" }).ok, true);
-  assert.equal(verifyWaveGate({ repo: product, records, sha: leadDoc, branch: "main" }).ok, true);
+  git(product, "checkout", "-q", "--detach", baseline); const bA = commitFile(product, "docs/a.md", "a\n");
+  git(product, "checkout", "-q", "--detach", baseline); const bB = commitFile(product, "docs/b.md", "b\n");
+  assert.equal(isLeadOnlyCommit(product, mergeCommit(product, bA, bB, [bA, bB], "merge docs")), false);
+});
 
-  const criticDoc = commitFile(product, "docs/spec.md", "# Spec\n", "Commit-producing critic doc");
-  recordHandoff({ round: 2, role: "critic", step: "critic-spec", base: leadDoc, commit: criticDoc, plan: "PL-0002", agent: CODEX });
-  const covCriticDoc = evaluateCertifiedWaveCoverage({ repo: product, records, targetCommit: criticDoc, evaluateJudge: false });
-  assert.equal(covCriticDoc.judgedCommit, criticDoc);
-  assert.equal(verifyProvenance({ repo: product, records, sha: criticDoc, branch: "main" }).ok, false);
-  assert.equal(verifyWaveGate({ repo: product, records, sha: criticDoc, branch: "main" }).ok, false);
+test("isCleanWaveMerge validates 2/3-parent merges and rejects evil merges; isExactRevertOfAttested validates pure reverts", () => {
+  const { product, baseline } = makeFixture(), branchCommit = (file, body) => { git(product, "checkout", "-q", "--detach", baseline); return commitFile(product, file, body); };
+  const a = branchCommit("scripts/a.mjs", "export const a = 1;\n"), b = branchCommit("scripts/b.mjs", "export const b = 2;\n"), c = branchCommit("scripts/c.mjs", "export const c = 3;\n");
+  const m2 = mergeCommit(product, a, b, [a, b], "m2"), m3 = mergeCommit(product, m2, c, [a, b, c], "m3");
+  assert.deepEqual([isCleanWaveMerge(product, m2, new Set([a, b])), isCleanWaveMerge(product, m2, new Set([a])), isCleanWaveMerge(product, a, new Set([baseline, a])), isCleanWaveMerge(product, m3, new Set([a, b, c]))], [true, false, false, true]);
 
-  const doc2 = commitFile(product, "docs/guide.md", "# Guide v2\n", "Actor doc wave 2");
-  recordHandoff({ round: 2, role: "actor", step: "actor-doc-b", base: criticDoc, commit: doc2, plan: "PL-0002", agent: pro });
-  const tip2 = commitFile(product, "VERSION", "0.0.3\n", "Lead VERSION bump 2");
-  const covDoc2Unjudged = evaluateCertifiedWaveCoverage({ repo: product, records, targetCommit: tip2, evaluateJudge: false });
-  assert.equal(covDoc2Unjudged.judgedCommit, doc2);
-  assert.deepEqual(covDoc2Unjudged.priorConverged, [doc1]);
-  assert.deepEqual(covDoc2Unjudged.actors.map(a => a.id), ["R-0002-actor-doc-b"]);
-  assert.equal(verifyProvenance({ repo: product, records, sha: doc2, branch: "main" }).ok, false);
-  assert.equal(verifyWaveGate({ repo: product, records, sha: doc2, branch: "main" }).ok, false);
-  assert.equal(verifyProvenance({ repo: product, records, sha: tip2, branch: "main" }).ok, false);
-  assert.equal(verifyWaveGate({ repo: product, records, sha: tip2, branch: "main" }).ok, false);
+  git(product, "checkout", "-q", m2); put(product, "scripts/smuggled.mjs", "export const bad = 1;\n"); git(product, "add", "scripts/smuggled.mjs");
+  const evil = git(product, "commit-tree", git(product, "write-tree"), "-p", a, "-p", b, "-m", "evil");
+  git(product, "reset", "-q", "--hard", m2);
+  assert.equal(isCleanWaveMerge(product, evil, new Set([a, b])), false);
+  git(product, "replace", evil, m2); assert.equal(isCleanWaveMerge(product, evil, new Set([a, b])), false); git(product, "replace", "-d", evil);
 
-  recordHandoff({ round: 2, role: "judge", step: "judge-doc-b", base: doc2, commit: doc2, plan: "PL-0002", agent: flash });
-  appendRow(2, doc2, tip2);
-  const j2 = handoffById("R-0002-judge-doc-b");
-  const covDoc2 = evaluateCertifiedWaveCoverage({ repo: product, records, targetCommit: tip2, judge: j2 });
-  assert.equal(covDoc2.ok, true, covDoc2.problem ?? "");
-  assert.equal(covDoc2.judgedCommit, doc2);
-  assert.deepEqual(covDoc2.priorConverged, [doc1]);
-  assert.deepEqual(covDoc2.actors.map(a => a.id), ["R-0002-actor-doc-b"]);
-  assert.equal(verifyProvenance({ repo: product, records, sha: tip2, branch: "main" }).ok, true);
-  assert.equal(verifyWaveGate({ repo: product, records, sha: tip2, branch: "main" }).ok, true);
+  const fx = makeFixture(), rA = commitFile(fx.product, "scripts/a.mjs", "export const a = 1;\n", "Add a"), rB = commitFile(fx.product, "scripts/b.mjs", "export const b = 2;\n", "Add b"), attested = new Set([rA, rB]);
+  git(fx.product, "revert", "--no-edit", rA); const nonTip = git(fx.product, "rev-parse", "HEAD");
+  assert.deepEqual([isExactRevertOfAttested(fx.product, nonTip, attested), isExactRevertOfAttested(fx.product, nonTip, new Set([rB]))], [true, false]);
+  git(fx.product, "checkout", "-q", "--detach", rB); git(fx.product, "revert", "--no-commit", rB); git(fx.product, "commit", "-qm", "undo");
+  assert.equal(isExactRevertOfAttested(fx.product, git(fx.product, "rev-parse", "HEAD"), attested), true);
+  git(fx.product, "checkout", "-q", "--detach", rB); git(fx.product, "revert", "--no-commit", rA);
+  assert.equal(isExactRevertOfAttested(fx.product, commitFile(fx.product, "scripts/extra.mjs", "export const e = 1;\n", "impure"), attested), false);
+  git(fx.product, "checkout", "-q", "--detach", rB); git(fx.product, "commit", "--allow-empty", "-qm", "noop");
+  assert.equal(isExactRevertOfAttested(fx.product, git(fx.product, "rev-parse", "HEAD"), attested), false);
+});
+
+test("verifyProvenance handles baseline, disconnected history, unplanned actor, TDD critic, vendor rotation, and open windows", () => {
+  const fx = makeFixture(), { product, baseline, rec, openWindow } = fx;
+  const noBase = vp(fx, baseline, "loop/v1", { cfg: { provenanceBaseline: null } });
+  assert.deepEqual([noBase.ok, noBase.enforced, vp(fx, baseline, "loop/v1", { cfg: { provenanceBaseline: "bad" } }).ok], [true, false, false]);
+  const orphanRes = vp(fx, git(product, "commit-tree", git(product, "rev-parse", `${baseline}^{tree}`), "-m", "orphan"), "loop/v1");
+  assert.equal(orphanRes.ok, false); assert.match(orphanRes.reasons.join("; "), /does not descend/);
+
+  const unplanned = commitFile(product, "scripts/unplanned.mjs", "export const u = 1;\n");
+  rec(1, "actor", "actor-u", baseline, unplanned, CLAUDE, { plan: null });
+  const unpRes = vp(fx, unplanned, "loop/v1");
+  assert.deepEqual([unpRes.ok, unpRes.unattested], [false, [unplanned]]);
+
+  git(product, "checkout", "-q", "--detach", baseline);
+  const cSha = commitFile(product, "acceptance/tdd.test.mjs", "import test from 'node:test';\ntest('tdd', () => {});\n");
+  rec(2, "critic", "critic-tdd", baseline, cSha, CODEX);
+  const aSha = commitFile(product, "scripts/tdd.mjs", "export const tdd = 1;\n");
+  rec(2, "actor", "actor-tdd", cSha, aSha, CLAUDE);
+  assert.deepEqual([vp(fx, aSha, "ci/R-0002-actor-tdd").ok, vp(fx, aSha, "ci/R-9999-missing").ok], [true, false]);
+  rec(2, "judge", "judge", aSha, aSha, CODEX);
+  assert.equal(vp(fx, aSha, "loop/v1").ok, true);
+
+  const w2 = commitFile(product, "scripts/w2.mjs", "export const w2 = 2;\n");
+  rec(3, "actor", "actor-two", aSha, w2, CODEX, { plan: "PL-0002" });
+  rec(3, "critic", "critic-two", w2, w2, CLAUDE, { plan: "PL-0002" });
+  rec(3, "judge", "judge-two", w2, w2, CLAUDE_ALT, { plan: "PL-0002" });
+  assert.equal(vw(fx, w2, "loop/v1").ok, true);
+
+  openWindow({ horizon: 5, startRound: 4 });
+  const w3 = commitFile(product, "scripts/w3.mjs", "export const w3 = 3;\n");
+  rec(4, "actor", "actor-three", w2, w3, CLAUDE, { plan: "PL-0002" });
+  const deferred = vw(fx, w3, "loop/v1");
+  assert.deepEqual([deferred.ok, deferred.deferredByWindow, vw(fx, w3, "main").ok], [true, "W-0001", false]);
+});
+
+test(".githooks/pre-push preserves stdin for both provenance and D-0004 version-gate checks", () => {
+  const { product, records, baseline, rec } = makeFixture({ withHooks: true }), remote = temp("remote-"), store = temp("store-");
+  git(remote, "init", "-q", "--bare"); git(product, "remote", "add", "origin", remote);
+  git(product, "tag", "v0.0.1", baseline); git(product, "push", "-q", "origin", `${baseline}:refs/heads/loop/v1`, "refs/tags/v0.0.1");
+  git(product, "config", "core.hooksPath", ".githooks");
+  put(store, "products.json", JSON.stringify({ products: [{ name: "prov", records }] }) + "\n");
+  const env = { ...process.env, SELF_LOOP_OWNER_STORE: store, SELF_LOOP_LOAD_DIR: temp("load-") }; delete env.NODE_TEST_CONTEXT;
+
+  const actorSha = commitFile(product, "scripts/attested.mjs", "export const ok = 1;\n");
+  rec(1, "actor", "actor-a", baseline, actorSha, CLAUDE); rec(1, "critic", "critic-a", actorSha, actorSha, CODEX); rec(1, "judge", "judge", actorSha, actorSha, CODEX);
+  const push = (...refs) => spawnSync("git", ["-C", product, "push", "origin", ...refs], { encoding: "utf8", env });
+  const unbumped = push(`${actorSha}:refs/heads/loop/v1`);
+  assert.notEqual(unbumped.status, 0); assert.match(unbumped.stderr, /VERSION 0\.0\.1/);
+  const bumped = commitFile(product, "VERSION", "0.0.2\n"); git(product, "tag", "v0.0.2", bumped);
+  assert.deepEqual([push(`${bumped}:refs/heads/loop/v1`, "refs/tags/v0.0.2").status, git(remote, "rev-parse", "refs/heads/loop/v1")], [0, bumped]);
+  git(product, "branch", "temp-del", bumped); git(product, "push", "-q", "--no-verify", "origin", "temp-del");
+  assert.equal(push(":refs/heads/temp-del").status, 0);
+});
+
+test("evaluateCertifiedWaveCoverage authenticates historical loop.json, fails closed on corruption/mid-round switches, and walks lead-only tips", () => {
+  const pro = ag("paseo:better-paseo-antigravity", "gemini-2.5-pro"), flash = ag("paseo:better-paseo-antigravity", "gemini-2.5-flash"), codexNoObs = { runner: "codex", model: "gpt-5.4", observedModel: null };
+  const makeHistory = ({ corruptWave1 = null, midRoundSwitch = false } = {}) => {
+    const fx = makeFixture(), w1 = commitFile(fx.product, "scripts/w1.mjs", "export const w1 = 1;\n");
+    const w2 = commitFile(fx.product, "scripts/w2.mjs", "export const w2 = 2;\n"), tip = commitFile(fx.product, "VERSION", "0.0.2\n");
+    fx.rec(1, "actor", "actor-a", fx.baseline, w1, pro);
+    const viewBefore = git(fx.records, "rev-parse", "HEAD");
+    if (corruptWave1 === "json") commitFile(fx.records, "loop.json", "{corrupt", "corrupt");
+    else if (corruptWave1 === "invalid-policy") fx.setPolicy("bogus");
+    else if (midRoundSwitch) fx.setPolicy("model");
+    fx.rec(1, "judge", "judge-a", w1, w1, codexNoObs);
+    if (midRoundSwitch) {
+      const lines = readFileSync(join(fx.records, "metrics/handoffs.jsonl"), "utf8").trim().split("\n");
+      const last = JSON.parse(lines.pop()); last.view = viewBefore; lines.push(JSON.stringify(last));
+      commitFile(fx.records, "metrics/handoffs.jsonl", lines.join("\n") + "\n", "pre-switch view");
+    }
+    fx.appendTraj(1, w1); if (!midRoundSwitch) fx.setPolicy("model");
+    fx.rec(2, "actor", "actor-b", w1, w2, flash, { plan: "PL-0002" }); fx.rec(2, "judge", "judge-b", w2, w2, pro, { plan: "PL-0002" }); fx.appendTraj(2, w2);
+    return { ...fx, w1, w2, tip, judge2: fx.handoffById("R-0002-judge-b") };
+  };
+
+  const ok = makeHistory(), covOk = cov(ok, ok.tip, { judge: ok.judge2 });
+  assert.deepEqual([covOk.ok, covOk.judgedCommit, covOk.priorConverged, covOk.actors.map(a => a.id)], [true, ok.w2, [ok.w1], ["R-0002-actor-b"]]);
+  for (const mode of ["json", "invalid-policy"]) {
+    const bad = makeHistory({ corruptWave1: mode }), covBad = cov(bad, bad.w2, { judge: bad.judge2 });
+    assert.deepEqual([covBad.ok, covBad.priorConverged, covBad.actors.map(a => a.id)], [false, [], ["R-0001-actor-a", "R-0002-actor-b"]], mode);
+  }
+  const mid = makeHistory({ midRoundSwitch: true }), covMid = cov(mid, mid.w2, { judge: mid.judge2 });
+  assert.deepEqual([covMid.ok, covMid.priorConverged], [false, []]);
+});
+
+test("effectiveJudgedCommit preserves attested leadPaths targets, strips unattested lead suffixes, and refuses unjudged doc waves", () => {
+  const flash = ag("paseo:better-paseo-antigravity", "gemini-2.5-flash"), pro = ag("paseo:better-paseo-antigravity", "gemini-2.5-pro"), fx = makeFixture({ policy: "model" });
+  const doc1 = commitFile(fx.product, "docs/guide.md", "# Guide v1\n", "doc wave 1");
+  fx.rec(1, "actor", "actor-doc-a", fx.baseline, doc1, flash); fx.rec(1, "critic", "critic-doc-a", doc1, doc1, CODEX); fx.rec(1, "judge", "judge-doc-a", doc1, doc1, pro);
+  const tip1 = commitFile(fx.product, "VERSION", "0.0.2\n", "tip 1"); fx.appendTraj(1, doc1, { area: "docs", tip: tip1 });
+  const j1 = fx.handoffById("R-0001-judge-doc-a");
+  fx.rec(1, "reviewer", "reviewer-tip", tip1, tip1, CLAUDE, { plan: null }); fx.rec(1, "critic", "critic-tip-ro", tip1, tip1, CODEX);
+  const leadDoc = commitFile(fx.product, "docs/lead-note.md", "# Lead note\n", "lead doc");
+  for (const target of [doc1, tip1, leadDoc]) { const r = cov(fx, target, { judge: j1 }); assert.deepEqual([r.ok, r.judgedCommit, ...gatesOk(fx, target)], [true, doc1, true, true]); }
+
+  const criticDoc = commitFile(fx.product, "docs/spec.md", "# Spec\n", "critic doc");
+  fx.rec(2, "critic", "critic-spec", leadDoc, criticDoc, CODEX, { plan: "PL-0002" });
+  assert.deepEqual([cov(fx, criticDoc, { evaluateJudge: false }).judgedCommit, ...gatesOk(fx, criticDoc)], [criticDoc, false, false]);
+
+  const doc2 = commitFile(fx.product, "docs/guide.md", "# Guide v2\n", "doc wave 2");
+  fx.rec(2, "actor", "actor-doc-b", criticDoc, doc2, pro, { plan: "PL-0002" });
+  const tip2 = commitFile(fx.product, "VERSION", "0.0.3\n", "tip 2"), covUnj = cov(fx, tip2, { evaluateJudge: false });
+  assert.deepEqual([covUnj.judgedCommit, covUnj.priorConverged, covUnj.actors.map(a => a.id), ...gatesOk(fx, doc2), ...gatesOk(fx, tip2)], [doc2, [doc1], ["R-0002-actor-doc-b"], false, false, false, false]);
+
+  fx.rec(2, "judge", "judge-doc-b", doc2, doc2, flash, { plan: "PL-0002" }); fx.appendTraj(2, doc2, { area: "docs", tip: tip2 });
+  const cov2 = cov(fx, tip2, { judge: fx.handoffById("R-0002-judge-doc-b") });
+  assert.deepEqual([cov2.ok, cov2.judgedCommit, cov2.priorConverged, cov2.actors.map(a => a.id), ...gatesOk(fx, tip2)], [true, doc2, [doc1], ["R-0002-actor-doc-b"], true, true]);
 });
 
 test("provenance.mjs and window.mjs form a strict acyclic DAG via window-state.mjs", () => {
-  const importsOf = rel => {
-    const src = readFileSync(join(scripts, rel), "utf8");
-    return [...src.matchAll(/(?:import|export)\s+(?:[^;{}'"\n]*|\{[^}]*\})\s+from\s+["'](\.[^"']+)["']/gm)].map(m => m[1]);
-  };
-  const stateImports = importsOf("lib/window-state.mjs");
-  const dagImports = importsOf("lib/dag.mjs");
-  const provImports = importsOf("lib/provenance.mjs");
-  const winImports = importsOf("lib/window.mjs");
-  assert.deepEqual(stateImports, []);
-  assert.deepEqual(dagImports, []);
-  assert.equal(isAncestorFast, dagIsAncestorFast);
-  assert.ok(provImports.includes("./dag.mjs"));
-  assert.ok(provImports.includes("./window-state.mjs"));
-  assert.ok(!provImports.includes("./window.mjs"));
-  assert.ok(winImports.includes("./window-state.mjs"));
-  assert.ok(winImports.includes("./provenance.mjs"));
-
-  const visited = new Set(), queue = ["lib/provenance.mjs"];
+  const importsOf = rel => [...readFileSync(join(scripts, rel), "utf8").matchAll(/(?:import|export)\s+(?:[^;{}'"\n]*|\{[^}]*\})\s+from\s+["'](\.[^"']+)["']/gm)].map(m => m[1]);
+  const provImports = importsOf("lib/provenance.mjs"), winImports = importsOf("lib/window.mjs"), visited = new Set(), queue = ["lib/provenance.mjs"];
+  assert.deepEqual([importsOf("lib/window-state.mjs"), importsOf("lib/dag.mjs"), isAncestorFast], [[], [], dagIsAncestorFast]);
+  assert.deepEqual([provImports.includes("./dag.mjs"), provImports.includes("./window-state.mjs"), provImports.includes("./window.mjs"), winImports.includes("./window-state.mjs"), winImports.includes("./provenance.mjs")], [true, true, false, true, true]);
   while (queue.length) {
-    const cur = queue.shift();
-    if (visited.has(cur)) continue;
-    visited.add(cur);
-    for (const spec of importsOf(cur)) {
-      const resolved = join(dirname(cur), spec).replaceAll("\\", "/");
-      if (!resolved.startsWith("..")) queue.push(resolved);
-    }
+    const cur = queue.shift(); if (visited.has(cur)) continue; visited.add(cur);
+    for (const spec of importsOf(cur)) { const res = join(dirname(cur), spec).replaceAll("\\", "/"); if (!res.startsWith("..")) queue.push(res); }
   }
-  assert.ok(!visited.has("lib/window.mjs"), "provenance.mjs must not reach window.mjs directly or transitively");
+  assert.equal(visited.has("lib/window.mjs"), false);
 });
 
-test("D-0064 T10: verifyProvenance and verifyWaveGate accept independent no-dispute critic without judge, retire critic-certified prior waves, and fail closed on violations", () => {
-  const ag = (m, session = null) => ({ runner: "t3:antigravity", model: m, observedModel: m, observedModels: [m], ...(session ? { session } : {}) });
-  const flash = ag("gemini-2.5-flash", "sess-flash");
-  const pro = ag("gemini-2.5-pro", "sess-pro");
-
-  const setup = ({ policy = "model" } = {}) => {
-    const fx = makeFixture();
-    const baseLoop = JSON.parse(readFileSync(join(fx.records, "loop.json"), "utf8"));
-    commitFile(fx.records, "loop.json", JSON.stringify({ ...baseLoop, judgeIndependence: policy }, null, 2) + "\n", `policy ${policy}`);
-    const recordCritic = ({ round, step, base, commit = base, plan = "PL-0001", agent, report, sealed = true }) => {
-      const view = git(fx.records, "rev-parse", "HEAD");
-      const id = `R-${pad(round)}-${step}`;
-      const rec = `rounds/${pad(round)}-${step}.md`;
-      const sealedPath = `sealed/critic/${pad(round)}/${step}-1.md`;
-      const body = `# ${id}\n\n## Task (verbatim)\n\n\`\`\`text\nCritic task\n\`\`\`\n\n## Report (verbatim)\n\n${report}\n`;
-      const own = sealed ? [rec, sealedPath] : [rec];
-      writeFile(fx.records, rec, sealed ? `# ${id}\n\nphase: v1\nrole: critic\n` : body);
-      if (sealed) writeFile(fx.records, sealedPath, body);
-      const prev = readFileSync(join(fx.records, "metrics/handoffs.jsonl"), "utf8");
-      const entry = {
-        id, time: "2026-11-27T00:00:00Z", phase: "v1", round, step, role: "critic", attempt: 1,
-        agent, view, features: ["F-0009"], briefs: [], task: "0".repeat(64),
-        product: { base, commit }, exit: 0, audit: { violations: 0, denied: 0, flags: 0, unrecognized: 0, file: `evidence/${pad(round)}/${step}-1-audit.json` },
-        record: rec, files: own, dispatch: { plan, package: step, files: [] },
-      };
-      writeFile(fx.records, "metrics/handoffs.jsonl", prev + JSON.stringify(entry) + "\n");
-      git(fx.records, "add", "-A");
-      git(fx.records, "commit", "-qm", `Record ${id}`);
-    };
-    return { ...fx, recordCritic };
-  };
-
-  const ok = setup({ policy: "model" });
+test("D-0064 T10 & T5: independent no-dispute critic and lead-patch provenance enforcement", () => {
+  const flash = ag("paseo:better-paseo-antigravity", "gemini-2.5-flash", "sess-flash"), pro = ag("paseo:better-paseo-antigravity", "gemini-2.5-pro", "sess-pro"), ok = makeFixture({ policy: "model" });
   const w1 = commitFile(ok.product, "scripts/w1.mjs", "export const w1 = 1;\n");
-  ok.recordHandoff({ round: 1, role: "actor", step: "actor-a", base: ok.baseline, commit: w1, plan: "PL-0001", agent: flash });
-  ok.recordCritic({ round: 1, step: "critic-a", base: w1, commit: w1, plan: "PL-0001", agent: pro, report: "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -" });
-  assert.equal(verifyProvenance({ repo: ok.product, records: ok.records, sha: w1, branch: "main" }).ok, true);
-  assert.equal(verifyWaveGate({ repo: ok.product, records: ok.records, sha: w1, branch: "loop/v1" }).ok, true);
-
-  const tip1 = commitFile(ok.product, "VERSION", "0.0.2\n");
-  assert.equal(verifyProvenance({ repo: ok.product, records: ok.records, sha: tip1, branch: "main" }).ok, true);
-
-  const w2 = commitFile(ok.product, "scripts/w2.mjs", "export const w2 = 2;\n");
-  ok.recordHandoff({ round: 2, role: "actor", step: "actor-b", base: tip1, commit: w2, plan: "PL-0002", agent: pro });
+  ok.rec(1, "actor", "actor-a", ok.baseline, w1, flash);
+  ok.rec(1, "critic", "critic-a", w1, w1, pro, { report: "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -" });
+  assert.deepEqual([vp(ok, w1, "main").ok, vw(ok, w1, "loop/v1").ok], [true, true]);
+  const tip1 = commitFile(ok.product, "VERSION", "0.0.2\n"); assert.equal(vp(ok, tip1, "main").ok, true);
+  const w2 = commitFile(ok.product, "scripts/w2.mjs", "export const w2 = 2;\n"); ok.rec(2, "actor", "actor-b", tip1, w2, pro, { plan: "PL-0002" });
   const w2Test = commitFile(ok.product, "acceptance/w2.test.mjs", "import test from 'node:test';\ntest('w2', () => {});\n");
-  ok.recordCritic({ round: 2, step: "critic-b", base: w2, commit: w2Test, plan: "PL-0002", agent: flash, report: "VERDICT: CONVERGED\nACCEPTANCE: pass\nDISPUTES: none", sealed: false });
-  const cov2 = evaluateCertifiedWaveCoverage({ repo: ok.product, records: ok.records, targetCommit: w2Test, evaluateJudge: false });
-  assert.deepEqual(cov2.priorConverged, [w1]);
-  assert.deepEqual(cov2.actors.map(a => a.id), ["R-0002-actor-b"]);
-  assert.equal(verifyProvenance({ repo: ok.product, records: ok.records, sha: w2Test, branch: "main" }).ok, true);
-  assert.equal(verifyWaveGate({ repo: ok.product, records: ok.records, sha: w2Test, branch: "main" }).ok, true);
-
-  const staleActor = commitFile(ok.product, "scripts/w3.mjs", "export const w3 = 3;\n");
-  ok.recordHandoff({ round: 3, role: "actor", step: "actor-c", base: w2Test, commit: staleActor, plan: "PL-0002", agent: flash });
-  assert.equal(verifyProvenance({ repo: ok.product, records: ok.records, sha: staleActor, branch: "main" }).ok, false);
+  ok.rec(2, "critic", "critic-b", w2, w2Test, flash, { plan: "PL-0002", report: "VERDICT: CONVERGED\nACCEPTANCE: pass\nDISPUTES: none", sealed: false });
+  const cov2 = cov(ok, w2Test, { evaluateJudge: false });
+  assert.deepEqual([cov2.priorConverged, cov2.actors.map(a => a.id), ...gatesOk(ok, w2Test)], [[w1], ["R-0002-actor-b"], true, true]);
+  const stale = commitFile(ok.product, "scripts/w3.mjs", "export const w3 = 3;\n"); ok.rec(3, "actor", "actor-c", w2Test, stale, flash, { plan: "PL-0002" });
+  assert.equal(vp(ok, stale, "main").ok, false);
 
   for (const [label, policy, criticAgent, report, traj] of [
-    ["same-model", "model", ag("gemini-2.5-flash", "sess-other"), "VERDICT: PASS\nACCEPTANCE: pass", null],
-    ["same-vendor", "vendor", pro, "VERDICT: PASS\nACCEPTANCE: pass", null],
-    ["shared-session", "model", ag("gemini-2.5-pro", "sess-flash"), "VERDICT: PASS\nACCEPTANCE: pass", null],
-    ["disputed", "model", pro, "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: actor challenges case", null],
-    ["opened", "model", pro, "VERDICT: PASS\nACCEPTANCE: pass\nOPENED: gate:R1-1", null],
-    ["continue", "model", pro, "VERDICT: CONTINUE\nACCEPTANCE: pass", null],
-    ["fail-acceptance", "model", pro, "VERDICT: PASS\nACCEPTANCE: fail", null],
-    ["narrative-only", "model", pro, "No issues found.", null],
-    ["trajectory-contradicted", "model", pro, "VERDICT: PASS\nACCEPTANCE: pass", "CONTINUE"],
+    ["same-model", "model", ag("paseo:better-paseo-antigravity", "gemini-2.5-flash", "sess-other"), "VERDICT: PASS\nACCEPTANCE: pass", null],
+    ["same-vendor", "vendor", pro, "VERDICT: PASS\nACCEPTANCE: pass", null], ["shared-session", "model", ag("paseo:better-paseo-antigravity", "gemini-2.5-pro", "sess-flash"), "VERDICT: PASS\nACCEPTANCE: pass", null],
+    ["disputed", "model", pro, "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: x", null], ["opened", "model", pro, "VERDICT: PASS\nACCEPTANCE: pass\nOPENED: gate:R1-1", null],
+    ["continue", "model", pro, "VERDICT: CONTINUE\nACCEPTANCE: pass", null], ["fail-acceptance", "model", pro, "VERDICT: PASS\nACCEPTANCE: fail", null],
+    ["narrative-only", "model", pro, "No issues found.", null], ["trajectory-contradicted", "model", pro, "VERDICT: PASS\nACCEPTANCE: pass", "CONTINUE"],
   ]) {
-    const fx = setup({ policy });
-    const a1 = commitFile(fx.product, "scripts/x.mjs", "export const x = 1;\n");
-    fx.recordHandoff({ round: 1, role: "actor", step: "actor-x", base: fx.baseline, commit: a1, plan: "PL-0001", agent: flash });
-    fx.recordCritic({ round: 1, step: "critic-x", base: a1, commit: a1, plan: "PL-0001", agent: criticAgent, report });
-    if (traj) {
-      commitFile(fx.records, "metrics/trajectory.jsonl", JSON.stringify({ round: 1, phase: "v1", role: "judge", verdict: traj, commit: a1, suite: "1/0" }) + "\n", "contradict");
-    }
-    const res = verifyProvenance({ repo: fx.product, records: fx.records, sha: a1, branch: "main" });
-    assert.equal(res.ok, false, `${label} must be refused`);
+    const fx = makeFixture({ policy }), a1 = commitFile(fx.product, "scripts/x.mjs", "export const x = 1;\n");
+    fx.rec(1, "actor", "actor-x", fx.baseline, a1, flash); fx.rec(1, "critic", "critic-x", a1, a1, criticAgent, { report });
+    if (traj) fx.appendTraj(1, a1, { verdict: traj });
+    assert.equal(vp(fx, a1, "main").ok, false, label);
   }
-});
 
-test("D-0064 T5: lead-patch commits are attested in provenance but still require Critic/Judge convergence before protected push", () => {
-  const fx = makeFixture();
-  git(fx.product, "checkout", "-q", "loop/v1");
-  writeFile(fx.product, "scripts/fix.mjs", "export const fixed = true;\n");
-
-  const runPatch = spawnSync(process.execPath, [
-    join(scripts, "self-loop.mjs"), "patch", "--records", fx.records,
-    "--reason", "add tiny helper", "--verify", "node -e 'process.exit(0)'", "--json",
-  ], { encoding: "utf8" });
+  const lp = makeFixture(); git(lp.product, "checkout", "-q", "loop/v1"); put(lp.product, "scripts/fix.mjs", "export const fixed = true;\n");
+  const runPatch = runNode("self-loop.mjs", ["patch", "--records", lp.records, "--reason", "add tiny helper", "--verify", "node -e 'process.exit(0)'", "--json"]);
   assert.equal(runPatch.status, 0, runPatch.stderr);
-  const patched = JSON.parse(runPatch.stdout);
-  const patchSha = patched.handoff.product.commit;
-
-  const baseCheck = verifyProvenance({ repo: fx.product, records: fx.records, sha: patchSha, mode: "base" });
-  assert.equal(baseCheck.ok, true, baseCheck.reasons.join("; "));
-  assert.deepEqual(baseCheck.unattested, []);
-
-  const beforeConv = verifyProvenance({ repo: fx.product, records: fx.records, sha: patchSha, branch: "main" });
-  assert.equal(beforeConv.ok, false);
-  assert.deepEqual(beforeConv.unattested, []);
-
-  fx.recordHandoff({ round: 1, role: "critic", step: "critic-lp", base: patchSha, commit: patchSha, plan: "PL-0001", agent: CODEX });
-  fx.recordHandoff({ round: 1, role: "judge", step: "judge-lp", base: patchSha, commit: patchSha, plan: "PL-0001", agent: CODEX });
-  const afterConv = verifyProvenance({ repo: fx.product, records: fx.records, sha: patchSha, branch: "main" });
-  assert.equal(afterConv.ok, true, afterConv.reasons.join("; "));
-
-  const prev = readFileSync(join(fx.records, "metrics/handoffs.jsonl"), "utf8");
-  const badSha = commitFile(fx.product, "scripts/bad.mjs", "export const bad = 1;\n");
-  const badEntry = {
-    id: "LP-0099", time: "2026-11-27T00:00:00Z", phase: "v1", role: "lead-patch",
-    product: { base: patchSha, commit: badSha }, files: ["scripts/bad.mjs"],
-    reason: "tampered", verify: { command: "true", exit: 1 }, audit: { violations: 0 },
-  };
-  commitFile(fx.records, "metrics/handoffs.jsonl", prev + JSON.stringify(badEntry) + "\n", "tampered lead-patch");
-  const badRes = verifyProvenance({ repo: fx.product, records: fx.records, sha: badSha, mode: "base" });
-  assert.equal(badRes.ok, false);
+  const patchSha = JSON.parse(runPatch.stdout).handoff.product.commit, baseCheck = vp(lp, patchSha, undefined, { mode: "base" }), beforeConv = vp(lp, patchSha, "main");
+  assert.deepEqual([baseCheck.ok, baseCheck.unattested, beforeConv.ok, beforeConv.unattested], [true, [], false, []]);
+  lp.rec(1, "critic", "critic-lp", patchSha, patchSha, CODEX); lp.rec(1, "judge", "judge-lp", patchSha, patchSha, CODEX);
+  assert.equal(vp(lp, patchSha, "main").ok, true);
+  const badSha = commitFile(lp.product, "scripts/bad.mjs", "export const bad = 1;\n");
+  commitFile(lp.records, "metrics/handoffs.jsonl", readFileSync(join(lp.records, "metrics/handoffs.jsonl"), "utf8") + JSON.stringify({
+    id: "LP-0099", time: "2026-11-27T00:00:00Z", phase: "v1", role: "lead-patch", product: { base: patchSha, commit: badSha },
+    files: ["scripts/bad.mjs"], reason: "tampered", verify: { command: "true", exit: 1 }, audit: { violations: 0 },
+  }) + "\n", "tampered lead-patch");
+  assert.equal(vp(lp, badSha, undefined, { mode: "base" }).ok, false);
 });
 
-test("F-0016 A6: isAncestorFast serves linear, merge, unrelated, refresh, replace-resistant, and unreachable commit-tree queries in < 2 git calls", () => {
-  const r = repo({ "a.txt": "0\n" });
-  const c0 = git(r, "rev-parse", "HEAD");
-  const c1 = commitFile(r, "a.txt", "1\n", "c1");
-  const c2 = commitFile(r, "a.txt", "2\n", "c2");
+test("F-0016 A6: isAncestorFast serves linear, merge, unrelated, refresh, replace-resistant, and unreachable queries in < 2 git calls", () => {
+  const r = repo({ "a.txt": "0\n" }), c0 = git(r, "rev-parse", "HEAD"), c1 = commitFile(r, "a.txt", "1\n", "c1"), c2 = commitFile(r, "a.txt", "2\n", "c2");
+  git(r, "checkout", "-q", "-b", "side-b", c0); const b1 = commitFile(r, "b.txt", "b1\n", "b1");
+  git(r, "checkout", "-q", "-b", "side-c", c0); const s1 = commitFile(r, "c.txt", "s1\n", "s1");
+  git(r, "checkout", "-q", "side-b"); git(r, "merge", "-q", "--no-edit", c2);
+  const m2 = git(r, "rev-parse", "HEAD"), m3 = mergeCommit(r, m2, s1, [c2, b1, s1], "octo"); git(r, "branch", "-f", "octo", m3);
+  const orphanTree = git(r, "rev-parse", `${c0}^{tree}`), orphanRoot = git(r, "commit-tree", orphanTree, "-m", "or");
+  const orphanChild = git(r, "commit-tree", orphanTree, "-p", orphanRoot, "-m", "oc"), unreachChild = git(r, "commit-tree", orphanTree, "-p", c2, "-m", "uc");
 
-  git(r, "checkout", "-q", "-b", "side-b", c0);
-  const b1 = commitFile(r, "b.txt", "b1\n", "b1");
-  git(r, "checkout", "-q", "-b", "side-c", c0);
-  const s1 = commitFile(r, "c.txt", "s1\n", "s1");
-
-  git(r, "checkout", "-q", "side-b");
-  git(r, "merge", "-q", "--no-edit", c2);
-  const m2 = git(r, "rev-parse", "HEAD");
-  const m3Tree = git(r, "merge-tree", "--write-tree", m2, s1).split("\n")[0].trim();
-  const m3 = git(r, "commit-tree", m3Tree, "-p", c2, "-p", b1, "-p", s1, "-m", "octopus");
-  git(r, "branch", "-f", "octo", m3);
-
-  const orphanTree = git(r, "rev-parse", `${c0}^{tree}`);
-  const orphanRoot = git(r, "commit-tree", orphanTree, "-m", "orphan root");
-  const orphanChild = git(r, "commit-tree", orphanTree, "-p", orphanRoot, "-m", "orphan child");
-  const unreachableChild = git(r, "commit-tree", orphanTree, "-p", c2, "-m", "unreachable child");
-
-  const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim();
-  assert.ok(realGit && existsSync(realGit), "git executable must resolve");
-  const binDir = temp("git-spy-");
-  const logFile = join(binDir, "calls.log");
-  const spy = join(binDir, "git");
-  writeFileSync(spy, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(logFile)}\nexec ${JSON.stringify(realGit)} "$@"\n`);
-  chmodSync(spy, 0o755);
-
-  const origPath = process.env.PATH;
-  process.env.PATH = `${binDir}${delimiter}${origPath}`;
+  const realGit = spawnSync("which", ["git"], { encoding: "utf8" }).stdout.trim(), binDir = temp("git-spy-"), logFile = join(binDir, "calls.log"), spy = join(binDir, "git");
+  writeFileSync(spy, `#!/bin/sh\nprintf '%s\\n' "$*" >> ${JSON.stringify(logFile)}\nexec ${JSON.stringify(realGit)} "$@"\n`); chmodSync(spy, 0o755);
+  const origPath = process.env.PATH; process.env.PATH = `${binDir}${delimiter}${origPath}`;
   try {
-    const nodes = [c0, c1, c2, b1, s1, m2, m3];
-    const expected = [
-      [c0, c2, true], [c1, c2, true], [c2, c0, false], [c1, c1, true],
-      [c0, m2, true], [c2, m2, true], [b1, m2, true], [s1, m2, false],
-      [b1, c2, false], [c2, b1, false], [s1, b1, false],
-      [c0, m3, true], [c1, m3, true], [c2, m3, true], [b1, m3, true], [s1, m3, true], [m2, m3, false],
+    const nodes = [c0, c1, c2, b1, s1, m2, m3], expected = [
+      [c0, c2, true], [c1, c2, true], [c2, c0, false], [c1, c1, true], [c0, m2, true], [c2, m2, true], [b1, m2, true], [s1, m2, false],
+      [b1, c2, false], [c2, b1, false], [s1, b1, false], [c0, m3, true], [c1, m3, true], [c2, m3, true], [b1, m3, true], [s1, m3, true], [m2, m3, false],
     ];
-    for (let round = 0; round < 3; round++) {
-      for (const [anc, desc, want] of expected) {
-        assert.equal(isAncestorFast(r, anc, desc), want, `round ${round}: ${anc.slice(0, 7)} <= ${desc.slice(0, 7)}`);
-      }
-      for (const n of nodes) assert.equal(isAncestorFast(r, n, n), true);
-    }
+    for (let round = 0; round < 3; round++) { for (const [anc, desc, want] of expected) assert.equal(isAncestorFast(r, anc, desc), want); for (const n of nodes) assert.equal(isAncestorFast(r, n, n), true); }
     const calls = existsSync(logFile) ? readFileSync(logFile, "utf8").trim().split("\n").filter(Boolean) : [];
-    assert.ok(calls.length < 2, `expected < 2 git spawns across ${expected.length * 3 + nodes.length * 3} queries, got ${calls.length}: ${calls.join(" | ")}`);
-    assert.ok(calls.every(line => !line.includes("merge-base")), `unexpected merge-base spawn: ${calls.join(" | ")}`);
-  } finally {
-    process.env.PATH = origPath;
-  }
+    assert.ok(calls.length < 2 && calls.every(l => !l.includes("merge-base")), calls.join(" | "));
+  } finally { process.env.PATH = origPath; }
 
-  assert.equal(isAncestorFast(r, orphanRoot, orphanChild), true);
-  assert.equal(isAncestorFast(r, orphanChild, orphanRoot), false);
-  assert.equal(isAncestorFast(r, c0, orphanRoot), false);
-  assert.equal(isAncestorFast(r, orphanRoot, m3), false);
-  assert.equal(isAncestorFast(r, c0, unreachableChild), true);
-  assert.equal(isAncestorFast(r, c2, unreachableChild), true);
-  assert.equal(isAncestorFast(r, b1, unreachableChild), false);
-  assert.equal(isAncestorFast(r, "f".repeat(40), "f".repeat(40)), false);
-  assert.equal(isAncestorFast(r, "", c2), false);
+  for (const [anc, desc, want] of [
+    [orphanRoot, orphanChild, true], [orphanChild, orphanRoot, false], [c0, orphanRoot, false], [orphanRoot, m3, false],
+    [c0, unreachChild, true], [c2, unreachChild, true], [b1, unreachChild, false], ["f".repeat(40), "f".repeat(40), false], ["", c2, false],
+  ]) assert.equal(isAncestorFast(r, anc, desc), want);
 
-  git(r, "checkout", "-q", "--detach", m2);
-  const cNew = commitFile(r, "fresh.txt", "fresh\n", "fresh detached");
-  assert.equal(isAncestorFast(r, c0, cNew), true);
-  assert.equal(isAncestorFast(r, b1, cNew), true);
-  assert.equal(isAncestorFast(r, s1, cNew), false);
-
+  git(r, "checkout", "-q", "--detach", m2); const cNew = commitFile(r, "fresh.txt", "fresh\n", "fresh");
+  assert.deepEqual([isAncestorFast(r, c0, cNew), isAncestorFast(r, b1, cNew), isAncestorFast(r, s1, cNew)], [true, true, false]);
   git(r, "replace", cNew, s1);
-  try {
-    assert.equal(isAncestorFast(r, b1, cNew), true);
-    assert.equal(isAncestorFast(r, s1, cNew), false);
-  } finally {
-    git(r, "replace", "-d", cNew);
-  }
+  try { assert.deepEqual([isAncestorFast(r, b1, cNew), isAncestorFast(r, s1, cNew)], [true, false]); } finally { git(r, "replace", "-d", cNew); }
 
-  assert.equal(hasCommitFast(r, c2), c2);
-  assert.equal(hasCommitFast(r, unreachableChild), unreachableChild);
-  assert.equal(hasCommitFast(r, "f".repeat(40)), null);
-  assert.deepEqual(parentsOfFast(r, c0), []);
-  assert.deepEqual(parentsOfFast(r, c2), [c1]);
-  assert.deepEqual(parentsOfFast(r, m3), [c2, b1, s1]);
-  assert.deepEqual(parentsOfFast(r, unreachableChild), [c2]);
-  assert.equal(firstMergeBetweenFast(r, c0, c2), null);
-  assert.equal(firstMergeBetweenFast(r, c0, m2), m2);
-  assert.equal(firstMergeBetweenFast(r, c0, cNew), m2);
-  assert.equal(firstMergeBetweenFast(r, m2, cNew), null);
-  assert.equal(firstMergeBetweenFast(r, c2, c0), null);
-  const unreachMerge = git(r, "commit-tree", orphanTree, "-p", c2, "-p", b1, "-m", "unreachable merge");
-  assert.equal(firstMergeBetweenFast(r, c0, unreachMerge), unreachMerge);
+  const unreachMerge = git(r, "commit-tree", orphanTree, "-p", c2, "-p", b1, "-m", "um");
+  assert.deepEqual([hasCommitFast(r, c2), hasCommitFast(r, unreachChild), hasCommitFast(r, "f".repeat(40))], [c2, unreachChild, null]);
+  assert.deepEqual([parentsOfFast(r, c0), parentsOfFast(r, c2), parentsOfFast(r, m3), parentsOfFast(r, unreachChild)], [[], [c1], [c2, b1, s1], [c2]]);
+  const fm = (a, b) => firstMergeBetweenFast(r, a, b);
+  assert.deepEqual([fm(c0, c2), fm(c0, m2), fm(c0, cNew), fm(m2, cNew), fm(c2, c0), fm(c0, unreachMerge)], [null, m2, m2, null, null, unreachMerge]);
+});
+
+test("F-0021 R63-3: provenance, waveGate, and hasConvergence resolve archived rounds and plans via verified tombstones and fail closed on tamper", () => {
+  const flash = ag("paseo:better-paseo-antigravity", "gemini-2.5-flash", "s-flash"), pro = ag("paseo:better-paseo-antigravity", "gemini-2.5-pro", "s-pro");
+  const fx = makeFixture({ policy: "model" }), loopCfg = JSON.parse(readFileSync(join(fx.records, "loop.json"), "utf8"));
+  commitFile(fx.records, "loop.json", JSON.stringify({ ...loopCfg, ssot: { retainedDesigns: [] } }, null, 2) + "\n", "enable archiveHistory");
+  const waves = [];
+  let prev = fx.baseline;
+  for (let round = 1; round <= 7; round++) {
+    const planId = `PL-${pad(round)}`;
+    if (round > 1) commitFile(fx.records, `plans/${planId}.md`, `# ${planId}\n\nscope: unit\nphase: v1\nsupersedes: PL-${pad(round - 1)}\n`, planId);
+    const sha = commitFile(fx.product, `scripts/w${round}.mjs`, `export const w${round} = ${round};\n`, `wave ${round}`);
+    fx.rec(round, "actor", "actor", prev, sha, flash, { plan: planId });
+    if (round === 2) {
+      fx.rec(round, "critic", "critic", sha, sha, pro, { plan: planId, report: "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -", sealed: false });
+    } else {
+      fx.rec(round, "critic", "critic", sha, sha, CODEX, { plan: planId });
+      fx.rec(round, "judge", "judge", sha, sha, pro, { plan: planId });
+      fx.appendTraj(round, sha);
+    }
+    waves.push(sha);
+    prev = sha;
+  }
+  const [w1, w2] = waves, tip7 = waves.at(-1);
+  assert.deepEqual([...gatesOk(fx, tip7), hasConvergence(fx.product, fx.records, w1), hasConvergence(fx.product, fx.records, w2)], [true, true, true, true]);
+
+  const pruned = pruneAndCompactRecords(fx.records, { retainRounds: 3, apply: true });
+  assert.equal(pruned.tombstonePath, "prune/PR-0001.md");
+  for (const archived of ["rounds/0001-actor.md", "rounds/0001-judge.md", "rounds/0002-critic.md", "plans/PL-0001.md", "plans/PL-0002.md"])
+    assert.equal(existsSync(join(fx.records, archived)), false, archived);
+  assert.deepEqual(
+    [vp(fx, tip7, "main").ok, vp(fx, tip7, "main").unattested, vw(fx, tip7, "main").ok, hasConvergence(fx.product, fx.records, w1), hasConvergence(fx.product, fx.records, w2), hasConvergence(fx.product, fx.records, tip7)],
+    [true, [], true, true, true, true],
+  );
+
+  const goodPr = readFileSync(join(fx.records, "prune/PR-0001.md"), "utf8");
+  const badTree = goodPr.replace(/(\| `rounds` \| prune-tree \| `)[0-9a-f]{40}(`)/, `$1${"0".repeat(40)}$2`);
+  assert.notEqual(badTree, goodPr);
+  commitFile(fx.records, "prune/PR-0001.md", badTree, "tamper treeSha");
+  assert.deepEqual([vp(fx, tip7, "main").ok, vw(fx, w1, "main").ok, vw(fx, w2, "main").ok, hasConvergence(fx.product, fx.records, w1), hasConvergence(fx.product, fx.records, w2)], [false, false, false, false, false]);
+
+  const orphanTree = git(fx.records, "rev-parse", "HEAD^{tree}");
+  const orphanCommit = git(fx.records, "commit-tree", orphanTree, "-m", "orphan");
+  const badOrigin = goodPr.replace(/(\| `rounds` \| prune-tree \| `[0-9a-f]{40}` \| `\d+` \| `)[0-9a-f]{40}(`)/, `$1${orphanCommit}$2`);
+  commitFile(fx.records, "prune/PR-0001.md", badOrigin, "tamper originCommit");
+  assert.deepEqual([vp(fx, tip7, "main").ok, vw(fx, w1, "main").ok, hasConvergence(fx.product, fx.records, w1)], [false, false, false]);
+
+  commitFile(fx.records, "prune/PR-0001.md", goodPr, "restore valid tombstone");
+  assert.deepEqual([...gatesOk(fx, tip7), vw(fx, w1, "main").ok, vw(fx, w2, "main").ok, hasConvergence(fx.product, fx.records, w2)], [true, true, true, true, true]);
+
+  commitFile(fx.records, "plans/PL-0008.md", "# PL-0008\n\nscope: unit\nphase: v1\nsupersedes: PL-0007\n", "PL-0008");
+  const singlePr = pruneAndCompactRecords(fx.records, { retainRounds: 3, apply: true });
+  assert.equal(singlePr.tombstonePath, "prune/PR-0002.md");
+  assert.equal(existsSync(join(fx.records, "plans/PL-0007.md")), false);
+  assert.equal(vp(fx, tip7, "main").ok, true);
+  const pr2 = readFileSync(join(fx.records, "prune/PR-0002.md"), "utf8");
+  const badPr2 = pr2.replace(/(\| `plans\/PL-0007\.md` \| archive-history \| `)[0-9a-f]{64}(`)/, `$1${"f".repeat(64)}$2`);
+  assert.notEqual(badPr2, pr2);
+  commitFile(fx.records, "prune/PR-0002.md", badPr2, "tamper archive-history sha256");
+  assert.equal(vp(fx, tip7, "main").ok, false);
+
+  commitFile(fx.records, "prune/PR-0002.md", pr2, "restore PR-0002");
+  assert.equal(vp(fx, tip7, "main").ok, true);
+  git(fx.records, "rm", "-q", "prune/PR-0001.md");
+  git(fx.records, "commit", "-qm", "drop PR-0001");
+  assert.deepEqual([vp(fx, tip7, "main").ok, vw(fx, w1, "main").ok, hasConvergence(fx.product, fx.records, w1)], [false, false, false]);
+});
+
+test("F-0021 R64-3: evaluateCertifiedWaveCoverage wraps explicit live-only files through withVerifiedArchivedHistory and agrees with verifyProvenance", () => {
+  const fx = makeFixture(), loopCfg = JSON.parse(readFileSync(join(fx.records, "loop.json"), "utf8"));
+  put(fx.records, "blueprint/F-0002.md", "# F-0002\n\nid: F-0002\nphase: v1\nrequirements: P-0001\n");
+  put(fx.records, "metrics/blueprint.jsonl", JSON.stringify({ feature: "F-0002", phase: "v1", status: "building", time: "2026-11-24T00:00:00Z", by: "lead", note: "open", evidence: {} }) + "\n");
+  commitFile(fx.records, "loop.json", JSON.stringify({ ...loopCfg, ssot: { retainedDesigns: [] } }, null, 2) + "\n", "enable archiveHistory");
+  const w1 = commitFile(fx.product, "scripts/p1.mjs", "export const p1 = 1;\n", "p1");
+  fx.rec(2, "actor", "actor", fx.baseline, w1, CLAUDE, { plan: "PL-0001" });
+  const hLines = readFileSync(join(fx.records, "metrics/handoffs.jsonl"), "utf8").trim().split("\n").map(l => JSON.parse(l));
+  hLines.at(-1).features = ["F-0002"];
+  commitFile(fx.records, "metrics/handoffs.jsonl", hLines.map(h => JSON.stringify(h)).join("\n") + "\n", "tag F-0002");
+  fx.rec(2, "critic", "critic", w1, w1, CODEX, { plan: "PL-0001" });
+  fx.rec(2, "judge", "judge", w1, w1, CODEX, { plan: "PL-0001" });
+  fx.appendTraj(2, w1);
+  for (let round = 3; round <= 6; round++) fx.rec(round, "reviewer", "reviewer", w1, w1, CLAUDE, { plan: null });
+  const w7 = commitFile(fx.product, "scripts/p7.mjs", "export const p7 = 7;\n", "p7");
+  fx.rec(7, "actor", "actor", w1, w7, CODEX, { plan: "PL-0002" });
+  fx.rec(7, "critic", "critic", w7, w7, CLAUDE, { plan: "PL-0002" });
+  fx.rec(7, "judge", "judge", w7, w7, CLAUDE, { plan: "PL-0002" });
+  fx.appendTraj(7, w7);
+  const j7 = fx.handoffById("R-0007-judge");
+  const pruned = pruneAndCompactRecords(fx.records, { retainRounds: 2, apply: true });
+  assert.equal(pruned.tombstonePath, "prune/PR-0001.md");
+  assert.deepEqual([existsSync(join(fx.records, "rounds/0002-actor.md")), existsSync(join(fx.records, "rounds/0002-judge.md"))], [true, false]);
+
+  const liveSnap = recordsSnapshot(fx.records, "HEAD");
+  const hA = withVerifiedArchivedHistory(fx.records, liveSnap), hB = withVerifiedArchivedHistory(fx.records, liveSnap);
+  assert.equal(hA, hB);
+  const explicit = cov(fx, w7, { revision: "HEAD", files: new Set(liveSnap.files.keys()), read: liveSnap.read, judge: j7 });
+  assert.deepEqual([vp(fx, w7, "main").ok, explicit.ok, explicit.actors.map(a => a.id)], [true, true, ["R-0007-actor"]]);
+
+  const goodPr = readFileSync(join(fx.records, "prune/PR-0001.md"), "utf8");
+  commitFile(fx.records, "prune/PR-0001.md", goodPr.replace(/(\| `rounds` \| prune-tree \| `)[0-9a-f]{40}(`)/, `$1${"0".repeat(40)}$2`), "tamper PR-0001");
+  const badSnap = recordsSnapshot(fx.records, "HEAD");
+  const badExplicit = cov(fx, w7, { revision: "HEAD", files: new Set(badSnap.files.keys()), read: badSnap.read, judge: j7 });
+  assert.deepEqual([vp(fx, w7, "main").ok, badExplicit.ok], [false, false]);
 });

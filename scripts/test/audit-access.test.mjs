@@ -121,11 +121,11 @@ test("confined mode reports unparsedCalls/toolEvents and blocks non-file, MCP, a
   assert.equal(cleanAg.unparsedCalls, 0);
   assert.equal(cleanAg.toolEvents, 2);
 
-  for (const name of ["run_command", "shell_exec", "search_web", "invoke_subagent", "mcp_t3-code_delegate_task", "mcp_t3-code_t3_thread_read"]) {
+  for (const name of ["run_command", "shell_exec", "search_web", "invoke_subagent", "mcp_paseo_create_agent", "mcp_custom_thread_read"]) {
     const res = auditAccess([ws], agTurn([{ name, args: {} }]), { cwd: ws });
     assert.ok(res.violations.some(v => v.tool === name), `confined Antigravity must block ${name}`);
   }
-  for (const name of ["Bash", "WebSearch", "mcp__t3-code__t3_thread_read", "mcp_t3-code_t3_thread_read"]) {
+  for (const name of ["Bash", "WebSearch", "mcp__paseo__list_agents", "mcp_custom_thread_read"]) {
     const res = auditAccess([ws], [{ id: "cl", event: tool(name, {}) }], { cwd: ws });
     assert.ok(res.violations.some(v => v.tool === name), `confined Claude must block ${name}`);
   }
@@ -246,9 +246,9 @@ test("stepTruncated compact arg decoding fails closed on truncated structured pa
   assert.ok(truncPath.violations.some(v => v.tool === "write_file" && v.path === "(truncated/unparseable tool argument)"));
 
   const truncNonFileUrl = auditAccess([ws], agTurn([
-    { name: "mcp_t3-code_html_preview", args: { html: `"<iframe src=\\"file:///forbidden/case.mjs\n<truncated 80 bytes>` } },
+    { name: "mcp_custom_html_preview", args: { html: `"<iframe src=\\"file:///forbidden/case.mjs\n<truncated 80 bytes>` } },
   ], { truncated_fields: ["tool_calls"] }), { tools: null, forbidden: ["/forbidden"], cwd: ws });
-  assert.ok(truncNonFileUrl.violations.some(v => v.tool === "mcp_t3-code_html_preview" && v.path === "(truncated/unparseable tool argument)"));
+  assert.ok(truncNonFileUrl.violations.some(v => v.tool === "mcp_custom_html_preview" && v.path === "(truncated/unparseable tool argument)"));
 });
 
 test("Antigravity view_file_outline and view_code_item admit in-scope structured paths while failing closed on out-of-scope, missing-target, and opaque tools", () => {

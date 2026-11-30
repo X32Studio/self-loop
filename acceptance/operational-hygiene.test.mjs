@@ -102,7 +102,7 @@ test("Surface 2 (flow: DB/cache/header/js/>2MiB/nested-.git out/ junk, duplicate
   const prep = runCli("call.mjs", [cfgPath, "actor", "--round", "1", "--plan", "PL-0001", "--package", "actor", "--task", taskFile, "--prepare"], { env });
   assert.equal(prep.status, 0, prep.stderr);
   const ws = join(s.cfg.workDir, readdirSync(s.cfg.workDir).find(n => n.startsWith("0001-actor-")));
-  const prompt = readFileSync(join(ws, "t3-prompt.md"), "utf8");
+  const prompt = readFileSync(join(ws, "child-prompt.md"), "utf8");
   const txFile = join(s.dir, "actor-tx.jsonl");
   writeFileSync(txFile, [
     { role: "user", content: prompt },
@@ -142,7 +142,7 @@ test("Surface 2 (flow: DB/cache/header/js/>2MiB/nested-.git out/ junk, duplicate
   assert.ok(Buffer.byteLength(JSON.stringify(audit), "utf8") <= MAX_AUDIT_JSON_BYTES);
   assert.ok(audit.excludedOutCount >= 8);
   assert.ok(Array.isArray(audit.excludedOutPaths) && audit.excludedOutPaths.some(p => p.includes("pg_wal")));
-  for (const reclaimed of ["records", "purpose", "out", "wt", "suite.log.gz", "suite-receipt.json", "arch-facts.json", "ssot-status.md", "brief.md", "brief-shared.md", "task.md", "t3-prompt.md"]) {
+  for (const reclaimed of ["records", "purpose", "out", "wt", "suite.log.gz", "suite-receipt.json", "arch-facts.json", "ssot-status.md", "brief.md", "brief-shared.md", "task.md", "child-prompt.md"]) {
     assert.equal(existsSync(join(ws, reclaimed)), false, reclaimed);
   }
   assert.equal(JSON.parse(readFileSync(join(ws, "call.json"), "utf8")).recorded, true);
@@ -177,7 +177,8 @@ test("Surface 3 (flow: multi-round P1-P6 + uncited + >1MiB audit + forged tombst
   const sha = git(product, "rev-parse", "HEAD");
   put(records, "rounds/0001-reviewer-architecture.md", "# R-0001-reviewer-architecture\n");
   put(records, "evidence/0001/reviewer-architecture-1-arch-facts.json", "{\"schema\":1}\n");
-  put(records, "rounds/0001-actor.md", "# R-0001-actor\n\nSee evidence/0001/actor-1/cited-proof.txt and evidence/0001/actor-1-audit.json.\n");
+  put(records, "rounds/0001-actor.md", "# R-0001-actor\n");
+  put(records, "decisions/D-0001.md", "# D-0001 Keep proof\n\nid: D-0001\nby: owner\nstatus: active\nSee evidence/0001/actor-1/cited-proof.txt and evidence/0001/actor-1-audit.json.\n");
   put(records, "evidence/0001/actor-1/cited-proof.txt", "kept P5\n");
   put(records, "evidence/0001/actor-1/old-uncited.txt", "prune me\n");
   put(records, "evidence/0001/actor-1-audit.json", padAudit("R-0001-actor", "1111222233334444"));
@@ -297,11 +298,11 @@ test("Surface 4 (flow: portable pre-commit blocks stray/drift with blueprint whi
   assert.equal(spawnSync("git", ["-C", unhooked.records, "config", "--local", "--get", "core.hooksPath"], { encoding: "utf8" }).status, 1);
 });
 
-test("Surface 5 (flow: T3/summary noise vs mid-sentence refs, atomic mark, open hints, PreInvocation dedup; loss: data or noise)", () => {
+test("Surface 5 (flow: Paseo/summary noise vs mid-sentence refs, atomic mark, open hints, PreInvocation dedup; loss: data or noise)", () => {
   const { product, records } = loopProduct();
   const appDir = temp("oh-s5-ag-");
   const txDir = temp("oh-s5-cl-");
-  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: temp("oh-s5-gem-"), T3CODE_HOME: "", T3CODE_THREAD_ID: "", SELF_LOOP_OWNER_STORE: roomyStore() });
+  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: temp("oh-s5-gem-"), SELF_LOOP_OWNER_STORE: roomyStore() });
   const txPath = join(txDir, "session.jsonl");
   const cap = payload => runCli("owner-words.mjs", ["capture", "--records", records, "--project", product], { input: JSON.stringify(payload), env });
 
@@ -309,10 +310,10 @@ test("Surface 5 (flow: T3/summary noise vs mid-sentence refs, atomic mark, open 
   git(records, "add", "purpose/P-0001.md");
   git(records, "commit", "-qm", "quote without word id");
   const prompts = [
-    { id: "e1", text: '[T3 Code: scheduled task "tick"]\nheartbeat body' },
+    { id: "e1", text: '<paseo-system version="1" kind="agent-notification" agent-id="a1" status="finished">\nheartbeat body\n</paseo-system>' },
     { id: "e2", text: "<chat-history-summary>\nsummary only\n</chat-history-summary>" },
     { id: "e3", text: "<chat-history-summary>\nold context\n</chat-history-summary>\n\n请只处理 F-0015" },
-    { id: "e4", text: '请保留 <chat-history-summary> 和 [T3 Code: scheduled task "tick"] 的正文引用' },
+    { id: "e4", text: '请保留 <chat-history-summary> 和 <paseo-system> 的正文引用' },
     { id: "e5", text: "继续" },
   ];
   writeFileSync(txPath, prompts.map(p => JSON.stringify({
@@ -332,7 +333,7 @@ test("Surface 5 (flow: T3/summary noise vs mid-sentence refs, atomic mark, open 
   const openData = JSON.parse(openRes.stdout);
   assert.deepEqual(openData.open.map(w => w.text), [
     "请只处理 F-0015",
-    '请保留 <chat-history-summary> 和 [T3 Code: scheduled task "tick"] 的正文引用',
+    '请保留 <chat-history-summary> 和 <paseo-system> 的正文引用',
     "继续",
   ]);
   assert.ok(openData.quoteMatches.length > 0 && openData.routineCandidates.length > 0 && openData.routineHint);

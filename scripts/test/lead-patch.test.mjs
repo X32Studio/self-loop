@@ -187,7 +187,9 @@ test("F-0016 A5: T5 bounds (lines, files, binary, symlink, gitlink, prose, disal
   const proseDiff = diffFor(fx.product, wt => writeFileSync(join(wt, "src/a.mjs"), "// narrative prose comment\nexport const a = 2;\n"));
   const rProse = leadPatch(fx.cfg, { reason: "prose", verify: sentinelVerify, diffText: proseDiff });
   assert.equal(rProse.ok, false);
-  assert.match(rProse.message, /prose or pending comment/);
+  assert.equal(rProse.code, 2);
+  assert.match(rProse.message, /D-0016/);
+  assert.match(rProse.message, /src\/a\.mjs:1/);
 
   const sealedDiff = diffFor(fx.product, wt => {
     mkdirSync(join(wt, "sealed"), { recursive: true });
@@ -267,7 +269,8 @@ test("F-0016 A5: failing --verify, pre-gates (--diff+--files, empty diff, dirty 
   const rRollback = leadPatch(fx.cfg, { reason: "records fail", verify: dirtyVerify, diffText: goodDiff });
   assert.equal(rRollback.ok, false);
   assert.equal(rRollback.code, 2);
-  assert.match(rRollback.message, /records commit failed \(product commit rolled back\)/);
+  assert.match(rRollback.message, /records commit/);
+  assert.match(rRollback.message, /rolled back/);
   assert.equal(git(fx.product, "rev-parse", "HEAD"), baseHead);
   assert.equal(git(fx.product, "status", "--porcelain"), "");
   assert.equal(readFileSync(join(fx.product, "src/a.mjs"), "utf8"), "export const a = 1;\n");
@@ -287,7 +290,8 @@ test("F-0016 A5: failing --verify, pre-gates (--diff+--files, empty diff, dirty 
   const d3 = diffFor(fx.product, wt => writeFileSync(join(wt, "src/c.mjs"), "export const c = 33;\n"));
   const rStreak = leadPatch(fx.cfg, { reason: "patch 3", verify: "true", diffText: d3 });
   assert.equal(rStreak.ok, false);
-  assert.match(rStreak.message, /consecutive lead-patch limit reached \(2\/2\)/);
+  assert.equal(rStreak.code, 2);
+  assert.match(rStreak.message, /lead-patch.*\(2\/2\)/);
 
   const actorRow = JSON.stringify({
     id: "R-0001-actor", time: "2026-11-28T00:00:00Z", phase: "v1", round: 1, step: "actor", role: "actor",

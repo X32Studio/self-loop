@@ -15,7 +15,14 @@
   },
   "owns": {
     "critic": ["test/acceptance", "test/acceptance.test.js"],
-    "actor": ["src", "test/unit", "GLOSSARY.md", "EXPERIENCE.md"]
+    "actor": ["src", "test/unit", "docs/MONO.md", "docs/architecture.drawio", "GLOSSARY.md", "EXPERIENCE.md"]
+  },
+  "cadence": {
+    "adversarial": 3,
+    "deliveries": 4,
+    "outerGrace": 2,
+    "docAlign": 6,
+    "docAlignGrace": 2
   },
   "agents": {
     "critic": { "runner": "codex", "model": "gpt-5.4", "effort": "high" },

@@ -107,18 +107,19 @@ for (const [kind, source] of [["literal", literal], ["directive", () => directiv
       w.commit(p.records, "Record completed subtraction review fixture");
     }
     const clear = next(w, good);
-    assert.match(clear, /Prose comments at[^\n]*: 0 \(/i);
-    assert.doesNotMatch(clear, /prose comment lines (remain|in the product tree)/);
+    showsCount(clear, 0);
+    assert.doesNotMatch(clear, /pending.*D-0016|D-0016.*pending|src\/result\.mjs|\bunknown\b.*D-0016/i);
     const pending = next(w, bad);
-    assert.match(pending, /Prose comments not counted: pending independent comment resolution/);
-    assert.doesNotMatch(pending, /Prose comments at[^\n]*: 0/);
-    assert.match(pending, /unknown prose comment lines in the product tree/);
+    has(pending, blocked);
+    assert.match(pending, /\b1 pending\b/);
+    assert.match(pending, /\bunknown\b[\s\S]*D-0016[\s\S]*R-0001-reviewer-subtraction/);
     publish(w, bad, rulings({ "src/result.mjs": valid + "// Explain the published result.\n" },
       [["src/result.mjs", valid.split("\n").length, "Explain the published result."]]));
     const resolved = next(w, bad);
-    assert.doesNotMatch(resolved, /pending independent comment resolution/);
-    assert.match(resolved, /Prose comments at[^\n]*: 1 \(/i);
-    assert.match(resolved, /1 prose comment lines remain/i);
+    has(resolved, blocked);
+    assert.doesNotMatch(resolved, /\b1 pending\b|\bunknown\b[^\n]*D-0016/);
+    showsCount(resolved, 1);
+    assert.match(resolved, /src\/result\.mjs:\d+:/);
   });
 }
 

@@ -1,4 +1,4 @@
-// self-loop-records@f81d0e8:evidence/0012/admitted-positive-final/effective-contract.json
+// D-0016, D-0040, P-0008
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -49,9 +49,12 @@ for (const [scenario, budget, promise, availability, deliveredAt] of [
     assert.match(text, /Elapsed: 46800 s · deadline: 2026-11-22T12:00:00Z · budget: overdue by 3600 s/);
     assert.match(text, /read-only simulation/);
     assert.match(text, /Usable-release ETA \(scope verified\): earliest 2026-11-22T11:00:00.000Z · latest 2026-11-22T11:20:00.000Z/);
-    assert.match(text, /Conditional arithmetic diagnostic as of/);
+    const diag = text.split('\n').find(l => l.trimStart().startsWith('Conditional arithmetic'));
+    assert.ok(diag, text);
+    assert.match(diag, /earliest 2026-11-22T11:00:00\.000Z · latest 2026-11-22T11:20:00\.000Z/);
     assert.match(text, /Forecast history: .*"latestAt":"2026-11-22T11:20:00.000Z"/);
-    assert.match(text, /Continue authorized ready work under existing readiness and quality gates/);
+    const actions = text.split('\n').filter(l => l.trimStart().startsWith('Suggested time action:'));
+    assert.ok(actions.some(l => /ready work/.test(l)), text);
     if (!deliveredAt) {
       assert.doesNotMatch(text.split('\n').find(l => l.includes('Minimum delivery:')), /delivered-on-time|delivered-late/);
       assert.equal(promises[0].deliveredAt, null);
@@ -67,7 +70,9 @@ test('unknown scope keeps finite arithmetic diagnostic separate from unknown usa
   for (const command of ['next', 'start']) {
     const text = cli(f, command);
     assert.match(text, /Usable-release ETA \(scope unverified\): earliest unknown · latest unknown/);
-    assert.match(text, /Conditional arithmetic diagnostic as of .*earliest 2026-11-22T11:00:00.000Z · latest 2026-11-22T11:20:00.000Z/);
+    const diag = text.split('\n').find(l => l.trimStart().startsWith('Conditional arithmetic'));
+    assert.ok(diag, text);
+    assert.match(diag, /earliest 2026-11-22T11:00:00\.000Z · latest 2026-11-22T11:20:00\.000Z/);
     assert.match(text, /Minimum delivery: overdue · evidence: unverified/);
   }
   assert.deepEqual(f.ready(), ready); assert.deepEqual(tree(f.records), before);
@@ -91,7 +96,9 @@ for (const scenario of ['timely-forecast-publication', 'late-publication-earlier
       assert.ok(missed.some(r => r.observationRef.path === f.fo2Ref.path));
       assert.match(text, /Minimum delivery: delivered-on-time/);
       assert.equal(rows('Forecast history: ').length, 2);
-      assert.match(text, /execution awaits an actual parent entry/);
+      const cp = text.split('\n').find(l => l.trimStart().startsWith('Next requested checkpoint:'));
+      assert.ok(cp, text);
+      assert.match(cp, /parent entry/);
     }
     assert.deepEqual(f.ready(), ready); assert.deepEqual(tree(f.records), before);
   });

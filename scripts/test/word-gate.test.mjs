@@ -20,7 +20,7 @@ function setup() {
   return r;
 }
 const gate = (r, input, max, projects = project, env = {}) => spawnSync(process.execPath, [join(scripts, "word-gate.mjs"), "--records", r, "--project", projects, ...(max ? ["--max-blocks", String(max)] : [])],
-  { input: JSON.stringify(input), encoding: "utf8", env: { ...process.env, TMPDIR: join(r, ".git"), T3CODE_THREAD_ID: "", ...env } });
+  { input: JSON.stringify(input), encoding: "utf8", env: { ...process.env, TMPDIR: join(r, ".git"), ...env } });
 
 test("blocks the turn while this session's words are open, naming each; other sessions and projects never block", () => {
   const r = setup();
@@ -79,7 +79,7 @@ test("Stop counts this session's pending captures even before the transcript exi
 
 const ownerWords = (r, ...args) => spawnSync(process.execPath, [join(scripts, "owner-words.mjs"), ...args, "--records", r], {
   encoding: "utf8", env: { ...process.env, CLAUDE_CONFIG_DIR: join(r, ".git", "claude"), CODEX_HOME: join(r, ".git", "codex"),
-    GEMINI_HOME: join(r, ".git", "gemini"), ANTIGRAVITY_APP_DATA_DIR: "", T3CODE_HOME: "" },
+    GEMINI_HOME: join(r, ".git", "gemini"), ANTIGRAVITY_APP_DATA_DIR: "" },
 });
 const archivedPrompt = path => JSON.parse(readFileSync(join(dirname(path), "discarded", basename(path)), "utf8"));
 
@@ -151,9 +151,9 @@ test("Stop checks the committed words even with a locked records ref", () => {
   assert.match(out.stderr, /sync failed/i);
 });
 
-test("Stop uses the capture project list parser and avoids recording delegated threads", () => {
+test("Stop uses the capture project list parser and avoids recording delegated subagents", () => {
   const r = setup(), input = newWord(r);
-  assert.equal(gate(r, input, 3, project, { T3CODE_THREAD_ID: "thread:delegated-task:child" }).stdout, "");
+  assert.equal(gate(r, { ...input, agent_id: "child-subagent" }, 3, project).stdout, "");
   assert.equal(committedWords(r).length, 3);
   assert.match(JSON.parse(gate(r, input, 3, "/another, " + project).stdout).reason, /new word/);
 });
@@ -195,7 +195,7 @@ test("D-0007: Stop hints use the owner-words script next to the running release"
   const input = { session_id: "s1", cwd: project };
   queueOwnerPrompt(r, { session: "s1", event: "pending", text: "awaiting the transcript" });
   const run = () => spawnSync(process.execPath, [join(releaseScripts, "word-gate.mjs"), "--records", r, "--project", project, "--max-blocks", "1"],
-    { input: JSON.stringify(input), encoding: "utf8", env: { ...process.env, TMPDIR: join(r, ".git"), T3CODE_THREAD_ID: "" } });
+    { input: JSON.stringify(input), encoding: "utf8", env: { ...process.env, TMPDIR: join(r, ".git") } });
 
   const blocked = run();
   assert.ok(blocked.stdout, blocked.stderr);
@@ -215,7 +215,7 @@ test("word-gate accepts prefixed *_NO_TOOL_CALL terminationReason and bounds amb
   const b = loopProduct({ loop: { projects: [shared] } });
   const store = ownerStore([{ name: "alpha", records: a.records }, { name: "beta", records: b.records }]);
   appendWords(a.records, [word("W-00000000aa", "conv-pref", "prefixed termination test")]);
-  const env = isolatedEnv({ TMPDIR: temp("wg-tmp-"), T3CODE_THREAD_ID: "" });
+  const env = isolatedEnv({ TMPDIR: temp("wg-tmp-") });
 
   const prefixed = spawnSync(process.execPath, [join(scripts, "word-gate.mjs"), "--harness", "antigravity", "--owner-store", store, "--max-blocks", "2"], {
     input: JSON.stringify({ hookEventName: "Stop", conversationId: "conv-pref", cwd: a.product, terminationReason: "TERMINATION_REASON_NO_TOOL_CALL", fullyIdle: true, continuationActive: false }),
@@ -237,8 +237,8 @@ test("word-gate accepts prefixed *_NO_TOOL_CALL terminationReason and bounds amb
 test("antigravitySessionState and Stop separate confirmed-child, unresolved, and owner transcripts", () => {
   const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
   const appDir = temp("wg-ag-states-"), prod = loopProduct(), store = ownerStore([{ name: "alpha", records: prod.records }]);
-  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, TMPDIR: temp("wg-ag-tmp-"), T3CODE_THREAD_ID: "", T3CODE_HOME: "" });
-  const wrap = body => `<USER_REQUEST>\n<t3_code_instructions>\n## Mode\n</t3_code_instructions>\n\n<user_request>\n${body}\n</user_request><runtime_info>info</runtime_info>\n</USER_REQUEST>`;
+  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, TMPDIR: temp("wg-ag-tmp-") });
+  const wrap = body => `<USER_REQUEST>\n${body}\n</USER_REQUEST>`;
   const step = (step_index, content, extra = {}) => ({ step_index, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T01:00:00Z", ...(content !== undefined ? { content } : {}), ...extra });
   const writeTx = (id, name, rows) => {
     const dir = join(appDir, "brain", id, ".system_generated", "logs");

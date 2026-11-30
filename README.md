@@ -7,13 +7,13 @@
 ### The deterministic delivery control plane for coding-agent swarms.
 
 **AI coding doesn't fail on intelligence — it fails on verification, organization, and long-horizon entropy.**
-`self-loop` turns any coding agent (Claude Code, Codex, Antigravity, Paseo, T3) into a parallel, self-verifying delivery organization backed by zero-dependency Git & CLI truth gates — spending human attention only on decisions only a human can make.
+`self-loop` turns any coding agent (Claude Code, Codex, Antigravity, Paseo) into a parallel, self-verifying delivery organization backed by zero-dependency Git & CLI truth gates — spending human attention only on decisions only a human can make.
 
 <p>
-  <b>English</b> · <a href="README.zh-CN.md">中文</a> · <a href="docs/getting-started.md">Getting Started</a> · <a href="docs/architecture.md">Architecture</a> · <a href="docs/METHODOLOGY.md">Methodology</a> · <a href="SKILL.md">Skill Spec</a>
+  <b>English</b> · <a href="README.zh-CN.md">中文</a> · <a href="#3-minute-quick-start">Getting Started</a> · <a href="docs/MONO.md">Architecture</a> · <a href="docs/METHODOLOGY.md">Methodology</a> · <a href="SKILL.md">Skill Spec</a>
 </p>
 
-<sub>By <a href="https://x32studio.com">X32 Studio</a> · MIT Licensed · Zero Dependencies (Node.js &gt;= 22 + Git) · v0.9.12</sub>
+<sub>By <a href="https://x32studio.com">X32 Studio</a> · MIT Licensed · Zero Dependencies (Node.js &gt;= 22 + Git) · v0.9.14</sub>
 
 </div>
 
@@ -61,7 +61,7 @@ Forged across 55–80+ round production loops on real multi-repo codebases:
 - **Shared In-Memory Commit DAG & Single-Pass Git History Scans (`scripts/lib/dag.mjs`)**: Loads commit ancestry once per repo (zero `merge-base --is-ancestor` outside `dag.mjs`, mechanically enforced) and replaces per-commit `ls-tree`/`snapshot` loops with single-pass `git log --raw` timelines, slashing `loop.mjs next` and hourly `tick` on 1,100+ commit ledgers from `>6m` hangs down to `4–9s`.
 - **Persistent Engineering Experience, Rung-2 Technical Option Blacklist & Whole-Repo Anti-Rot Hard Ratchet (`EXPERIENCE.md`, `scripts/lib/anti-rot-gate.mjs`)**: Codifies recurring low-level failure classes (`TB-01`–`TB-13`, Forbidden Naive Option → Mandatory Better Option → Enforcement Rung) into `SKILL.md`, role briefs, and automated Rung-2 static guards (`experience-guard.test.mjs` + `anti-rot-gate.mjs`), blocking whole-repo `commentBloat`, `>= 500`L library breaches, hardcoded literals, and test rot per release instead of deferring indefinitely to phase close.
 - **Portable Records `pre-commit` Guard & Hook-Protected `/force` Lease (`scripts/lib/force-lease.mjs`)**: `self-loop.mjs init` and `hooks install --records` install a secret-free `.githooks/pre-commit` that blocks undeclared stray files and `INDEX.md`/`BLUEPRINT.md` drift before commit, while `force-lease.mjs` keeps owner-authorized `/force` overrides session-bound and tamper-proof.
-- **Zero Model or Harness Lock-In**: Configure any `runner` (`paseo`, `t3`, `claude`, `codex`), `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `cursor`, `opencode`, `pi`, or custom plugins), `adapter`, router-prefixed models, and independence policy (`vendor` | `model` | `session`) in `loop.json`.
+- **Zero Model or Harness Lock-In**: Configure any `runner` (`paseo`, `claude`, `codex`), `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `cursor`, `opencode`, `pi`, or custom plugins), `adapter`, router-prefixed models, and independence policy (`vendor` | `model` | `session`) in `loop.json`.
 
 ---
 
@@ -111,7 +111,7 @@ We build in the open and document what broke — not just what worked:
 
 ### 1. Prerequisites
 - **Node.js `>= 22`** (`>= 22.13` for built-in `node:sqlite`; CI verified on Node 24) and **Git** — **zero `npm install` required**.
-- Optional: `gh` (GitHub Actions), `aws` (AWS CodeCommit + CodeBuild), and your preferred agent harness (`paseo`, `antigravity`, `claude`, `codex`, or `t3`).
+- Optional: `gh` (GitHub Actions), `aws` (AWS CodeCommit + CodeBuild), and your preferred agent harness (`paseo`, `antigravity`, `claude`, or `codex`).
 
 ### 2. Clone & Run the 5-Second Mechanical Gate Demo
 No API keys or network calls needed — watch records validation, trajectory alarm refusal (`exit 7`), exact-tree suite receipts, and protected push gating (`exit 2`) live:
@@ -119,7 +119,7 @@ No API keys or network calls needed — watch records validation, trajectory ala
 ```bash
 git clone https://github.com/X32Studio/self-loop.git ~/tools/self-loop
 cd ~/tools/self-loop
-git checkout v0.9.10
+git checkout v0.9.14
 npm run demo
 ```
 
@@ -186,12 +186,12 @@ node ~/tools/self-loop/scripts/self-loop.mjs clean --config .self-loop/loop.json
 |---|---|
 | [`SKILL.md`](SKILL.md) | Executable operating protocol for the Lead agent (Steps 0–5, Dual-Five Zeroing, Pre-Idle Anti-Serial Check, Before-You-Claim Gate Table) |
 | [`assets/reference-cli-and-gates.md`](assets/reference-cli-and-gates.md) | Complete CLI flag reference, JSON schemas, dispatch gates, and adapter protocols |
-| [`docs/getting-started.md`](docs/getting-started.md) | Step-by-step walkthrough from `init` to protected-branch promotion |
-| [`docs/architecture.md`](docs/architecture.md) | The 5-rung Enforcement Ladder, isolated role views, `sealed/` confinement, and zero-dependency design |
-| [`docs/harnesses.md`](docs/harnesses.md) | Paseo, Antigravity, Claude Code, Codex, and T3 integration, hooks, and transcript-verified independence |
+| [`README.md`](#3-minute-quick-start) | Step-by-step walkthrough from `init` to protected-branch promotion |
+| [`docs/MONO.md`](docs/MONO.md) | The 5-rung Enforcement Ladder, isolated role views, `sealed/` confinement, and zero-dependency design |
+| [`docs/harnesses.md`](docs/harnesses.md) | Paseo, Antigravity, Claude Code, and Codex integration, hooks, and transcript-verified independence |
 | [`docs/forges-and-ci.md`](docs/forges-and-ci.md) | GitHub Actions, AWS CodeCommit + CodeBuild, and generic Git host integration |
-| [`docs/release-and-versioning.md`](docs/release-and-versioning.md) | SemVer `VERSION`-only tips, `codeTree` suite caching, atomic tags, and dual-platform CI |
-| [`docs/concepts-and-records.md`](docs/concepts-and-records.md) | Records layout (`purpose`, `decisions`, `blueprint`, `plans`, `rounds`, `evidence`, `prune`, `sealed`) |
+| [`docs/MONO.md`](docs/MONO.md) & [`docs/architecture.drawio`](docs/architecture.drawio) | Machine-verified SSOT architecture contract, draw.io parity, SemVer tips, and Hygiene Engine 3.0 (`self-loop.mjs hygiene audit` + `window.mjs retire`) |
+| [`RECORDS.md`](RECORDS.md) | Records layout (`purpose`, `decisions`, `blueprint`, `plans`, `rounds`, `evidence`, `prune`, `sealed`) |
 | [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) | Deep dive into the engines, Enforcement Ladder, and Lesson `L-0002` |
 | [`EXPERIENCE.md`](EXPERIENCE.md) | Persistent engineering experience & Technical Option Blacklist (`TB-01`–`TB-10`) enforced across Actors, Critics, and Frame Reviewers |
 | [`GLOSSARY.md`](GLOSSARY.md) | Canonical domain glossary preventing terminology drift across briefs, records, and gates |

@@ -14,14 +14,14 @@ import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { collectArchFacts } from "./lib/arch-facts.mjs";
 import { blockerState as foldRulings, withStatus } from "./lib/blockers.mjs";
 import { FEATURE_EVENTS, inspectBlueprint } from "./lib/blueprint.mjs";
-import { advancingAction, ARCH_STEP, cadenceLines, cadenceOf, cadenceState, dueReason, JUDGE_FRAME_STEP, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
-import { ciGreen, fullSha, judgeAccepted, receiptMatches } from "./lib/ci.mjs";
+import { advancingAction, ARCH_STEP, cadenceLines, cadenceOf, cadenceState, docAlignState, dueReason, JUDGE_FRAME_STEP, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
+import { ciGreen, judgeAccepted, receiptMatches, withVerifiedArchivedHistory } from "./lib/ci.mjs";
 import { gatesOf } from "./lib/ci-receipt.mjs";
 import { command, env, evidencePrefix, gatherCommand, node, shell } from "./lib/commands.mjs";
 import { proseInTree } from "./lib/comments.mjs";
 import { firings, undiagnosedAlarms } from "./lib/diagnosis.mjs";
 import { computeDispatchPlan, renderDispatchLines } from "./lib/dispatch.mjs";
-import { blobs, git, gitOk, regularFiles } from "./lib/git-plumbing.mjs";
+import { git, gitOk } from "./lib/git-plumbing.mjs";
 import { HANDOFFS, hasPhaseFrame, idOf, parseHandoffs } from "./lib/handoff.mjs";
 import { hostLine } from "./lib/host.mjs";
 import { certifiedCriticOn, checkouts, integrationOf, recordedAfter } from "./lib/integration.mjs";
@@ -29,28 +29,13 @@ import { phaseMetrics } from "./lib/owner-metrics.mjs";
 import { isSubstantiveOwnerWord, MARKS, WORDS } from "./lib/owner-words.mjs";
 import { isPreparedRunner } from "./lib/paseo.mjs";
 import { isIdle, LEAD_STEPS, reconcilePlans } from "./lib/plan.mjs";
-import {
-  citedPredicates,
-  cliClock,
-  createPredicates,
-  firstParentHistory,
-  measuresLines,
-  predicateContext as makePredicateContext,
-  predicateReplay as replayPredicates,
-  queryClock,
-  timeLines,
-} from "./lib/predicate-replay.mjs";
+import { citedPredicates, cliClock, createPredicates, firstParentHistory, measuresLines, predicateContext as makePredicateContext, predicateReplay as replayPredicates, queryClock, timeLines } from "./lib/predicate-replay.mjs";
 import { evaluateCertifiedWaveCoverage } from "./lib/provenance.mjs";
+import { recordsSnapshot } from "./lib/records-commit.mjs";
 import { liveEvidenceStats } from "./lib/records-prune.mjs";
 import { hostLoad, REGISTRY, resolveOwnerStore } from "./lib/registry.mjs";
-import { ssotNextSummary } from "./lib/ssot.mjs";
-import {
-  MAX_FAST_PROSE_FILES,
-  MAX_FAST_PROSE_MS,
-  MAX_LIVE_EVIDENCE_BYTES,
-  MAX_LIVE_EVIDENCE_FILES,
-  MAX_STALE_WORKSPACES,
-} from "./lib/thresholds.mjs";
+import { parseSyncRows, SSOT_SYNC, ssotNextSummary } from "./lib/ssot.mjs";
+import { MAX_FAST_PROSE_FILES, MAX_FAST_PROSE_MS, MAX_LIVE_EVIDENCE_BYTES, MAX_LIVE_EVIDENCE_FILES, MAX_STALE_WORKSPACES } from "./lib/thresholds.mjs";
 import { tipCovers } from "./lib/tip.mjs";
 import { hasWindowDiagnosis, parseWindows, WINDOWS, windowState } from "./lib/window.mjs";
 import { cleanWorkDir } from "./lib/work-hygiene.mjs";
@@ -58,41 +43,24 @@ import { check, openWords, RUNGS } from "./records-check.mjs";
 import { parseRows, TRAJECTORY } from "./trajectory.mjs";
 import { reconcileReleases } from "./version-gate.mjs";
 
-export {
-  certifiedCriticOn,
-  checkouts,
-  citedPredicates,
-  cliClock,
-  createPredicates,
-  firstParentHistory,
-  integrationOf,
-  measuresLines,
-  queryClock,
-  reconcilePlans,
-  recordedAfter,
-  timeLines,
-};
+export { certifiedCriticOn, checkouts, citedPredicates, cliClock, createPredicates, firstParentHistory, integrationOf, measuresLines, queryClock, reconcilePlans, recordedAfter, timeLines };
 
 const pad = n => String(n).padStart(4, "0");
 const evidenceJson = path => path.startsWith("evidence/") && path.endsWith(".json");
-const relevant = path => /^(blueprint|decisions|owner|purpose|rounds)\/.*\.md$/.test(path)
+const relevant = path => /^(blueprint|decisions|owner|plans|prune|purpose|rounds)\/.*\.md$/.test(path)
   || /^sealed\/judge\/\d+\/judge(?:-[a-z]+)*-\d+\.md$/.test(path)
   || /^sealed\/critic\/\d+\/[^/]+-\d+\.md$/.test(path)
   || evidenceJson(path)
-  || [ALARMS, ANSWERS, FEATURE_EVENTS, HANDOFFS, TRAJECTORY, WINDOWS, "loop.json", "records.json"].includes(path);
+  || [ALARMS, ANSWERS, FEATURE_EVENTS, HANDOFFS, SSOT_SYNC, TRAJECTORY, WINDOWS, "loop.json", "records.json"].includes(path);
 
 export function recordsOf(cfg, at = "HEAD") {
-  const revision = fullSha(cfg.records, at);
-  const entries = regularFiles(cfg.records, revision);
-  const files = entries.map(e => e.path);
-  const selected = entries.filter(e => relevant(e.path));
-  const data = new Map(blobs(cfg.records, selected.map(e => e.sha)).map((bytes, i) => [selected[i].path, bytes.toString("utf8")]));
-  const read = path => data.get(path) ?? "";
-  const blueprint = inspectBlueprint(cfg.records, { files, read, product: { product: cfg.product, tip: cfg.branch } });
+  const snap = recordsSnapshot(cfg.records, at, { commit: true, filter: relevant });
+  const files = [...snap.files];
+  const blueprint = inspectBlueprint(cfg.records, { files, read: snap.read, product: { product: cfg.product, tip: cfg.branch } });
   const features = [...blueprint.features.values()].filter(f => f.phase === cfg.phase).map(f => ({ ...f, event: blueprint.latest.get(f.id) }));
-  return { revision, files, read, blueprint, features, building: features.filter(f => f.event?.status === "building"),
-    handoffs: parseHandoffs(read(HANDOFFS)), rows: parseRows(read(TRAJECTORY)), windows: parseWindows(read(WINDOWS), WINDOWS),
-    batches: batchesFrom(files, read).filter(b => b.phase === cfg.phase) };
+  return { revision: snap.head, files, read: snap.read, blueprint, features, building: features.filter(f => f.event?.status === "building"),
+    handoffs: parseHandoffs(snap.read(HANDOFFS)), rows: parseRows(snap.read(TRAJECTORY)), windows: parseWindows(snap.read(WINDOWS), WINDOWS),
+    batches: batchesFrom(files, snap.read).filter(b => b.phase === cfg.phase) };
 }
 
 function nextRound(state, prepared) {
@@ -122,7 +90,7 @@ function gateCommands(cfg, sha, round, managed) {
     suite: suiteCommand + " --command " + (suite ? shell(suite) : env("FULL_SUITE_COMMAND", "set the full suite command")) };
 }
 
-function convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords, prose, cadence, ssot, win, antiRotRatchet }) {
+function convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords, prose, cadence, ssot, win, antiRotRatchet, fullDiag }) {
   const reasons = [];
   if (!frame) reasons.push(`phase frame (${HANDOFFS})`);
   if (win?.active) reasons.push(`open bounded window ${win.active.id} (${win.mode}) must be closed before phase convergence (${WINDOWS})`);
@@ -143,8 +111,11 @@ function convergence({ words, state, rows, cfg, target, integration, ci, suite, 
   const blockers = blockerState(rows).open;
   if (blockers.length) reasons.push(`open blockers: ${blockers.join(", ")} (${TRAJECTORY})`);
   if (!openAlarms || openAlarms.length) reasons.push(`alarms with no matching diagnosis (${HANDOFFS}, ${TRAJECTORY})`);
-  if (checkRecords.failures.length)
-    reasons.push(`records-check.mjs: ${checkRecords.failures.map(f => `${f.path} (${f.rule})`).join(", ")}`);
+  if (checkRecords.failures.length) {
+    const shown = fullDiag || checkRecords.failures.length <= 5 ? checkRecords.failures : checkRecords.failures.slice(0, 3);
+    const tail = checkRecords.failures.length > shown.length ? ` (+${checkRecords.failures.length - shown.length} more; run --full)` : "";
+    reasons.push(`records-check.mjs: ${shown.map(f => `${f.path} (${f.rule})`).join(", ")}${tail}`);
+  }
   if (prose.subtraction && (!prose.lines || prose.lines.length))
     reasons.push(`${prose.lines ? prose.lines.length : "unknown"} prose comment lines in the product tree at ${prose.sha ?? "the integration SHA"} (D-0016, since ${prose.subtraction.id})`);
   if (antiRotRatchet && !antiRotRatchet.ok)
@@ -153,10 +124,13 @@ function convergence({ words, state, rows, cfg, target, integration, ci, suite, 
 
   const judge = ruling?.role === "judge" ? judges.findLast(h => h.round === ruling.round && h.product?.base === ruling.commit) : null;
   if (ruling?.role === "judge" && ruling.verdict === "CONVERGED") {
-    const files = new Set(state.files);
-    if (!judge || !judgeAccepted(judge, { has: path => files.has(path), read: state.read })) reasons.push(`ACCEPTANCE: pass needs confirmation (${judge?.record ?? TRAJECTORY})`);
-    if (evaluateCertifiedWaveCoverage({ repo: cfg.product, records: cfg.records, revision: state.revision, files, read: state.read, cfg, phase: cfg.phase, targetCommit: target, targetRuling: ruling, judge: judge ?? null, judges, critics, actors, rows, allHandoffs: state.handoffs, allRows: state.rows, isAncestor: integration.ancestor }).problem)
-      reasons.push(`judge/actor independence needs confirmation (${HANDOFFS})`);
+    const hist = withVerifiedArchivedHistory(cfg.records, state);
+    if (!judge || !judgeAccepted(judge, { has: path => hist.files.has(path), read: hist.read })) reasons.push(`ACCEPTANCE: pass needs confirmation (${judge?.record ?? TRAJECTORY})`);
+    const waveCov = evaluateCertifiedWaveCoverage({
+      repo: cfg.product, records: cfg.records, snap: hist, cfg, phase: cfg.phase, targetCommit: target, targetRuling: ruling,
+      judge: judge ?? null, judges, critics, actors, rows, allHandoffs: state.handoffs, allRows: state.rows, isAncestor: integration.ancestor,
+    });
+    if (waveCov.problem) reasons.push(`judge/actor independence needs confirmation (${HANDOFFS})`);
   }
   return reasons;
 }
@@ -214,10 +188,22 @@ export const predicateReplay = (records, opts = {}) => replayPredicates(records,
 const SUBTRACTION = /^reviewer-subtraction(?:-[a-z]+)*$/;
 const SHOWN_PROSE = 10;
 
+function formatProseProblem(problem, fullDiag) {
+  if (fullDiag || typeof problem !== "string") return `Prose comments not counted: ${problem}`;
+  const m = /^pending independent comment resolution \(D-0016\):\s*(\[[\s\S]*\])$/.exec(problem);
+  if (m) {
+    try {
+      const list = JSON.parse(m[1]);
+      if (Array.isArray(list)) return `Prose comments not counted: pending independent comment resolution (${list.length} pending across ${new Set(list.map(p => p?.path).filter(Boolean)).size} file(s); run loop.mjs next --full for details)`;
+    } catch {}
+  }
+  return `Prose comments not counted: ${problem.length > 240 ? `${problem.slice(0, 240)}... (run loop.mjs next --full for details)` : problem}`;
+}
+
 // design/dispatch.md#ready-state
 export function integrationTarget(cfg, state = recordsOf(cfg)) {
-  const managed = new Set(state.files);
-  const integration = integrationOf(cfg, state, state.handoffs.filter(h => h.phase === cfg.phase && managed.has(h.record)), state.rows.filter(r => r.phase === cfg.phase));
+  const hist = withVerifiedArchivedHistory(cfg.records, state);
+  const integration = integrationOf(cfg, state, state.handoffs.filter(h => h.phase === cfg.phase && hist.files.has(h.record)), state.rows.filter(r => r.phase === cfg.phase));
   return integration.sha ?? integration.merge ?? null;
 }
 
@@ -225,13 +211,14 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   const clock = queryClock({ now, clockMode });
   const { records, product, phase } = cfg;
   const managed = new Set(state.files);
-  const handoffs = state.handoffs.filter(h => h.phase === phase && managed.has(h.record));
+  const hist = withVerifiedArchivedHistory(records, state);
+  const handoffs = state.handoffs.filter(h => h.phase === phase && hist.files.has(h.record));
   const rows = state.rows.filter(r => r.phase === phase);
   const prepared = preparedIn(cfg);
-  const pending = prepared.filter(p => (!p.phase || p.phase === phase) && !managed.has(p.record) && p.liveWorkspace);
-  const abandoned = prepared.filter(p => (!p.phase || p.phase === phase) && !managed.has(p.record) && !p.liveWorkspace);
+  const pending = prepared.filter(p => (!p.phase || p.phase === phase) && !hist.files.has(p.record) && p.liveWorkspace);
+  const abandoned = prepared.filter(p => (!p.phase || p.phase === phase) && !hist.files.has(p.record) && !p.liveWorkspace);
   const words = openWords(records, state.revision);
-  const frame = hasPhaseFrame(handoffs, phase, path => managed.has(path));
+  const frame = hasPhaseFrame(handoffs, phase, path => hist.files.has(path));
   const workers = handoffs.filter(h => ["critic", "actor"].includes(h.role) && h.product);
   const actors = workers.filter(h => h.role === "actor");
   const critics = workers.filter(h => h.role === "critic");
@@ -248,7 +235,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     return covered.get(sha);
   };
   const ruling = integration.sha ? rulings.findLast(r => covers(r.commit)) : null;
-  const criticCert = integration.sha ? certifiedCriticOn({ cfg, state, rows, actors, judges, critics, target, integration, covers }) : null;
+  const criticCert = integration.sha ? certifiedCriticOn({ cfg, state: hist, rows, actors, judges, critics, target, integration, covers }) : null;
   const tipOf = sha => sha === integration.sha ? integration.tips.find(t => t.name === branch) ?? integration.tips[0] ?? null : null;
   const recordedTip = integration.sha && integration.sha === integration.judged ? integration.recordedTip : null;
   const ciSha = recordedTip ?? integration.tips.find(t => t.name === branch)?.sha ?? target;
@@ -310,7 +297,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     handoffs, rows, currentFacts, baselineFacts, prepared: pending.filter(p => !p.phase || p.phase === phase),
     deliveries: outerSetting.deliveries, outerGrace: outerSetting.outerGrace, phase, targetSha: target,
   });
-  const win = windowState({ windows: state.windows ?? parseWindows(state.read(WINDOWS), WINDOWS), handoffs, rows, phase, nextRound: round, read: state.read, files: managed });
+  const win = windowState({ windows: state.windows ?? parseWindows(state.read(WINDOWS), WINDOWS), handoffs, rows, phase, nextRound: round, read: hist.read, files: hist.files });
   const reconciled = state.files.some(path => /^plans\/PL-\d{4}\.md$/.test(path)) ? reconcilePlans(records, state.revision, phase, { host, base: target, now: clock.now }) : null;
   let metrics = null, metricsProblem = null;
   try { metrics = phaseMetrics(records, phase, { revision: state.revision, falseAlarms: false }); } catch (error) { metricsProblem = error.message; }
@@ -348,10 +335,14 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   const shelvedBlockers = blockerState(rows).shelved;
   if (shelvedBlockers.length) lines.push(`Shelved blockers (known limits, not open): ${shelvedBlockers.join(", ")} (${TRAJECTORY})`);
   lines.push(prose.lines ? `Prose comments at ${prose.sha}: ${prose.lines.length} (D-0016, lib/comments.mjs) · ${subtraction ? `a convergence condition since ${subtraction.id}` : "a convergence condition once the phase records a reviewer-subtraction hand-off"}`
-    : `Prose comments not counted: ${prose.problem}`);
+    : formatProseProblem(prose.problem, fullDiag));
   lines.push(...measuresLines({ metrics, problem: metricsProblem, reconciled, cadence, ...clock }));
   lines.push(...cadenceLines(cadence, `${TRAJECTORY}, ${HANDOFFS}`));
   lines.push(...outerLoopLines(outer));
+  let ssotSyncRows = [];
+  try { if (state.read(SSOT_SYNC)) ssotSyncRows = parseSyncRows(state.read(SSOT_SYNC)); } catch {}
+  const docAlign = docAlignState({ cfg, handoffs, rows, plans: (reconciled?.plans ?? []).map(p => p.plan), ssotSyncRows, productRepo: product, activeWindow: win });
+  if (docAlign.enabled) lines.push(`Doc align: ${docAlign.overdue ? "doc-align-overdue" : docAlign.due ? "doc-align-due" : "ok"} · ${docAlign.completedProposals}/${docAlign.threshold} completed proposals (grace +${docAlign.grace}${docAlign.deferredByWindow ? "; deferred by window" : ""})`);
   if (antiRotRatchet && !antiRotRatchet.ok) {
     lines.push(ratchetCfg.enabled
       ? `Anti-rot ratchet (blocking; ${antiRotRatchet.violations.length} violation(s)): ${formatAntiRotFindings(antiRotRatchet)} (P-0022, lib/anti-rot-gate.mjs)`
@@ -378,15 +369,17 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     const normal = normalOpportunities(readNormalEntry({ records, revision: state.revision, phase, alarmContext,
       cadence: { due: cadence.state.due, stateIdentity: createHash("sha256").update(canonical(cadence.state)).digest("hex") },
       blockers: blockerState(rows) }));
-    lines.push(`Normal opportunities: ${normal.state}`,
+    const missingManifest = !fullDiag && !normal.items.length && !(normal.alarmStates?.length) && normal.diagnostics.some(d => d.code === "missing_manifest");
+    if (missingManifest) lines.push(`Normal opportunities: ${normal.state} (no evidence/normal-entry/manifest.json; run --full for coverage details)`);
+    else lines.push(`Normal opportunities: ${normal.state}`,
       ...normal.items.map(item => `  ${item.version} ${item.status}/${item.reason}`),
       ...(normal.alarmStates ?? []).map(row => `  alarm ${row.version}: ${row.applicability}/${row.diagnosis} (${row.reason}); occurrence ${row.occurrenceId ?? "unknown"}; identity ${row.identityBasis}; cut ${row.evaluatedAtCut}; successor ${row.successorOccurrenceId ?? "none"}`),
       ...normal.coverage.map(row => `  coverage ${row.family}: ${row.availability}/${row.completeness} (${row.reason})`),
-      ...normal.diagnostics.map(row => `  diagnostic ${row.scope}/${row.code}: ${row.subject}`));
+      ...normal.diagnostics.map(row => `  diagnostic ${row.scope}/${row.code}: ${row.subject}`),
+      "  Source: evidence/normal-entry/manifest.json; repair missing or invalid committed public inputs and explicit dispositions. Structural accounting grants no task authority.");
   } catch {
     lines.push("Normal opportunities: unknown", "  diagnostic projection/projection_failed");
   }
-  lines.push("  Source: evidence/normal-entry/manifest.json; repair missing or invalid committed public inputs and explicit dispositions. Structural accounting grants no task authority.");
   const header = lines.length;
   const action = (title, source, ...steps) => lines.push("", `- ${title} [${source}]`, ...steps.map(s => `  ${s}`));
 
@@ -559,7 +552,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
       "Complete mandatory verification (suite-green, CI if configured, independent no-dispute critic or judge) and close the window:",
       node("window.mjs", "close", "--records", records, "--id", win.active.id, "--verdict", "verified", "--commit", target ?? "<integration-sha>", "--config", config));
   }
-  if (win.alarm && !hasWindowDiagnosis({ records, revision: state.revision, handoffs, read: state.read, files: managed, phase, open: win.active })) {
+  if (win.alarm && !hasWindowDiagnosis({ records, revision: state.revision, handoffs, read: hist.read, files: hist.files, phase, open: win.active })) {
     action(
       `window horizon alarm needs diagnosis: ${win.alarm.key}`,
       `${WINDOWS}, ${TRAJECTORY}`,
@@ -615,7 +608,10 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     action(`records pre-commit hook inactive (${hookReason}, screening)`, "F-0015, lib/init.mjs",
       node("self-loop.mjs", "hooks", "install", "--records", records));
 
-  const reasons = convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win, antiRotRatchet: ratchetCfg.enabled ? antiRotRatchet : null });
+  if (docAlign.enabled && (docAlign.overdue || docAlign.due))
+    action(docAlign.overdue && !docAlign.deferredByWindow ? "doc-align-overdue: unrelated actor calls blocked (exit 7)" : "doc-align-due: periodic documentation & records hygiene due",
+      "F-0020, lib/cadence.mjs, lib/call-gates.mjs", node("self-loop.mjs", "doc-align", "--config", config, "--apply"));
+  const reasons = convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win, antiRotRatchet: ratchetCfg.enabled ? antiRotRatchet : null, fullDiag });
   if (stallError) lines.splice(header, 0, "", `- the alarm ledger cannot be read: ${stallError.message} [${ALARMS}]`, `  ${node("records-check.mjs", "--repo", records)}`);
   if (stalled)
     lines.splice(header, 0, "", `- stall alarm raised ${stalled.time}: no recorded phase activity since ${stalled.since} (${stalled.source}) [${ALARMS}]`,

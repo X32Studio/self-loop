@@ -16,7 +16,7 @@ function fixture(trackedHooksContent = null) {
     git(product, "commit", "-qm", "Add tracked user hooks");
   }
   const exclude = join(product, ".git", "info", "exclude");
-  const env = isolatedEnv({ T3CODE_HOME: "" });
+  const env = isolatedEnv();
   const runHooks = (action, cwd = product, flags = []) =>
     selfLoop(["hooks", action, "--harness", "antigravity", "--config", join(records, "loop.json"), ...flags], { cwd, env });
   return { product, records, file, exclude, env, runHooks };
@@ -137,23 +137,19 @@ test("J2: install and uninstall preserve non-UTF-8 bytes in .git/info/exclude ve
   );
 });
 
-test("D-0066/D-0067: global install, check, skill discovery, and uninstall cover ANTIGRAVITY_HOME alongside GEMINI_HOME and T3 instances", () => {
+test("D-0066/D-0067: global install, check, skill discovery, and uninstall cover ANTIGRAVITY_HOME alongside GEMINI_HOME", () => {
   const prod = loopProduct();
   const store = ownerStore([{ name: "paseo-app", records: prod.records }]);
   const gHome = temp("ag-home-gem-");
   const agHome = temp("ag-home-paseo-");
-  const t3Home = temp("ag-home-t3-");
-  const t3Inst = join(t3Home, "userdata", "providers", "antigravity", "inst1111");
-  const t3Hooks = join(t3Inst, "config", "hooks.json");
   mkdirSync(join(agHome, "config", "skills", "self-loop"), { recursive: true });
   writeFileSync(join(agHome, "config", "skills", "self-loop", "SKILL.md"), "# self-loop\n");
   mkdirSync(join(agHome, "config"), { recursive: true });
   writeFileSync(join(agHome, "config", "hooks.json"), JSON.stringify({ "paseo-user": { enabled: true } }, null, 2) + "\n");
   mkdirSync(join(gHome, "config"), { recursive: true });
   writeFileSync(join(gHome, "config", "hooks.json"), JSON.stringify({ "gem-user": { enabled: true } }, null, 2) + "\n");
-  mkdirSync(join(t3Inst, "config"), { recursive: true });
 
-  const env = isolatedEnv({ GEMINI_HOME: gHome, ANTIGRAVITY_HOME: agHome, T3CODE_HOME: t3Home });
+  const env = isolatedEnv({ GEMINI_HOME: gHome, ANTIGRAVITY_HOME: agHome });
   const gemHooks = join(gHome, "config", "hooks.json");
   const agHooks = join(agHome, "config", "hooks.json");
 
@@ -167,11 +163,6 @@ test("D-0066/D-0067: global install, check, skill discovery, and uninstall cover
   assert.ok(JSON.parse(readFileSync(agHooks, "utf8"))["self-loop"]);
   assert.deepEqual(JSON.parse(readFileSync(agHooks, "utf8"))["paseo-user"], { enabled: true });
 
-  const missingT3 = checkHooks({ harness: "antigravity", scope: "global", ownerStore: store, env });
-  assert.equal(missingT3.ok, false);
-  assert.ok(missingT3.findings.some(f => f.includes(t3Hooks)));
-
-  installHooks({ harness: "antigravity", target: t3Hooks, ownerStore: store, scriptsDir: scripts, env });
   const healthy = checkHooks({ harness: "antigravity", scope: "global", ownerStore: store, env });
   assert.equal(healthy.ok, true, JSON.stringify(healthy.findings));
 
@@ -195,7 +186,7 @@ test("D-0066/D-0067: global install, check, skill discovery, and uninstall cover
   assert.deepEqual(JSON.parse(readFileSync(gemHooks, "utf8"))["gem-user"], { enabled: true });
   assert.equal(existsSync(agHooks), false);
 
-  const sameEnv = isolatedEnv({ GEMINI_HOME: agHome, ANTIGRAVITY_HOME: agHome, T3CODE_HOME: "" });
+  const sameEnv = isolatedEnv({ GEMINI_HOME: agHome, ANTIGRAVITY_HOME: agHome });
   const sameInst = installHooks({ harness: "antigravity", scope: "global", ownerStore: store, scriptsDir: scripts, env: sameEnv });
   assert.equal(sameInst.targets, undefined);
   assert.equal(checkHooks({ harness: "antigravity", scope: "global", ownerStore: store, env: sameEnv }).ok, true);
@@ -210,7 +201,7 @@ test("D-0066/D-0067: checkAntigravityHooks detects and validates standalone ANTI
   mkdirSync(join(agHome, "config", "skills", "self-loop"), { recursive: true });
   writeFileSync(join(agHome, "config", "skills", "self-loop", "SKILL.md"), "# self-loop\n");
 
-  const env = isolatedEnv({ GEMINI_HOME: gHome, ANTIGRAVITY_HOME: agHome, T3CODE_HOME: "", SELF_LOOP_OWNER_STORE: store });
+  const env = isolatedEnv({ GEMINI_HOME: gHome, ANTIGRAVITY_HOME: agHome, SELF_LOOP_OWNER_STORE: store });
   assert.equal(checkAntigravityHooks({ env, cwd: prod.product }).detected, false);
 
   installHooks({ harness: "antigravity", target: agHooks, ownerStore: store, scriptsDir: scripts, env });
@@ -260,7 +251,7 @@ test("D-0067/D-0069: stray non-repo ancestor .git directory does not pollute exc
   const gHome = join(parent, "gem");
   mkdirSync(join(gHome, "config", "skills", "self-loop"), { recursive: true });
   writeFileSync(join(gHome, "config", "skills", "self-loop", "SKILL.md"), "# self-loop\n");
-  const env = isolatedEnv({ GEMINI_HOME: gHome, T3CODE_HOME: "", ANTIGRAVITY_HOME: "" });
+  const env = isolatedEnv({ GEMINI_HOME: gHome, ANTIGRAVITY_HOME: "" });
 
   const inst = installHooks({ harness: "antigravity", scope: "global", ownerStore: store, scriptsDir: scripts, env });
   assert.equal(inst.exclude.excludeFile, null);

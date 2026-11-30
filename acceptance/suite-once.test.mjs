@@ -312,8 +312,8 @@ test("SO-04 (D-0061): role briefs cite host-attested suite-receipt.json and subt
   const critic = readFileSync(join(REPO_ROOT, "assets", "brief-critic.md"), "utf8");
   const actor = readFileSync(join(REPO_ROOT, "assets", "brief-actor.md"), "utf8");
 
-  assert.doesNotMatch(judge, /You run the full suite yourself/i);
-  assert.doesNotMatch(actor, /the full suite's counts as you ran it/i);
+  assert.equal(/^\s*node --test\b/m.test(judge), false, "judge brief must not prescribe running node --test directly");
+  assert.equal(/^\s*node --test\b/m.test(actor), false, "actor brief must not prescribe running node --test directly");
 
   const forbidsDuplicateSuite = /(?:never|do not|don't|must not|forbid)[^\n.]*(?:re-?run|duplicate|repeat|run\s+the)[^\n.]*(?:full|public)[^\n.]*suite|(?:never|do not|don't|must not|forbid)[^\n.]*(?:re-?run|duplicate|repeat)[^\n.]*gates\.suite/i;
   const mentionsUnchangedTree = /(?:unchanged\s+(?:tree|worktree|HEAD)|HEAD\^\{tree\}|same\s+tree)/i;

@@ -38,10 +38,8 @@ function makeFixture() {
 
 test("ANTIGRAVITY_DELEGATION_TOOLS and DELEGATION_TOOLS expose canonical delegation set", () => {
   const expectedAg = [
-    "delegate_task", "mcp_t3-code_delegate_task", "mcp__t3-code__delegate_task",
     "invoke_subagent", "run_workflow", "swarm",
-    "t3_thread_launch", "mcp_t3-code_t3_thread_launch", "mcp__t3-code__t3_thread_launch",
-    "create_threads", "mcp_t3-code_create_threads", "mcp__t3-code__create_threads",
+    "create_agent", "mcp_paseo_create_agent", "mcp__paseo__create_agent",
   ];
   for (const name of expectedAg) {
     assert.ok(ANTIGRAVITY_DELEGATION_TOOLS.has(name), name);
@@ -50,16 +48,15 @@ test("ANTIGRAVITY_DELEGATION_TOOLS and DELEGATION_TOOLS expose canonical delegat
   }
   assert.equal(isDelegationTool("Agent"), true);
   assert.equal(isDelegationTool("spawn_agent"), true);
-  assert.equal(isDelegationTool("mcp_t3_code_delegate_task"), true);
-  assert.equal(isDelegationTool("mcp__t3_code__create_threads"), true);
-  assert.equal(isDelegationTool("mcp_t3-code_t3_thread_read"), false);
+  assert.equal(isDelegationTool("mcp_paseo_list_agents"), false);
   assert.equal(isDelegationTool("Read"), false);
   assert.equal(isDelegationTool(""), false);
   assert.equal(isDelegationTool(null), false);
 });
 
-test("extractDelegationPrompts collects all prompt fields and rejects ScriptPath or partial threads", () => {
-  assert.deepEqual(extractDelegationPrompts("delegate_task", { task: "t1" }), ["t1"]);
+test("extractDelegationPrompts collects all prompt fields and rejects ScriptPath", () => {
+  assert.deepEqual(extractDelegationPrompts("create_agent", { initialPrompt: "t1" }), ["t1"]);
+  assert.deepEqual(extractDelegationPrompts("mcp_paseo_create_agent", { initialPrompt: "p0" }), ["p0"]);
   assert.deepEqual(extractDelegationPrompts("Agent", { prompt: "p1" }), ["p1"]);
   assert.deepEqual(extractDelegationPrompts("invoke_subagent", { Prompt: "p2" }), ["p2"]);
   assert.deepEqual(extractDelegationPrompts("spawn_agent", { message: "m1" }), ["m1"]);
@@ -67,10 +64,6 @@ test("extractDelegationPrompts collects all prompt fields and rejects ScriptPath
   assert.deepEqual(extractDelegationPrompts("run_workflow", { Script: "s1" }), ["s1"]);
   assert.deepEqual(extractDelegationPrompts("run_workflow", { ScriptPath: "/tmp/wf.py" }), []);
   assert.deepEqual(extractDelegationPrompts("run_workflow", { Script: "s1", ScriptPath: "/tmp/wf.py" }), []);
-  assert.deepEqual(extractDelegationPrompts("create_threads", { threads: [{ prompt: "a" }, { prompt: "b" }] }), ["a", "b"]);
-  assert.deepEqual(extractDelegationPrompts("mcp_t3-code_create_threads", { threads: [{ prompt: "a" }, {}] }), ["a", ""]);
-  assert.deepEqual(extractDelegationPrompts("create_threads", { threads: [] }), []);
-  assert.deepEqual(extractDelegationPrompts("create_threads", {}), []);
 });
 
 test("liveCallNonces accepts live actor, confined reviewer, and records delegations, and rejects dead manifests", () => {
@@ -98,11 +91,11 @@ test("refusal enforces whole-token live nonce matching across delegation tools",
   const f = makeFixture();
   const live = f.prepare("0020-actor-a", { nonce: "a1b2c3d4e5f60718", wt: "make" });
 
-  assert.equal(refusal({ tool_name: "delegate_task", tool_input: { task: `self-loop call R-0020-actor-a · nonce ${live.nonce}` } }, f.opts), null);
-  assert.match(refusal({ tool_name: "delegate_task", tool_input: { task: `nonce ${live.nonce}deadbeef` } }, f.opts), /call\.mjs|dispatch\.mjs/);
-  assert.match(refusal({ tool_name: "delegate_task", tool_input: { task: `nonce ${live.nonce.slice(0, 14)}` } }, f.opts), /call\.mjs|dispatch\.mjs/);
-  assert.match(refusal({ tool_name: "create_threads", tool_input: { threads: [{ prompt: live.nonce }, { prompt: "no nonce" }] } }, f.opts), /call\.mjs|dispatch\.mjs/);
-  assert.equal(refusal({ tool_name: "create_threads", tool_input: { threads: [{ prompt: `a ${live.nonce}` }, { prompt: `b ${live.nonce}` }] } }, f.opts), null);
+  assert.equal(refusal({ tool_name: "create_agent", tool_input: { initialPrompt: `self-loop call R-0020-actor-a · nonce ${live.nonce}` } }, f.opts), null);
+  assert.match(refusal({ tool_name: "create_agent", tool_input: { initialPrompt: `nonce ${live.nonce}deadbeef` } }, f.opts), /call\.mjs|dispatch\.mjs/);
+  assert.match(refusal({ tool_name: "create_agent", tool_input: { initialPrompt: `nonce ${live.nonce.slice(0, 14)}` } }, f.opts), /call\.mjs|dispatch\.mjs/);
+  assert.match(refusal({ tool_name: "mcp_paseo_create_agent", tool_input: { initialPrompt: "no nonce" } }, f.opts), /call\.mjs|dispatch\.mjs/);
+  assert.equal(refusal({ tool_name: "mcp_paseo_create_agent", tool_input: { initialPrompt: `a ${live.nonce}` } }, f.opts), null);
 });
 
 test("refusal narrows --workspaces writes strictly to <w>/tasks/ and defeats traversal, symlinks, and file URLs", () => {
@@ -185,6 +178,6 @@ test("normalizeHookInput, multi-records liveCallNonces, and ownerStore refusal e
   assert.deepEqual([...liveCallNonces([], [a.records, b.records])].sort(), ["aaaa1111bbbb2222", "cccc3333dddd4444"]);
 
   const store = ownerStore([{ name: "alpha", records: a.records }, { name: "beta", records: b.records }]);
-  assert.equal(refusal({ hookEventName: "PreToolUse", cwd: a.product, toolCall: { name: "delegate_task", argumentsJson: JSON.stringify({ task: "nonce cccc3333dddd4444" }) } }, { ownerStore: store, format: "antigravity" }), null);
+  assert.equal(refusal({ hookEventName: "PreToolUse", cwd: a.product, toolCall: { name: "mcp_paseo_create_agent", argumentsJson: JSON.stringify({ initialPrompt: "nonce cccc3333dddd4444" }) } }, { ownerStore: store, format: "antigravity" }), null);
   assert.match(refusal({ hookEventName: "PreToolUse", toolCall: { name: "write_file", argumentsJson: JSON.stringify({ Path: "src/a.js" }) } }, { ownerStore: store, format: "antigravity" }), /requires hook cwd/);
 });

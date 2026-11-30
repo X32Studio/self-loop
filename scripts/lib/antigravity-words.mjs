@@ -1,16 +1,15 @@
 // F-0009, F-0015, D-0052, R-0032-reviewer-architecture, design/antigravity-harness.md#owner-words-capture-and-sync
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
-import { antigravityAppDirs, appDirFromTranscriptPath, conversationIdFromPath, decodeToolCallArgs, extractHookDirs, readConversationSummaries, resolveAuthoritativeTranscript, unwrapAntigravityUserText } from "./antigravity.mjs";
-import { DELEGATED, DELEGATED_NOTICE, T3_AGENT_NOTICE, LeadSends, captureOwnerText, delegatedThread, handoffMessage, inside, numberWords, ownerPrompt } from "./owner-words-core.mjs";
+import { antigravityAppDirs, appDirFromTranscriptPath, conversationIdFromPath, extractHookDirs, readConversationSummaries, resolveAuthoritativeTranscript, unwrapAntigravityUserText } from "./antigravity.mjs";
+import { DELEGATED, DELEGATED_NOTICE, captureOwnerText, handoffMessage, inside, numberWords, ownerPrompt } from "./owner-words-core.mjs";
 import { isPaseoFramed, unwrapPaseoAgentMessage } from "./paseo.mjs";
 
 const TRUNCATED_REASON = "compact transcript has truncated USER_INPUT without transcript_full.jsonl";
 const PASEO_CHILD_HEADER = /^(?:Act as the (?:critic|actor|judge|reviewer)\.(?:\r?\n){1,2})?self-loop call R-\d{4}-[a-z]+(?:-[a-z]+)* · nonce [0-9a-f]{16}(?:\r?\n|$)/;
 const isStructuralChildPrompt = text => {
   const trimmed = text.trim();
-  return T3_AGENT_NOTICE.test(trimmed) || DELEGATED_NOTICE.test(trimmed)
-    || DELEGATED.test(trimmed) || PASEO_CHILD_HEADER.test(trimmed);
+  return DELEGATED_NOTICE.test(trimmed) || DELEGATED.test(trimmed) || PASEO_CHILD_HEADER.test(trimmed);
 };
 const isChildSummary = summary => Boolean(summary && (summary.parent_conversation_id || summary.nesting_depth > 0));
 const isExplicitUserRow = row => row?.type === "USER_INPUT" && row.source === "USER_EXPLICIT";
@@ -120,11 +119,10 @@ export function antigravityChildSession(file, summary = undefined) {
   return antigravitySessionState(file, { summary }).state === "confirmed-child";
 }
 
-export function antigravityHookSession(input, projects, env = process.env) {
+export function antigravityHookSession(input, projects) {
   if (typeof input?.conversationId !== "string" || !input.conversationId) return false;
   const dirs = extractHookDirs(input);
   if (!dirs.length || !dirs.some(d => inside(d, projects))) return false;
-  if (delegatedThread(env)) return false;
   if (typeof input.parentConversationId === "string" && input.parentConversationId.length > 0) return false;
   if (input.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId }).state === "confirmed-child") return false;
   return true;
@@ -148,18 +146,9 @@ export function antigravityTranscript(file, _roots = null, expectedSession = nul
       unresolvedReason: status.reason,
     };
   }
-  const sends = new LeadSends();
   const items = [];
-  const echoes = [];
   let skippedTruncated = 0;
   for (const row of rows) {
-    if (row?.type === "PLANNER_RESPONSE" && Array.isArray(row.tool_calls)) {
-      for (const tc of row.tool_calls) {
-        const decoded = decodeToolCallArgs(tc);
-        if (decoded.ok) sends.add(tc?.name, decoded.args, row.created_at);
-      }
-      continue;
-    }
     if (!isUserRow(row)) continue;
     if (isTruncatedContent(row)) { skippedTruncated++; continue; }
     const unwrapped = unwrapAntigravityUserText(row.content);
@@ -167,11 +156,9 @@ export function antigravityTranscript(file, _roots = null, expectedSession = nul
     const prompt = ownerPrompt(unwrapped);
     if (!prompt) continue;
     const event = Number.isInteger(row.step_index) ? `step-${row.step_index}` : null;
-    const item = { ...prompt, time: row.created_at ?? null, event };
-    if (sends.matches(prompt.text, item.time)) echoes.push({ ...item, source: "antigravity", session });
-    else items.push(item);
+    items.push({ ...prompt, time: row.created_at ?? null, event });
   }
-  return { ...empty, words: numberWords(session, items, "antigravity"), echoes, skippedTruncated };
+  return { ...empty, words: numberWords(session, items, "antigravity"), skippedTruncated };
 }
 
 export function latestAntigravityUserStep(transcriptPath) {

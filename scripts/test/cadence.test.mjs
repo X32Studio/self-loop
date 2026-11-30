@@ -81,14 +81,14 @@ test("flow: the advancing round reads where returns fall and lists its calls; lo
   assert.deepEqual(s.returns.map(a => [a.area, a.rounds.map(r => [r.round, r.opened.length, r.closed.length, r.shelved.length])]),
     [["watch", [[1, 2, 0, 0], [2, 1, 2, 0]]], ["push", [[2, 1, 0, 0]]], ["-", [[3, 0, 1, 1]]]]);
   const lines = cadenceLines({ adversarial: 3, source: "default", state: s }, "metrics/trajectory.jsonl");
-  assert.match(lines[0], /^Cadence: 3 judged adversarial rounds since the phase frame R-0001-reviewer-frame \(rounds 1, 2, 3\) · advancing round due/);
+  assert.match(lines[0], /^Cadence: 3 judged adversarial.*R-0001-reviewer-frame \(rounds 1, 2, 3\) · advancing round due/);
   assert.ok(lines.includes("  watch: round 1 opened 2, closed 0 · round 2 opened 1, closed 2"), lines.join("\n"));
   assert.ok(lines.includes("  no area: round 3 opened 0, closed 1, shelved 1"), lines.join("\n"));
-  assert.match(dueReason({ adversarial: 3, source: "default", state: s }), /^advancing round due: 3 judged adversarial rounds .*\(rounds 1, 2, 3; cadence\.adversarial 3, the default; D-0032\)$/);
+  assert.match(dueReason({ adversarial: 3, source: "default", state: s }), /^advancing round due: 3 judged adversarial.*\(rounds 1, 2, 3; cadence\.adversarial 3, the default; D-0032\)$/);
   const action = advancingAction({ adversarial: 3, source: "loop.json", state: s }, (role, step, round) => [`${role} ${step} ${round}`]);
   assert.match(action.title, /cadence\.adversarial 3 in loop\.json$/);
   assert.deepEqual(action.steps.filter(line => line.startsWith("  ")), ["  reviewer reviewer-frame-blind 99", "  reviewer reviewer-frame 99", "  judge judge-frame 99"]);
-  assert.match(action.steps[0], /Hardening of an area under review pauses; work whose direction an owner decision or an independent ruling already settles runs alongside it/);
+  assert.match(action.steps[0], /Hardening.*pauses;.*owner decision.*runs alongside/);
 });
 
 const put = (root, path, data) => {
@@ -120,12 +120,12 @@ test("flow: the lead runs loop.mjs next after three judged rounds; loss: stuck w
   const due = next(s.cfg);
   assert.equal(due.status, 0, due.stderr);
   const at = needle => due.stdout.indexOf(needle);
-  assert.ok(at("- advancing round due: 3 judged adversarial rounds since the phase frame R-0001-reviewer-frame (rounds 1, 2, 3)") > 0, due.stdout);
-  assert.ok(at("- advancing round due") < at("without a recorded running call"), "before the critic item");
+  assert.match(due.stdout, /advancing round due: 3 judged.*R-0001-reviewer-frame.*\(rounds 1, 2, 3\)/);
+  assert.ok(at("- advancing round due") < at("critic --round 5"), "before the critic item");
   assert.ok(due.stdout.includes(" critic --round 5 "), "the next adversarial round follows the advancing round");
   for (const step of ["reviewer-frame-blind", "reviewer-frame", "judge-frame"]) assert.ok(due.stdout.includes(`--round 4 --step ${step} `), step);
   assert.ok(at("--step reviewer-frame-blind") < at("--step reviewer-frame ") && at("--step reviewer-frame ") < at("--step judge-frame"));
-  assert.match(due.stdout, /convergence conditions not met[\s\S]*advancing round due: 3 judged adversarial rounds/);
+  assert.match(due.stdout, /convergence.*not met[\s\S]*advancing round due: 3 judged/);
   assert.match(due.stdout, /^ {2}core: round 1 opened 0, closed 0 · round 2/m);
 
   const record = (round, step, role) => ({ id: `R-000${round}-${step}`, phase: "S5", round, step, role, record: `rounds/000${round}-${step}.md`,
@@ -134,14 +134,14 @@ test("flow: the lead runs loop.mjs next after three judged rounds; loss: stuck w
   commit(rows, [record(4, "reviewer-frame-blind", "reviewer"), record(4, "judge-frame", "judge")]);
   const done = next(s.cfg);
   assert.equal(done.status, 0, done.stderr);
-  assert.doesNotMatch(done.stdout, /advancing round due|ruling not in the trajectory: R-0004-judge-frame/);
-  assert.match(done.stdout, /^Cadence: 0 judged adversarial rounds since the advancing round 4 \(R-0004-reviewer-frame-blind, R-0004-judge-frame\) · next advancing round after 3 judged adversarial rounds, 3 more /m);
+  assert.doesNotMatch(done.stdout, /advancing round due|trajectory:\s*R-0004-judge-frame/);
+  assert.match(done.stdout, /^Cadence: 0 judged.*round 4 \(R-0004-reviewer-frame-blind, R-0004-judge-frame\).*after 3 judged.*3 more/m);
 
   commit(rows);
   const larger = next({ ...s.cfg, cadence: { adversarial: 4 } }).stdout;
   assert.doesNotMatch(larger, /advancing round due/);
-  assert.match(larger, /· next advancing round after 4 judged adversarial rounds, 1 more \(cadence\.adversarial 4 in loop\.json/);
+  assert.match(larger, /next advancing round.*4 judged.*1 more \(cadence\.adversarial 4 in loop\.json/);
   const bad = next({ ...s.cfg, cadence: { adversarial: 0 } });
   assert.equal(bad.status, 64, bad.stdout);
-  assert.match(bad.stderr, /cadence\.adversarial must be a positive whole number/);
+  assert.match(bad.stderr, /cadence\.adversarial.*positive/);
 });

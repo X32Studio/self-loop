@@ -1,5 +1,5 @@
 // D-0003, D-0010, D-0016, D-0025, D-0027, D-0029, D-0069, F-0015, design/driver.md#host-load
-export const STALL_HOURS = 12;
+const STALL_HOURS = 12;
 
 export const stallThreshold = (settings, hours = null) => hours ?? settings?.stallHours ?? STALL_HOURS;
 

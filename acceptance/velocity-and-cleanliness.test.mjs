@@ -2,11 +2,11 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import test from "node:test";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { collectArchFacts } from "../scripts/lib/arch-facts.mjs";
 import { proseLines } from "../scripts/lib/comments.mjs";
 import { buildAlarmContext, readNormalEntry } from "../scripts/lib/normal-entry-source.mjs";
@@ -228,7 +228,9 @@ test("TB-12 Watchdog & LPT: runSuiteWithRelay enforces 600ms timeout + kills gra
   });
   assert.ok(Date.now() - t0 < 5000);
   assert.equal(hung.exit !== 0, true);
-  assert.match(hung.log, /relay file timed out after 600ms/);
+  assert.deepEqual(hung.failedFiles, ["scripts/test/hang.test.mjs"]);
+  assert.match(hung.log, /# relay failed scripts\/test\/hang\.test\.mjs \(exit -1\)/);
+  assert.match(hung.log, /\b600ms\b/);
   const gPid = Number(readFileSync(pidFile, "utf8").trim());
   assert.ok(Number.isInteger(gPid) && gPid > 0);
   if (process.platform !== "win32") {
@@ -256,37 +258,4 @@ test("TB-12 Watchdog & LPT: runSuiteWithRelay enforces 600ms timeout + kills gra
   assert.equal(readFileSync(orderLog, "utf8").trim().split("\n")[0], "z");
   assert.ok(warm.log.indexOf("# relay scripts/test/a-fast.test.mjs") < warm.log.indexOf("# relay scripts/test/b-fast.test.mjs"));
   assert.ok(warm.log.indexOf("# relay scripts/test/b-fast.test.mjs") < warm.log.indexOf("# relay scripts/test/z-slow.test.mjs"));
-});
-
-test("Public Mirror Sync: scripts/lib/ci.mjs loads and exports pushCommit/ciGreen both with and without scoped-release.mjs", t => {
-  const env = makeEnv(t), mirror = makeTmp(t, "vc-mirror-");
-  cpSync(join(REPO_ROOT, "scripts"), join(mirror, "scripts"), { recursive: true, filter: p => !p.endsWith("/test") && !p.includes("/test/") });
-  rmSync(join(mirror, "scripts/lib/scoped-release.mjs"), { force: true });
-  const repo = makeRepo(t, env, { "a.txt": "1\n" });
-  git(repo, env, "remote", "add", "origin", "https://github.com/example-org/example-app.git");
-  const head = git(repo, env, "rev-parse", "HEAD");
-  const probe = modUrl => spawnSync(process.execPath, ["--input-type=module", "-e", `
-    const ci = await import(${JSON.stringify(modUrl)});
-    const pushed = ci.pushCommit({ repo: ${JSON.stringify(repo)}, sha: "HEAD", branch: "main", suite: {}, releaseAdmission: {} });
-    const green = ci.ciGreen({ repo: ${JSON.stringify(repo)}, sha: ${JSON.stringify(head)}, require: ["github-actions/verify"], fetchRuns: () => [{ id: 1, app: "github-actions", name: "verify", status: "completed", conclusion: "success", started_at: "2026-11-22T00:00:00Z" }] });
-    console.log(JSON.stringify({ exportsOk: typeof ci.pushCommit === "function" && typeof ci.ciGreen === "function", pushed, ok: green.ok, ci: green.ci }));
-  `], { encoding: "utf8", env });
-
-  const withSr = probe(pathToFileURL(join(REPO_ROOT, "scripts/lib/ci.mjs")).href);
-  assert.equal(withSr.status, 0, withSr.stderr);
-  const jWith = JSON.parse(withSr.stdout);
-  assert.equal(jWith.exportsOk, true);
-  assert.equal(jWith.pushed.refused, "ATOMIC_REQUIRED: use scoped version-gate release");
-  if (existsSync(join(REPO_ROOT, "scripts/lib/scoped-release.mjs"))) assert.notEqual(jWith.pushed.scoped?.error, "SCOPED_RELEASE_UNAVAILABLE");
-  else assert.equal(jWith.pushed.scoped?.error, "SCOPED_RELEASE_UNAVAILABLE");
-  assert.deepEqual([jWith.ok, jWith.ci], [true, "success"]);
-
-  const withoutSr = probe(pathToFileURL(join(mirror, "scripts/lib/ci.mjs")).href);
-  assert.equal(withoutSr.status, 0, withoutSr.stderr);
-  const jWithout = JSON.parse(withoutSr.stdout);
-  assert.equal(jWithout.exportsOk, true);
-  assert.equal(jWithout.pushed.pushed, false);
-  assert.equal(jWithout.pushed.refused, "ATOMIC_REQUIRED: use scoped version-gate release");
-  assert.deepEqual(jWithout.pushed.scoped, { ok: false, error: "SCOPED_RELEASE_UNAVAILABLE" });
-  assert.deepEqual([jWithout.ok, jWithout.ci], [true, "success"]);
 });

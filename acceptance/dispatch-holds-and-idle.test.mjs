@@ -96,8 +96,9 @@ test("R8-A3-06 fresh · flow: lead reads next during a due advancing round while
   const advancing = itemsOf(text).find(item => /advancing (?:round|review) due/i.test(item.title));
   assert.ok(advancing, text);
   const body = advancing.lines.join("\n");
-  assert.doesNotMatch(body, /no critic or actor call runs in it\./i);
   assert.match(body, /parallel|alongside|meanwhile|concurrent/i);
+  assert.equal(offered(text, pkg("alpha", { round: 8 })), true, text);
+  assert.equal(offered(text, pkg("bravo", { role: "critic", round: 8 })), true, text);
 });
 
 test("R8-A3-07 fresh · flow: lead keeps a superseded plan, a second scope and a plan of the previous phase in the records · loss: wrong-result", t => {

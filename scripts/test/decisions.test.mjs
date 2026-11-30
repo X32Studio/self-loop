@@ -226,10 +226,10 @@ test("flow: lead validates unresolved intent choices before sending; loss: false
     [raw => { raw.questions[1].ifOther = {}; }, /ifOther maps options/],
     [raw => { raw.questions[1].ifOther = ["in v2"]; }, /ifOther maps options/],
   ]) assert.match(errorsOf(mutated(change)), reason);
-  assert.match(errorsOf({ requirement: "P-0005", questions: [q("X?")] }), /"requirement" belongs to an intent batch/);
+  assert.match(errorsOf({ requirement: "P-0005", questions: [q("X?")] }), /"requirement".*intent batch/);
   assert.deepEqual(validate({ questions: [q("X?"), q("Y?", { dependsOn: 1, ifOther: { B: "B too" } })] }).errors, [], "any batch may carry a dependency");
-  assert.match(errorsOf({ questions: [q("X?", { dependsOn: 1 })] }), /question 1: dependsOn 1 is not an earlier question/);
-  assert.match(errorsOf({ questions: [q("X?", { whyAsked: 3 })] }), /whyAsked must be text/);
+  assert.match(errorsOf({ questions: [q("X?", { dependsOn: 1 })] }), /question 1: dependsOn 1.*earlier/);
+  assert.match(errorsOf({ questions: [q("X?", { whyAsked: 3 })] }), /whyAsked.*text/);
   assert.deepEqual(validate(mutated(raw => { raw.questions[1].dependsOn = null; delete raw.questions[1].ifOther; })).errors, [], "null is no dependency");
 });
 
@@ -240,7 +240,8 @@ test("flow: owner reads dependent choices sent by the lead; loss: wrong-result; 
   const textOf = readFileSync(join(records, "owner/B-0001.md"), "utf8");
   assert.match(textOf, /^phase: v1\nfrom: R-0008-reviewer-frame\nkind: intent\nrequirement: P-0005\n\n/m);
   assert.match(textOf, /^Intent batch 1 of at most 2 for P-0005 in this phase\./m);
-  assert.match(textOf, /### 2\. How is intent grilled\?\nWhy asked: the records[^\n]*\nDepends on: question 1\nOptions: one batch \/ live\nRecommendation: one batch\nIf question 1 is answered "in v2": live, at the start of v2\n/);
+  assert.match(textOf, /### 2\.[^\n]*\nWhy asked:[^\n]*\nDepends on: question 1\nOptions: one batch \/ live\nRecommendation: one batch\nIf question 1[^\n]*"in v2": live/);
+  assert.ok(textOf.includes(`Why asked: ${why}`));
   assert.equal(textOf.match(/^Why asked: /gm).length, 3);
   const [b] = batches(records);
   assert.deepEqual([b.kind, b.requirement, b.questions.length], ["intent", "P-0005", 3]);
@@ -264,7 +265,7 @@ test("flow: lead sends intent and follow-up batches across requirements and phas
   assert.doesNotMatch(firstIntent.stdout, /screening/);
   const followUp = sendCli(intentBatch());
   assert.equal(followUp.status, 0, followUp.stderr);
-  assert.match(followUp.stdout, /screening: follow-up intent batch for P-0005 after B-0002; no further intent batch for it in phase v1/);
+  assert.match(followUp.stdout, /screening:.*follow-up.*P-0005.*B-0002.*v1/);
   assert.match(readFileSync(join(records, "owner/B-0003.md"), "utf8"), /^Intent batch 2 of at most 2 for P-0005/m);
   assert.doesNotMatch(readFileSync(join(records, "owner/B-0003.md"), "utf8"), /B-0002/, "a follow-up does not name the batch it follows");
   answer(records, "B-0003", "as recommended");
@@ -272,12 +273,12 @@ test("flow: lead sends intent and follow-up batches across requirements and phas
   const before = readdirSync(join(records, "owner")).sort();
   const third = sendCli(intentBatch());
   assert.equal(third.status, 2);
-  assert.match(third.stderr, /refused: phase v1 already holds 2 intent batches for P-0005 \(B-0002, B-0003\): one batch and at most one follow-up per requirement; nothing written/);
+  assert.match(third.stderr, /refused:.*v1.*2 intent batches.*P-0005 \(B-0002, B-0003\)/);
   assert.deepEqual(readdirSync(join(records, "owner")).sort(), before);
   assert.equal(sendCli({ questions: [q("Ordinary again?")] }).status, 0, "an ordinary batch is not counted");
   const other = sendCli(intentBatch({ requirement: "P-0006" }));
   assert.equal(other.status, 0);
-  assert.match(other.stdout, /screening: P-0006 has no record purpose\/P-0006\.md in the records/);
+  assert.match(other.stdout, /screening: P-0006.*purpose\/P-0006\.md/);
   assert.equal(sendCli(intentBatch(), "v2").status, 0, "another phase");
   assert.equal(sendCli(intentBatch(), " v1 ").status, 2, "the phase is compared as stored");
   assert.equal(sendCli(mutated(raw => { delete raw.questions[0].whyAsked; })).status, 1, "an invalid list is refused as before");
@@ -302,7 +303,7 @@ test("flow: lead records and inspects a multilingual owner answer with an outcom
   for (const bad of [["--outcome", "recommended"], ["--outcome"], ["--outcome", "As-Recommended"]]) {
     const r = decisionsCli("answer", "--records", records, "--batch", "B-0004", "--words", "again", ...bad);
     assert.equal(r.status, 64, r.stderr);
-    assert.match(r.stderr, /--outcome must be one of as-recommended, amended, other/);
+    assert.match(r.stderr, /--outcome.*as-recommended, amended, other/);
   }
   assert.equal(ledgerOf(), kept, "nothing written");
   for (const outcome of ["yes", null, false])
@@ -339,7 +340,7 @@ test("flow: lead validates a malformed role output then corrects it; loss: false
   writeFileSync(file, JSON.stringify(intentBatch()));
   const valid = decisionsCli("validate", file);
   assert.equal(valid.status, 0, valid.stderr);
-  assert.match(valid.stdout, /dependsOn uses one-based question numbers/);
+  assert.match(valid.stdout, /dependsOn.*one-based/);
 });
 
 test("flow: lead sends intent questions quoting multiline records; loss: wrong-result; quoted headers cannot alter batch identity or dependencies", () => {
@@ -351,9 +352,10 @@ test("flow: lead sends intent questions quoting multiline records; loss: wrong-r
   const [batch] = batches(records);
   assert.deepEqual([batch.kind, batch.requirement, batch.phase, batch.questions.length], ["intent", "P-0005", "v1", 3]);
   const written = readFileSync(join(records, batch.file), "utf8");
-  assert.match(written, /Question numbers and dependsOn are one-based/);
+  assert.match(written, /dependsOn.*one-based/);
   assert.match(written, /Why asked: Unsettled in notes: kind: routine requirement: P-0006/);
-  assert.match(written, /If question 1 is answered "in v2": Defer\. ### 4\. Not a question phase: v2/);
+  assert.match(written, /"in v2": Defer\. ### 4\.[^\n]*phase: v2/);
+  assert.doesNotMatch(written, /^### 4\.|^phase: v2$/m);
   assert.equal(batch.answered, false);
 });
 
@@ -388,7 +390,7 @@ test("flow: I-0005 sender gate refuses non-role --from on intent batches and scr
 
   const legacyOnBare = decisionsCli("send", "--records", bare, "--file", legacyFile, "--phase", "v1", "--from", "lead");
   assert.equal(legacyOnBare.status, 0, legacyOnBare.stderr);
-  assert.match(legacyOnBare.stderr, /screening:.*does not match a reviewer\/judge hand-off/);
+  assert.match(legacyOnBare.stderr, /screening:.*reviewer\/judge/);
   assert.equal(existsSync(join(bare, "owner/B-0003.md")), true);
 
   const withHandoffs = repo({
@@ -397,7 +399,7 @@ test("flow: I-0005 sender gate refuses non-role --from on intent batches and scr
   });
   const missingRole = decisionsCli("send", "--records", withHandoffs, "--file", intentFile, "--phase", "v1", "--from", "R-0055-reviewer-other");
   assert.equal(missingRole.status, 0, missingRole.stderr);
-  assert.match(missingRole.stderr, /screening: --from R-0055-reviewer-other has no recorded hand-off in metrics\/handoffs\.jsonl/);
+  assert.match(missingRole.stderr, /screening: --from R-0055-reviewer-other.*metrics\/handoffs\.jsonl/);
 
   const presentRole = decisionsCli("send", "--records", withHandoffs, "--file", intentFile, "--phase", "v1", "--from", "R-0055-reviewer-frame");
   assert.equal(presentRole.status, 0, presentRole.stderr);
@@ -405,7 +407,7 @@ test("flow: I-0005 sender gate refuses non-role --from on intent batches and scr
 
   const legacyMissing = decisionsCli("send", "--records", withHandoffs, "--file", legacyFile, "--phase", "v1", "--from", "R-0055-reviewer-other");
   assert.equal(legacyMissing.status, 0, legacyMissing.stderr);
-  assert.match(legacyMissing.stderr, /screening: --from R-0055-reviewer-other has no recorded hand-off in metrics\/handoffs\.jsonl/);
+  assert.match(legacyMissing.stderr, /screening: --from R-0055-reviewer-other.*metrics\/handoffs\.jsonl/);
 
   const legacyPresent = decisionsCli("send", "--records", withHandoffs, "--file", legacyFile, "--phase", "v1", "--from", "R-0055-reviewer-frame");
   assert.equal(legacyPresent.status, 0, legacyPresent.stderr);

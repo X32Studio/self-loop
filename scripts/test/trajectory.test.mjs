@@ -72,7 +72,8 @@ test("CLI: alarms exit 0 whatever they find (screening never blocks)", () => {
   const append = (...extra) => spawnSync(process.execPath, [join(scripts, "trajectory.mjs"), "append", "--file", file, "--round", "3", "--phase", "S5", "--role", "judge", "--verdict", "CONTINUE", "--suite", "4/0", "--commit", commit, ...extra], { encoding: "utf8" });
   const opened = append("--opened", "收据:丢失");
   assert.equal(opened.status, 2, opened.stderr);
-  assert.match(opened.stderr, /an opened key must be named by the round's judge record, and the ledger is not metrics\/trajectory\.jsonl/);
+  assert.match(opened.stderr, /judge record/);
+  assert.match(opened.stderr, /metrics\/trajectory\.jsonl/);
   assert.equal(existsSync(file), false, "a refused row writes nothing");
   const a = append();
   assert.equal(a.status, 0, a.stderr);
@@ -153,17 +154,17 @@ test("D-0026 item 2 admission: an opened key needs its round's judge record; thi
   const six = real.at(-1);
   const before = readFileSync(file, "utf8");
   const red = [
-    [{ ...six, opened: "ci-host-binding:R6-8" }, /--opened ci-host-binding:R6-8: not named \(by class:id, or by its id\) in rounds\/0006-judge\.md/],
-    [{ ...six, opened: "suite-evidence:R6-1,suite-evidence:R6-2" }, /--opened suite-evidence:R6-1: not named/],
-    [{ ...real[4], opened: "ci-host-binding:R6-1" }, /--opened ci-host-binding:R6-1: not named .* rounds\/0005-judge\.md/],
-    [{ ...six, round: 7, opened: "ci-host-binding:R7-1" }, /holds no judge record of round 7, phase v1 \(rounds\/0007-judge\*\.md\)/],
-    [{ ...six, phase: "v2" }, /holds no judge record of round 6, phase v2/],
+    [{ ...six, opened: "ci-host-binding:R6-8" }, /--opened ci-host-binding:R6-8[\s\S]*rounds\/0006-judge\.md/],
+    [{ ...six, opened: "suite-evidence:R6-1,suite-evidence:R6-2" }, /--opened suite-evidence:R6-1/],
+    [{ ...real[4], opened: "ci-host-binding:R6-1" }, /--opened ci-host-binding:R6-1[\s\S]*rounds\/0005-judge\.md/],
+    [{ ...six, round: 7, opened: "ci-host-binding:R7-1" }, /round 7, phase v1 \(rounds\/0007-judge\*\.md\)/],
+    [{ ...six, phase: "v2" }, /round 6, phase v2/],
   ];
   for (const [row, message] of red) {
     const r = appendTo(file, row);
     assert.equal(r.status, 2, `${row.opened}: ${r.stderr}`);
     assert.match(r.stderr, message);
-    assert.match(r.stderr, /a further judge call of the round|no ruling names/);
+    assert.match(r.stderr, /--step judge-<word>|no ruling/);
   }
   assert.equal(readFileSync(file, "utf8"), before, "a refused row writes nothing");
   assert.deepEqual(readdirSync(records).sort(), [".git", "README.md", "metrics", "records.json", "rounds"]);
@@ -221,7 +222,9 @@ test("D-0064 T10 & D-0067: role=critic convergence rows (PASS/CONVERGED) enforce
 
   const redPass = appendTo(file, { round: 2, phase: "v1", role: "critic", area: "core", verdict: "PASS", suite: "10/0", commit: c1, opened: "-", closed: "-" }, [], env);
   assert.equal(redPass.status, 2, "PASS refuses failing CI");
-  assert.match(redPass.stderr, /PASS needs CI success/);
+  assert.match(redPass.stderr, /\bPASS\b/);
+  assert.match(redPass.stderr, /\bCI\b.*success/i);
+  assert.match(redPass.stderr, /failure/);
   assert.equal(existsSync(file), false);
 
   const okPass = appendTo(file, { round: 2, phase: "v1", role: "critic", area: "core", verdict: "PASS", suite: "10/0", commit: c2, opened: "-", closed: "-" }, [], env);

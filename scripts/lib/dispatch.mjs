@@ -5,21 +5,22 @@ import { dirname, resolve } from "node:path";
 import { call, preparedIn, recordCall } from "../call.mjs";
 import { batchesFrom } from "../decisions.mjs";
 import { buildImportGraph } from "./arch-facts.mjs";
+import { withVerifiedArchivedHistory } from "./ci.mjs";
 import { node as nodeCommand } from "./commands.mjs";
 import { isAncestorFast } from "./dag.mjs";
 import { git, gitOk, regularFiles } from "./git-plumbing.mjs";
 import { HANDOFFS, idOf, parseHandoffs } from "./handoff.mjs";
 import { isPreparedRunner } from "./paseo.mjs";
 import {
-  criticCausalBase, HANDOFF_ID, isCodeJudge, judgeCoverageProblems, judgeJoinProblems,
+  criticCausalBase, HANDOFF_ID, isCodeJudge, judgeJoinProblems,
   loadPlan, packageOrder, PLAN_ID, planCallCommand, planContext, planPackageMap, plansFrom,
   readPlanWindow, readyPlan, recordPath, reviewCoverage, snapshot,
 } from "./plan.mjs";
 import { fileOverlap, globMatch } from "./plan-globs.mjs";
 import { hostLoad, resolveOwnerStore } from "./registry.mjs";
-import { findTranscripts, transcriptEvents } from "./t3-child.mjs";
+import { findTranscripts, transcriptEvents } from "./paseo-child.mjs";
 
-export { judgeCoverageProblems, judgeJoinProblems, readPlanWindow, reviewCoverage };
+export { readPlanWindow, reviewCoverage };
 
 const CONTRACT_PTR_RE = /(?:D|F|P)-\d{4}|R-\d{4}-judge(?:-[a-z]+)*|design\/[a-z0-9._-]+\.md(?:#\S+)?/gi;
 const isWriterPkg = p => Boolean(p && (p.role === "actor" || (p.role === "critic" && (p.files ?? []).length > 0)));
@@ -31,10 +32,13 @@ const pointerPath = ptr => /^design\//i.test(ptr)
   ? ptr.split("#")[0]
   : recordPath(ptr.replace(/^([dfpr])-/i, (_, c) => `${c.toUpperCase()}-`));
 
+const historyOf = state => state?.records ? withVerifiedArchivedHistory(state.records, state) : state;
+
 function hasValidContract(text, state) {
   const ptrs = extractContractPointers(text);
   if (!ptrs.length) return false;
-  return !state || ptrs.every(ptr => { const p = pointerPath(ptr); return Boolean(p && state.files.has(p)); });
+  const hist = historyOf(state);
+  return !hist || ptrs.every(ptr => { const p = pointerPath(ptr); return Boolean(p && hist.files.has(p)); });
 }
 
 const matchPackageFiles = (allFiles, patterns) =>
@@ -56,9 +60,12 @@ export function computeWaves(plan) {
   return memo;
 }
 
-const handoffsOf = (state, phase) => state.files.has(HANDOFFS)
-  ? parseHandoffs(state.read(HANDOFFS)).filter(h => h.phase === phase && state.files.has(h.record))
-  : [];
+const handoffsOf = (state, phase) => {
+  const hist = historyOf(state);
+  return hist.files.has(HANDOFFS)
+    ? parseHandoffs(hist.read(HANDOFFS)).filter(h => h.phase === phase && hist.files.has(h.record))
+    : [];
+};
 
 function activePreparedFor(prepared, phase, handoffs, excludeId = null) {
   const done = new Set(handoffs.map(h => h.id));
@@ -427,7 +434,7 @@ export function recordWave({ cfg, state, plan, wave = null, integrate = false, l
   const recorded = [], pending = [], errors = [];
   for (const w of candidates) {
     const pkg = byRef.get(w.dispatch?.package) ?? byRef.get(w.id), provider = w.agent?.provider;
-    if (!provider) { errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, code: 1, message: "prepared call has no t3/paseo provider" }); continue; }
+    if (!provider) { errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, code: 1, message: "prepared call has no paseo provider" }); continue; }
     const matches = findTranscripts(w.agent, w.nonce, w.preparedAt);
     if (!matches.length) { pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, reason: "no matching transcript" }); continue; }
     if (matches.length > 1) { errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, code: 1, message: `ambiguous: ${matches.length} transcripts match nonce ${w.nonce}` }); continue; }

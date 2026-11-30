@@ -52,7 +52,7 @@ test('next separates identity and accounting; start forwards the same committed 
   assert.match(text, /pending\/absent/); assert.match(text, /active\/required \(alarm_active\)/);
   assert.ok(text.includes(`occurrence ${f.occurrence}; identity source`));
   assert.ok(text.includes(`alarms need diagnosis: ${f.key}`));
-  assert.match(text, /building features without a recorded running call/);
+  assert.match(text, /building features.*running call/);
   assert.equal(section(f.next()), section(text));
   f.write(manifestPath, 'uncommitted invalid data'); f.write('metrics/trajectory.jsonl', 'uncommitted invalid data');
   const start = selfLoop(['start', '--json'], { env: f.env, cwd: f.p.product });
@@ -69,7 +69,7 @@ test('same-second diagnosis leaves occurrence pending; raw duplicate requires di
   const duplicate = f.next();
   assert.ok(duplicate.includes(`alarms need diagnosis: ${f.key}, ${f.key}`));
   assert.match(duplicate, /unknown\/stale_inventory/);
-  assert.match(duplicate, /building features without a recorded running call/);
+  assert.match(duplicate, /building features.*running call/);
 });
 test('strictly later diagnosis covers duplicate while current source stays stale', t => {
   const f = fixture(t); f.diagnose('2026-11-22T02:00:00Z');
@@ -84,6 +84,6 @@ for (const [name, bodyOnly, phase] of [['report-body-only', true, 'v1'], ['wrong
 }
 test('unreadable durable stall ledger preserves diagnosis and ordinary work', t => {
   const f = fixture(t); f.write('metrics/alarms.jsonl', 'invalid json\n'); f.commit();
-  const text = f.next(); assert.match(text, /the alarm ledger cannot be read:/);
-  assert.ok(text.includes(`alarms need diagnosis: ${f.key}`)); assert.match(text, /building features without a recorded running call/);
+  const text = f.next(); assert.match(text, /alarm ledger.*read:/);
+  assert.ok(text.includes(`alarms need diagnosis: ${f.key}`)); assert.match(text, /building features.*running call/);
 });

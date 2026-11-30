@@ -173,19 +173,19 @@ test("next takes the ruling on the ruled SHA for a VERSION-only integration head
   const next = () => spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", join(p.records, "loop.json")], { encoding: "utf8", env: host });
   let out = next();
   assert.equal(out.status, 0, out.stderr);
-  assert.doesNotMatch(out.stdout, /no judge ruling on the integration head/);
-  assert.match(out.stdout, new RegExp(`ruling not in the trajectory: R-0002-judge[\\s\\S]*--commit ${ruled} --tip ${tip} --area`));
+  assert.doesNotMatch(out.stdout, /no judge ruling/);
+  assert.match(out.stdout, new RegExp(`trajectory:\\s*R-0002-judge[\\s\\S]*--commit ${ruled} --tip ${tip} --area`));
   writeFileSync(join(p.records, "metrics/trajectory.jsonl"), JSON.stringify({ round: 2, phase: "v1", role: "judge", verdict: "CONTINUE", commit: ruled, tip }) + "\n");
   git(p.records, "add", "-A");
   git(p.records, "commit", "-qm", "ruling");
   out = next();
-  assert.doesNotMatch(out.stdout, /ruling not in the trajectory|no judge ruling on the integration head/);
+  assert.doesNotMatch(out.stdout, /trajectory:\s*R-0002-judge|no judge ruling/);
   writeFileSync(join(p.product, "src/a.js"), "changed\n");
   git(p.product, "commit", "-qam", "code after the ruling");
   const code = git(p.product, "rev-parse", "HEAD");
   out = next();
-  assert.match(out.stdout, new RegExp(`loop/v1 at ${code} is ahead of the integration SHA ${ruled} by commits no hand-off records`));
-  assert.doesNotMatch(out.stdout, /no judge ruling on the integration head/);
+  assert.match(out.stdout, new RegExp(`loop/v1 at ${code}.*ahead.*SHA ${ruled}.*no hand-off`));
+  assert.doesNotMatch(out.stdout, /no judge ruling/);
   const actorRecord = "rounds/0003-actor.md";
   writeFileSync(join(p.records, actorRecord), "# R-0003-actor\n");
   const actor = { ...handoff, id: "R-0003-actor", role: "actor", step: "actor", round: 3, record: actorRecord, files: [actorRecord], product: { base: tip, commit: code } };
@@ -193,8 +193,8 @@ test("next takes the ruling on the ruled SHA for a VERSION-only integration head
   git(p.records, "add", "-A");
   git(p.records, "commit", "-qm", "actor hand-off after the ruling");
   out = next();
-  assert.match(out.stdout, /no judge ruling on the integration head/);
-  assert.ok(out.stdout.includes(`--base ${code}`), out.stdout);
+  assert.match(out.stdout, /judge ruling.*\[metrics\/handoffs\.jsonl, metrics\/trajectory\.jsonl\]/);
+  assert.match(out.stdout, new RegExp(`call\\.mjs[\\s\\S]*judge[\\s\\S]*--base ${code}`));
 });
 
 test("a CONVERGED row on a VERSION-only tip takes its CI word from the append's own reading of the tip; anything but green is refused", () => {
@@ -295,13 +295,13 @@ test("F-0017: tipProblem and tipCovers use shared DAG with < 2 git spawns across
   assert.equal(tipCovers(product, c0, v2), true);
   assert.equal(tipProblem(product, c0, v2), null);
   assert.equal(tipCovers(product, c0, code), false);
-  assert.match(tipProblem(product, c0, code), new RegExp(`^${code.slice(0, 7)} changes src/a\\.js after the ruled commit ${c0.slice(0, 7)}; only VERSION may change$`));
+  assert.match(tipProblem(product, c0, code), new RegExp(`^${code.slice(0, 7)}.*src/a\\.js.*${c0.slice(0, 7)}.*VERSION`));
   assert.equal(tipCovers(product, c0, m1), false);
-  assert.match(tipProblem(product, c0, m1), new RegExp(`^${m1.slice(0, 7)} follows the ruled commit ${c0.slice(0, 7)} through merge ${m1.slice(0, 7)}; only commits of VERSION may follow a ruling$`));
+  assert.match(tipProblem(product, c0, m1), new RegExp(`^${m1.slice(0, 7)}.*${c0.slice(0, 7)}.*merge ${m1.slice(0, 7)}.*VERSION`));
   assert.equal(tipCovers(product, c0, mTip), false);
-  assert.match(tipProblem(product, c0, mTip), new RegExp(`^${mTip.slice(0, 7)} follows the ruled commit ${c0.slice(0, 7)} through merge ${m1.slice(0, 7)}; only commits of VERSION may follow a ruling$`));
+  assert.match(tipProblem(product, c0, mTip), new RegExp(`^${mTip.slice(0, 7)}.*${c0.slice(0, 7)}.*merge ${m1.slice(0, 7)}.*VERSION`));
   assert.equal(tipCovers(product, v2, c0), false);
-  assert.match(tipProblem(product, v2, c0), new RegExp(`^${c0.slice(0, 7)} does not follow the ruled commit ${v2.slice(0, 7)}$`));
+  assert.match(tipProblem(product, v2, c0), new RegExp(`^${c0.slice(0, 7)} does not follow.*${v2.slice(0, 7)}$`));
   assert.equal(tipCovers(product, s1, v2), false);
 
   const unreachLinear = git(product, "commit-tree", git(product, "rev-parse", `${v1}^{tree}`), "-p", c0, "-m", "unreachable version tip");

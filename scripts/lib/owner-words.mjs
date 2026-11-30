@@ -9,14 +9,12 @@ import {
   captureOwnerText,
   codexAgentSession,
   DELEGATED_NOTICE,
-  delegatedThread,
   handoffMessage,
   HARNESS_ENVELOPE,
   inside,
   isLeadPrompt,
   isRoutineCheckInCandidate,
   isSubstantiveOwnerWord,
-  LeadSends,
   MARKS,
   numberWords,
   ownerPrompt,
@@ -24,11 +22,8 @@ import {
   projectRoots,
   ROUTINE_CHECKIN_RE,
   rowsOf,
-  SEND,
   sha,
   stripChatHistorySummary,
-  T3_AGENT_NOTICE,
-  T3_SCHEDULED_TASK_NOTICE,
   textOf,
   wordId,
   WORDS,
@@ -39,14 +34,12 @@ export {
   captureOwnerText,
   codexAgentSession,
   DELEGATED_NOTICE,
-  delegatedThread,
   handoffMessage,
   HARNESS_ENVELOPE,
   inside,
   isLeadPrompt,
   isRoutineCheckInCandidate,
   isSubstantiveOwnerWord,
-  LeadSends,
   MARKS,
   numberWords,
   ownerPrompt,
@@ -56,8 +49,6 @@ export {
   rowsOf,
   sha,
   stripChatHistorySummary,
-  T3_AGENT_NOTICE,
-  T3_SCHEDULED_TASK_NOTICE,
   wordId,
   WORDS,
 };
@@ -77,9 +68,9 @@ const claudeAgent = rows => rows.some(row => row.type === "session_meta" && row.
 
 export const claudeAgentSession = file => existsSync(file) && claudeAgent(rowsOf(file));
 
-export function claudeHookSession(input, projects, env = process.env) {
+export function claudeHookSession(input, projects) {
   return Boolean(input?.session_id && input.cwd && inside(input.cwd, projects)
-    && !delegatedThread(env) && !(input.transcript_path && claudeAgentSession(input.transcript_path)));
+    && !(input.transcript_path && claudeAgentSession(input.transcript_path)));
 }
 
 function claudeSessionItems(file, expected = null) {
@@ -88,20 +79,15 @@ function claudeSessionItems(file, expected = null) {
   if (claudeAgent(rows)) return { session: null, items: [], words: [], echoes: [] };
   const fileSession = basename(file, ".jsonl");
   const session = expected ?? (rows.some(r => r.sessionId === fileSession) ? fileSession : rows.find(r => r.sessionId)?.sessionId ?? fileSession);
-  const seen = new Set(), sends = new LeadSends(), items = [], echoes = [];
+  const seen = new Set(), items = [];
   for (const row of rows) {
     if (row.sessionId && row.sessionId !== session || expected && !row.sessionId) continue;
-    if (row.type === "assistant" && Array.isArray(row.message?.content)) {
-      for (const tool of row.message.content) if (tool.type === "tool_use") sends.add(tool.name, tool.input, row.timestamp);
-    }
     const prompt = claudeOwnerPrompt(row), event = row.promptId ?? row.uuid;
     if (!prompt || event && seen.has(event)) continue;
     if (event) seen.add(event);
-    const item = { ...prompt, time: row.timestamp ?? null, cwd: row.cwd, event };
-    if (sends.matches(prompt.text, item.time)) echoes.push({ ...item, source: "claude", session });
-    else items.push(item);
+    items.push({ ...prompt, time: row.timestamp ?? null, cwd: row.cwd, event });
   }
-  return { session, items, words: numberWords(session, items, "claude"), echoes };
+  return { session, items, words: numberWords(session, items, "claude"), echoes: [] };
 }
 
 function claudeTranscript(file, roots, expected) {
@@ -119,20 +105,12 @@ function codexMessages(file) {
   const meta = rows.find(r => r.type === "session_meta")?.payload ?? {};
   let cwd = meta.cwd;
   const submitted = [], completed = [], rawResponses = [];
-  const trackers = new Map([submitted, completed, rawResponses].map(items => [items, new LeadSends()]));
   const collect = (items, text, time, event) => {
     const owner = CODEX_INJECTED.test(text.trimStart()) ? null : ownerPromptText(text);
-    const echoed = owner !== null && trackers.get(items).matches(owner, time);
-    items.push({ text: echoed ? null : owner, time, cwd, event });
+    items.push({ text: owner, time, cwd, event });
   };
   for (const row of rows) {
     const p = row.payload;
-    if (row.type === "response_item" && p?.type === "function_call" && SEND.test(p.name ?? "")) {
-      try {
-        const input = JSON.parse(p.arguments);
-        for (const tracker of trackers.values()) tracker.add(p.name, input, row.timestamp);
-      } catch {}
-    }
     if (row.type === "turn_context" && p?.cwd) cwd = p.cwd;
     if (row.type === "event_msg" && p?.type === "user_message" && typeof p.message === "string")
       collect(submitted, p.message, row.timestamp, p.id);

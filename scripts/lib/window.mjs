@@ -1,9 +1,9 @@
-// P-0011, D-0016, D-0058, D-0062, D-0064, D-0067, D-0068, design/two-loop-rhythm.md#2, design/paseo-and-judge-policy.md#1
-import { existsSync, readFileSync } from "node:fs";
-import { join, resolve } from "node:path";
+// P-0011, P-0027, F-0023, D-0016, D-0058, D-0062, D-0064, D-0067, D-0068, design/two-loop-rhythm.md#2, design/paseo-and-judge-policy.md#1
+import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { isAbsolute, join, resolve } from "node:path";
 import { UsageError } from "./args.mjs";
 import { JUDGE_FRAME_STEP } from "./cadence.mjs";
-import { criticContradictedByTrajectory, criticConvergedAccepted, receiptMatches } from "./ci.mjs";
+import { criticContradictedByTrajectory, criticConvergedAccepted, receiptMatches, withVerifiedArchivedHistory } from "./ci.mjs";
 import { gatesOf, recordsLoop, rowReceiptProblem } from "./ci-receipt.mjs";
 import { isAncestorFast } from "./dag.mjs";
 import { alarmKeys, DIAGNOSIS_STEP, taskOfRecord } from "./diagnosis.mjs";
@@ -18,19 +18,22 @@ import {
 import { DEFAULT_LAYOUT, indexOfTree } from "../records-check.mjs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 
-export { CLOSE_VERDICTS, MAX_HORIZON, MIN_HORIZON, parseWindows, WINDOW_ID, windowAlarmKey, WINDOWS, windowState };
+export { CLOSE_VERDICTS, MAX_HORIZON, MIN_HORIZON, parseWindows, windowAlarmKey, WINDOWS, windowState };
 
 export class WindowRefusalError extends Error {}
 
 const SHA = /^[0-9a-f]{40}$/;
 const SUITE_PASS = /^[1-9]\d*\/0$/;
+const DIRECT_CLOSE_VERDICTS = Object.freeze(["verified", "reframed"]);
 const pad = n => String(n).padStart(4, "0");
 const oneLine = s => typeof s === "string" && s.trim().length > 0 && !/[\r\n\t]/.test(s);
 const evidenceJson = path => path.startsWith("evidence/") && path.endsWith(".json");
 const stamp = now => (now instanceof Date ? now : new Date(now)).toISOString().slice(0, 19) + "Z";
+const canonDir = p => { try { return realpathSync.native(resolve(p)); } catch { return resolve(p); } };
 
 export function hasWindowDiagnosis({ records, revision = "HEAD", handoffs, read, files, phase, open }) {
   const key = windowAlarmKey(phase, open.id), openedMs = Date.parse(open.openedAt);
+  const hist = records && files && read ? withVerifiedArchivedHistory(records, { head: revision, files, read }) : { files, read };
   let handoffCommits = null;
   const lineCommit = index => {
     if (!handoffCommits) {
@@ -47,8 +50,8 @@ export function hasWindowDiagnosis({ records, revision = "HEAD", handoffs, read,
   for (let i = 0; i < handoffs.length; i++) {
     const h = handoffs[i];
     if (h.role !== "reviewer" || !DIAGNOSIS_STEP.test(h.step) || h.phase !== phase) continue;
-    if (files && !files.has(h.record)) continue;
-    if (!alarmKeys(taskOfRecord(read(h.record))).includes(key)) continue;
+    if (hist.files && !hist.files.has(h.record)) continue;
+    if (!alarmKeys(taskOfRecord(hist.read(h.record))).includes(key)) continue;
     const hMs = Date.parse(h.time);
     if (!Number.isFinite(hMs) || hMs < openedMs) continue;
     if (hMs > openedMs) return h;
@@ -114,11 +117,13 @@ function verifyEvidence({ records, head, files, read, open, commit, handoffs, ro
   if (!pol.ok) throw new WindowRefusalError(`window ${open.id} cannot close verified: ${pol.error}`);
   const mv = validateModelVendors(loop.modelVendors);
   if (!mv.ok) throw new WindowRefusalError(`window ${open.id} cannot close verified: ${mv.error}`);
+  const hist = withVerifiedArchivedHistory(records, { head, files, read });
+  const histFiles = hist.files, histRead = hist.read;
   const phaseRows = rows.filter(r => r.phase === open.phase);
-  const judges = handoffs.filter(h => h.phase === open.phase && h.role === "judge" && !JUDGE_FRAME_STEP.test(h.step) && files.has(h.record));
-  const critics = handoffs.filter(h => h.phase === open.phase && h.role === "critic" && files.has(h.record));
-  const actors = handoffs.filter(h => h.phase === open.phase && h.role === "actor" && h.product?.commit && files.has(h.record));
-  const hasFile = p => files.has(p);
+  const judges = handoffs.filter(h => h.phase === open.phase && h.role === "judge" && !JUDGE_FRAME_STEP.test(h.step) && histFiles.has(h.record));
+  const critics = handoffs.filter(h => h.phase === open.phase && h.role === "critic" && histFiles.has(h.record));
+  const actors = handoffs.filter(h => h.phase === open.phase && h.role === "actor" && h.product?.commit && histFiles.has(h.record));
+  const hasFile = p => histFiles.has(p);
 
   const judgeRuling = phaseRows.filter(r =>
     r.role === "judge" && r.round >= open.startRound && (r.commit === commit || r.tip === commit)
@@ -135,7 +140,7 @@ function verifyEvidence({ records, head, files, read, open, commit, handoffs, ro
         judgeFailure = `window ${open.id} cannot close verified: no committed judge hand-off in ${HANDOFFS} for round ${judgeRuling.round} on ${judgeRuling.commit}`;
       } else {
         const cov = evaluateCertifiedWaveCoverage({
-          repo: loop.product, records, revision: head, files, read, cfg: loop, phase: open.phase,
+          repo: loop.product, records, snap: hist, revision: head, cfg: loop, phase: open.phase,
           targetCommit: commit, targetRuling: judgeRuling, judge, judges, critics, actors,
           rows: phaseRows, allHandoffs: handoffs, allRows: rows,
         });
@@ -158,7 +163,7 @@ function verifyEvidence({ records, head, files, read, open, commit, handoffs, ro
       ).at(-1) ?? null;
       const matchesCommit = certSha === commit || (criticRow && criticRow.commit === certSha && criticRow.tip === commit);
       if (!matchesCommit) continue;
-      if (!criticConvergedAccepted(ch, { has: hasFile, read })) {
+      if (!criticConvergedAccepted(ch, { has: hasFile, read: histRead })) {
         criticFailure ??= `window ${open.id} cannot close verified: critic ${ch.id} is not an independent no-dispute PASS/CONVERGED hand-off`;
         continue;
       }
@@ -182,7 +187,7 @@ function verifyEvidence({ records, head, files, read, open, commit, handoffs, ro
         }
       }
       const cov = evaluateCertifiedWaveCoverage({
-        repo: loop.product, records, revision: head, files, read, cfg: loop, phase: open.phase,
+        repo: loop.product, records, snap: hist, revision: head, cfg: loop, phase: open.phase,
         targetCommit: commit, targetRuling: criticRow, judge: ch, judges, critics, actors,
         rows: phaseRows, allHandoffs: handoffs, allRows: rows,
       });
@@ -267,7 +272,9 @@ export function openWindow(records, { phase, startRound, horizon, goal, invarian
 
 export function closeWindow(records, { id, phase = null, commit = null, verdict, by = "lead", note = null, now = new Date(), cfg = null }) {
   if (!WINDOW_ID.test(id ?? "")) throw new UsageError(`id must match W-NNNN, got ${JSON.stringify(id)}`);
-  if (!CLOSE_VERDICTS.includes(verdict)) throw new UsageError(`verdict must be one of ${CLOSE_VERDICTS.join(", ")}, got ${JSON.stringify(verdict)}`);
+  if (verdict === "retired") throw new UsageError("use retireWindow / window.mjs retire to retire a prior-phase window");
+  if (!CLOSE_VERDICTS.includes(verdict) || !DIRECT_CLOSE_VERDICTS.includes(verdict))
+    throw new UsageError(`verdict must be one of ${DIRECT_CLOSE_VERDICTS.join(", ")}, got ${JSON.stringify(verdict)}`);
   if (!oneLine(by)) throw new UsageError("by must be a non-empty single-line string");
   if (note != null && !oneLine(note)) throw new UsageError("note must be a non-empty single-line string");
   return appendWindowEvent(records, e => `window: close ${e.id} (${e.phase}, ${e.verdict})`, (events, { head, files, read }) => {
@@ -287,6 +294,45 @@ export function closeWindow(records, { id, phase = null, commit = null, verdict,
     return {
       type: "close", id, phase: open.phase, closedAt: stamp(now), closedBy: by.trim(), commit: commit ?? null, verdict,
       ...(suiteReceipt ? { suiteReceipt } : {}), ...(ciReceipt ? { ciReceipt } : {}), ...(note ? { note: note.trim() } : {}),
+    };
+  });
+}
+
+function authoritativeRepoLoop(records, read) {
+  const committed = read("loop.json");
+  if (committed) {
+    try { return JSON.parse(committed); } catch { throw new WindowRefusalError("committed loop.json is not valid JSON"); }
+  }
+  return rawLoopJson(records, read);
+}
+
+export function retireWindow(records, { id, currentPhase = null, by = "lead", note = null, now = new Date(), cfg = null }) {
+  if (!WINDOW_ID.test(id ?? "")) throw new UsageError(`id must match W-NNNN, got ${JSON.stringify(id)}`);
+  if (!oneLine(by)) throw new UsageError("by must be a non-empty single-line string");
+  if (!oneLine(note)) throw new WindowRefusalError("retiring a window requires a non-empty single-line note");
+  if (currentPhase != null && !oneLine(currentPhase)) throw new WindowRefusalError("currentPhase must be a non-empty single-line string");
+  return appendWindowEvent(records, e => `window: retire ${e.id} (${e.phase})`, (events, { read }) => {
+    if (typeof cfg?.records === "string" && isAbsolute(cfg.records) && canonDir(cfg.records) !== canonDir(records))
+      throw new WindowRefusalError("--config points to a different records repository");
+    const repoLoop = authoritativeRepoLoop(records, read);
+    const repoPhase = oneLine(repoLoop?.phase) ? repoLoop.phase.trim() : null;
+    const cfgPhase = oneLine(cfg?.phase) ? cfg.phase.trim() : null;
+    if (repoPhase && cfgPhase && repoPhase !== cfgPhase)
+      throw new WindowRefusalError(`--config phase ${cfgPhase} disagrees with loop.json phase ${repoPhase}`);
+    const authoritativePhase = repoPhase ?? cfgPhase;
+    const suppliedPhase = currentPhase != null ? currentPhase.trim() : null;
+    if (authoritativePhase && suppliedPhase && suppliedPhase !== authoritativePhase)
+      throw new WindowRefusalError(`--phase ${suppliedPhase} disagrees with authoritative phase ${authoritativePhase}`);
+    const resolvedPhase = authoritativePhase ?? suppliedPhase;
+    if (!resolvedPhase) throw new WindowRefusalError("cannot determine currentPhase from loop.json, --config, or --phase");
+    const open = events.find(e => e.type === "open" && e.id === id);
+    if (!open) throw new WindowRefusalError(`window ${id} does not exist`);
+    if (events.some(e => e.type === "close" && e.id === id)) throw new WindowRefusalError(`window ${id} is already closed`);
+    if (open.phase === resolvedPhase)
+      throw new WindowRefusalError(`window ${id} belongs to active phase ${resolvedPhase}; retire only closes prior-phase windows`);
+    return {
+      type: "close", id, phase: open.phase, closedAt: stamp(now), closedBy: by.trim(),
+      commit: null, verdict: "retired", note: note.trim(),
     };
   });
 }

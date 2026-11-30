@@ -1,6 +1,6 @@
 ---
 name: self-loop
-description: Run rigorous, parallel-first software development to completion with minimal owner attention and first-principles mechanical gates — configurable models/harnesses via loop.json (t3, paseo, better-paseo-antigravity, claude, codex, generic adapters; vendor/model/session independence), file-disjoint multi-track Actor fan-out, Dual-Five Zeroing (root-cause + whole-repo horizontal sweep + management zeroing), and independent no-dispute Critic convergence alongside neutral Judge dispute arbitration. Use when the user says "self-loop", "自循环设计开发", "take this project to completion", "run the loop on this phase", "reduce my attention", "harden and build", "design and build this with critic / actor / judge", or adversarial-design triggers ("attack our design", "find cases that break it", "critic / actor / judge", "red team the algorithm", "对抗设计", "攻击方 实现方 裁判"), or when acceptance cases and mechanical verification gates must prove a design holds.
+description: Run rigorous, parallel-first software development to completion with minimal owner attention and first-principles mechanical gates — configurable models/harnesses via loop.json (paseo, better-paseo-antigravity, claude, codex, generic adapters; vendor/model/session independence), file-disjoint multi-track Actor fan-out, Dual-Five Zeroing (root-cause + whole-repo horizontal sweep + management zeroing), and independent no-dispute Critic convergence alongside neutral Judge dispute arbitration. Use when the user says "self-loop", "自循环设计开发", "take this project to completion", "run the loop on this phase", "reduce my attention", "harden and build", "design and build this with critic / actor / judge", or adversarial-design triggers ("attack our design", "find cases that break it", "critic / actor / judge", "red team the algorithm", "对抗设计", "攻击方 实现方 裁判"), or when acceptance cases and mechanical verification gates must prove a design holds.
 ---
 
 # Self-loop
@@ -28,16 +28,17 @@ Self-loop turns engineering discipline into mechanical code (construction > hard
 Start every session and parent recovery turn by reconciling committed state, host load, hook health, and pending work:
 
 ```bash
-node scripts/self-loop.mjs start [--parent-entry <public-input.json>] [--owner-store <dir>]
+node scripts/self-loop.mjs start [--owner-store <dir>]
 node scripts/loop.mjs next --config <loop.json> [--full]
 node scripts/loop.mjs stall --hours N [--config <loop.json>]
-node scripts/self-loop.mjs clean|prune|records gc|records compact [--config <loop.json> | --records <dir> | --all] [--dry-run | --apply]
+node scripts/self-loop.mjs doc-align|clean|prune|records gc|records compact [--config <loop.json> | --records <dir> | --all] [--dry-run | --apply]
 node scripts/self-loop.mjs hooks install --records <dir>
 ```
 
 - **Generation-Engine-First Rule (`I-0005`, `D-0030`)**: whenever the owner states a new direction or defect class, NEVER call `ask_question` or send an owner batch first. Distill verbatim words into `purpose/P-NNNN.md`, run `reviewer-frame` / `reviewer-distill` + `judge-frame`, and escalate ONLY genuine owner-only vision/policy trade-offs (`decisions.mjs send` refuses non-role `--from` senders, exit 2).
 - **Phase start & advancing cadence**: run `call.mjs <config> reviewer --round N --step reviewer-frame --task <file>` (drafts features to `out/blueprint/F-NNNN.md`, cites `purpose/P-NNNN.md`), commit blueprint & validated owner decisions (`decisions.mjs send|answer`), and distill/mark open owner words (`owner-words.mjs open|mark`) before launching hardening roles.
-- **Record, diagnose & maintain hygiene**: record finished child workspaces (`call.mjs <config> record --ws <ws>` — auto-reclaims heavy payloads while keeping `call.json`, filters junk in `out/`, bounds `*-audit.json <= 1 MiB`), diagnose fired alarms (`trajectory.mjs alarms` -> `reviewer-diagnosis`), and run `self-loop.mjs clean --apply` / `hooks install --records` when read-only `start`/`next` hygiene screening fires.
+- **Record, diagnose & Outer-Loop Hygiene Engine (`P-0023`, `F-0020`)**: record finished child workspaces (`call.mjs <config> record --ws <ws>` — auto-reclaims heavy payloads while keeping `call.json`, filters junk in `out/`, bounds `*-audit.json <= 1 MiB`), diagnose fired alarms (`trajectory.mjs alarms` -> `reviewer-diagnosis`), and run `self-loop.mjs doc-align --apply` (`cadence.docAlign = 6`, keeping `docs/MONO.md` + `docs/architecture.drawio` aligned) / `clean --apply` / `hooks install --records` when read-only `start`/`next` hygiene screening fires.
+- **Lead context hygiene (`P-0024`, `TB-15`)**: never run `gh run watch` / `gh workflow run --watch` (hard-blocked by `lead-guard.mjs`; use `ci-green.mjs` or `gh run view <id> --json status,conclusion,jobs`); use `-q`/`--no-stat` or line-capped pipes for bulk git output; keep `start`/`next` on compact default summaries (`--full` opt-in); avoid `> 10 KB` whole-file dumps and delegate deep forensics to read-only subagents.
 
 ### Step 1 — Parallel-First Multi-Track Planning (`PL-NNNN` & `admitAcrossPlans`)
 
@@ -73,8 +74,8 @@ node scripts/self-loop.mjs hooks install --records <dir>
 ### Step 4 — Independent Verification & No-Dispute Convergence (`D-0064` T10)
 
 - **Living domain acceptance suites & Dual-Axis Critic review (D-0063, F-0016, P-0019)**: independent Critic writes seam-first black-box cases in domain-organized suites (`< 500`L, `0` prose; bans implementation-coupled/tautological/round-numbered/`-attack` files) and reviews across **Axis 1 (Spec/Behavior)** and **Axis 2 (Standards/Subtraction/Zeroing, rejecting blacklisted `EXPERIENCE.md` `TB-*` patterns)**; Actors check `EXPERIENCE.md` before coding. Post-actor Critic runs once per substantive wave; small (`<= 20–30`L) RED-to-GREEN fixes skip recursive Critics (T7).
-- **Release-Level Anti-Rot Ratchet (`P-0022`, `TB-13`)**: whole-repo `commentBloat`, `>= 500`L lib breaches (`scripts/lib/*.mjs`), `hardcodedLiterals`, `testRot`, and `TB-*` siblings are enforced per release via `scripts/lib/anti-rot-gate.mjs` (`loop.json` `antiRotRatchet`) and `experience-guard.test.mjs`, never deferred indefinitely to phase close.
-- **Deterministic zero-comment admission**: `lib/lexers*.mjs` and `lib/directives.mjs` verify JS/TS/JSX, Python, Swift, Shell, YAML, CSS, HTML, SQL, Go, Rust, C/C++, Java, Kotlin, and TOML in `< 1ms`. Comment-free, pointer-only, and tool-directive files pass immediately with zero `judge-comments` LLM audits; added prose fails deterministically with line diagnostics.
+- **Release-Level Anti-Rot Ratchet (`P-0022`, `P-0023`, `TB-13`, `TB-14`)**: whole-repo `commentBloat`, `>= 500`L lib breaches (`scripts/lib/*.mjs`), `hardcodedLiterals`, `testRot`, `doc-sprawl` (when `docs/MONO.md` exists), and `TB-*` siblings are enforced per release via `scripts/lib/anti-rot-gate.mjs` (`loop.json` `antiRotRatchet`) and `experience-guard.test.mjs`, never deferred indefinitely to phase close.
+- **Deterministic zero-comment admission**: `lib/lexers.mjs` and `lib/directives.mjs` verify JS/TS/JSX, Python, Swift, Shell, YAML, CSS, HTML, SQL, Go, Rust, C/C++, Java, Kotlin, and TOML in `< 1ms`. Comment-free, pointer-only, and tool-directive files pass immediately with zero `judge-comments` LLM audits; added prose fails deterministically with line diagnostics.
 - **No-Dispute No-Judge Convergence**: when an independent Critic passes with these exact headers and `audit.violations === 0` covering all unjudged wave Actors -> **converged directly without a redundant Judge** (honored uniformly by `ci.mjs`, `provenance.mjs`, `window-state.mjs`, `trajectory.mjs`, `facts.mjs`, and `loop.mjs`):
   ```text
   VERDICT: PASS | CONVERGED
@@ -89,7 +90,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
 ### Step 5 — Configurable Models & Harnesses (`D-0068`, `D-0066`)
 
 - `loop.json` is the single configurable source for every role — zero hardcoded model or harness lock-ins.
-- Configure any `runner` (`t3`, `paseo`, `claude`, `codex`), any non-empty `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `pi`, `cursor`, `opencode`, or custom Paseo plugins), optional `adapter` (`antigravity | claude | codex | generic`), router-prefixed `model` IDs, custom `modelVendors`, and `judgeIndependence: "vendor" | "model" | "session"`.
+- Configure any `runner` (`paseo`, `claude`, `codex`), any non-empty `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `pi`, `cursor`, `opencode`, or custom Paseo plugins), optional `adapter` (`antigravity | claude | codex | generic`), router-prefixed `model` IDs, custom `modelVendors`, and `judgeIndependence: "vendor" | "model" | "session"`.
 - Example role & policy configuration in `loop.json`:
   ```json
   {
@@ -103,7 +104,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
   ```
 - Bootstrap cleanly with CLI flags:
   ```bash
-  node scripts/self-loop.mjs init --harness <t3|paseo> --runner <...> --provider <...> [--adapter <...>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--independence vendor|model|session]
+  node scripts/self-loop.mjs init --harness paseo --runner <...> --provider <...> [--adapter <...>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--independence vendor|model|session]
   node scripts/self-loop.mjs hooks install|check|uninstall --harness antigravity [--scope workspace|global] [--owner-store <dir>]
   ```
 
@@ -154,13 +155,15 @@ A claim without its gate output on the exact commit you name is not made (detail
   - Never hardcode unavailable models or harnesses; always configure via `loop.json`.
   - Never edit product code directly outside a planned Actor, bounded `self-loop.mjs patch`, or an active hook-minted owner `/force` lease (`P-0021`), and never pass `--no-verify` to bypass hooks.
   - Never claim convergence, closure, or green CI without exact-commit gate output, and never record owner words or answers the owner did not give.
+  - Never flood Lead context with `gh run watch`, un-quieted bulk git output, or `> 10 KB` whole-file dumps (`P-0024`, `TB-15`).
   - Never ask the owner what an agent can investigate, derive via the Generation Engine (`P-NNNN` + `reviewer-frame`/`reviewer-distill` + `judge-frame`, `I-0005`), or execute.
 
 ## Reference
 
-- [`assets/reference-cli-and-gates.md`](assets/reference-cli-and-gates.md) — Complete CLI flag reference, JSON envelopes (`continuation-entry/v1`, `plan-time/v2`, `plan-forecast/v1`, `scoped-release`), dispatch gates `G1–G7`, Paseo/Antigravity/`better-paseo-antigravity` protocols, comment admission v2, SSOT checks, owner-word metrics, supervision/cadence/window mechanics, `suite-green`/`gated-push`/`bench-gate`, and full Enforcement Ladder details.
-- [`GLOSSARY.md`](GLOSSARY.md) — Ubiquitous domain vocabulary (engines, tree/relay checkpoints, deep modules, seam-first testing, Dual-Axis Review).
-- [`EXPERIENCE.md`](EXPERIENCE.md) — Living Technical Option Blacklist (`TB-01`…`TB-13`) and engineering lessons checked by Actors, Critics, and Frame Reviewers (`P-0019`, `P-0022`).
+- [`docs/MONO.md`](docs/MONO.md) & [`docs/architecture.drawio`](docs/architecture.drawio) — Single global architecture SSOT (`[IMPLEMENTED]` vs. `[UNIMPLEMENTED]`/`[PARTIAL]` + visual architecture, `P-0023`, `F-0020`).
+- [`assets/reference-cli-and-gates.md`](assets/reference-cli-and-gates.md) — Complete CLI flag reference, JSON envelopes (`plan-time/v2`, `plan-forecast/v1`), dispatch gates `G1–G7`, Paseo/Antigravity/`better-paseo-antigravity` protocols, comment admission v2, SSOT checks, owner-word metrics, supervision/cadence/window mechanics, `suite-green`/`gated-push`/`bench-gate`, and full Enforcement Ladder details.
+- [`GLOSSARY.md`](GLOSSARY.md) — Ubiquitous domain vocabulary (engines, Outer-Loop Hygiene Engine, Mono SSOT, Visual Architecture, `cadence.docAlign`, tree/relay checkpoints, deep modules, seam-first testing, Dual-Axis Review).
+- [`EXPERIENCE.md`](EXPERIENCE.md) — Living Technical Option Blacklist (`TB-01`…`TB-15`) and engineering lessons checked by Actors, Critics, and Frame Reviewers (`P-0019`, `P-0022`, `P-0023`, `P-0024`).
 - [`RECORDS.md`](RECORDS.md) — Records repository layout, schemas, and commit discipline.
 - [`REQUIREMENTS.md`](REQUIREMENTS.md) — First-principles requirements and rationale behind every rule.
 - [`DEBT.md`](DEBT.md) — Rules still left to judgment or prose.

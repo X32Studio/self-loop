@@ -1,7 +1,7 @@
 // F-0008, F-0009, F-0015, D-0016, D-0062, D-0066, D-0068, design/paseo-and-judge-policy.md#1
 
-export const PREPARED_RUNNERS = Object.freeze(["t3", "paseo"]);
-export const isPreparedRunner = runner => runner === "t3" || runner === "paseo";
+export const PREPARED_RUNNERS = Object.freeze(["paseo"]);
+export const isPreparedRunner = runner => runner === "paseo";
 export const ANTIGRAVITY_PROVIDERS = Object.freeze(["antigravity", "better-paseo-antigravity"]);
 export const isAntigravityProvider = provider => provider === "antigravity" || provider === "better-paseo-antigravity";
 export const ADAPTERS = Object.freeze(["antigravity", "claude", "codex", "generic"]);

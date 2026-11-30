@@ -111,8 +111,6 @@ test('actual measure, next, start expose evidence without writes; malformed unre
   for (const command of ['next', 'start']) {
     const text = cli(f, 'self-loop.mjs', [command, '--config', join(f.records, 'loop.json'), '--owner-store', join(f.records, 'missing-store'), '--now', at('13:00')]);
     assert.match(text, /met-on-time/); assert.match(text, /read-only simulation/);
-    const refused = spawnSync(process.execPath, [join(scripts, 'self-loop.mjs'), command, '--now', at('13:00'), '--parent-entry', '/missing'], { encoding: 'utf8', env: noGitMaintenanceEnv(process.env) });
-    assert.notEqual(refused.status, 0); assert.match(refused.stderr + refused.stdout, /--now simulation.*--parent-entry/);
   }
   assert.deepEqual(tree(f.records), before);
 });

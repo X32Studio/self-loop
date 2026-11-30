@@ -19,7 +19,7 @@ const owner = text => ({
 });
 const ownerCli = (records, args, input) => spawnSync(process.execPath, [
   join(scripts, "owner-words.mjs"), args[0], "--records", records, ...args.slice(1),
-], { encoding: "utf8", input, env: { ...process.env, T3CODE_THREAD_ID: "" } });
+], { encoding: "utf8", input, env: { ...process.env } });
 const markArgs = word => ["mark", "--id", word.id, "--as", "routine", "--note", "fixture"];
 
 function interpose(t, predicate, action, { after = false } = {}) {
@@ -31,11 +31,13 @@ function interpose(t, predicate, action, { after = false } = {}) {
     `const { spawnSync } = require("node:child_process"), fs = require("node:fs");
 const real = ${JSON.stringify(real)}, receipt = ${JSON.stringify(receipt)}, original = ${JSON.stringify(original)};
 const args = process.argv.slice(2);
-const run = () => spawnSync(real, args, { stdio: ["inherit", "pipe", "pipe"] });
+const hasBatchStdin = args.includes("cat-file") && args.includes("--batch");
+const stdin = hasBatchStdin ? fs.readFileSync(0, "utf8") : "";
+const run = () => spawnSync(real, args, hasBatchStdin ? { input: stdin, stdio: ["pipe", "pipe", "pipe"] } : { stdio: ["inherit", "pipe", "pipe"] });
 let result = ${after ? "run()" : "null"};
 if (!fs.existsSync(receipt) && (${predicate})) {
   fs.writeFileSync(receipt, "running");
-  const child = (${action})(args, real, { ...process.env, PATH: original, T3CODE_THREAD_ID: "" });
+  const child = (${action})(args, real, { ...process.env, PATH: original });
   fs.writeFileSync(receipt, String(child.status) + (child.stderr?.toString() || ""));
 }
 result ??= run();
@@ -61,7 +63,7 @@ test("B03: two marks survive an append between reading the log and publishing", 
   assert.equal(ownerCli(records, markArgs(seed)).status, 0);
   const blob = git(records, "rev-parse", `HEAD:${MARKS}`);
   const { receipt } = interpose(t, `args.includes("show") && args.some(a => a.endsWith(":${MARKS}")) ||
-    args.includes("cat-file") && args.includes(${JSON.stringify(blob)})`, nestedOwner(records, markArgs(b)), { after: true });
+    args.includes("cat-file") && (args.includes(${JSON.stringify(blob)}) || stdin.includes(${JSON.stringify(blob)}))`, nestedOwner(records, markArgs(b)), { after: true });
   const result = ownerCli(records, markArgs(a));
   assert.equal(result.status, 0, result.stderr);
   assert.equal(readFileSync(receipt, "utf8"), "0");
@@ -76,7 +78,7 @@ test("B04: a later automatic append stays in the index and survives a normal com
   const transcript = join(temp(), "fixture.jsonl");
   put(transcript, JSON.stringify({ type: "user", sessionId: "fixture", cwd: records, timestamp: c.time, message: { content: c.text } }) + "\n");
   const { receipt, stop } = interpose(t, `args.includes("checkout") && args.includes(${JSON.stringify(WORDS)}) ||
-    args.includes("cat-file") && args.includes(${JSON.stringify(blob)})`,
+    args.includes("cat-file") && (args.includes(${JSON.stringify(blob)}) || stdin.includes(${JSON.stringify(blob)}))`,
   nestedOwner(records, ["capture", "--project", records], JSON.stringify({ cwd: records, session_id: "fixture", prompt: "c", transcript_path: transcript })));
   appendWords(records, [b]);
   stop();
@@ -99,7 +101,7 @@ test("B05: marking a word preserves a log larger than the default Git subprocess
 });
 
 async function prepared() {
-  const s = await setup({}, { agents: { actor: { runner: "t3", provider: "codex", model: "fixture" } } });
+  const s = await setup({}, { agents: { actor: { runner: "paseo", provider: "codex", model: "fixture" } } });
   const prepare = (round, step) => {
     const { prepared: p } = s.run("actor", { round, step, prepare: true });
     const transcript = join(p.ws, "fixture.jsonl");
@@ -123,7 +125,7 @@ const result = recordCall(${JSON.stringify(s.cfg)}, ${JSON.stringify(b.ws)}, { t
 if (result.code) console.error(result.message);
 process.exitCode = result.code;`;
   const { receipt } = interpose(t, `args.includes("show") && args.some(a => a.endsWith(":${log}")) ||
-    args.includes("cat-file") && args.includes(${JSON.stringify(blob)})`,
+    args.includes("cat-file") && (args.includes(${JSON.stringify(blob)}) || stdin.includes(${JSON.stringify(blob)}))`,
   `(_args, _real, env) => spawnSync(process.execPath, ["--input-type=module", "-e", ${JSON.stringify(child)}], { env })`, { after: true });
   const result = recordCall(s.cfg, a.ws, { transcript: a.transcript, session: a.id });
   assert.equal(result.code, 0, result.message);

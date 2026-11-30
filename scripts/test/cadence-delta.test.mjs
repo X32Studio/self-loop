@@ -1,10 +1,12 @@
-// D-0060, D-0017, D-0058, design/mandatory-control-plane.md#3
+// D-0060, D-0017, D-0058, F-0020, R-0060-judge-frame-doc-system, design/mandatory-control-plane.md#3
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { UsageError } from "../lib/args.mjs";
 import { collectArchFacts, compareArchFacts, structuralBreaches } from "../lib/arch-facts.mjs";
-import { outerLoopState } from "../lib/cadence.mjs";
+import { CADENCE_DEFAULTS, cadenceOf, docAlignCadenceOf, docAlignState, outerLoopState } from "../lib/cadence.mjs";
+import { refuseDocAlignOverdue } from "../lib/call-gates.mjs";
 import { undiagnosedAlarms } from "../lib/diagnosis.mjs";
 import { alarms, extinguishedCiAbsent } from "../trajectory.mjs";
 import { git, repo } from "./helpers.mjs";
@@ -270,4 +272,101 @@ test("D-0058 amended: outerLoopState evaluates delta via baselineFacts and scope
   assert.equal(t1Hard.t1Due, true);
   assert.equal(t1Hard.t3Due, false);
   assert.equal(t1Hard.blocked, true);
+});
+
+test("F-0020 A5: CADENCE_DEFAULTS, cadenceOf, docAlignCadenceOf, and docAlignState track opt-in proposal cadence from baselines", () => {
+  assert.deepEqual(CADENCE_DEFAULTS, { adversarial: 3, deliveries: 4, outerGrace: 2, docAlign: 6, docAlignGrace: 2 });
+  assert.deepEqual(cadenceOf({}), { adversarial: 3, source: "default" });
+  assert.deepEqual(cadenceOf({ cadence: { docAlign: 5, docAlignGrace: 1 } }), { adversarial: 3, source: "loop.json", docAlign: 5, docAlignGrace: 1 });
+  for (const bad of [{ docAlign: 0 }, { docAlign: 1.5 }, { docAlignGrace: -1 }, { docAlignGrace: "2" }]) {
+    assert.throws(() => cadenceOf({ cadence: bad, configFile: "/x/loop.json" }), UsageError);
+  }
+  assert.deepEqual(docAlignCadenceOf({}), { docAlign: 6, docAlignGrace: 2, configured: false, source: "default" });
+  const monoCfg = {
+    phase: "v1",
+    ssot: { entries: [{ id: "mono", doc: "docs/MONO.md", diagram: "docs/architecture.drawio", monoContract: { codeGlobs: ["scripts/*.mjs"] } }] },
+  };
+  assert.deepEqual(docAlignCadenceOf(monoCfg), { docAlign: 6, docAlignGrace: 2, configured: true, source: "default" });
+
+  const makePlan = (n, round) => ({ id: `PL-${String(n).padStart(4, "0")}`, packages: [{ id: "pkg-a", handoff: `R-${String(round).padStart(4, "0")}-actor-p${n}` }] });
+  const makeH = (n, round, extra = {}) => ({
+    id: `R-${String(round).padStart(4, "0")}-actor-p${n}`, round, step: `actor-p${n}`, role: "actor",
+    time: `2026-11-28T${String(round).padStart(2, "0")}:00:00Z`, files: [`rounds/${String(round).padStart(4, "0")}-actor-p${n}.md`], ...extra,
+  });
+  const plans = [1, 2, 3, 4, 5, 6, 7, 8].map(i => makePlan(i, i));
+  const handoffs = [1, 2, 3, 4, 5, 6, 7, 8].map(i => makeH(i, i));
+  plans.push({ id: "PL-0009", packages: [{ id: "pkg-a", handoff: "R-0009-actor-missing" }] });
+
+  const unconfigured = docAlignState({ cfg: { phase: "v1" }, handoffs, plans });
+  assert.equal(unconfigured.enabled, false);
+  assert.equal(unconfigured.due, false);
+  assert.equal(unconfigured.overdue, false);
+
+  const fullOverdue = docAlignState({ cfg: monoCfg, handoffs, plans });
+  assert.equal(fullOverdue.enabled, true);
+  assert.equal(fullOverdue.completedProposals, 8);
+  assert.equal(fullOverdue.due, true);
+  assert.equal(fullOverdue.overdue, true);
+  assert.equal(fullOverdue.baseline, null);
+
+  const withSync = docAlignState({
+    cfg: monoCfg, handoffs, plans,
+    ssotSyncRows: [{ id: "mono", round: 2, time: "2026-11-28T02:30:00Z", productSha: "a".repeat(40), docRepoSha: "a".repeat(40), disposition: "updated" }],
+  });
+  assert.equal(withSync.completedProposals, 6);
+  assert.equal(withSync.due, true);
+  assert.equal(withSync.overdue, false);
+  assert.equal(withSync.baseline.kind, "ssot-sync");
+
+  const withStepBaseline = docAlignState({
+    cfg: monoCfg,
+    handoffs: [...handoffs.slice(0, 2), { ...makeH(3, 3), step: "actor-doc-align" }, ...handoffs.slice(3)],
+    plans,
+  });
+  assert.equal(withStepBaseline.completedProposals, 5);
+  assert.equal(withStepBaseline.due, false);
+  assert.equal(withStepBaseline.baseline.kind, "handoff");
+
+  const prod = repo({ "docs/MONO.md": "# MONO\n" });
+  const c0 = git(prod, "rev-parse", "HEAD");
+  const cDoc = putCommit(prod, { "docs/MONO.md": "# MONO v2\n" }, "align mono");
+  const withProdCommit = docAlignState({
+    cfg: monoCfg, productRepo: prod,
+    handoffs: [...handoffs.slice(0, 3), { ...makeH(4, 4), product: { base: c0, commit: cDoc } }, ...handoffs.slice(4)],
+    plans,
+  });
+  assert.equal(withProdCommit.completedProposals, 4);
+  assert.equal(withProdCommit.baseline.round, 4);
+
+  const trajRows = [1, 2, 3, 4, 5, 6].map(r => judgeRow(r, `${r}`.repeat(40), "success", "v1", { verdict: r % 2 ? "CONVERGED" : "PASS" }));
+  const trajState = docAlignState({ cfg: { phase: "v1", cadence: { docAlign: 5, docAlignGrace: 1 } }, rows: trajRows, plans: [] });
+  assert.equal(trajState.enabled, true);
+  assert.equal(trajState.completedProposals, 6);
+  assert.equal(trajState.due, true);
+  assert.equal(trajState.overdue, true);
+});
+
+test("F-0020 A5: refuseDocAlignOverdue blocks unrelated actors with EXIT.records (7), defers in W-NNNN windows, and admits entry.doc / entry.diagram packages", () => {
+  const monoCfg = {
+    phase: "v1",
+    configFile: "/work/loop.json",
+    cadence: { docAlign: 2, docAlignGrace: 1 },
+    ssot: { entries: [{ id: "mono", doc: "docs/MONO.md", diagram: "docs/architecture.drawio", monoContract: { codeGlobs: ["scripts/*.mjs"] } }] },
+  };
+  const plans = [1, 2, 3].map(i => ({ id: `PL-000${i}`, packages: [{ id: "p", handoff: `R-000${i}-actor` }] }));
+  const handoffs = [1, 2, 3].map(i => ({ id: `R-000${i}-actor`, round: i, step: "actor", role: "actor", time: `2026-11-28T0${i}:00:00Z`, files: [] }));
+  const view = "b".repeat(40);
+
+  assert.doesNotThrow(() => refuseDocAlignOverdue({ phase: "v1" }, view, { handoffs, plans, role: "actor", pkgFiles: ["scripts/a.mjs"] }));
+  assert.doesNotThrow(() => refuseDocAlignOverdue(monoCfg, view, { handoffs: handoffs.slice(0, 2), plans: plans.slice(0, 2), role: "actor", pkgFiles: ["scripts/a.mjs"] }));
+  assert.doesNotThrow(() => refuseDocAlignOverdue(monoCfg, view, { handoffs, plans, role: "critic", pkgFiles: ["acceptance/a.test.mjs"] }));
+  assert.doesNotThrow(() => refuseDocAlignOverdue(monoCfg, view, { handoffs, plans, activeWindow: { mode: "slack" }, role: "actor", pkgFiles: ["scripts/a.mjs"] }));
+  assert.doesNotThrow(() => refuseDocAlignOverdue(monoCfg, view, { handoffs, plans, activeWindow: { mode: "converging" }, role: "actor", pkgFiles: ["scripts/a.mjs"] }));
+  assert.doesNotThrow(() => refuseDocAlignOverdue(monoCfg, view, { handoffs, plans, role: "actor", pkgFiles: ["docs/MONO.md"] }));
+  assert.doesNotThrow(() => refuseDocAlignOverdue(monoCfg, view, { handoffs, plans, role: "actor", pkgFiles: ["docs/*.drawio"] }));
+
+  assert.throws(
+    () => refuseDocAlignOverdue(monoCfg, view, { handoffs, plans, role: "actor", pkgFiles: ["scripts/lib/unrelated.mjs"] }),
+    err => err.code === 7 && /self-loop\.mjs doc-align/.test(err.message) && /docs\/MONO\.md/.test(err.message) && /docs\/architecture\.drawio/.test(err.message),
+  );
 });

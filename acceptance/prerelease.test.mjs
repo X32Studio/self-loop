@@ -48,8 +48,6 @@ test("R5-VER-01 release publishes prerelease tags and a final release for the sa
 test("R5-VER-02 real pre-push uses numeric, ASCII and prefix SemVer precedence", t => {
   const s = releaseWorld(t);
   status(s.release(), 0);
-  // SemVer 2 orders numeric identifiers by value (including beyond JS's safe integer range),
-  // numeric before nonnumeric, upper before lower ASCII and a shorter equal prefix first.
   for (const version of [
     "0.4.4-9007199254740992", "0.4.4-9007199254740993", "0.4.4-Beta",
     "0.4.4-alpha", "0.4.4-alpha.9", "0.4.4-alpha.10", "0.4.4-alpha.10.0",
@@ -106,15 +104,17 @@ test("R5-VER-05 a prerelease still needs its exact tag and a green suite", t => 
   const mistagged = s.push("v0.4.4");
   assert.notEqual(mistagged.status, 0);
   has(output(mistagged), "v0.4.4");
-  assert.match(output(mistagged), /tags a commit whose VERSION/i);
+  assert.match(output(mistagged), /0\.4\.4-v1\.5/);
+  assert.match(output(mistagged), /\bVERSION\b/);
 
   const untagged = s.push("main");
   assert.notEqual(untagged.status, 0);
   assert.match(output(untagged), /tag v0\.4\.4-v1\.5.*point/i);
 
   const red = s.release();
-  assert.notEqual(red.status, 0);
-  assert.match(output(red), /suite is not green/i);
+  assert.equal(red.status, 2);
+  assert.match(output(red), /^version-gate:/m);
+  assert.match(output(red), /\bsuite\b/i);
   assert.equal(s.remoteRefs(), "");
 });
 
@@ -122,7 +122,6 @@ test("R5-VER-06 a VERSION-only prerelease tip can inherit the ruling and uses th
   const w = world(t);
   const release = rulingWorld(w, { VERSION: "0.4.4-v1.5\n" });
   status(release.promote(), 0);
-  // The writer must apply the same tip rule where it records the exact check result.
   const separate = world(t);
   const close = closingWorld(separate, closingScenario(), { edits: { VERSION: "0.4.4-v1.5\n" } });
   status(close.append(), 0);

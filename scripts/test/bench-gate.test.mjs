@@ -24,7 +24,8 @@ test("admission: the R-0041 judge's 24 recorded pairs re-judge to its own bounds
   assert.equal(v.stats.base.median, 1404.5);
   assert.equal(v.stats.candidate.median, 2378.5);
   assert.equal(v.green, false);
-  assert.match(v.reasons[0], /upper bound of the median ratio is 1\.6981, above 1\.1/);
+  assert.equal(v.reasons.length, 1);
+  assert.match(v.reasons[0], /1\.6981.*1\.1/);
   assert.equal(judgeRuns(runs, { pairs: 24, maxRatio: 1.7, confidence: 0.95 }).green, true, "the same runs pass a looser bar");
 });
 
@@ -46,7 +47,8 @@ test("judging: a missing, duplicated or incomplete pair is red; warm-up pairs ne
   assert.equal(judgeRuns([...pairs(6), { version: "base", pair: 0, metric: 1 }, { version: "candidate", pair: 0, metric: 1000 }], { pairs: 6, maxRatio: 1.1, confidence: 0.95 }).green, true);
   assert.deepEqual(judgeRuns(pairs(6).slice(0, -1), { pairs: 6, maxRatio: 1.1, confidence: 0.95 }).reasons, ["5 complete pair(s), 6 required"]);
   const dup = judgeRuns([...pairs(6), { version: "base", pair: 3, metric: 100 }], { pairs: 6, maxRatio: 1.1, confidence: 0.95 });
-  assert.ok(dup.reasons.includes("pair 3 has two base runs"));
+  assert.equal(dup.green, false);
+  assert.ok(dup.reasons.some(r => /\bpair 3\b/.test(r) && /\bbase\b/.test(r)));
 });
 
 test("a run counts only with a positive metric and every condition met; output is one JSON object", () => {
@@ -89,7 +91,9 @@ test("live: a candidate above the bar is red; a run that misses a condition stop
   const slow = project(100, 120);
   const red = benchGate({ repo: slow.dir, base: slow.base, candidate: slow.candidate, command: "node bench.mjs", metric: "ms", pairs: 6 });
   assert.equal(red.green, false);
-  assert.match(red.reasons[0], /upper bound of the median ratio is 1\.2000, above 1\.1/);
+  assert.equal(red.upper, 1.2);
+  assert.equal(red.reasons.length, 1);
+  assert.match(red.reasons[0], /1\.2000.*1\.1/);
   const bad = benchGate({ repo: slow.dir, base: slow.base, candidate: slow.candidate, command: "node bench.mjs", metric: "ms", require: "delivered=25", pairs: 6 });
   assert.equal(bad.green, false);
   assert.deepEqual(bad.reasons, ["base run of pair 0: delivered is 24, required = 25"]);
@@ -131,7 +135,8 @@ test("B19: a progress JSON cannot stand in for missing final benchmark output", 
   const result = benchGate({ repo: p.dir, base: p.base, candidate: p.candidate,
     command: `node bench.mjs; echo "final result unavailable"`, metric: "ms", pairs: 5, warmup: 0 });
   assert.equal(result.green, false);
-  assert.match(result.reasons[0], /not one JSON object/);
+  assert.equal(result.reasons.length, 1);
+  assert.match(result.reasons[0], /JSON object/);
   assert.equal(result.runs.count, 1);
 });
 

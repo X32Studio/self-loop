@@ -163,7 +163,9 @@ test("F-0017 Seams: LP-0011 receiptMatches skips shownTree, LP-0012 snapshot bat
 
   git(product, env, "replace", c0, code);
   try {
-    assert.match(receiptProblem({ repository: product, sha: c0, tree: "0".repeat(40), green: true }, product, c0), /a local replacement shows tree/);
+    const tCode = git(product, env, "rev-parse", `${code}^{tree}`);
+    const prob = receiptProblem({ repository: product, sha: c0, tree: "0".repeat(40), green: true }, product, c0);
+    assert.ok(prob.includes("0".repeat(40)) && prob.includes(t0) && prob.includes(tCode), prob);
     withGitSpy(t, ({ calls, clear }) => {
       const rejects = [
         null, {}, { id: "R-0001-actor", audit: { violations: 0 } }, { sha: c0, ci: "success", ok: true },
@@ -273,17 +275,17 @@ test("F-0017 Docs & P-0019: EXPERIENCE.md (TB-01..TB-10), brief/SKILL/init wirin
   const loopCfg = JSON.parse(readFileSync(join(JSON.parse(initRes.stdout).records, "loop.json"), "utf8"));
   assert.ok(loopCfg.owns.actor.includes("EXPERIENCE.md") && loopCfg.owns.actor.includes("GLOSSARY.md"));
 
-  const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8"), relDoc = readFileSync(join(REPO_ROOT, "docs/release-and-versioning.md"), "utf8");
-  for (const [name, body] of [["README.md", readme], ["docs/release-and-versioning.md", relDoc]]) {
+  const readme = readFileSync(join(REPO_ROOT, "README.md"), "utf8"), monoDoc = readFileSync(join(REPO_ROOT, "docs/MONO.md"), "utf8");
+  for (const [name, body] of [["README.md", readme], ["docs/MONO.md", monoDoc]]) {
     assert.doesNotMatch(body, /^[ \t]*node --test acceptance[ \t]*$/m, `${name} contains bare node --test acceptance`);
     assert.doesNotMatch(body, /`node --test acceptance`/, `${name} contains backticked bare node --test acceptance`);
   }
   assert.ok(readme.includes("GLOSSARY.md") && readme.includes("EXPERIENCE.md") && readme.includes("suite-green.mjs") && readme.includes("--relay"));
-  assert.ok(relDoc.includes("suite-green.mjs") && relDoc.includes("--relay") && relDoc.includes("SELF_LOOP_RELAY_DIR") && relDoc.includes("gc.auto=0") && relDoc.includes("codeTree"));
+  assert.ok(monoDoc.includes("suite-green.mjs") && monoDoc.includes("--relay") && monoDoc.includes("SELF_LOOP_RELAY_DIR") && monoDoc.includes("gc.auto=0") && monoDoc.includes("codeTree"));
 
   const leakRe = new RegExp(["/Use" + "rs/", "/ho" + "me/", "\\bout" + "lit\\b", "\\bou" + "tis\\b", "\\bgpt-" + "6\\b", "\\bgemini-" + "4\\b"].join("|"), "i");
   for (const rel of [
-    "EXPERIENCE.md", "README.md", "docs/release-and-versioning.md", "SKILL.md",
+    "EXPERIENCE.md", "README.md", "docs/MONO.md", "SKILL.md",
     "assets/brief-actor.md", "assets/brief-critic.md", "assets/brief-frame-reviewer.md", "assets/self-loop.example.json",
     "scripts/lib/dag.mjs", "scripts/lib/plan-measures.mjs", "scripts/lib/tip.mjs", "scripts/lib/ci.mjs",
     "scripts/lib/plan.mjs", "scripts/lib/provenance.mjs", "scripts/lib/integration.mjs", "scripts/lib/window.mjs",

@@ -1,5 +1,4 @@
-// End-to-end offline acceptance for F-0013 (AWS CodeCommit forge and AWS CodeBuild CI gate).
-// Covers AC-01, AC-02, AC-31, AC-33 (CC-A01, CC-A02, CC-A03) with zero live AWS dependencies.
+// F-0013
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -163,18 +162,15 @@ test("AC-01 & AC-02 (CC-A01): end-to-end CodeCommit SSH protected push, trajecto
     SELF_LOOP_LOAD_DIR: temp("load-"),
   };
 
-  // AC-02 part 1: trajectory.mjs append refuses CONVERGED while CodeBuild is red
   const trajFile = join(records, "metrics", "trajectory.jsonl");
   const badAppend = runScript("trajectory.mjs", ["append", "--file", trajFile, "--round", "1", "--phase", "v1", "--role", "judge", "--verdict", "CONVERGED", "--commit", sha], env);
   assert.equal(badAppend.status, 2, badAppend.stdout + badAppend.stderr);
   assert.equal(existsSync(trajFile), false);
   assert.deepEqual(gh.queries(), []);
 
-  // Switch CodeBuild to green (higher buildNumber 2)
   const greenBuild = makeBuild(sha, { n: 2, status: "SUCCEEDED" });
   aws.serve({ account: ACCOUNT, projects: { verify: { ids: [greenBuild.id, redBuild.id] } }, builds: { [greenBuild.id]: greenBuild, [redBuild.id]: redBuild } });
 
-  // AC-02 part 2: trajectory.mjs append succeeds, saves CodeCommit CI receipt with canonical host, region, account, repository
   const okAppend = runScript("trajectory.mjs", ["append", "--file", trajFile, "--round", "1", "--phase", "v1", "--role", "judge", "--verdict", "CONVERGED", "--commit", sha], env);
   assert.equal(okAppend.status, 0, okAppend.stdout + okAppend.stderr);
   const row = JSON.parse(readFileSync(trajFile, "utf8").trim());
@@ -200,11 +196,9 @@ test("AC-01 & AC-02 (CC-A01): end-to-end CodeCommit SSH protected push, trajecto
   git(records, "add", "metrics/trajectory.jsonl", row.ciReceipt);
   git(records, "commit", "-qm", "record converged trajectory with codebuild receipt");
 
-  // records-check passes with the saved CodeCommit receipt
   const rcCheck = runScript("records-check.mjs", ["--repo", records, "--write"], env);
   assert.equal(rcCheck.status, 0, rcCheck.stdout + rcCheck.stderr);
 
-  // AC-01: gated-push red refuses (exit 2, bare repo unchanged), then green succeeds (exit 0, bare repo updated, SSH key redacted)
   aws.serve({ account: ACCOUNT, projects: { verify: { ids: [redBuild.id] } }, builds: { [redBuild.id]: redBuild } });
   aws.clearCalls();
   const redPush = runScript("gated-push.mjs", ["--repo", product, "--owner-store", store, "--branch", "main", "--sha", sha, "--suite-receipt", suiteFile], env);
@@ -223,7 +217,6 @@ test("AC-01 & AC-02 (CC-A01): end-to-end CodeCommit SSH protected push, trajecto
   assert.deepEqual(gh.queries(), []);
   assert.ok(aws.calls().every(c => c.argv[0] === "sts" || c.argv[0] === "codebuild"));
 
-  // AC-02 part 3: loop.mjs next reads live CodeBuild CI with zero gh calls
   aws.clearCalls();
   const next = runScript("loop.mjs", ["next", "--config", join(records, "loop.json"), "--owner-store", store], env);
   assert.equal(next.status, 0, next.stdout + next.stderr);
@@ -238,7 +231,6 @@ test("AC-31: CodeCommit single-destination enforcement refuses multiple push URL
   const gh = fakeGh({});
   const env = { ...process.env, PATH: `${aws.bin}:${gh.bin}:${process.env.PATH}`, SELF_LOOP_LOAD_DIR: temp("load-") };
 
-  // Two push URLs (set-url --push + --add --push)
   git(product, "remote", "set-url", "--push", "origin", remoteUrl);
   git(product, "remote", "set-url", "--add", "--push", "origin", "codecommit::us-east-1://MyMirror");
   assert.equal(runScript("ci-green.mjs", ["--repo", product, "--sha", sha, "--require", "codebuild/verify"], env).status, 2);
@@ -246,7 +238,6 @@ test("AC-31: CodeCommit single-destination enforcement refuses multiple push URL
   assert.equal(runScript("trajectory.mjs", ["append", "--file", join(records, "metrics/trajectory.jsonl"), "--round", "2", "--phase", "v1", "--role", "judge", "--verdict", "CONVERGED", "--commit", sha], env).status, 2);
   assert.equal(runScript("version-gate.mjs", ["reconcile", "--remote", "origin", "--branch", "main"], env, product).status, 2);
 
-  // pushInsteadOf redirecting CodeCommit fetch URL to local bare repo
   git(product, "config", "--unset-all", "remote.origin.pushurl");
   git(product, "config", `url.${bare}.pushInsteadOf`, remoteUrl);
   assert.equal(runScript("ci-green.mjs", ["--repo", product, "--sha", sha, "--require", "codebuild/verify"], env).status, 2);
@@ -264,16 +255,15 @@ test("AC-33 (CC-A02): CodeCommit GRC protected push with gates.require: [] succe
   });
   const grc = makeGrcShim(bare);
   const env = { HOME: temp("home-"), PATH: `${grc.bin}:/usr/bin:/bin`, SELF_LOOP_LOAD_DIR: temp("load-") };
-  // Confirm aws is not resolvable on this PATH
   assert.notEqual(spawnSync("aws", ["--version"], { env }).status, 0);
 
-  // Without committed judge convergence -> refused (exit 2), bare repo untouched
   const unjudged = runScript("gated-push.mjs", ["--repo", product, "--owner-store", store, "--branch", "main", "--sha", sha, "--suite-receipt", suiteFile], env);
   assert.equal(unjudged.status, 2, unjudged.stdout + unjudged.stderr);
-  assert.match(unjudged.stderr, /no judge CONVERGED ruling/);
+  assert.match(unjudged.stderr, /\bprotected\b/);
+  assert.ok(unjudged.stderr.includes(sha), unjudged.stderr);
+  assert.match(unjudged.stderr, /\bCONVERGED\b/);
   assert.equal(spawnSync("git", ["-C", bare, "rev-parse", "--verify", "-q", "refs/heads/main"]).status, 1);
 
-  // With committed judge convergence -> succeeds with zero aws calls and pushes via GRC shim
   writeFileSync(join(records, "metrics/trajectory.jsonl"), JSON.stringify({ round: 1, phase: "v1", role: "judge", verdict: "CONVERGED", commit: sha }) + "\n");
   git(records, "add", "metrics/trajectory.jsonl");
   git(records, "commit", "-qm", "commit judge convergence");
@@ -304,26 +294,21 @@ test("CC-A03: version-gate.mjs release and reconcile work against a CodeCommit S
     GIT_COMMITTER_EMAIL: "t@example.invalid",
     SELF_LOOP_LOAD_DIR: temp("load-"),
   };
-  // Push base version 0.4.10 first
   assert.equal(spawnSync("git", ["-C", product, "push", "-q", "origin", "main"], { env, encoding: "utf8" }).status, 0);
 
-  // Create VERSION-only tip 0.4.11 via version-gate.mjs tip, then sync checked-out VERSION
   const tipRes = runScript("version-gate.mjs", ["tip", "--version", "0.4.11", "--branch", "main"], env, product);
   assert.equal(tipRes.status, 0, tipRes.stdout + tipRes.stderr);
   git(product, "checkout", "HEAD", "--", "VERSION");
   const tipSha = git(product, "rev-parse", "refs/heads/main");
 
-  // Atomic branch + tag release to CodeCommit SSH remote (zero aws CLI needed)
   const rel = runScript("version-gate.mjs", ["release", "--remote", "origin", "--branch", "main"], env, product);
   assert.equal(rel.status, 0, rel.stdout + rel.stderr);
   assert.equal(git(bare, "rev-parse", "refs/heads/main"), tipSha);
   assert.equal(git(bare, "rev-parse", "refs/tags/v0.4.11^{commit}"), tipSha);
 
-  // Reconcile passes cleanly
   const rec = runScript("version-gate.mjs", ["reconcile", "--remote", "origin", "--branch", "main"], env, product);
   assert.equal(rec.status, 0, rec.stdout + rec.stderr);
 
-  // Multi-push-URL refusal on version-gate.mjs release
   git(product, "remote", "set-url", "--push", "origin", remoteUrl);
   git(product, "remote", "set-url", "--add", "--push", "origin", "codecommit::us-east-1://MyMirror");
   const multi = runScript("version-gate.mjs", ["release", "--remote", "origin", "--branch", "main"], env, product);
@@ -331,7 +316,6 @@ test("CC-A03: version-gate.mjs release and reconcile work against a CodeCommit S
 });
 
 test("J1: GRC CODE_COMMIT_ENDPOINT override and trailing .git repo names fail closed across gates with zero aws/git push calls", () => {
-  // 1) CODE_COMMIT_ENDPOINT override with green CodeBuild mocked and also with require: []
   const { bare, product, store, sha, suiteFile } = setupCodeCommitLoop({
     remoteUrl: "codecommit::us-east-1://MyRepo",
     require: ["codebuild/verify"],
@@ -354,7 +338,6 @@ test("J1: GRC CODE_COMMIT_ENDPOINT override and trailing .git repo names fail cl
   assert.match(pushRes.stderr, /CODE_COMMIT_ENDPOINT/);
   const recRes = runScript("version-gate.mjs", ["reconcile", "--remote", "origin", "--branch", "main"], env, product);
   assert.equal(recRes.status, 2);
-  // Explicit GRC URL pre-push (name === url) with synthetic profile + CODE_COMMIT_ENDPOINT (value and whitespace)
   const explicitUrl = "codecommit::us-east-1://synth-prepush-profile-77@MyRepo";
   for (const override of ["https://attacker.example", "   "]) {
     const ppRes = spawnSync(process.execPath, [join(scripts, "version-gate.mjs"), "pre-push", explicitUrl, explicitUrl], {
@@ -373,7 +356,6 @@ test("J1: GRC CODE_COMMIT_ENDPOINT override and trailing .git repo names fail cl
   assert.deepEqual(aws.calls(), [], "zero aws calls under CODE_COMMIT_ENDPOINT override");
   assert.deepEqual(grc.calls(), [], "GRC helper never invoked under CODE_COMMIT_ENDPOINT override");
 
-  // 2) GRC remote ending in .git fails closed (official helper does not strip .git; AWS forbids repo names ending in .git)
   git(product, "remote", "set-url", "origin", "codecommit::us-east-1://MyRepo.git");
   const cleanEnv = { ...env };
   delete cleanEnv.CODE_COMMIT_ENDPOINT;

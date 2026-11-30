@@ -23,13 +23,12 @@ export function world(t, { clock = now } = {}) {
   const dir = realpathSync(mkdtempSync(join(acceptance, ".round1-")));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const home = join(dir, "home");
-  const projects = join(home, ".t3", "projects");
+  const projects = join(home, "projects");
   const owner = join(projects, "owner-records");
   const bin = join(dir, "bin");
   const tmp = join(dir, "tmp");
   const outside = join(dir, "outside");
   for (const path of [owner, bin, tmp, outside]) mkdirSync(path, { recursive: true });
-  // No provider environment, auth, per-user Git config, live home, or network Git transport.
   const env = {
     HOME: home,
     XDG_CONFIG_HOME: join(home, ".config"),
@@ -49,9 +48,8 @@ export function world(t, { clock = now } = {}) {
     LC_ALL: "C",
     TZ: "UTC",
   };
-  // Refuse unexpected external commands even when the host happens to have them installed.
   const stop = "#!/bin/sh\nexit 78\n";
-  for (const name of ["gh", "t3", "claude", "codex", "crontab", "launchctl"]) {
+  for (const name of ["gh", "claude", "codex", "crontab", "launchctl"]) {
     chmodSync(put(bin, name, stop), 0o755);
   }
   const preload = put(dir, "clock.mjs", `
@@ -91,7 +89,6 @@ export function world(t, { clock = now } = {}) {
   const command = (entry, args, settings = {}) => {
     const { cwd = outside, at = clock, extraEnv = {}, from = skill } = settings;
     const scripts = join(from, "scripts");
-    // loop.mjs is the pre-v1 entry point. This fallback allows the identical suite to be run on the frozen base.
     const wrapper = join(scripts, "self-loop.mjs");
     const name = entry ?? (existsSync(wrapper) ? "self-loop.mjs" : "loop.mjs");
     return {
@@ -177,7 +174,6 @@ export function jsonOutput(result, expected = 0) {
   return JSON.parse(status(result, expected));
 }
 
-// Read the published ledger at HEAD so stdout-only or uncommitted alarms cannot pass.
 export function committedAlarms(w, p) {
   const path = "metrics/alarms.jsonl";
   const files = w.git(p.records, "ls-tree", "--name-only", "HEAD", "--", path);

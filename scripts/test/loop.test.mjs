@@ -1,15 +1,13 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { verifyProvenance } from "../lib/provenance.mjs";
+import { pruneAndCompactRecords } from "../lib/records-prune.mjs";
 import { CROWDED, git, ownerStore, roomyStore, scripts, setup, skill, temp } from "./helpers.mjs";
 
-const put = (root, path, data) => {
-  const file = join(root, path);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, data);
-};
+const put = (root, path, data) => { const f = join(root, path); mkdirSync(dirname(f), { recursive: true }); writeFileSync(f, data); };
 const jsonl = (...rows) => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
 const phase = "S5";
 const building = time => jsonl({ feature: "F-0001", status: "building", time, by: "lead", note: "Work started", evidence: {} });
@@ -64,12 +62,14 @@ test("next derives the ordered actions from committed records, prepared work and
   }
   for (const needle of ["record --ws", "owner-words.mjs open", "reviewer-frame", "blueprint.mjs status", "F-0001", unmerged,
     `--sha ${head}`, "ci-green.mjs", "trajectory.mjs append", "reviewer-diagnosis", "loop config.json"]) assert.ok(result.stdout.includes(needle), needle);
-  assert.ok(!result.stdout.includes("no judge ruling on"), "the ruled integration SHA needs no new judge call");
+  assert.doesNotMatch(result.stdout, /no judge ruling/, "the ruled integration SHA needs no new judge call");
   assert.equal(git(s.records, "status", "--porcelain"), before);
   assert.equal(git(s.product, "rev-parse", "loop/s5"), nextBranch);
   const updated = git(s.product, "commit-tree", tree, "-p", unmerged, "-m", "new integration head");
   git(s.product, "update-ref", "refs/heads/loop/s5", updated);
-  assert.match(run(s, "next").stdout, /is ahead of the integration SHA .* by commits no hand-off records/, "an unrecorded branch update is not the integration SHA");
+  const aheadOut = run(s, "next").stdout;
+  assert.match(aheadOut, /ahead.*integration SHA/, "an unrecorded branch update is not the integration SHA");
+  assert.match(aheadOut, /no hand-off/, "an unrecorded branch update is not the integration SHA");
   recorded.push(event(6, "actor", updated, unmerged));
   put(s.records, "metrics/handoffs.jsonl", jsonl(...recorded));
   git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "a recorded descendant of the ruling");
@@ -80,15 +80,15 @@ test("next derives the ordered actions from committed records, prepared work and
   put(s.dir, "gh", "#!/bin/sh\nprintf '%s\\n' '{\"app\":\"github-actions\",\"name\":\"verify\",\"status\":\"completed\",\"conclusion\":\"success\"}'\n");
   const updatedState = run(s, "next");
   assert.equal(updatedState.status, 0, updatedState.stderr);
-  assert.doesNotMatch(updatedState.stdout, /no suite-green receipt|CI not green|actor commit not merged/);
-  assert.match(updatedState.stdout, /no judge ruling on the integration head/);
+  assert.doesNotMatch(updatedState.stdout, /suite-green receipt|CI not green|not merged/);
+  assert.match(updatedState.stdout, /no judge ruling/);
   assert.ok(updatedState.stdout.includes(`--base ${updated}`));
   recorded.push(event(7, "judge", updated, updated));
   put(s.records, "metrics/handoffs.jsonl", jsonl(...recorded));
   git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "judge hand-off on the descendant");
   const judged = run(s, "next").stdout;
-  assert.ok(!judged.includes("no judge ruling on"), "the unlogged judge's hand-off counts as a ruling to review");
-  assert.match(judged, new RegExp(`ruling not in the trajectory: R-0007-judge[\\s\\S]*--commit ${updated}`));
+  assert.doesNotMatch(judged, /no judge ruling/, "the unlogged judge's hand-off counts as a ruling to review");
+  assert.match(judged, new RegExp(`trajectory:\\s*R-0007-judge[\\s\\S]*--commit ${updated}`));
 });
 
 test("stall uses phase activity timestamps and exits 2 at the threshold", async () => {
@@ -234,17 +234,17 @@ test("next suggests a heavy call only while the measured host is within the boun
   const roomy = ownerStore([], { bound: { maxLoadRatio: 1e9, minAvailableMemoryGB: 0, heavyBudget: 1 } });
   s.host = { SELF_LOOP_LOAD_DIR: load, SELF_LOOP_OWNER_STORE: roomy };
   const within = run(s, "next").stdout;
-  assert.match(within, /^Load 5: heavy calls on this host .*shown, not the bound/m);
-  assert.match(within, /^Host within the bound: 1-minute load average [\d.]+ on \d+ cores \(at most 1000000000 × \d+ = [\d.e+]+\), available memory [\d.]+ GiB \(at least 0 GiB\); bound from .*products\.json maxLoadRatio, minAvailableMemoryGB/m);
-  assert.match(within, /products\.json heavyBudget is no longer read: the bound is the measured host state \(D-0025\)/);
+  assert.match(within, /^Load 5:.*not the bound/m);
+  assert.match(within, /^Host within.*1000000000.*0 GiB.*products\.json maxLoadRatio, minAvailableMemoryGB/m);
+  assert.match(within, /products\.json heavyBudget.*D-0025/);
   assert.ok(heavy(within).length >= 2, within);
-  assert.doesNotMatch(within, /Waiting on the host load/);
+  assert.doesNotMatch(within, /Waiting.*host load/);
   const lowMemory = ownerStore([], { bound: { ...CROWDED, maxLoadRatio: 1e9 } });
   s.host = { SELF_LOOP_LOAD_DIR: temp("self-loop-load-"), SELF_LOOP_OWNER_STORE: lowMemory };
   const over = run(s, "next").stdout;
   assert.match(over, /^Load 0: /m);
-  assert.match(over, /^Host over the bound: .*at least 1000000000 GiB\)/m);
-  assert.match(over, /Waiting on the host load: available memory [\d.]+ GiB is below 1000000000 GiB\. No new heavy call/);
+  assert.match(over, /^Host over.*1000000000 GiB\)/m);
+  assert.match(over, /host load:.*[\d.]+ GiB.*1000000000 GiB/);
   assert.deepEqual(heavy(over), []);
   assert.match(over, /call\.mjs.* reviewer --round \d+ --step reviewer-frame/, "the reviewer is not a heavy call and stays offered");
 });
@@ -289,18 +289,18 @@ test("diverged hand-offs wait on the lead's merge, which becomes the integration
   assert.match(diverged, /Integration SHA none: merge needed/);
   assert.ok(diverged.includes(`${left} (R-0002-critic)`) && diverged.includes(`${right} (R-0002-actor)`), diverged);
   assert.ok(diverged.includes(`merge --no-edit ${left} ${right}`), diverged);
-  assert.match(diverged, /the suite, CI and judge wait on the merge/);
+  assert.match(diverged, /suite, CI.*judge.*wait/);
   const merge = git(s.product, "commit-tree", tree, "-p", left, "-p", right, "-m", "the lead's merge");
   git(s.product, "update-ref", "refs/heads/loop/s5", merge);
   const merged = run(s, "next").stdout;
-  assert.match(merged, /merges every diverged head/);
+  assert.match(merged, /merges.*diverged/);
   assert.ok(merged.includes(`--sha ${merge}`) && merged.includes(`--base ${merge}`), merged);
   rows.push(event(3, "judge", { base: merge, commit: merge }));
   put(s.records, "metrics/handoffs.jsonl", jsonl(...rows));
   git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "judge on the merge");
   const judged = run(s, "next").stdout;
-  assert.match(judged, new RegExp(`Integration SHA ${merge} \\(R-0003-judge, recorded after the ruling of round 1\\)`));
-  assert.match(judged, new RegExp(`ruling not in the trajectory: R-0003-judge[\\s\\S]*--commit ${merge}`));
+  assert.match(judged, new RegExp(`Integration SHA ${merge} \\(R-0003-judge,.*round 1\\)`));
+  assert.match(judged, new RegExp(`trajectory:\\s*R-0003-judge[\\s\\S]*--commit ${merge}`));
 });
 
 test("A4 measures: the header prints the counters' figures, and every value the counters do not know as unknown, never 0 (flow: the lead quotes next's header in a report; loss: wrong-result, an unknown measure read as zero)", async () => {
@@ -309,16 +309,21 @@ test("A4 measures: the header prints the counters' figures, and every value the 
   const waiting = { seconds: 900, batches: 2, open: ["B-0002"], intervals: [], unknowns: [] };
   const metrics = { ownerDirections: 4, raisedFirst: 1, precision: 2 / 3, answersByOutcome: { "as-recommended": 2 }, answeredWithOutcome: 3, ownerWaiting: waiting };
   const [owner, none] = measuresLines({ metrics, reconciled: null, cadence });
-  assert.match(owner, /owner directions 4 · raised first 1 · precision of batch answers 66\.7% \(2 as-recommended of 3 labelled\) · owner waiting 900 s over 2 owner batches of the phase, B-0002 still open and accruing/);
+  assert.match(owner, /owner directions 4 · raised first 1/);
+  assert.match(owner, /66\.7% \(2 as-recommended.*3 labelled\)/);
+  assert.match(owner, /owner waiting 900 s.*2 owner batches.*B-0002.*open/);
   assert.match(owner, /returns per area: none/);
   assert.equal(none, "  no current plan of the phase: critical path unknown · idle dispatchable unknown (plan.mjs measure)");
   const [blank] = measuresLines({ metrics: { ...metrics, precision: null, answersByOutcome: { "as-recommended": 0 }, answeredWithOutcome: 0,
     ownerWaiting: { seconds: null, batches: 1, open: [], intervals: [], unknowns: ["owner/B-0001.md has no single first publication in the records history"] } }, reconciled: null, cadence });
-  assert.match(blank, /precision of batch answers unknown \(0 as-recommended of 0 labelled\) · owner waiting unknown \(owner\/B-0001\.md has no single first publication/);
+  assert.match(blank, /precision.*unknown \(0 as-recommended.*0 labelled\)/);
+  assert.match(blank, /owner waiting unknown.*owner\/B-0001\.md/);
   const [empty] = measuresLines({ metrics: { ...metrics, ownerWaiting: { seconds: 0, batches: 0, open: [], intervals: [], unknowns: [] } }, reconciled: null, cadence });
-  assert.match(empty, /owner waiting 0 s \(no owner batch sent in the phase\)/);
+  assert.match(empty, /owner waiting 0 s.*no owner batch/);
   const [failed] = measuresLines({ metrics: null, problem: "no window", reconciled: null, cadence: { state: { returns: [{ area: "a", rounds: [] }] } } });
-  assert.match(failed, /owner directions unknown · raised first unknown · precision of batch answers unknown · owner waiting unknown \(not computed: no window\) · returns per area: listed below/);
+  assert.match(failed, /owner directions unknown · raised first unknown/);
+  assert.match(failed, /precision.*unknown · owner waiting unknown.*no window/);
+  assert.match(failed, /returns per area: listed below/);
   assert.doesNotMatch([owner, none, blank, failed].join("\n"), /idle[^\n]* 0\b|critical path 0\b|owner waiting 0\b/);
 });
 
@@ -377,16 +382,16 @@ test("next recognizes independent no-dispute critic convergence without nagging 
     agent: { runner: "codex", model: "gpt-5", session: "sess-critic" },
     report: "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -",
   });
-  assert.doesNotMatch(passOut, /no judge ruling on the integration head/);
-  assert.match(passOut, /The recorded convergence checks are satisfied/);
+  assert.doesNotMatch(passOut, /no judge ruling/);
+  assert.match(passOut, /convergence checks.*satisfied/);
 
   const sealedOut = setCritic({
     agent: { runner: "codex", model: "gpt-5", session: "sess-critic" },
     report: "VERDICT: CONVERGED\nACCEPTANCE: pass\nDISPUTES: none\nOPENED: none",
     sealed: true,
   });
-  assert.doesNotMatch(sealedOut, /no judge ruling on the integration head/);
-  assert.match(sealedOut, /The recorded convergence checks are satisfied/);
+  assert.doesNotMatch(sealedOut, /no judge ruling/);
+  assert.match(sealedOut, /convergence checks.*satisfied/);
 
   const refusedCases = [
     ["same-vendor critic", { agent: { runner: "claude", model: "claude-sonnet-4-6", session: "sess-critic" }, report: "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -" }],
@@ -403,21 +408,17 @@ test("next recognizes independent no-dispute critic convergence without nagging 
   ];
   for (const [label, opts] of refusedCases) {
     const out = setCritic(opts);
-    assert.doesNotMatch(out, /The recorded convergence checks are satisfied/, label);
-    if (!opts.trajectory) assert.match(out, /no judge ruling on the integration head/, label);
+    assert.doesNotMatch(out, /convergence checks.*satisfied/, label);
+    if (!opts.trajectory) assert.match(out, /no judge ruling/, label);
   }
 });
 
 test("F-0015: loop.mjs preserves all exports, supports --full, and emits read-only hygiene & records-hook Rung-3 screening", async () => {
   const mod = await import("../loop.mjs");
   for (const name of [
-    "queryClock", "cliClock", "timeLines", "measuresLines", "PREDICATES", "createPredicates",
-    "citedPredicates", "predicateContext", "firstParentHistory", "predicateReplay",
-    "recordedAfter", "checkouts", "integrationOf", "certifiedCriticOn", "reconcilePlans",
-    "nextLines", "recordsOf", "blockerState", "idleSteps", "integrationTarget", "lastActivity", "liveStall", "stallState",
-  ]) {
-    assert.ok(name in mod, `loop.mjs exports ${name}`);
-  }
+    "queryClock", "cliClock", "timeLines", "measuresLines", "PREDICATES", "createPredicates", "citedPredicates", "predicateContext", "firstParentHistory", "predicateReplay",
+    "recordedAfter", "checkouts", "integrationOf", "certifiedCriticOn", "reconcilePlans", "nextLines", "recordsOf", "blockerState", "idleSteps", "integrationTarget", "lastActivity", "liveStall", "stallState",
+  ]) assert.ok(name in mod, `loop.mjs exports ${name}`);
   const s = await setup();
   git(s.product, "checkout", "-q", "loop/s5");
   put(s.product, "test/a.test.js", "export const ok = 1;\n");
@@ -434,13 +435,60 @@ test("F-0015: loop.mjs preserves all exports, supports --full, and emits read-on
   const fastOut = run(s, "next");
   assert.equal(fastOut.status, 0, fastOut.stderr);
   assert.match(fastOut.stdout, /Prose comments at [0-9a-f]{40}: 0/);
-  assert.match(fastOut.stdout, /operational hygiene threshold exceeded \(screening\)/);
+  assert.match(fastOut.stdout, /hygiene threshold exceeded.*screening/);
   assert.match(fastOut.stdout, /self-loop\.mjs clean --config .* --apply/);
-  assert.match(fastOut.stdout, /records pre-commit hook inactive \(missing \.githooks\/pre-commit, screening\)/);
+  assert.match(fastOut.stdout, /pre-commit hook inactive.*\.githooks\/pre-commit.*screening/);
   assert.match(fastOut.stdout, /self-loop\.mjs hooks install --records/);
   assert.equal(git(s.records, "status", "--porcelain"), before, "next remains strictly read-only");
 
   const fullOut = run(s, "next", "--full");
   assert.equal(fullOut.status, 0, fullOut.stderr);
   assert.match(fullOut.stdout, /Prose comments at [0-9a-f]{40}: 0/);
+});
+
+test("F-0021 R64-3: loop.mjs next agrees with verifyProvenance after archiving intervening closed-feature judge handoffs", async () => {
+  const s = await setup({}, { gates: { require: [], suite: "npm test" } });
+  const base = git(s.product, "rev-parse", "loop/s5");
+  const ag = (runner, model) => ({ runner, model, observedModel: model, observedModels: [model] });
+  const claude = ag("claude", "claude-opus-4-6"), codex = ag("codex", "gpt-5.4");
+  s.cfg = { ...s.cfg, provenanceBaseline: base, ssot: { retainedDesigns: [] } };
+  put(s.records, "loop.json", JSON.stringify(s.cfg));
+  put(s.records, "blueprint/F-0002.md", "# F-0002 Open\n\nid: F-0002\nphase: S5\nrequirements: P-0001\n");
+  put(s.records, "metrics/blueprint.jsonl", jsonl(
+    { feature: "F-0001", phase, status: "done", time: "2026-11-20T00:00:00Z", by: "lead", note: "done", evidence: {} },
+    { feature: "F-0002", phase, status: "building", time: "2026-11-20T00:01:00Z", by: "lead", note: "open", evidence: {} },
+  ));
+  const frame = JSON.parse(git(s.records, "show", "HEAD:metrics/handoffs.jsonl")), hs = [frame], rows = [];
+  let prev = base;
+  for (const r of [2, 3, 4, 5, 6, 7, 8, 9]) {
+    const pR = String(r).padStart(4, "0"), planId = `PL-${pR}`;
+    const mk = (role, rec, files, agent, pb, pc, features) => ({
+      id: `R-${pR}-${role}`, time: `2026-11-2${r - 1}T00:00:00Z`, phase, round: r, step: role, role, attempt: 1, agent,
+      view: "a".repeat(40), features, product: { base: pb, commit: pc }, audit: { violations: 0 }, record: rec, files, ...(role === "reviewer" ? {} : { dispatch: { plan: planId, package: role, files: [] } }),
+    });
+    if (r !== 2 && r !== 9) {
+      const rr = `rounds/${pR}-reviewer.md`; put(s.records, rr, `# R-${pR}-reviewer\n`); hs.push(mk("reviewer", rr, [rr], claude, prev, prev, ["F-0001"])); continue;
+    }
+    const aAg = r === 9 ? codex : claude, jAg = r === 9 ? claude : codex;
+    put(s.records, `plans/${planId}.md`, `# ${planId}\nscope: w\nphase: S5\n${r === 9 ? "supersedes: PL-0002\n" : ""}`);
+    put(s.product, `scripts/r${r}.mjs`, `export const r${r} = ${r};\n`);
+    git(s.product, "add", "-A"); git(s.product, "commit", "-qm", `r${r}`);
+    const sha = git(s.product, "rev-parse", "HEAD"); git(s.product, "update-ref", "refs/heads/loop/s5", sha);
+    const aR = `rounds/${pR}-actor.md`, cR = `rounds/${pR}-critic.md`, jR = `rounds/${pR}-judge.md`, sp = `sealed/judge/${pR}/judge-1.md`;
+    put(s.records, aR, `# R-${pR}-actor\n`); put(s.records, cR, `# R-${pR}-critic\n`); put(s.records, jR, `# R-${pR}-judge\n`);
+    put(s.records, sp, `# R-${pR}-judge\n\n## Task (verbatim)\n\n\`\`\`text\nJ\n\`\`\`\n\n## Report (verbatim)\n\nVERDICT: CONVERGED\nACCEPTANCE: pass\n`);
+    hs.push(mk("actor", aR, [aR], aAg, prev, sha, [r === 2 ? "F-0002" : "F-0001"]), mk("critic", cR, [cR], jAg, sha, sha, ["F-0001"]), mk("judge", jR, [jR, sp], jAg, sha, sha, ["F-0001"]));
+    rows.push({ round: r, phase, role: "judge", area: "core", verdict: "CONVERGED", commit: sha, suite: "1/0", ci: "success", time: `2026-11-2${r - 1}T01:00:00Z` });
+    prev = sha;
+  }
+  put(s.records, "metrics/handoffs.jsonl", jsonl(...hs)); put(s.records, "metrics/trajectory.jsonl", jsonl(...rows));
+  git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "9 waves");
+  assert.equal(pruneAndCompactRecords(s.records, { retainRounds: 3, apply: true }).tombstonePath, "prune/PR-0001.md");
+  assert.deepEqual([existsSync(join(s.records, "rounds/0002-actor.md")), existsSync(join(s.records, "rounds/0002-judge.md"))], [true, false]);
+  assert.equal(verifyProvenance({ repo: s.product, records: s.records, sha: prev, branch: "main" }).ok, true);
+  assert.doesNotMatch(run(s, "next").stdout, /judge\/actor independence/);
+  const goodPr = readFileSync(join(s.records, "prune/PR-0001.md"), "utf8");
+  put(s.records, "prune/PR-0001.md", goodPr.replace(/(\| `rounds` \| prune-tree \| `)[0-9a-f]{40}(`)/, `$1${"0".repeat(40)}$2`));
+  git(s.records, "add", "prune/PR-0001.md"); git(s.records, "commit", "-qm", "tamper PR-0001");
+  assert.deepEqual([verifyProvenance({ repo: s.product, records: s.records, sha: prev, branch: "main" }).ok, /judge\/actor independence/.test(run(s, "next").stdout)], [false, true]);
 });

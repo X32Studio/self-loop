@@ -12,7 +12,7 @@ const CANONICAL_FILES = new Set(["report.md", "public.md", "decisions.json", "co
 const CANONICAL_PATTERNS = [/^blueprint\/[^/]+\.md$/, /^design\/[^/]+\.md$/];
 const RECLAIM_CHILDREN = [
   "records", "purpose", "out", "wt", "suite.log.gz", "suite-receipt.json",
-  "arch-facts.json", "ssot-status.md", "brief.md", "brief-shared.md", "task.md", "t3-prompt.md",
+  "arch-facts.json", "ssot-status.md", "brief.md", "brief-shared.md", "task.md", "child-prompt.md",
 ];
 const RESERVED_WORK_DIRS = new Set(["tasks", ".prepared"]);
 

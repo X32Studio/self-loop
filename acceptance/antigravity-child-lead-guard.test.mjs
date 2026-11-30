@@ -13,10 +13,7 @@ import { BRIEFS, git, isolatedEnv, loopProduct, ownerStore, scripts, selfLoop, t
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
 const realTemp = prefix => realpathSync(temp(prefix));
 
-const wrapEnvelope = body => [
-  "<USER_REQUEST>\n<t3_code_instructions>\n## Mode\n</t3_code_instructions>",
-  `<user_request>\n${body}\n</user_request><runtime_info>info</runtime_info>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n2026-11-25\n</ADDITIONAL_METADATA>`,
-].join("\n\n");
+const wrapEnvelope = body => `<USER_REQUEST>\n${body}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n2026-11-25\n</ADDITIONAL_METADATA>`;
 
 const userStep = (step_index, content, extra = {}) => ({
   step_index, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-25T01:00:00.000Z",
@@ -44,7 +41,7 @@ function setupHarness(prefix, extraNames = []) {
   });
   const appDir = realTemp(`${prefix}-app-`);
   const gHome = realTemp(`${prefix}-g-`);
-  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: gHome, T3CODE_HOME: "", T3CODE_THREAD_ID: "" });
+  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: gHome });
   return { alpha, extras, store, appDir, gHome, env };
 }
 
@@ -175,7 +172,7 @@ test("AG-CHILD-02: confirmed critic and actor children can write own out/ and wt
     ]) assertDeny(callTool(alpha.product, "write_file", writeArgs(target)), `${label} denied ${sub}`);
 
     assertDeny(callTool(call.wt, "run_command", { CommandLine: "git push origin main" }), `${label} denied git push`);
-    assertDeny(callTool(alpha.product, "mcp_t3-code_delegate_task", { task: "unattested sub-delegation" }), `${label} denied delegate_task without nonce`);
+    assertDeny(callTool(alpha.product, "mcp_paseo_create_agent", { initialPrompt: "unattested sub-delegation" }), `${label} denied create_agent without nonce`);
   }
 });
 
@@ -188,7 +185,7 @@ test("AG-CHILD-03: owner, unresolved, truncated, corrupt, missing transcript, an
     userStep(0, wrapEnvelope(`Check workspace status for nonce ${actor.nonce} before continuing`)),
   ]);
   const truncTx = writeTranscript(appDir, "conv-trunc", "transcript.jsonl", [
-    userStep(0, "<USER_REQUEST>\n<t3_code_instructions>\n## Mode\n<truncated 1200 bytes>", { truncated_fields: ["content"] }),
+    userStep(0, "<USER_REQUEST>\n<truncated 1200 bytes>", { truncated_fields: ["content"] }),
   ]);
   const corruptTx = writeTranscript(appDir, "conv-corrupt", "transcript_full.jsonl", [
     '{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<truncated',
@@ -359,7 +356,7 @@ function setupReviewerHarness(prefix, round) {
   for (const rel of [BRIEFS.shared, BRIEFS.reviewer]) writeFileSync(join(ctx.alpha.records, rel), `# ${rel}\n`);
   const loopPath = join(ctx.alpha.records, "loop.json");
   const loopCfg = JSON.parse(readFileSync(loopPath, "utf8"));
-  loopCfg.agents.reviewer = { runner: "t3", provider: "antigravity", model: "gemini-2.5-pro" };
+  loopCfg.agents.reviewer = { runner: "paseo", provider: "antigravity", model: "gemini-2.5-pro" };
   writeFileSync(loopPath, `${JSON.stringify(loopCfg, null, 2)}\n`);
   git(ctx.alpha.records, "add", BRIEFS.shared, BRIEFS.reviewer, "loop.json");
   git(ctx.alpha.records, "commit", "-qm", "configure antigravity reviewer");
@@ -376,7 +373,7 @@ function setupReviewerHarness(prefix, round) {
     return prep;
   };
   const completeRows = (prompt, calls) => [
-    userStep(0, wrapEnvelope(`[T3 Code: the agent in T3 thread "0dda5e1c-c733-4d0a-8128-bb21179d5a29" sent this message, not the user.]\n\nAct as the test sub-agent for this task.\n\n${prompt}`)),
+    userStep(0, wrapEnvelope(`<paseo-system version="1" kind="agent-message" source-agent-id="lead-1">\nAct as the test sub-agent for this task.\n\n${prompt}\n</paseo-system>`)),
     { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-25T01:00:02.000Z", model: "gemini-2.5-pro", tool_calls: calls.map((c, i) => ({ id: `call_${i + 1}`, name: c.name, argumentsJson: JSON.stringify(c.args) })) },
     ...calls.map((_, i) => ({ step_index: i + 2, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-11-25T01:00:03.000Z" })),
     { step_index: calls.length + 2, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-25T01:00:05.000Z", model: "gemini-2.5-pro", content: "done" },

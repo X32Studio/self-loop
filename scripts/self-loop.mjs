@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-// P-0003, P-0014, P-0015, F-0003, F-0009, F-0015, D-0010, D-0016, D-0052, R-0032-reviewer-architecture, R-0055-judge-frame-hygiene
+// P-0003, P-0014, P-0015, P-0025, F-0003, F-0009, F-0015, F-0021, D-0010, D-0016, D-0052, R-0032-reviewer-architecture, R-0055-judge-frame-hygiene
 import "./lib/unbind-git.mjs";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { load, Stop } from "./call.mjs";
@@ -12,12 +12,12 @@ import { git, gitOk, regularFiles } from "./lib/git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs } from "./lib/handoff.mjs";
 import { dryRun, heartbeatEntry, install, resolveRelease, uninstall } from "./lib/heartbeat.mjs";
 import { checkHooks, HooksError, installHooks, uninstallHooks } from "./lib/hooks.mjs";
+import { formatHygieneAudit, runHygieneAudit } from "./lib/hygiene-audit.mjs";
 import { InitError, initLoop, installRecordsPreCommitHook } from "./lib/init.mjs";
-import { delegatedThread } from "./lib/owner-words.mjs";
 import { pruneAndCompactRecords } from "./lib/records-prune.mjs";
 import { addProduct, CONFIG_ENV, discoverLocalLoop, initStore, loadHookStore, loadRegistry, loopSettings, matchHookProduct, productState, real, REGISTRY, resolveConfig, resolveOwnerStore } from "./lib/registry.mjs";
-import { continuationText, parentEntryInput, reconcileParentEntry, startReport, startText } from "./lib/start.mjs";
-import { stallThreshold, tick, tickText } from "./lib/tick.mjs";
+import { startReport, startText } from "./lib/start.mjs";
+import { runDocAlign, stallThreshold, tick, tickText } from "./lib/tick.mjs";
 import { cleanWorkDir } from "./lib/work-hygiene.mjs";
 import { cliClock, nextLines, recordsOf, stallState } from "./loop.mjs";
 import { main as runDispatch } from "./dispatch.mjs";
@@ -27,7 +27,7 @@ import { pruneSuiteStore } from "./suite-green.mjs";
 import { main as runWindow } from "./window.mjs";
 
 const skill = join(dirname(fileURLToPath(import.meta.url)), "..");
-const USAGE = "self-loop.mjs init|start|next|stall|tick|clean|prune|records|ssot|window|dispatch|patch|heartbeat|hooks|registry ...";
+const USAGE = "self-loop.mjs init|start|next|stall|tick|clean|prune|doc-align|hygiene|records|ssot|window|dispatch|patch|heartbeat|hooks|registry ...";
 
 function hoursOf(args) {
   if (!("hours" in args)) return null;
@@ -106,11 +106,16 @@ function runHygiene(command, args, env, cwd) {
   }
   if ("apply" in args && "dry-run" in args) throw new UsageError("cannot pass both --apply and --dry-run");
   if ("records" in args && ("config" in args || "all" in args)) throw new UsageError("--records excludes --config and --all");
-  let retainRounds = null;
+  let retainRounds = null, retainLogRounds = null;
   if ("retain-rounds" in args) {
     const n = Number(args["retain-rounds"]);
     if (!Number.isInteger(n) || n < 0) throw new UsageError(`--retain-rounds must be a non-negative integer, got ${args["retain-rounds"]}`);
     retainRounds = n;
+  }
+  if ("retain-log-rounds" in args) {
+    const n = Number(args["retain-log-rounds"]);
+    if (!Number.isInteger(n) || n < 0) throw new UsageError(`--retain-log-rounds must be a non-negative integer, got ${args["retain-log-rounds"]}`);
+    retainLogRounds = n;
   }
   const apply = "apply" in args;
   const all = "all" in args;
@@ -134,14 +139,22 @@ function runHygiene(command, args, env, cwd) {
       return { product: p.name, records: p.records, apply, error: problem };
     }
     try {
-      const records = pruneAndCompactRecords(p.records, { ...(retainRounds !== null ? { retainRounds } : {}), apply, installHooks: false });
-      const hook = apply ? installRecordsPreCommitHook(p.records) : null;
-      const meta = p.cfg?.workDir ? recordsWorkMeta(p.records) : null;
-      const work = p.cfg?.workDir
+      const aligned = command === "doc-align" || (command === "clean" && apply)
+        ? runDocAlign({ recordsDir: p.records, cfg: p.cfg, apply, retainRounds })
+        : null;
+      const records = aligned ? aligned.recordsResult
+        : pruneAndCompactRecords(p.records, { ...(retainRounds !== null ? { retainRounds } : {}), ...(retainLogRounds !== null ? { retainLogRounds } : {}), apply, installHooks: false, ...(p.cfg ? { config: p.cfg, configFile: p.loop ?? join(p.records, "loop.json"), product: p.cfg.product } : {}) });
+      const hook = apply && command !== "doc-align" ? installRecordsPreCommitHook(p.records) : null;
+      const meta = command !== "doc-align" && p.cfg?.workDir ? recordsWorkMeta(p.records) : null;
+      const work = command !== "doc-align" && p.cfg?.workDir
         ? cleanWorkDir(p.cfg.workDir, { maxRound: meta.maxRound, ...(retainRounds !== null ? { retainRounds } : {}), recordedIds: meta.recordedIds, apply })
         : null;
-      const suite = p.cfg?.product && existsSync(p.cfg.product) ? pruneSuiteStore(p.cfg.product, { apply }) : null;
-      return { product: p.name, records: p.records, apply, recordsResult: records, work, suite, hook };
+      const suite = command !== "doc-align" && p.cfg?.product && existsSync(p.cfg.product) ? pruneSuiteStore(p.cfg.product, { apply }) : null;
+      return {
+        product: p.name, records: p.records, apply, recordsResult: records,
+        ...(aligned ? { blueprint: aligned.blueprint, ssot: aligned.ssot } : {}),
+        ...(command !== "doc-align" ? { work, suite, hook } : {}),
+      };
     } catch (e) {
       if (!all) throw e;
       failed = true;
@@ -157,9 +170,12 @@ function runHygiene(command, args, env, cwd) {
       const mode = r.apply ? "applied" : "dry-run";
       const parts = [
         `${rec.prunedFiles.length} pruned`,
+        ...(rec.archivedDesigns?.length ? [`${rec.archivedDesigns.length} archived-design`] : []),
         `${rec.compactedAudits.length} compacted`,
         `${rec.bytesSaved} bytes records`,
         ...(rec.tombstonePath ? [rec.tombstonePath] : []),
+        ...(r.blueprint ? [`${r.blueprint.events.length} blueprint done`] : []),
+        ...(r.ssot ? [`ssot ${r.ssot.ok ? (r.ssot.rung3Ok ? "ok" : "drift") : "failed"}`] : []),
         ...(r.work ? [`${r.apply ? r.work.removed.length : r.work.candidates.length} workspaces (${r.work.bytesFreed} bytes)`] : []),
         ...(r.suite ? [`${r.suite.removed.length} suite files (${r.suite.bytesFreed} bytes)`] : []),
         ...(r.hook ? [`hook ${r.hook.changed ? "installed" : "ok"}`] : []),
@@ -168,6 +184,46 @@ function runHygiene(command, args, env, cwd) {
     }
   }
   return failed ? 1 : 0;
+}
+
+function runHygieneAuditCmd(args, env, cwd) {
+  if (args._[1] !== "audit") {
+    throw new UsageError("hygiene audit [--config <loop.json> | --repo <dir>] [--records <dir>] [--sha <rev>] [--strict] [--json]");
+  }
+  if ("config" in args && "repo" in args) throw new UsageError("--config and --repo exclude each other");
+  if ("config" in args && !args.config) throw new UsageError("missing value for --config");
+  if ("repo" in args && !args.repo) throw new UsageError("missing value for --repo");
+  if ("records" in args && !args.records) throw new UsageError("missing value for --records");
+  if ("sha" in args && !args.sha) throw new UsageError("missing value for --sha");
+  let productRepo = null;
+  let recordsRepo = "records" in args ? resolve(cwd, args.records) : null;
+  if (recordsRepo && (!existsSync(recordsRepo) || !statSync(recordsRepo).isDirectory())) {
+    throw new UsageError(`--records ${recordsRepo} is not a directory`);
+  }
+  if ("repo" in args) {
+    productRepo = resolve(cwd, args.repo);
+    if (!existsSync(productRepo) || !gitOk(productRepo, "rev-parse", "--git-dir")) {
+      throw new UsageError(`--repo ${productRepo} is not a Git repository`);
+    }
+  } else if (!("config" in args) && recordsRepo) {
+    productRepo = null;
+  } else {
+    let selected = null;
+    try { [selected] = selection(args, env, cwd); } catch (e) { if ("config" in args) throw e; }
+    if (selected) {
+      const problem = unusable(selected);
+      if (problem) throw new UsageError(problem);
+      productRepo = selected.cfg.product;
+      if (!recordsRepo) recordsRepo = selected.records;
+    } else if (gitOk(cwd, "rev-parse", "--show-toplevel")) {
+      productRepo = git(cwd, "rev-parse", "--show-toplevel");
+    } else {
+      throw new UsageError("hygiene audit requires --config <loop.json>, --repo <dir>, --records <dir>, or a Git working directory");
+    }
+  }
+  const report = runHygieneAudit({ productRepo, recordsRepo, sha: args.sha || "HEAD" });
+  console.log("json" in args ? JSON.stringify(report, null, 2) : formatHygieneAudit(report));
+  return "strict" in args && !report.healthy ? 2 : 0;
 }
 
 // R-0001-judge
@@ -236,33 +292,12 @@ function runRegistry(args, env) {
   throw new UsageError("registry init [--roots <dir>,...] | add --name <name> --records <dir> [--aliases a,b] | list [--json]");
 }
 
-// design/continuation-entry.md#entry
-async function runParentEntry(args, env, cwd) {
-  need(args, "parent-entry");
-  const command = args._[0], store = resolveOwnerStore({ flag: args["owner-store"], env });
-  const clock = cliClock(args);
-  const hours = command === "start" ? hoursOf(args) : null;
-  const products = command === "next" ? selection(args, env, cwd) : null;
-  const input = parentEntryInput(args["parent-entry"]);
-  const continuation = await reconcileParentEntry({ store, input, ...clock });
-  if (command === "start") {
-    const report = startReport({ store, config: args.config, env, cwd, ...clock, hours, skill });
-    report.continuation = continuation;
-    console.log("json" in args ? JSON.stringify(report, null, 2) : startText(report, { selfLoop: join(skill, "scripts", "self-loop.mjs") }));
-    return continuation.failed ? 1 : 0;
-  }
-  console.log(continuationText(continuation));
-  const code = runNext(products, "all" in args, store, clock, "full" in args);
-  return code || (continuation.failed ? 1 : 0);
-}
-
 function runStartAntigravityHook(args, env) {
   try {
     let input;
     try { input = JSON.parse(readFileSync(0, "utf8") || "{}"); }
     catch { console.log("{}"); return 0; }
-    if (delegatedThread(env)
-      || (typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0)
+    if ((typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0)
       || (input?.transcriptPath && antigravityChildSession(input.transcriptPath))) {
       console.log("{}");
       return 0;
@@ -515,27 +550,23 @@ function runInit(args, env, cwd) {
 export function main(argv, { env = process.env, cwd = process.cwd(), stdin = null } = {}) {
   const args = parseArgs(argv);
   const [command] = args._;
-  if ("parent-entry" in args) {
-    if ("now" in args) throw new UsageError("--now simulation cannot be combined with mutating --parent-entry");
-    if (!["start", "next"].includes(command)) throw new UsageError("--parent-entry is only valid with start or next");
-    return runParentEntry(args, env, cwd);
-  }
   if (command === "init") return runInit(args, env, cwd);
   if (command === "start") {
     if ("hook" in args) {
       if (args.hook !== "antigravity") throw new UsageError(`--hook must be antigravity, got ${JSON.stringify(args.hook)}`);
       return runStartAntigravityHook(args, env);
     }
-    const clock = cliClock(args), hours = hoursOf(args);
-    const report = startReport({ store: resolveOwnerStore({ flag: args["owner-store"], env }), config: args.config, env, cwd, ...clock, hours, skill });
-    console.log("json" in args ? JSON.stringify(report, null, 2) : startText(report, { selfLoop: join(skill, "scripts", "self-loop.mjs") }));
+    const clock = cliClock(args), hours = hoursOf(args), full = "full" in args;
+    const report = startReport({ store: resolveOwnerStore({ flag: args["owner-store"], env }), config: args.config, env, cwd, ...clock, hours, skill, full });
+    console.log("json" in args ? JSON.stringify(report, null, 2) : startText(report, { selfLoop: join(skill, "scripts", "self-loop.mjs"), full }));
     return 0;
   }
   if (command === "next") {
     const clock = cliClock(args);
     return runNext(selection(args, env, cwd), "all" in args, resolveOwnerStore({ flag: args["owner-store"], env }), clock, "full" in args);
   }
-  if (command === "clean" || command === "prune" || command === "records") return runHygiene(command, args, env, cwd);
+  if (command === "clean" || command === "prune" || command === "doc-align" || command === "records") return runHygiene(command, args, env, cwd);
+  if (command === "hygiene") return runHygieneAuditCmd(args, env, cwd);
   if (command === "stall") return runStall(selection(args, env, cwd), args);
   if (command === "tick") {
     const report = tick({ store: resolveOwnerStore({ flag: args["owner-store"], env }), now: nowOf(args), hours: hoursOf(args) });

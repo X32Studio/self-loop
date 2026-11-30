@@ -1,9 +1,5 @@
 #!/usr/bin/env node
-// F-0014, D-0057, design/ssot-authority.md: CLI for SSOT Rung-2/Rung-3 checks and sync attestations.
-//
-// node scripts/ssot-check.mjs [check] --config <loop.json> [--sha <sha>] [--strict] [--json] [--out <receipt.json>]
-// node scripts/ssot-check.mjs attest  --config <loop.json> --id <entry-id> --sha <sha>
-//   --disposition <updated|no-contract-change> --by <role> --reason <text> [--round <N>] [--json]
+// F-0014, F-0020, D-0057, D-0016, R-0060-judge-frame-doc-system, design/ssot-authority.md#1
 import "./lib/unbind-git.mjs";
 import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
@@ -49,9 +45,14 @@ function formatCheckText(result, configFile) {
   const lines = [`ssot ${result.sha?.slice(0, SHORT_SHA_LEN) ?? "unknown"} (${result.strict ? "strict" : "screening"}): ${result.ok ? "ok" : "FAILED"}`];
   for (const f of result.failures) lines.push(`  FAIL [${f.kind}] ${f.entryId ?? "config"}: ${f.detail}`);
   for (const d of result.drift) {
-    const paths = d.changedPaths.length ? d.changedPaths.join(", ") : d.reason ?? "unsynced";
-    lines.push(`  DRIFT ssot-drift ${d.id} (${d.doc}, ${d.mode}, ${d.behindCommits} commit(s) behind): ${paths}`);
+    if (d.kind === "mono-unregistered-module" || d.kind === "mono-stale-unimplemented") {
+      lines.push(`  DRIFT [${d.kind}] ${d.id}: ${d.detail}`);
+    } else {
+      const paths = d.changedPaths.length ? d.changedPaths.join(", ") : d.reason ?? "unsynced";
+      lines.push(`  DRIFT ssot-drift ${d.id} (${d.doc}, ${d.mode}, ${d.behindCommits} commit(s) behind): ${paths}`);
+    }
   }
+  for (const w of result.warnings ?? []) lines.push(`  WARN [${w.code ?? w.kind}] ${w.entryId ?? "ssot"}: ${w.detail}`);
   if (!result.ok || result.drift.length) lines.push(`  run: ${ssotCheckCommand(configFile, result.sha, { strict: true })}`);
   return lines.join("\n");
 }
@@ -67,7 +68,7 @@ function runCheck(args, ctx) {
     sha = args.sha || (loop.ssot !== undefined ? defaultShaFor(loop) : null);
   } catch (e) {
     if (e instanceof SsotConfigError) {
-      const payload = { configured: true, sha: args.sha ?? null, strict: "strict" in args, ok: false, rung2Ok: false, rung3Ok: true, failures: [{ entryId: null, kind: "config-error", detail: e.message }], drift: [], entries: [] };
+      const payload = { configured: true, sha: args.sha ?? null, strict: "strict" in args, ok: false, rung2Ok: false, rung3Ok: true, failures: [{ entryId: null, kind: "config-error", detail: e.message }], drift: [], warnings: [], entries: [] };
       console.log("json" in args ? JSON.stringify(payload, null, 2) : `Refused: ${e.message}`);
       return 2;
     }

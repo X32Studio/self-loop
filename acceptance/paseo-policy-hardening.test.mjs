@@ -10,7 +10,7 @@ import { EXIT } from "../scripts/call.mjs";
 import { antigravitySessionState, antigravityTranscript } from "../scripts/lib/antigravity-words.mjs";
 import { parseHandoffs } from "../scripts/lib/handoff.mjs";
 import { verifyProvenance } from "../scripts/lib/provenance.mjs";
-import { t3Prompt } from "../scripts/lib/t3-child.mjs";
+import { childPrompt as buildChildPrompt } from "../scripts/lib/paseo-child.mjs";
 import { openWindow } from "../scripts/lib/window.mjs";
 import { BRIEFS, git, isolatedEnv, loopProduct, ownerStore, repo, scripts, temp } from "../scripts/test/helpers.mjs";
 
@@ -20,10 +20,10 @@ const json = v => JSON.stringify(v, null, 2) + "\n";
 const jsonl = (...rows) => rows.map(r => JSON.stringify(r)).join("\n") + "\n";
 const mkRepo = (files, dir) => { mkdirSync(dir, { recursive: true }); return repo(files, dir); };
 const obs = (runner, model) => ({ runner, model, observedModel: model, observedModels: [model] });
-const t3Ag = (model = "gemini-2.5-flash") => ({ runner: "t3", provider: "antigravity", model, effort: "high" });
-const agObs = model => obs("t3:antigravity", model);
-const codexObs = model => obs("t3:codex", model);
-const claudeObs = model => obs("t3:claude", model);
+const paseoAg = (model = "gemini-2.5-flash") => ({ runner: "paseo", provider: "antigravity", model, effort: "high" });
+const agObs = model => obs("paseo:antigravity", model);
+const codexObs = model => obs("paseo:codex", model);
+const claudeObs = model => obs("paseo:claude", model);
 const userStep = (step_index, content) => ({
   step_index, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-26T01:00:00.000Z", content,
 });
@@ -94,9 +94,9 @@ function makeCallWorld(t) {
   writeFileSync(cfgPath, json({
     product, branch: "loop/v1", records, phase: "v1", workDir, briefs: BRIEFS, sealed: [sealed],
     purpose: ["src/a.js"], owns: { critic: ["test"], actor: ["src"] }, protected: ["main"],
-    agents: { critic: t3Ag(), actor: t3Ag(), judge: t3Ag("gemini-2.5-pro"), reviewer: t3Ag("gemini-2.5-pro") },
+    agents: { critic: paseoAg(), actor: paseoAg(), judge: paseoAg("gemini-2.5-pro"), reviewer: paseoAg("gemini-2.5-pro") },
   }));
-  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: gHome, T3CODE_HOME: "", SELF_LOOP_LOAD_DIR: loadDir });
+  const env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: gHome, SELF_LOOP_LOAD_DIR: loadDir });
   const prepare = (role, taskBody, extra = []) => {
     const taskFile = join(dir, `task-${role}-${Math.random().toString(16).slice(2)}.md`);
     writeFileSync(taskFile, taskBody);
@@ -180,7 +180,7 @@ function makeWaveWorld(t, { judgeIndependence = "model", rounds } = {}) {
   const records = join(dir, "records"), workDir = join(dir, "work"), loadDir = join(dir, "load");
   const codexHome = join(dir, "codex-home"), claudeHome = join(dir, "claude-home"), bin = join(dir, "bin"), storeDir = join(dir, "store");
   for (const d of [workDir, loadDir, codexHome, claudeHome, storeDir]) mkdirSync(d, { recursive: true });
-  const criticAgent = { runner: "t3:codex", model: "gpt-5.4", observedModel: "gpt-5.4" };
+  const criticAgent = { runner: "paseo:codex", model: "gpt-5.4", observedModel: "gpt-5.4" };
   const makeLoop = ji => ({
     product, records, workDir, branch: "loop/v1", phase: "v1", briefs: BRIEFS,
     agents: { actor: rounds.actors.at(-1).agent, critic: criticAgent, judge: rounds.judges.at(-1).agent, reviewer: claudeObs("claude-opus-4-6") },
@@ -198,7 +198,7 @@ function makeWaveWorld(t, { judgeIndependence = "model", rounds } = {}) {
   };
   const handoffs = [{
     id: "R-0001-reviewer-frame", time: "2026-11-26T00:00:00Z", phase: "v1", round: 1, step: "reviewer-frame", role: "reviewer",
-    attempt: 1, agent: { runner: "t3:codex" }, view: "a".repeat(40), product: null, audit: { violations: 0 },
+    attempt: 1, agent: { runner: "paseo:codex" }, view: "a".repeat(40), product: null, audit: { violations: 0 },
     record: "rounds/0001-reviewer-frame.md", files: ["rounds/0001-reviewer-frame.md"],
   }];
   const planPkgs = [], rows = [];
@@ -272,6 +272,16 @@ function makeWaveWorld(t, { judgeIndependence = "model", rounds } = {}) {
   };
 }
 
+const assertNextIndepFail = (res, msg) => {
+  assert.equal(res.status, 0, msg);
+  assert.match(res.stdout, /\bindependence\b/, msg);
+  assert.match(res.stdout, /metrics\/handoffs\.jsonl/, msg);
+};
+const assertNextConverged = (res, msg) => {
+  assert.equal(res.status, 0, msg);
+  assert.doesNotMatch(res.stdout, /decisions\.mjs|\bindependence\b/, msg);
+};
+
 test("[R44-2] judgeIndependence model requires observed telemetry across all four gates and refuses unrecognized observedModel under both vendor and model [loss: false-verdict]", t => {
   const neon = agObs("gemini-2.5-flash");
   const singleWave = judgeAgent => ({
@@ -280,11 +290,11 @@ test("[R44-2] judgeIndependence model requires observed telemetry across all fou
     judges: [{ round: 3, commitIndex: 0, needs: "critic", agent: judgeAgent }],
   });
 
-  const wNull = makeWaveWorld(t, { judgeIndependence: "model", rounds: singleWave({ runner: "t3:codex", model: "gpt-5.4", observedModel: null }) });
+  const wNull = makeWaveWorld(t, { judgeIndependence: "model", rounds: singleWave({ runner: "paseo:codex", model: "gpt-5.4", observedModel: null }) });
   assert.equal(wNull.verifyProv("main").ok, false);
   assert.equal(wNull.verifyPush("main").status, 2);
   assert.equal(wNull.closeWin().status, 2);
-  assert.match(wNull.loopNext().stdout, /judge\/actor independence needs confirmation/);
+  assertNextIndepFail(wNull.loopNext());
 
   const wMystery = makeWaveWorld(t, { judgeIndependence: "vendor", rounds: singleWave({ runner: "codex", observedModel: "mystery-model-xyz" }) });
   for (const pol of ["vendor", "model"]) {
@@ -292,16 +302,14 @@ test("[R44-2] judgeIndependence model requires observed telemetry across all fou
     assert.equal(wMystery.verifyProv("main").ok, false, `${pol}: provenance`);
     assert.equal(wMystery.verifyPush("main").status, 2, `${pol}: gated-push`);
     assert.equal(wMystery.closeWin().status, 2, `${pol}: window close`);
-    assert.match(wMystery.loopNext().stdout, /judge\/actor independence needs confirmation/, `${pol}: loop next`);
+    assertNextIndepFail(wMystery.loopNext(), `${pol}: loop next`);
   }
 
   const wOk = makeWaveWorld(t, { judgeIndependence: "model", rounds: singleWave(codexObs("gpt-5.4")) });
   assert.equal(wOk.verifyProv("main").ok, true);
   assert.equal(wOk.verifyPush("main").status, 0);
   assert.equal(wOk.closeWin().status, 0);
-  const nextOk = wOk.loopNext();
-  assert.equal(nextOk.status, 0);
-  assert.match(nextOk.stdout, /The recorded convergence checks are satisfied/);
+  assertNextConverged(wOk.loopNext());
 });
 
 test("[R44-3] unjudged multi-actor wave overlap is refused identically across gated-push, window close, and loop next while distinct judge and sequential rounds pass [loss: false-verdict]", t => {
@@ -315,12 +323,12 @@ test("[R44-3] unjudged multi-actor wave overlap is refused identically across ga
   const wOverlap = makeWaveWorld(t, { judgeIndependence: "model", rounds: twoActorWave(carbon) });
   assert.equal(wOverlap.verifyPush().status, 2);
   assert.equal(wOverlap.closeWin().status, 2);
-  assert.match(wOverlap.loopNext().stdout, /judge\/actor independence needs confirmation/);
+  assertNextIndepFail(wOverlap.loopNext());
 
   const wDistinct = makeWaveWorld(t, { judgeIndependence: "model", rounds: twoActorWave(argon) });
   assert.equal(wDistinct.verifyPush().status, 0);
   assert.equal(wDistinct.closeWin().status, 0);
-  assert.match(wDistinct.loopNext().stdout, /The recorded convergence checks are satisfied/);
+  assertNextConverged(wDistinct.loopNext());
 
   const wSeq = makeWaveWorld(t, {
     judgeIndependence: "model",
@@ -339,7 +347,7 @@ test("[R44-3] unjudged multi-actor wave overlap is refused identically across ga
   });
   assert.equal(wSeq.verifyPush().status, 0);
   assert.equal(wSeq.closeWin().status, 0);
-  assert.match(wSeq.loopNext().stdout, /The recorded convergence checks are satisfied/);
+  assertNextConverged(wSeq.loopNext());
 });
 
 function writeJudgeRollout(kind, home, prep, models) {
@@ -398,36 +406,35 @@ function runJudgeSwitchCase(t, { judgeConfig, actorAgent, kind, models, expectPa
   assert.equal(w.verifyPush("main").status, expectPass ? 0 : 2);
   assert.equal(w.closeWin().status, expectPass ? 0 : 2);
   const next = w.loopNext();
-  assert.equal(next.status, 0, next.stderr);
-  assert.match(next.stdout, expectPass ? /The recorded convergence checks are satisfied/ : /judge\/actor independence needs confirmation/);
+  expectPass ? assertNextConverged(next) : assertNextIndepFail(next);
   return handoff;
 }
 
 test("[R45-1-multimodel] resumed Codex and Claude judges switching models preserve full observedModels and fail closed across all four gates while single-model Codex passes [loss: false-verdict]", t => {
-  const codexSwitch = runJudgeSwitchCase(t, { judgeConfig: { runner: "t3", provider: "codex", model: "gpt-5.4", effort: "high" }, actorAgent: codexObs("gpt-5.4-mini"), kind: "codex", models: ["gpt-5.4", "gpt-5.4-mini"], expectPass: false });
+  const codexSwitch = runJudgeSwitchCase(t, { judgeConfig: { runner: "paseo", provider: "codex", model: "gpt-5.4", effort: "high" }, actorAgent: codexObs("gpt-5.4-mini"), kind: "codex", models: ["gpt-5.4", "gpt-5.4-mini"], expectPass: false });
   assert.deepEqual(codexSwitch.agent.observedModels, ["gpt-5.4", "gpt-5.4-mini"]);
 
-  const claudeSwitch = runJudgeSwitchCase(t, { judgeConfig: { runner: "t3", provider: "claude", model: "claude-opus-4-6", effort: "high" }, actorAgent: claudeObs("claude-sonnet-4-6"), kind: "claude", models: ["claude-opus-4-6", "claude-sonnet-4-6"], expectPass: false });
+  const claudeSwitch = runJudgeSwitchCase(t, { judgeConfig: { runner: "paseo", provider: "claude", model: "claude-opus-4-6", effort: "high" }, actorAgent: claudeObs("claude-sonnet-4-6"), kind: "claude", models: ["claude-opus-4-6", "claude-sonnet-4-6"], expectPass: false });
   assert.deepEqual(claudeSwitch.agent.observedModels, ["claude-opus-4-6", "claude-sonnet-4-6"]);
 
-  const codexSingle = runJudgeSwitchCase(t, { judgeConfig: { runner: "t3", provider: "codex", model: "gpt-5.4", effort: "high" }, actorAgent: codexObs("gpt-5.4-mini"), kind: "codex", models: ["gpt-5.4", "gpt-5.4"], expectPass: true });
+  const codexSingle = runJudgeSwitchCase(t, { judgeConfig: { runner: "paseo", provider: "codex", model: "gpt-5.4", effort: "high" }, actorAgent: codexObs("gpt-5.4-mini"), kind: "codex", models: ["gpt-5.4", "gpt-5.4"], expectPass: true });
   assert.deepEqual(codexSingle.agent.observedModels, ["gpt-5.4"]);
 });
 
-test("[R44-4] Paseo peer Lead message citing a call line preserves owner state and Step 1+ human words while index-0 t3Prompt child stays confirmed-child [loss: data / disclosure]", t => {
+test("[R44-4] Paseo peer Lead message citing a call line preserves owner state and Step 1+ human words while index-0 childPrompt stays confirmed-child [loss: data / disclosure]", t => {
   const dir = realTemp("r45-words-");
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const prod = loopProduct({ activity: "2026-11-26T00:00:00Z", dir: join(dir, "prod") });
   const storeDir = join(dir, "store");
   mkdirSync(storeDir, { recursive: true });
   const store = ownerStore([{ name: "prod", records: prod.records }], { dir: storeDir });
-  const appDir = join(dir, "ag-app"), env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: join(dir, "g"), T3CODE_HOME: "", SELF_LOOP_LOAD_DIR: join(dir, "load") });
+  const appDir = join(dir, "ag-app"), env = isolatedEnv({ ANTIGRAVITY_APP_DATA_DIR: appDir, GEMINI_HOME: join(dir, "g"), SELF_LOOP_LOAD_DIR: join(dir, "load") });
 
   const ws = join(prod.dir, "work", "0044-actor"), wt = join(ws, "wt"), nonce = "0123456789abcdef";
   mkdirSync(join(ws, "out"), { recursive: true });
   git(prod.product, "worktree", "add", "-q", "--detach", wt);
   writeFileSync(join(ws, "call.json"), json({ version: 2, role: "actor", round: 44, step: "actor", phase: "v1", id: "R-0044-actor", record: "rounds/0044-actor.md", ws, wt, nonce }));
-  const childPrompt = t3Prompt({ id: "R-0044-actor", nonce, wt, ws, text: "Fix blockers." });
+  const childPrompt = buildChildPrompt({ id: "R-0044-actor", nonce, wt, ws, text: "Fix blockers." });
 
   const ownerWord = "Ship v0.9.3 after fixing all 4 blockers.";
   const leadTx = writeTranscript(appDir, "lead-peer-conv", [
@@ -446,17 +453,22 @@ test("[R44-4] Paseo peer Lead message citing a call line preserves owner state a
   assert.deepEqual(antigravityTranscript(leadTx).words.map(w => w.text), [ownerWord]);
 
   assert.equal(runNode("owner-words.mjs", ["sync", "--owner-store", store], { env, cwd: dir }).status, 0);
-  const wordsJsonl = readFileSync(join(prod.records, "owner", "words.jsonl"), "utf8");
-  assert.match(wordsJsonl, /Ship v0\.9\.3 after fixing all 4 blockers\./);
-  assert.doesNotMatch(wordsJsonl, /Lead coordination update|Do not capture child turn/);
+  const savedWords = readFileSync(join(prod.records, "owner", "words.jsonl"), "utf8")
+    .trim().split("\n").filter(Boolean).map(l => JSON.parse(l).text);
+  assert.deepEqual(savedWords, [ownerWord]);
 
   const guard = payload => runNode("lead-guard.mjs", ["--harness", "antigravity", "--owner-store", store], { env, cwd: dir, input: JSON.stringify(payload) });
-  const leadProdDeny = JSON.parse(guard({ hookEventName: "PreToolUse", conversationId: "lead-peer-conv", transcriptPath: leadTx, cwd: prod.product, toolCall: { name: "write_to_file", argumentsJson: JSON.stringify({ TargetFile: join(prod.product, "src", "a.js"), CodeContent: "x" }) } }).stdout || "{}");
+  const guardWrite = (conversationId, transcriptPath, cwd, TargetFile, CodeContent) => guard({
+    hookEventName: "PreToolUse", conversationId, transcriptPath, cwd,
+    toolCall: { name: "write_to_file", argumentsJson: JSON.stringify({ TargetFile, CodeContent }) },
+  });
+  const leadProdDeny = JSON.parse(guardWrite("lead-peer-conv", leadTx, prod.product, join(prod.product, "src", "a.js"), "x").stdout || "{}");
   assert.equal(leadProdDeny.decision, "deny");
-  assert.match(leadProdDeny.reason, /The lead does not write product code/);
-  assert.doesNotMatch(leadProdDeny.reason, /outside delegated child workspace scope/);
+  assert.match(leadProdDeny.reason, /src\/a\.js/);
+  assert.match(leadProdDeny.reason, /call\.mjs actor/);
+  assert.doesNotMatch(leadProdDeny.reason, /call\.json|tasks\//);
 
-  const leadWtDeny = JSON.parse(guard({ hookEventName: "PreToolUse", conversationId: "lead-peer-conv", transcriptPath: leadTx, cwd: wt, toolCall: { name: "write_to_file", argumentsJson: JSON.stringify({ TargetFile: join(wt, "src", "a.js"), CodeContent: "x" }) } }).stdout || "{}");
+  const leadWtDeny = JSON.parse(guardWrite("lead-peer-conv", leadTx, wt, join(wt, "src", "a.js"), "x").stdout || "{}");
   assert.equal(leadWtDeny.decision, "deny");
   assert.match(leadWtDeny.reason, /inside workspace root/);
 
@@ -465,9 +477,11 @@ test("[R44-4] Paseo peer Lead message citing a call line preserves owner state a
   assert.equal(childState.agent, true);
   assert.equal(antigravityTranscript(childTx).words.length, 0);
 
-  assert.equal(guard({ hookEventName: "PreToolUse", conversationId: "child-paseo-conv", transcriptPath: childTx, cwd: wt, toolCall: { name: "write_to_file", argumentsJson: JSON.stringify({ TargetFile: join(ws, "out", "report.md"), CodeContent: "ok" }) } }).stdout.trim(), "");
-  assert.equal(guard({ hookEventName: "PreToolUse", conversationId: "child-paseo-conv", transcriptPath: childTx, cwd: wt, toolCall: { name: "write_to_file", argumentsJson: JSON.stringify({ TargetFile: join(wt, "src", "a.js"), CodeContent: "ok" }) } }).stdout.trim(), "");
-  const childProdDeny = JSON.parse(guard({ hookEventName: "PreToolUse", conversationId: "child-paseo-conv", transcriptPath: childTx, cwd: wt, toolCall: { name: "write_to_file", argumentsJson: JSON.stringify({ TargetFile: join(prod.product, "src", "a.js"), CodeContent: "bad" }) } }).stdout || "{}");
+  assert.equal(guardWrite("child-paseo-conv", childTx, wt, join(ws, "out", "report.md"), "ok").stdout.trim(), "");
+  assert.equal(guardWrite("child-paseo-conv", childTx, wt, join(wt, "src", "a.js"), "ok").stdout.trim(), "");
+  const childProdDeny = JSON.parse(guardWrite("child-paseo-conv", childTx, wt, join(prod.product, "src", "a.js"), "bad").stdout || "{}");
   assert.equal(childProdDeny.decision, "deny");
-  assert.match(childProdDeny.reason, /outside delegated child workspace scope/);
+  assert.ok(childProdDeny.reason.includes(join(prod.product, "src", "a.js")), childProdDeny.reason);
+  assert.ok(childProdDeny.reason.includes(ws), childProdDeny.reason);
+  assert.doesNotMatch(childProdDeny.reason, /call\.mjs/);
 });

@@ -1,9 +1,9 @@
 // F-0010, F-0015, D-0016, R-0055-judge-frame-hygiene
 import { spawnSync } from "node:child_process";
-import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, renameSync, rmdirSync, rmSync } from "node:fs";
+import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, realpathSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { git, regularFiles, run } from "./git-plumbing.mjs";
+import { blobs, git, regularFiles, run } from "./git-plumbing.mjs";
 
 const INVALID_PATH_RE = /["\x00-\x1f]|^\s|\s$/;
 const PATHSPEC_BYTE_LIMIT = 64 * 1024;
@@ -67,12 +67,43 @@ function restoreWorkTree(repo, commit, added, removed, env) {
   }
 }
 
-export function recordsSnapshot(repo, head = git(repo, "rev-parse", "HEAD")) {
-  const files = new Map(regularFiles(repo, head).map(file => [file.path, file.sha]));
-  const read = path => files.has(path)
-    ? run("git", ["-C", repo, "cat-file", "blob", files.get(path)], { encoding: "utf8" })
-    : "";
-  return { head, files, read };
+const SNAPSHOT_BATCH_SIZE = 256;
+const SNAPSHOT_BATCH_DIRS = /^(?:decisions|plans|purpose|blueprint|rounds|interventions|metrics|owner|prune|design)$/;
+const snapshotBatchKey = p => {
+  const s = p.indexOf("/"), d = s > 0 ? p.slice(0, s) : "";
+  return d === "evidence" ? (p.endsWith(".json") ? "ev" : null) : SNAPSHOT_BATCH_DIRS.test(d) ? d : null;
+};
+
+export function recordsSnapshot(repo, revision = "HEAD", { filter = null, commit = false, entries: givenEntries = null } = {}) {
+  const dir = realpathSync(resolve(repo));
+  const head = givenEntries ? null : git(dir, "rev-parse", "--verify", commit ? `${revision}^{commit}` : `${revision}^{object}`);
+  const entries = givenEntries ?? regularFiles(dir, head);
+  const files = new Set(), shas = new Map(), cache = new Map(), byKey = new Map(), done = new Set();
+  for (const e of entries) {
+    files.add(e.path);
+    shas.set(e.path, e.sha);
+    const k = snapshotBatchKey(e.path);
+    if (k) (byKey.get(k) ?? byKey.set(k, []).get(k)).push(e);
+  }
+  const preload = paths => {
+    const missing = [...new Set(paths)].filter(p => shas.has(p) && !cache.has(p));
+    for (let i = 0; i < missing.length; i += SNAPSHOT_BATCH_SIZE) {
+      const chunk = missing.slice(i, i + SNAPSHOT_BATCH_SIZE);
+      blobs(dir, chunk.map(p => shas.get(p))).forEach((b, j) => cache.set(chunk[j], b));
+    }
+  };
+  if (typeof filter === "function") preload(entries.filter(e => filter(e.path)).map(e => e.path));
+  const bytes = path => {
+    if (!files.has(path)) return null;
+    if (!cache.has(path)) {
+      const k = snapshotBatchKey(path);
+      if (k && !done.has(k)) { done.add(k); preload((byKey.get(k) ?? []).map(e => e.path)); }
+      if (!cache.has(path)) cache.set(path, blobs(dir, [shas.get(path)])[0]);
+    }
+    return cache.get(path);
+  };
+  const read = path => bytes(path)?.toString("utf8") ?? "";
+  return { records: dir, head, revision: head, entries, files, shas, bytes, read, preload };
 }
 
 export const appendJsonLines = (old, rows) => old + (old && !old.endsWith("\n") ? "\n" : "")

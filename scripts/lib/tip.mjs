@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { firstMergeBetweenFast, hasCommitFast, isAncestorFast } from "./dag.mjs";
 
-export const LEAD_TIP_PATHS = ["VERSION"];
+const LEAD_TIP_PATHS = ["VERSION"];
 
 const ORIGINAL_OBJECTS = "--no-replace-objects";
 const git = (repo, ...argv) => spawnSync("git", ["-C", repo, ORIGINAL_OBJECTS, ...argv], { encoding: "utf8", maxBuffer: 1 << 26 });

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import test from "node:test";
 import { pathToFileURL } from "node:url";
 import { parseShellWords } from "../scripts/lib/hooks.mjs";
@@ -16,11 +16,7 @@ const realTemp = prefix => realpathSync(temp(prefix));
 function wrapEnvelope(body) {
   return [
     "<USER_REQUEST>",
-    "<t3_code_instructions>",
-    "## Mode",
-    "</t3_code_instructions>",
-    "",
-    `<user_request>\n${body}\n</user_request><runtime_info>info</runtime_info>`,
+    body,
     "</USER_REQUEST>",
     "<ADDITIONAL_METADATA>",
     "2026-11-23",
@@ -122,7 +118,7 @@ function unresolvedVariants(appDir, prefix, product, unverifiedFollowUp) {
       label: "truncated envelope without closing tag",
       convId: `${prefix}-unclosed`,
       rows: [
-        userStep(0, "<USER_REQUEST>\n<t3_code_instructions>\n## Mode\n<truncated 1200 bytes>"),
+        userStep(0, "<USER_REQUEST>\n<truncated 1200 bytes>"),
         userStep(1, wrapEnvelope(unverifiedFollowUp), { created_at: "2026-11-23T01:01:00.000Z" }),
       ],
     },
@@ -172,8 +168,6 @@ test("AG-STOP-01: global --owner-store Stop enforces open committed words and pe
   const env = isolatedEnv({
     ANTIGRAVITY_APP_DATA_DIR: appDir,
     GEMINI_HOME: gHome,
-    T3CODE_HOME: "",
-    T3CODE_THREAD_ID: "",
     TMPDIR: realTemp("ag-stop1-tmp-"),
   });
 
@@ -182,7 +176,7 @@ test("AG-STOP-01: global --owner-store Stop enforces open committed words and pe
   const cases = unresolvedVariants(appDir, "conv-g", alpha.product, unverifiedFollowUp);
   const pendingConv = "conv-g-pending";
   const pendingTx = writeTranscript(appDir, pendingConv, "transcript.jsonl", [
-    userStep(0, "<USER_REQUEST>\n<t3_code_instructions>\n## Mode\n<truncated 900 bytes>"),
+    userStep(0, "<USER_REQUEST>\n<truncated 900 bytes>"),
     userStep(1, wrapEnvelope(unverifiedFollowUp), { created_at: "2026-11-23T01:01:00.000Z" }),
   ]);
   writeSummaryDb(appDir, [
@@ -209,13 +203,13 @@ test("AG-STOP-01: global --owner-store Stop enforces open committed words and pe
     assert.ok(out.reason.includes(id), `${c.label}: expected ${id} in reason:\n${out.reason}`);
   }
 
-  queueOwnerPrompt(alpha.records, {
+  const pendingKey1 = basename(queueOwnerPrompt(alpha.records, {
     source: "antigravity",
     session: pendingConv,
     event: "step-0",
     time: "2026-11-23T01:00:00.000Z",
     text: "Pending owner directive awaiting transcript confirmation",
-  });
+  }), ".json");
   const pendingRes = runGlobalStop({
     hookEventName: "Stop",
     conversationId: pendingConv,
@@ -228,7 +222,8 @@ test("AG-STOP-01: global --owner-store Stop enforces open committed words and pe
   assert.equal(pendingRes.status, 0, `pending: stderr=${pendingRes.stderr}`);
   const pendingOut = JSON.parse(pendingRes.stdout);
   assert.equal(pendingOut.decision, "continue", `pending: expected decision "continue", got ${pendingRes.stdout}`);
-  assert.match(pendingOut.reason, /Pending owner directive awaiting transcript confirmation/);
+  assert.match(pendingOut.reason, /^word-gate:/);
+  assert.ok(pendingOut.reason.includes(pendingKey1), `expected pending key ${pendingKey1} in ${pendingOut.reason}`);
 
   const committed = committedWords(alpha.records);
   assert.deepEqual(committed.map(w => w.id), expectedIds);
@@ -242,8 +237,6 @@ test("AG-STOP-02: scoped --records --project Stop enforces open committed words 
   const env = isolatedEnv({
     ANTIGRAVITY_APP_DATA_DIR: appDir,
     GEMINI_HOME: gHome,
-    T3CODE_HOME: "",
-    T3CODE_THREAD_ID: "",
     TMPDIR: realTemp("ag-stop2-tmp-"),
   });
 
@@ -284,13 +277,13 @@ test("AG-STOP-02: scoped --records --project Stop enforces open committed words 
     assert.ok(out.reason.includes(id), `${c.label}: expected ${id} in reason:\n${out.reason}`);
   }
 
-  queueOwnerPrompt(alpha.records, {
+  const pendingKey2 = basename(queueOwnerPrompt(alpha.records, {
     source: "antigravity",
     session: pendingConv,
     event: "step-0",
     time: "2026-11-23T01:00:00.000Z",
     text: "Scoped pending owner directive awaiting transcript confirmation",
-  });
+  }), ".json");
   const pendingRes = runScopedStop({
     hookEventName: "Stop",
     conversationId: pendingConv,
@@ -303,7 +296,8 @@ test("AG-STOP-02: scoped --records --project Stop enforces open committed words 
   assert.equal(pendingRes.status, 0, `pending: stderr=${pendingRes.stderr}`);
   const pendingOut = JSON.parse(pendingRes.stdout);
   assert.equal(pendingOut.decision, "continue", `pending: expected decision "continue", got ${pendingRes.stdout}`);
-  assert.match(pendingOut.reason, /Scoped pending owner directive awaiting transcript confirmation/);
+  assert.match(pendingOut.reason, /^word-gate:/);
+  assert.ok(pendingOut.reason.includes(pendingKey2), `expected pending key ${pendingKey2} in ${pendingOut.reason}`);
 
   const committed = committedWords(alpha.records);
   assert.deepEqual(committed.map(w => w.id), expectedIds);
@@ -318,8 +312,6 @@ test("AG-STOP-03: confirmed delegated child with complete transcript_full.jsonl 
   const env = isolatedEnv({
     ANTIGRAVITY_APP_DATA_DIR: appDir,
     GEMINI_HOME: gHome,
-    T3CODE_HOME: "",
-    T3CODE_THREAD_ID: "",
     TMPDIR: realTemp("ag-stop3-tmp-"),
   });
 
@@ -340,9 +332,9 @@ test("AG-STOP-03: confirmed delegated child with complete transcript_full.jsonl 
       step0: "Delegated task node:delegated-task:abc (Actor) in child thread thread:delegated-task:abc [completed]: done",
     },
     {
-      label: "T3_AGENT_NOTICE child",
-      convId: "conv-child-t3",
-      step0: '[T3 Code: the agent in T3 thread "t0" sent this message, not the user.]\n\nPlease review the patch.',
+      label: "Paseo agent-message child",
+      convId: "conv-child-paseo",
+      step0: '<paseo-system version="1" kind="agent-message" source-agent-id="lead-0">\nself-loop call R-0001-actor · nonce aaaa1111bbbb2222\n\nPlease review the patch.\n</paseo-system>',
     },
   ];
 
@@ -385,8 +377,6 @@ test("AG-STOP-04: --max-blocks 2 bounds Stop refusals under unresolved transcrip
   const env = isolatedEnv({
     ANTIGRAVITY_APP_DATA_DIR: appDir,
     GEMINI_HOME: realTemp("ag-stop4-g-"),
-    T3CODE_HOME: "",
-    T3CODE_THREAD_ID: "",
     TMPDIR: realTemp("ag-stop4-tmp-"),
   });
 
@@ -397,7 +387,7 @@ test("AG-STOP-04: --max-blocks 2 bounds Stop refusals under unresolved transcrip
       convId: "conv-bound-global",
       args: ["--harness", "antigravity", "--owner-store", store, "--max-blocks", "2"],
       rows: [
-        userStep(0, "<USER_REQUEST>\n<t3_code_instructions>\n## Mode\n<truncated 1200 bytes>"),
+        userStep(0, "<USER_REQUEST>\n<truncated 1200 bytes>"),
         userStep(1, wrapEnvelope(unverifiedFollowUp), { created_at: "2026-11-23T01:01:00.000Z" }),
       ],
     },

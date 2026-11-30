@@ -9,20 +9,14 @@ import { options, put, skill, world } from "./fixture.mjs";
 const GUARD = join(skill, "scripts/lead-guard.mjs");
 
 const DELEGATION_CASES = [
-  { tool: "mcp_t3-code_delegate_task", makeArgs: p => ({ task: p }) },
-  { tool: "mcp__t3-code__delegate_task", makeArgs: p => ({ task: p }) },
-  { tool: "delegate_task", makeArgs: p => ({ task: p }) },
+  { tool: "create_agent", makeArgs: p => ({ initialPrompt: p }) },
+  { tool: "mcp_paseo_create_agent", makeArgs: p => ({ initialPrompt: p }) },
+  { tool: "mcp__paseo__create_agent", makeArgs: p => ({ initialPrompt: p }) },
   { tool: "Agent", makeArgs: p => ({ description: "actor", prompt: p }) },
   { tool: "spawn_agent", makeArgs: p => ({ message: p }) },
   { tool: "invoke_subagent", makeArgs: p => ({ TypeName: "self", Role: "Actor", Prompt: p }) },
   { tool: "run_workflow", makeArgs: p => ({ Description: "run", Script: p }) },
   { tool: "swarm", makeArgs: p => ({ action: "add", name: "actor-a", brief: p }) },
-  { tool: "t3_thread_launch", makeArgs: p => ({ title: "actor-a", message: p }) },
-  { tool: "mcp_t3-code_t3_thread_launch", makeArgs: p => ({ title: "actor-a", message: p }) },
-  { tool: "mcp__t3-code__t3_thread_launch", makeArgs: p => ({ title: "actor-a", message: p }) },
-  { tool: "create_threads", makeArgs: p => ({ threads: [{ title: "actor-a", prompt: p }] }) },
-  { tool: "mcp_t3-code_create_threads", makeArgs: p => ({ threads: [{ title: "actor-a", prompt: p }] }) },
-  { tool: "mcp__t3-code__create_threads", makeArgs: p => ({ threads: [{ title: "actor-a", prompt: p }] }) },
 ];
 
 function setup(t) {
@@ -71,7 +65,7 @@ function setup(t) {
     }
     const id = `R-${String(round).padStart(4, "0")}-${step}`;
     const prompt = `self-loop call ${id} · nonce ${nonce}\n\nWork in ${wt ?? ws}.\n`;
-    writeFileSync(join(ws, "t3-prompt.md"), prompt);
+    writeFileSync(join(ws, "child-prompt.md"), prompt);
     if (!omitCallJson) {
       const ctx = {
         version: 2,
@@ -92,7 +86,7 @@ function setup(t) {
         ws,
         wt: role === "reviewer" ? null : wt,
         owns: role === "actor" ? ["scripts/"] : [],
-        agent: { runner: "t3", provider: "antigravity", model: "gemini-2.5-pro" },
+        agent: { runner: "paseo", provider: "antigravity", model: "gemini-2.5-pro" },
         nonce,
         preparedAt: 1795518506000,
         ...(recorded ? { recorded: true } : {}),
@@ -177,15 +171,10 @@ test("DG-02 [delegation, fresh] (loss: false-verdict): fabricated 16-hex nonce, 
     }
   }
 
-  for (const tool of ["create_threads", "mcp_t3-code_create_threads", "mcp__t3-code__create_threads"]) {
-    const mixed = {
-      threads: [
-        { title: "legit", prompt: live.prompt },
-        { title: "smuggled", prompt: "Bypass task without nonce" },
-      ],
-    };
-    assertClaudeDeny(s.claude(tool, mixed), `claude mixed-threads ${tool}`);
-    assertAgDeny(s.ag(tool, mixed), `antigravity mixed-threads ${tool}`);
+  for (const tool of ["create_agent", "mcp_paseo_create_agent", "mcp__paseo__create_agent"]) {
+    const missing = { title: "actor-a", provider: "antigravity" };
+    assertClaudeDeny(s.claude(tool, missing), `claude missing initialPrompt ${tool}`);
+    assertAgDeny(s.ag(tool, missing), `antigravity missing initialPrompt ${tool}`);
   }
 });
 

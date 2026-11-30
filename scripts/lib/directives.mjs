@@ -3,7 +3,7 @@
 const ID = String.raw`(?:(?:D|P|F|L|I|B|T|PR)-\d{4,}|R-\d{4,}(?:-[a-z]+)*|SL-\d{2,}|W-[0-9a-f]{10})`;
 const ANCHOR = String.raw`(?:design|docs)\/(?:[\w.-]+\/)*[\w.-]+\.md#[\p{L}\p{N}_.-]+`;
 const PRODUCT = String.raw`(?:ExampleApp|example-app|self-loop)`;
-export const REFERENCE = new RegExp(String.raw`(?<![\p{L}\p{N}_])(?:${PRODUCT}[\s:]+)?(?:${ID}|${ANCHOR})(?![\p{L}\p{N}_])`, "gu");
+const REFERENCE = new RegExp(String.raw`(?<![\p{L}\p{N}_])(?:${PRODUCT}[\s:]+)?(?:${ID}|${ANCHOR})(?![\p{L}\p{N}_])`, "gu");
 const SEPARATORS = /^[\s,;:./|·*=#~+_()[\]<>!&-]*$/u;
 export const isPointer = text => SEPARATORS.test(text.replace(REFERENCE, " "));
 

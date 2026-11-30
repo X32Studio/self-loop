@@ -14,11 +14,11 @@ import { git, green, isolatedEnv, loopProduct, ownerStore, repo, scripts, selfLo
 const { DatabaseSync } = createRequire(import.meta.url)("node:sqlite");
 process.env.SELF_LOOP_LOAD_DIR = temp("self-loop-load-ag-");
 
-const t3Ag = (model = "gemini-2.5-flash") => ({ runner: "t3", provider: "antigravity", model, effort: "high" });
+const paseoAg = (model = "gemini-2.5-flash") => ({ runner: "paseo", provider: "antigravity", model, effort: "high" });
 const handoffs = records => parseHandoffs(git(records, "show", "HEAD:metrics/handoffs.jsonl")).filter(h => h.step !== "reviewer-frame");
 
 function wrapPrompt(body) {
-  return `<USER_REQUEST>\n<t3_code_instructions>\n## Mode\n</t3_code_instructions>\n\n<user_request>\n${body}\n</user_request><runtime_info>info</runtime_info>\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n2026-11-23\n</ADDITIONAL_METADATA>`;
+  return `<USER_REQUEST>\n${body}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\n2026-11-23\n</ADDITIONAL_METADATA>`;
 }
 
 function writeSummaryDb(appDir, rows) {
@@ -53,22 +53,21 @@ function writeTranscript(appDir, id, rows, { filename = "transcript_full.jsonl" 
 async function prepAg(role = "actor", model = "gemini-2.5-flash") {
   const s = await setup({}, {
     agents: {
-      critic: t3Ag(model),
-      actor: t3Ag(model),
-      judge: t3Ag("claude-opus-4-6"),
+      critic: paseoAg(model),
+      actor: paseoAg(model),
+      judge: paseoAg("claude-opus-4-6"),
       reviewer: { runner: "cmd", cmd: ["true"] },
     },
   });
   const appDir = temp("ag-app-");
   process.env.ANTIGRAVITY_APP_DATA_DIR = appDir;
   process.env.GEMINI_HOME = temp("ag-gemini-");
-  process.env.T3CODE_HOME = "";
   const r = s.run(role, { prepare: true });
   assert.equal(r.code, EXIT.done, r.message);
   return { s, r, appDir };
 }
 
-test("AG-T3-01 (R9 synthetic unobserved fixtures): failure states, in-flight pending, and stale background RUNNING GENERIC", async () => {
+test("AG-PASEO-01 (R9 synthetic unobserved fixtures): failure states, in-flight pending, and stale background RUNNING GENERIC", async () => {
   {
     const { s, r, appDir } = await prepAg("actor");
     const { ws, wt, prompt } = r.prepared;
@@ -124,7 +123,9 @@ test("AG-T3-01 (R9 synthetic unobserved fixtures): failure states, in-flight pen
     ]);
     const rec = recordCall(s.cfg, ws, { session: "conv-live" });
     assert.equal(rec.code, EXIT.failure);
-    assert.match(rec.message, /no terminal event yet/);
+    assert.match(rec.message, /\bterminal\b/);
+    assert.match(rec.message, /\bworktree\b/);
+    assert.deepEqual(handoffs(s.records), []);
     assert.ok(existsSync(wt), "worktree kept while pending");
   }
 
@@ -143,13 +144,13 @@ test("AG-T3-01 (R9 synthetic unobserved fixtures): failure states, in-flight pen
     const rec = recordCall(s.cfg, ws, { session: "conv-ok" });
     assert.equal(rec.code, EXIT.done, rec.message);
     const [h] = handoffs(s.records);
-    assert.equal(h.agent.runner, "t3:antigravity");
+    assert.equal(h.agent.runner, "paseo:antigravity");
     assert.deepEqual(h.agent.observedModels, ["gemini-2.5-flash"]);
     assert.equal(h.agent.seconds, 10);
   }
 });
 
-test("AG-T3-02 & AG-T3-03: observedModels switch fails closed; convergence matrix enforces cross-vendor independence", async () => {
+test("AG-PASEO-02 & AG-PASEO-03: observedModels switch fails closed; convergence matrix enforces cross-vendor independence", async () => {
   const { s, r, appDir } = await prepAg("actor");
   const { ws, wt, prompt } = r.prepared;
   writeFileSync(join(ws, "out/report.md"), "switched actor\n");
@@ -170,6 +171,11 @@ test("AG-T3-02 & AG-T3-03: observedModels switch fails closed; convergence matri
     const product = repo({ "src/a.js": "export const a = 1;\n" });
     git(product, "branch", "loop/v1");
     const sha = git(product, "rev-parse", "loop/v1");
+    const mkH = (id, step, role, agent, hFiles) => ({
+      id, time: "2026-11-23T00:01:00Z", phase: "v1", round: 1, step, role, attempt: 1, agent,
+      view: "f".repeat(40), product: role === "reviewer" ? null : { base: sha, commit: sha },
+      audit: { violations: 0 }, record: `rounds/${id.slice(2)}.md`, files: hFiles,
+    });
     const files = {
       "README.md": "# records\n",
       "records.json": "{}\n",
@@ -180,9 +186,9 @@ test("AG-T3-02 & AG-T3-03: observedModels switch fails closed; convergence matri
       "rounds/0001-judge.md": "# R-0001-judge\n",
       "sealed/judge/0001/judge-1.md": "# R-0001-judge\n\nACCEPTANCE: pass\n",
       "metrics/handoffs.jsonl": [
-        { id: "R-0001-reviewer-frame", time: "2026-11-23T00:00:00Z", phase: "v1", round: 1, step: "reviewer-frame", role: "reviewer", attempt: 1, agent: { runner: "claude" }, view: "f".repeat(40), product: null, audit: { violations: 0 }, record: "rounds/0001-reviewer-frame.md", files: ["rounds/0001-reviewer-frame.md"] },
-        { id: "R-0001-actor", time: "2026-11-23T00:01:00Z", phase: "v1", round: 1, step: "actor", role: "actor", attempt: 1, agent: actorAgent, view: "f".repeat(40), product: { base: sha, commit: sha }, audit: { violations: 0 }, record: "rounds/0001-actor.md", files: ["rounds/0001-actor.md"] },
-        { id: "R-0001-judge", time: "2026-11-23T00:02:00Z", phase: "v1", round: 1, step: "judge", role: "judge", attempt: 1, agent: judgeAgent, view: "f".repeat(40), product: { base: sha, commit: sha }, audit: { violations: 0 }, record: "rounds/0001-judge.md", files: ["rounds/0001-judge.md", "sealed/judge/0001/judge-1.md"] },
+        mkH("R-0001-reviewer-frame", "reviewer-frame", "reviewer", { runner: "claude" }, ["rounds/0001-reviewer-frame.md"]),
+        mkH("R-0001-actor", "actor", "actor", actorAgent, ["rounds/0001-actor.md"]),
+        mkH("R-0001-judge", "judge", "judge", judgeAgent, ["rounds/0001-judge.md", "sealed/judge/0001/judge-1.md"]),
       ].map(o => JSON.stringify(o)).join("\n") + "\n",
       "metrics/trajectory.jsonl": JSON.stringify({ round: 1, phase: "v1", role: "judge", area: "core", verdict: "CONVERGED", opened: "-", closed: "-", shelved: "-", carried: "-", suite: "10/0", ci: "success", commit: sha }) + "\n",
       "loop.json": JSON.stringify({ product, branch: "loop/v1", records: ".", workDir: temp("w-"), phase: "v1", briefs: {}, agents: { actor: actorAgent, judge: judgeAgent } }),
@@ -192,41 +198,45 @@ test("AG-T3-02 & AG-T3-03: observedModels switch fails closed; convergence matri
     return nextLines(cfg, join(records, "loop.json"), recordsOf(cfg), { store: { path: ownerStore([]) } });
   };
 
+  const assertIndepBlocked = out => {
+    assert.match(out, /\bindependence\b/);
+    assert.match(out, /metrics\/handoffs\.jsonl/);
+  };
   const switchedOut = checkConvergence(
-    { runner: "t3:antigravity", observedModel: "gemini-2.5-flash", observedModels: ["gemini-2.5-flash", "claude-opus-4-6"] },
-    { runner: "t3:codex", observedModel: "gpt-5.4" },
+    { runner: "paseo:antigravity", observedModel: "gemini-2.5-flash", observedModels: ["gemini-2.5-flash", "claude-opus-4-6"] },
+    { runner: "paseo:codex", observedModel: "gpt-5.4" },
   );
-  assert.match(switchedOut, /judge\/actor independence needs confirmation/);
+  assertIndepBlocked(switchedOut);
 
   const sameGoogle = checkConvergence(
-    { runner: "t3:antigravity", observedModel: "gemini-2.5-flash", observedModels: ["gemini-2.5-flash"] },
-    { runner: "t3:antigravity", observedModel: "gemini-2.5-pro", observedModels: ["gemini-2.5-pro"] },
+    { runner: "paseo:antigravity", observedModel: "gemini-2.5-flash", observedModels: ["gemini-2.5-flash"] },
+    { runner: "paseo:antigravity", observedModel: "gemini-2.5-pro", observedModels: ["gemini-2.5-pro"] },
   );
-  assert.match(sameGoogle, /judge\/actor independence needs confirmation/);
+  assertIndepBlocked(sameGoogle);
 
   const crossVendor = checkConvergence(
-    { runner: "t3:antigravity", observedModel: "gemini-2.5-flash", observedModels: ["gemini-2.5-flash"] },
-    { runner: "t3:antigravity", observedModel: "claude-opus-4-6", observedModels: ["claude-opus-4-6"] },
+    { runner: "paseo:antigravity", observedModel: "gemini-2.5-flash", observedModels: ["gemini-2.5-flash"] },
+    { runner: "paseo:antigravity", observedModel: "claude-opus-4-6", observedModels: ["claude-opus-4-6"] },
   );
-  assert.doesNotMatch(crossVendor, /judge\/actor independence needs confirmation/);
+  assert.doesNotMatch(crossVendor, /\bindependence\b/);
 
   const sameAnthropic = checkConvergence(
-    { runner: "t3:claude", observedModel: "claude-opus-4-6" },
-    { runner: "t3:antigravity", observedModel: "claude-sonnet-4-6", observedModels: ["claude-sonnet-4-6"] },
+    { runner: "paseo:claude", observedModel: "claude-opus-4-6" },
+    { runner: "paseo:antigravity", observedModel: "claude-sonnet-4-6", observedModels: ["claude-sonnet-4-6"] },
   );
-  assert.match(sameAnthropic, /judge\/actor independence needs confirmation/);
+  assertIndepBlocked(sameAnthropic);
 
   const unknownModel = checkConvergence(
-    { runner: "t3:antigravity", observedModel: "auto", observedModels: ["auto"] },
-    { runner: "t3:codex", observedModel: "gpt-5.4" },
+    { runner: "paseo:antigravity", observedModel: "auto", observedModels: ["auto"] },
+    { runner: "paseo:codex", observedModel: "gpt-5.4" },
   );
-  assert.match(unknownModel, /judge\/actor independence needs confirmation/);
+  assertIndepBlocked(unknownModel);
 
   const emptyObserved = checkConvergence(
-    { runner: "t3:antigravity", model: "gemini-2.5-flash", observedModel: null, observedModels: [] },
-    { runner: "t3:codex", observedModel: "gpt-5.4" },
+    { runner: "paseo:antigravity", model: "gemini-2.5-flash", observedModel: null, observedModels: [] },
+    { runner: "paseo:codex", observedModel: "gpt-5.4" },
   );
-  assert.match(emptyObserved, /judge\/actor independence needs confirmation/);
+  assertIndepBlocked(emptyObserved);
   const pNoModel = await prepAg("actor", "gemini-2.5-flash");
   writeFileSync(join(pNoModel.r.prepared.ws, "out/report.md"), "done\n");
   const noModelFile = writeTranscript(pNoModel.appDir, "conv-no-model", [
@@ -240,11 +250,11 @@ test("AG-T3-02 & AG-T3-03: observedModels switch fails closed; convergence matri
   assert.equal(modelVendor(noModelHandoff.agent), null);
 });
 
-test("AG-T3-04 + record refusals: confined reviewer on t3:antigravity (t3:codex exit 64); tampered, wrong session, handoff, compact, and delegation calls refused", async () => {
-  const sCodexRev = await setup({}, { frame: false, agents: { reviewer: { runner: "t3", provider: "codex", model: "gpt-5.4" } } });
+test("AG-PASEO-04 + record refusals: confined reviewer on paseo:antigravity (paseo:codex exit 64); tampered, wrong session, handoff, compact, and delegation calls refused", async () => {
+  const sCodexRev = await setup({}, { frame: false, agents: { reviewer: { runner: "paseo", provider: "codex", model: "gpt-5.4" } } });
   assert.equal(sCodexRev.run("reviewer", { step: "reviewer-frame", prepare: true }).code, EXIT.usage);
 
-  const sRev = await setup({}, { frame: false, agents: { reviewer: t3Ag() } });
+  const sRev = await setup({}, { frame: false, agents: { reviewer: paseoAg() } });
   const rev = sRev.run("reviewer", { step: "reviewer-frame", prepare: true });
   assert.equal(rev.code, EXIT.done, rev.message);
   assert.equal(rev.prepared.wt, null);
@@ -252,7 +262,6 @@ test("AG-T3-04 + record refusals: confined reviewer on t3:antigravity (t3:codex 
   const revAppDir = temp("ag-rev-app-");
   process.env.ANTIGRAVITY_APP_DATA_DIR = revAppDir;
   process.env.GEMINI_HOME = temp("ag-rev-gemini-");
-  process.env.T3CODE_HOME = "";
   const revOkFile = writeTranscript(revAppDir, "conv-rev-ok", [
     { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T01:00:00Z", content: wrapPrompt(rev.prepared.prompt) },
     { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T01:00:01Z", model: "gemini-2.5-flash",
@@ -301,10 +310,10 @@ test("AG-T3-04 + record refusals: confined reviewer on t3:antigravity (t3:codex 
 
   for (const makeTc of [
     () => ({ name: "invoke_subagent", args: { Prompt: "read sealed" } }),
-    () => ({ name: "mcp_t3-code_schedule_task", args: { prompt: "read sealed" } }),
-    p2 => ({ name: "mcp_t3-code_html_preview", args: { path: join(p2.s.sealed, "case-07.mjs") } }),
-    p2 => ({ name: "mcp_t3-code_html_preview", args: { html: `<iframe src="${pathToFileURL(join(p2.s.sealed, "case-07.mjs")).href}"></iframe>` } }),
-    p2 => ({ name: "mcp_t3-code_t3_thread_read", args: { payload: { resources: [{ uri: pathToFileURL(join(p2.s.sealed, "case-07.mjs")).href }] } } }),
+    () => ({ name: "mcp_paseo_create_agent", args: { initialPrompt: "read sealed" } }),
+    p2 => ({ name: "html_preview", args: { path: join(p2.s.sealed, "case-07.mjs") } }),
+    p2 => ({ name: "html_preview", args: { html: `<iframe src="${pathToFileURL(join(p2.s.sealed, "case-07.mjs")).href}"></iframe>` } }),
+    p2 => ({ name: "custom_resource_read", args: { payload: { resources: [{ uri: pathToFileURL(join(p2.s.sealed, "case-07.mjs")).href }] } } }),
   ]) {
     const p2 = await prepAg("actor");
     const tc = makeTc(p2);
@@ -327,18 +336,17 @@ test("AG-T3-04 + record refusals: confined reviewer on t3:antigravity (t3:codex 
     const parenSealed = repo({ "case.mjs": "export default 1;\n" }, parenDir);
     const sParen = await setup({}, {
       sealed: [parenSealed],
-      agents: { critic: t3Ag(), actor: t3Ag(), judge: t3Ag("claude-opus-4-6"), reviewer: { runner: "cmd", cmd: ["true"] } },
+      agents: { critic: paseoAg(), actor: paseoAg(), judge: paseoAg("claude-opus-4-6"), reviewer: { runner: "cmd", cmd: ["true"] } },
     });
     const appDir2 = temp("ag-app-paren-");
     process.env.ANTIGRAVITY_APP_DATA_DIR = appDir2;
     process.env.GEMINI_HOME = temp("ag-gemini-paren-");
-    process.env.T3CODE_HOME = "";
     const pViol = sParen.run("actor", { prepare: true });
     writeFileSync(join(pViol.prepared.ws, "out/report.md"), "report\n");
     writeSummaryDb(appDir2, [{ id: "conv-paren-viol", workspaces: [pViol.prepared.wt], status: "CASCADE_RUN_STATUS_IDLE" }]);
     const violFile = writeTranscript(appDir2, "conv-paren-viol", [
       { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T01:00:00Z", content: wrapPrompt(pViol.prepared.prompt) },
-      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T01:00:02Z", model: "gemini-2.5-flash", tool_calls: [{ name: "mcp_t3-code_html_preview", args: { html: `<iframe src="${pathToFileURL(join(parenSealed, "case.mjs")).href}"></iframe>` } }] },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T01:00:02Z", model: "gemini-2.5-flash", tool_calls: [{ name: "html_preview", args: { html: `<iframe src="${pathToFileURL(join(parenSealed, "case.mjs")).href}"></iframe>` } }] },
       { step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-11-23T01:00:03Z" },
       { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T01:00:04Z", model: "gemini-2.5-flash" },
     ]);
@@ -350,7 +358,7 @@ test("AG-T3-04 + record refusals: confined reviewer on t3:antigravity (t3:codex 
     writeSummaryDb(appDir2, [{ id: "conv-html-ok", workspaces: [pOk.prepared.wt], status: "CASCADE_RUN_STATUS_IDLE" }]);
     const okFile = writeTranscript(appDir2, "conv-html-ok", [
       { step_index: 0, source: "USER_EXPLICIT", type: "USER_INPUT", status: "DONE", created_at: "2026-11-23T01:00:00Z", content: wrapPrompt(pOk.prepared.prompt) },
-      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T01:00:02Z", model: "gemini-2.5-flash", tool_calls: [{ name: "mcp_t3-code_html_preview", args: { html: '<div class="chart">safe preview</div>' } }] },
+      { step_index: 1, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T01:00:02Z", model: "gemini-2.5-flash", tool_calls: [{ name: "html_preview", args: { html: '<div class="chart">safe preview</div>' } }] },
       { step_index: 2, source: "MODEL", type: "GENERIC", status: "DONE", created_at: "2026-11-23T01:00:03Z" },
       { step_index: 3, source: "MODEL", type: "PLANNER_RESPONSE", status: "DONE", created_at: "2026-11-23T01:00:04Z", model: "gemini-2.5-flash" },
     ]);
@@ -360,44 +368,39 @@ test("AG-T3-04 + record refusals: confined reviewer on t3:antigravity (t3:codex 
   }
 });
 
-test("AG-HOOK-01 (A8, A2, R7, B4): global install, uncovered T3 instance, runtime version drift, GEMINI_HOME='', missing skill finding, start visibility", () => {
+test("AG-HOOK-01 (A8, A2, R7, B4): global install, uncovered ANTIGRAVITY_HOME, runtime version drift, GEMINI_HOME='', missing skill finding, start visibility", () => {
   const prod = loopProduct({ activity: "2026-11-23T01:00:00.000Z" });
   const store = ownerStore([{ name: "p1", records: prod.records }]);
   const gHome = temp("ag-g-");
-  const t3Dir = temp("ag-t3-");
-  const instA = join(t3Dir, "userdata", "providers", "antigravity", "aaaa1111");
-  const instB = join(t3Dir, "userdata", "providers", "antigravity", "bbbb2222");
-  mkdirSync(join(instA, "config"), { recursive: true });
-  mkdirSync(join(instB, "config"), { recursive: true });
+  const agHome = temp("ag-home-");
+  mkdirSync(join(agHome, "config"), { recursive: true });
 
-  const env = isolatedEnv({ SELF_LOOP_OWNER_STORE: store, GEMINI_HOME: gHome, T3CODE_HOME: t3Dir });
+  const env = isolatedEnv({ SELF_LOOP_OWNER_STORE: store, GEMINI_HOME: gHome });
   const instGlobal = selfLoop(["hooks", "install", "--harness", "antigravity", "--scope", "global", "--config", join(prod.records, "loop.json")], { env });
   assert.equal(instGlobal.status, 0, instGlobal.stderr);
   assert.ok(existsSync(join(gHome, "config", "hooks.json")));
 
-  const instOne = selfLoop(["hooks", "install", "--harness", "antigravity", "--target", join(instA, "config", "hooks.json"), "--config", join(prod.records, "loop.json")], { env });
-  assert.equal(instOne.status, 0, instOne.stderr);
-
   const checkDrift = selfLoop(
     ["hooks", "check", "--harness", "antigravity", "--scope", "global", "--config", join(prod.records, "loop.json"), "--json"],
-    { env: { ...env, ANTIGRAVITY_LS_VERSION: "cli-9.9.9" } }
+    { env: { ...env, ANTIGRAVITY_HOME: agHome, ANTIGRAVITY_LS_VERSION: "cli-9.9.9" } }
   );
   assert.equal(checkDrift.status, 2);
   const report = JSON.parse(checkDrift.stdout);
-  assert.ok(report.findings.some(f => f.includes("bbbb2222")), report.findings.join("\n"));
+  assert.ok(report.findings.some(f => f.includes("ANTIGRAVITY_HOME")), report.findings.join("\n"));
   assert.ok(report.findings.some(f => f.includes("cli-9.9.9")), report.findings.join("\n"));
   assert.ok(report.findings.some(f => f.includes("self-loop/SKILL.md")), report.findings.join("\n"));
 
-  const startWithAg = selfLoop(["start", "--now", "2026-11-23T02:00:00.000Z"], { cwd: prod.product, env });
+  const startEnv = { ...env, ANTIGRAVITY_HOME: agHome };
+  const startWithAg = selfLoop(["start", "--now", "2026-11-23T02:00:00.000Z"], { cwd: prod.product, env: startEnv });
   assert.equal(startWithAg.status, 0);
-  assert.match(startWithAg.stdout, /hooks \(antigravity\):.*bbbb2222/);
+  assert.match(startWithAg.stdout, /hooks \(antigravity\):.*ANTIGRAVITY_HOME/);
   assert.match(startWithAg.stdout, /hooks \(antigravity\):.*self-loop\/SKILL\.md/);
 
   const startWithoutAg = selfLoop(["start", "--now", "2026-11-23T02:00:00.000Z"], { cwd: prod.product, env: isolatedEnv({ SELF_LOOP_OWNER_STORE: store }) });
   assert.equal(startWithoutAg.status, 0);
   assert.doesNotMatch(startWithoutAg.stdout, /hooks \(antigravity\)/);
 
-  const r7Env = isolatedEnv({ SELF_LOOP_OWNER_STORE: store, GEMINI_HOME: "", T3CODE_HOME: "" });
+  const r7Env = isolatedEnv({ SELF_LOOP_OWNER_STORE: store, GEMINI_HOME: "" });
   const r7Install = selfLoop(["hooks", "install", "--harness", "antigravity", "--scope", "global", "--config", join(prod.records, "loop.json")], { env: r7Env });
   assert.equal(r7Install.status, 0, r7Install.stderr);
   assert.ok(existsSync(join(r7Env.HOME, ".gemini", "config", "hooks.json")));
@@ -423,7 +426,7 @@ test("AG-HOOK-02 (A9, A1, B4): workspace install is git-clean, idempotent, prese
   const hooksFile = join(prod.product, ".agents", "hooks.json");
   writeFileSync(hooksFile, JSON.stringify({ "custom-linter": { enabled: true } }, null, 2) + "\n");
 
-  const env = isolatedEnv({ T3CODE_HOME: "" });
+  const env = isolatedEnv({});
   const cfgPath = join(prod.records, "loop.json");
   const first = selfLoop(["hooks", "install", "--harness", "antigravity", "--scope", "workspace", "--config", cfgPath], { env });
   assert.equal(first.status, 0, first.stderr);
@@ -436,7 +439,8 @@ test("AG-HOOK-02 (A9, A1, B4): workspace install is git-clean, idempotent, prese
   assert.equal(readFileSync(hooksFile, "utf8"), bytes1);
 
   const relCheck = spawnSync(process.execPath, [join(scripts, "version-gate.mjs"), "release", "--branch", "loop/v1"], { cwd: prod.product, encoding: "utf8", env });
-  assert.doesNotMatch(relCheck.stderr, /the working tree is not clean/);
+  assert.equal(relCheck.status, 2, relCheck.stderr);
+  assert.match(relCheck.stderr, /\borigin\b/);
   const tip = spawnSync(process.execPath, [join(scripts, "version-gate.mjs"), "tip", "--version", "0.1.1"], { cwd: prod.product, encoding: "utf8", env });
   assert.equal(tip.status, 0, tip.stderr);
 

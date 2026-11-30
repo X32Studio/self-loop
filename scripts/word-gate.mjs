@@ -9,7 +9,7 @@ import { parseArgs } from "./lib/args.mjs";
 import { extractHookDirs, isAntigravityHook } from "./lib/antigravity.mjs";
 import { antigravityHookSession, antigravitySessionState } from "./lib/antigravity-words.mjs";
 import { revokeForceLease } from "./lib/force-lease.mjs";
-import { claudeAgentSession, claudeHookSession, delegatedThread, pendingKey, pendingOwnerPrompts, projectRoots, syncPromptSession } from "./lib/owner-words.mjs";
+import { claudeAgentSession, claudeHookSession, pendingKey, pendingOwnerPrompts, projectRoots, syncPromptSession } from "./lib/owner-words.mjs";
 import { loadHookStore, matchHookProduct } from "./lib/registry.mjs";
 import { openWords } from "./records-check.mjs";
 
@@ -73,7 +73,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const sessionId = isAg ? input.conversationId : input.session_id;
     const max = Number(args["max-blocks"] || 3);
     let emitted = false, recordsPath = null, projects = null, storeError = null;
-    const skip = (isAg && antigravityStopBlocked(input)) || delegatedThread(process.env) || (!isAg && isClaudeDelegated(input))
+    const skip = (isAg && antigravityStopBlocked(input)) || (!isAg && isClaudeDelegated(input))
       || (isAg && ((typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0)
         || (input?.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId }).state === "confirmed-child")));
     if (!skip && typeof sessionId === "string" && sessionId) {

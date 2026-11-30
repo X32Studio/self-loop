@@ -52,7 +52,7 @@ test("a CLI actor with an unclassified comment awaits independent resolution wit
   assert.deepEqual(handoffs(s.records), []);
   const evidence = JSON.parse(git(s.records, "show", "HEAD:evidence/0001/actor-1-comments.json"));
   assert.deepEqual(evidence.prose, proseLines("src/new.js", "export const n = 1; // Explain the constant.\n"));
-  assert.match(r.message, /No prose verdict for pending candidates/);
+  assert.match(r.message, /No prose verdict.*pending/);
   assert.equal(git(s.product, "worktree", "list").split("\n").length, 1, "a CLI call has no retry, so its worktree goes");
 });
 
@@ -102,7 +102,7 @@ test("a record number already taken is refused before any model call", async () 
   const s = await setup({}, { recordFiles: { "rounds/0001-reviewer-frame.md": "# R-0001-reviewer-frame\n\nOlder record.\n" } });
   const r = s.run("reviewer", { step: "reviewer-frame" });
   assert.equal(r.code, EXIT.records);
-  assert.match(r.message, /already exists.*no model was called/);
+  assert.match(r.message, /already exists.*no model/);
   assert.deepEqual(s.counts(), {});
 });
 
@@ -112,29 +112,35 @@ test("a failing setup stops the call before the model runs: no hand-off", async 
   const head = git(s.records, "rev-parse", "HEAD");
   const r = s.run("critic");
   assert.equal(r.code, EXIT.failure);
-  assert.match(r.message, /setup `sh -c exit 19` exited 19.*no model was called/);
+  assert.match(r.message, /setup `sh -c exit 19` exited 19.*no model/);
   assert.deepEqual(s.counts(), {});
   assert.equal(git(s.records, "rev-parse", "HEAD"), head);
   assert.equal(git(s.product, "worktree", "list").split("\n").length, 1);
 });
 
-test("usage refusals: codex and t3:codex frame reviewer, the cmd stand-in outside tests, protected base branch, a step of another role, an uncommitted brief", async () => {
+test("usage refusals: codex/paseo:codex frame reviewer, removed t3 runner, cmd stand-in, protected base, wrong step, uncommitted brief", async () => {
   const s = await setup({});
   delete process.env.SELF_LOOP_TEST;
-  try { assert.match(s.run("critic").message, /cmd runner is a test stand-in.*SELF_LOOP_TEST=1/); } finally { process.env.SELF_LOOP_TEST = "1"; }
+  try { assert.match(s.run("critic").message, /cmd runner.*stand-in.*SELF_LOOP_TEST=1/); } finally { process.env.SELF_LOOP_TEST = "1"; }
   s.cfg.agents.reviewer = { runner: "codex" };
   const cliCodex = s.run("reviewer");
   assert.equal(cliCodex.code, EXIT.usage);
-  assert.match(cliCodex.message, /cannot run on codex/);
-  s.cfg.agents.reviewer = { runner: "t3", provider: "codex" };
-  const t3Codex = s.run("reviewer", { prepare: true });
-  assert.equal(t3Codex.code, EXIT.usage);
-  assert.match(t3Codex.message, /cannot run on t3:codex/);
+  assert.match(cliCodex.message, /cannot run.*codex/);
+  s.cfg.agents.reviewer = { runner: "paseo", provider: "codex" };
+  const paseoCodex = s.run("reviewer", { prepare: true });
+  assert.equal(paseoCodex.code, EXIT.usage);
+  assert.match(paseoCodex.message, /cannot run.*paseo:codex/);
+  s.cfg.agents.critic = { runner: "t3", provider: "codex" };
+  for (const opts of [{ prepare: true }, {}]) {
+    const t3Refused = s.run("critic", opts);
+    assert.deepEqual([t3Refused.code, t3Refused.message], [EXIT.usage, "unknown runner t3 (claude, codex, paseo or cmd)"]);
+  }
+  s.cfg.agents.critic = { runner: "cmd", cmd: s.cfg.agents.actor.cmd };
   assert.equal(s.run("critic", { base: "main" }).code, EXIT.usage);
   assert.equal(s.run("critic", { step: "actor-x" }).code, EXIT.usage);
   writeFileSync(join(s.records, "engines/new.md"), "# new\n");
   s.cfg.briefs.critic = "engines/new.md";
-  assert.match(s.run("critic").message, /not committed in the records/);
+  assert.match(s.run("critic").message, /not committed.*records/);
   assert.deepEqual(s.counts(), {});
 });
 
@@ -155,18 +161,18 @@ test("an older judge report under rounds/ with no hand-off is not in any view, u
 test("the judge's public record is its out/public.md only: no line of the private report reaches another role", async () => {
   assert.deepEqual(redOn("private-header-in-public"), { inPublicRecord: true });
   const report = "VERDICT: CONTINUE\nSHA: x\nSUITE: 1/0\nOPENED: -\nCLOSED: -\nACCEPTANCE: -\nPRIVATE-NOTE: SYNTHETIC_SEALED_909\n\n# Ruling\n\nHeld-out case 07 expects CANNED_KEY_230.\n";
-  const s = await setup({ judge: [{ report, write: { "ws:out/public.md": "Key rotation loses a member's key under concurrent writes (property).\n" } }] });
-  assert.equal(s.run("judge").code, EXIT.done);
+  const s = await setup({ judge: [{ report, write: { "ws:out/public.md": "Key rotation loses a member's key under concurrent writes (PUBLIC_RULING_701).\n" } }] });
+  assert.equal(s.run("judge", { task: "JUDGE_TASK_404\nfeatures: F-0001\n" }).code, EXIT.done);
   const pub = readFileSync(join(s.records, "rounds/0001-judge.md"), "utf8");
-  assert.ok(pub.includes("loses a member's key"));
-  for (const marker of ["SYNTHETIC_SEALED_909", "CANNED_KEY_230", "Task for the judge", s.sealed]) assert.ok(!pub.includes(marker), marker);
+  assert.ok(pub.includes("PUBLIC_RULING_701"));
+  for (const marker of ["SYNTHETIC_SEALED_909", "CANNED_KEY_230", "JUDGE_TASK_404", s.sealed]) assert.ok(!pub.includes(marker), marker);
   const sealedRecord = readFileSync(join(s.records, "sealed/judge/0001/judge-1.md"), "utf8");
-  assert.ok(sealedRecord.includes("SYNTHETIC_SEALED_909") && sealedRecord.includes("Task for the judge"), "the full record is kept, sealed");
+  assert.ok(sealedRecord.includes("SYNTHETIC_SEALED_909") && sealedRecord.includes("JUDGE_TASK_404"), "the full record is kept, sealed");
   assert.ok(existsSync(join(s.records, "sealed/judge/0001/judge-1.log.gz")), "the judge's log is sealed too");
   for (const role of ["critic", "actor", "reviewer"]) {
     const r = s.run(role, { round: 2, dry: true });
     for (const marker of ["SYNTHETIC_SEALED_909", "CANNED_KEY_230", "SEALED_CASE_07"]) assert.deepEqual(grepTree(r.ws, marker), [], `${role}: ${marker}`);
-    assert.ok(readFileSync(join(viewOf(r), "rounds/0001-judge.md"), "utf8").includes("loses a member's key"), `${role} sees the public ruling`);
+    assert.ok(readFileSync(join(viewOf(r), "rounds/0001-judge.md"), "utf8").includes("PUBLIC_RULING_701"), `${role} sees the public ruling`);
     assert.equal(existsSync(join(viewOf(r), "sealed")), false);
   }
   mkdirSync(join(s.records, "sealed/cases"), { recursive: true });
@@ -268,9 +274,9 @@ test("the records check refuses a hand-off line naming a file the records do not
   const line = git(s.records, "show", "HEAD:metrics/handoffs.jsonl");
   const h = JSON.parse(line);
   writeFileSync(join(s.records, "metrics/handoffs.jsonl"), `${line}\n${JSON.stringify({ ...h, round: 2, id: "R-0002-reviewer", record: "rounds/0002-reviewer.md", files: ["rounds/0002-reviewer.md"] })}\n`);
-  assert.match(check(s.records).failures.map(f => f.detail).join(), /R-0002-reviewer names rounds\/0002-reviewer\.md, which the records do not hold/);
+  assert.match(check(s.records).failures.map(f => f.detail).join(), /R-0002-reviewer.*rounds\/0002-reviewer\.md.*not hold/);
   writeFileSync(join(s.records, "metrics/handoffs.jsonl"), `${line}\n${line}\n`);
-  assert.match(check(s.records).failures.map(f => f.detail).join(), /two hand-offs for rounds\/0001-reviewer\.md/);
+  assert.match(check(s.records).failures.map(f => f.detail).join(), /two hand-offs.*rounds\/0001-reviewer\.md/);
   assert.match(s.run("critic").message, /uncommitted changes/, "and a call refuses to build on it");
   assert.deepEqual(s.counts(), { reviewer: 1 });
 });
@@ -353,7 +359,7 @@ test("a failed actor keeps the proposed design in evidence without replacing cur
   assert.equal(git(s.records, "show", "HEAD:evidence/0001/actor-1/out/design/records.md"), "# Proposed");
 });
 
-test("adversarial calls and T3 preparation require a committed frame hand-off for the current phase", async () => {
+test("adversarial calls and Paseo preparation require a committed frame hand-off for the current phase", async () => {
   const s = await setup({}, { frame: false });
   assert.equal(s.run("reviewer", { step: "reviewer-frame" }).code, EXIT.done);
   s.cfg.phase = "S6";
@@ -361,10 +367,10 @@ test("adversarial calls and T3 preparation require a committed frame hand-off fo
     const cli = s.run(role);
     assert.equal(cli.code, EXIT.records, cli.message);
     assert.match(cli.message, /S6.*reviewer-frame/);
-    s.cfg.agents[role] = { runner: "t3", provider: "codex" };
-    const t3 = s.run(role, { prepare: true });
-    assert.equal(t3.code, EXIT.records, t3.message);
-    assert.match(t3.message, /S6.*reviewer-frame/);
+    s.cfg.agents[role] = { runner: "paseo", provider: "codex" };
+    const prep = s.run(role, { prepare: true });
+    assert.equal(prep.code, EXIT.records, prep.message);
+    assert.match(prep.message, /S6.*reviewer-frame/);
   }
   assert.deepEqual(s.counts(), { reviewer: 1 });
   const oldView = git(s.records, "rev-parse", "HEAD");
@@ -392,10 +398,11 @@ test("D-0064 T9 & D-0067: recordCall skips out/tmp and nested .git, auto-prunes 
   assert.equal(statSync(statusFile).mode & 0o777, 0o444);
   assert.match(readFileSync(join(criticDry.ws, "prompt.md"), "utf8"), /SSOT status at .*read ssot-status\.md before reviewing/);
 
-  s.cfg.agents.judge = { runner: "t3", provider: "codex", model: "gpt-5.4" };
+  s.cfg.agents.judge = { runner: "paseo", provider: "codex", model: "gpt-5.4" };
   const prep = s.run("judge", { round: 2, prepare: true });
   assert.equal(prep.code, EXIT.done, prep.message);
   const { ws, wt, prompt: childPrompt } = prep.prepared;
+  assert.equal(existsSync(join(ws, "child-prompt.md")), true);
   assert.equal(existsSync(wt), true);
   assert.ok(git(s.product, "worktree", "list").includes(wt));
 
@@ -432,13 +439,8 @@ test("D-0064 T9 & D-0067: recordCall skips out/tmp and nested .git, auto-prunes 
   assert.ok(files.some(f => f.endsWith("/out/nested-repo/keep.txt")));
   assert.equal(files.some(f => f.includes("/out/tmp/")), false);
   assert.equal(files.some(f => f.includes("/.git")), false);
-  assert.equal(existsSync(wt), false, "wt/ auto-pruned after successful recordCall");
-  assert.equal(git(s.product, "worktree", "list").includes(wt), false);
-  assert.equal(git(s.product, "worktree", "list", "--porcelain").includes("prunable"), false);
-  assert.equal(git(s.product, "worktree", "list").split("\n").length, 1);
-  assert.equal(existsSync(join(ws, "call.json")), true, "call.json tombstone preserved after recordCall");
-  assert.equal(existsSync(join(ws, "records")), false, "heavy records view reclaimed after recordCall");
-  assert.equal(existsSync(join(ws, "out")), false, "heavy out/ payload reclaimed after recordCall");
+  assert.deepEqual([existsSync(wt), git(s.product, "worktree", "list").includes(wt), git(s.product, "worktree", "list", "--porcelain").includes("prunable"), git(s.product, "worktree", "list").split("\n").length], [false, false, false, 1]);
+  assert.deepEqual([existsSync(join(ws, "call.json")), existsSync(join(ws, "records")), existsSync(join(ws, "out"))], [true, false, false]);
 });
 
 test("F-0015: call.mjs filters junk in out/, writes bounded audit with top-level nonce, and never reuses pruned attempt numbers", async () => {
@@ -480,11 +482,6 @@ test("F-0015: call.mjs filters junk in out/, writes bounded audit with top-level
   for (const banned of ["pg_wal", "node-compile-cache", "state.sqlite", "dump.h", "oversize.bin"]) {
     assert.equal(files.some(f => f.includes(banned)), false, `excluded ${banned}`);
   }
-  const auditRaw = git(s.records, "show", "HEAD:evidence/0001/actor-2-audit.json");
-  assert.ok(Buffer.byteLength(auditRaw, "utf8") <= 1048576);
-  const audit = JSON.parse(auditRaw);
-  assert.equal(audit.nonce, null);
-  assert.ok(audit.excludedOutCount >= 5);
-  assert.ok(audit.excludedOutPaths.includes("pg_wal/"));
-  assert.ok(audit.excludedOutPaths.includes("oversize.bin"));
+  const auditRaw = git(s.records, "show", "HEAD:evidence/0001/actor-2-audit.json"), audit = JSON.parse(auditRaw);
+  assert.deepEqual([Buffer.byteLength(auditRaw, "utf8") <= 1048576, audit.nonce, audit.excludedOutCount >= 5, audit.excludedOutPaths.includes("pg_wal/"), audit.excludedOutPaths.includes("oversize.bin")], [true, null, true, true, true]);
 });

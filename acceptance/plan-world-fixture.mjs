@@ -13,7 +13,7 @@ export const wordsPath = "owner/words.jsonl";
 export const marksPath = "owner/word-marks.jsonl";
 export const pad = n => String(n).padStart(4, "0");
 export const at = seconds => shift(now, seconds * 1000);
-export const t3 = (provider, model) => ({ runner: "t3", provider, model, effort: "xhigh" });
+export const paseo = (provider, model) => ({ runner: "paseo", provider, model, effort: "xhigh" });
 export const wordId = n => "W-" + (0xb0000000 + n).toString(16).padStart(10, "0");
 
 export function shuffled(items, salt) {
@@ -75,7 +75,7 @@ export function judgeRow(round, { verdict = "CONTINUE", area = "-", time = now, 
 export function mechanisms(t, { cadence, agents, owns } = {}) {
   const w = loopWorld(t);
   const p = phase(w, "mechanisms", { agents: agents ?? {
-    actor: t3("claude", "claude-opus-4-6"), critic: t3("codex", "gpt-5.4"), judge: t3("codex", "gpt-5.4") } });
+    actor: paseo("claude", "claude-opus-4-6"), critic: paseo("codex", "gpt-5.4"), judge: paseo("codex", "gpt-5.4") } });
   w.register([p]);
   const config = JSON.parse(readFileSync(p.config, "utf8"));
   config.owns = owns ?? { actor: ["src", "scripts", "docs", "SKILL.md", "RECORDS.md"], critic: ["acceptance"] };
@@ -184,8 +184,8 @@ export function mechanisms(t, { cadence, agents, owns } = {}) {
 
 export function dispatchWorld(t) {
   const w = loopWorld(t);
-  const codex = t3("codex", "gpt-5.4");
-  const claude = t3("claude", "claude-opus-4-6");
+  const codex = paseo("codex", "gpt-5.4");
+  const claude = paseo("claude", "claude-opus-4-6");
   const p = phase(w, "dispatch", { agents: { actor: claude, critic: codex, judge: codex }, files: {
     "scripts/lib/plan.mjs": "export const contract = 1;\n",
     "scripts/plan.mjs": "export const cli = 1;\n",

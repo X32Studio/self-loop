@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { preparedIn } from "../scripts/lib/t3-child.mjs";
+import { preparedIn } from "../scripts/lib/paseo-child.mjs";
 import { plansFrom, snapshot } from "../scripts/lib/plan.mjs";
 import { json, jsonl, jsonOutput, output, put, status, world } from "./fixture.mjs";
 import { now, seed, seeded } from "./scenario.mjs";
@@ -47,14 +47,14 @@ export function phase(w, name = "work", { files = {}, agents = {} } = {}) {
   const config = join(records, "loop.json");
   const initial = w.git(product, "rev-parse", integration);
   const roles = ["reviewer", "critic", "actor", "judge"];
-  const t3 = { runner: "t3", provider: "codex", model: "fixture-codex" };
+  const paseo = { runner: "paseo", provider: "codex", model: "fixture-codex" };
   w.repo(records, {
     "records.json": json({ extraKinds: [{ kind: "Plan", path: "plans/PL-NNNN.md", changes: "immutable", citedAs: "PL-NNNN" }] }),
     "loop.json": json({
       product, records, workDir, phase: "v1", branch: integration, protected: ["main"],
       owns: { critic: ["acceptance"], actor: ["src", ".githooks"] },
       briefs: Object.fromEntries(roles.map(role => [role, `engines/${role}.md`])),
-      agents: { reviewer: { runner: "claude" }, critic: t3, actor: t3, judge: { ...t3, provider: "claude" }, ...agents },
+      agents: { reviewer: { runner: "claude" }, critic: paseo, actor: paseo, judge: { ...paseo, provider: "claude" }, ...agents },
       gates: { suite: "node --test", require: ["github-actions/verify"] },
     }),
     "decisions/D-0090.md": "# D-0090 Authorize fixture phase\n\nid: D-0090\nby: owner\nstatus: active\n",

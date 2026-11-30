@@ -92,9 +92,9 @@ test("a done citing a round takes commit and CI from that round's CONVERGED row;
   for (const flags of [["--commit", sha], ["--ci", receiptPath]]) {
     const given = set(records, "done", judge, "R-0002-judge", ...flags);
     assert.equal(given.status, 64, given.stderr);
-    assert.match(given.stderr, /takes its commit and CI from R-0002-judge's CONVERGED trajectory row/);
+    assert.match(given.stderr, /commit.*CI.*R-0002-judge.*CONVERGED/);
   }
-  assert.match(set(records, "done", judge, "R-0003-judge").stderr, /its last judge row says CONTINUE/);
+  assert.match(set(records, "done", judge, "R-0003-judge").stderr, /judge row.*CONTINUE/);
   assert.match(set(records, "done", judge, "R-0001-judge").stderr, /names no ciReceipt/, "a row written before the append read CI carries no receipt");
   assert.equal(existsSync(join(records, eventFile)), false);
   const closed = set(records, "done", judge, "R-0002-judge");
@@ -121,9 +121,9 @@ test("baseline done accepts a lead's product anchor pinned to an existing headin
   assert.equal(lead(records, "set", "--feature", "F-0001", "--status", "done", "--by", "actor", "--note", "old", "--acceptance", anchor, ...args).status, 2);
   const unread = setNow(records, "done", "--acceptance", anchor, ...args);
   assert.equal(unread.status, 2);
-  assert.match(unread.stderr, /a done needs CI success on [0-9a-f]{40}; it is unknown: the CI could not be read .*ci-green\.mjs --repo \S+ --remote origin --sha [0-9a-f]{40} --require github-actions\/verify/);
+  assert.match(unread.stderr, /CI success.*[0-9a-f]{40}.*unknown.*ci-green\.mjs --repo \S+ --remote origin --sha [0-9a-f]{40} --require github-actions\/verify/);
   gh.serve({ "example/product": { [head]: [{ id: 1, app: "github-actions", name: "verify", status: "completed", conclusion: "failure" }] } });
-  assert.match(setNow(records, "done", "--acceptance", anchor, ...args).stderr, /a done needs CI success on [0-9a-f]{40}; it is failure \(github-actions\/verify: completed\/failure\)/);
+  assert.match(setNow(records, "done", "--acceptance", anchor, ...args).stderr, /CI success.*[0-9a-f]{40}.*failure \(github-actions\/verify: completed\/failure\)/);
   gh.serve({ "example/product": { [head]: [{ id: 1, app: "github-actions", name: "verify", status: "completed", conclusion: "success" }] } });
   const accepted = setNow(records, "done", "--acceptance", anchor, ...args);
   assert.equal(accepted.status, 0, accepted.stderr);

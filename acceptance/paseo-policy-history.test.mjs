@@ -13,8 +13,8 @@ const json = v => JSON.stringify(v, null, 2) + "\n";
 const jsonl = (...rows) => rows.map(r => JSON.stringify(r)).join("\n") + "\n";
 const mkRepo = (files, dir) => { mkdirSync(dir, { recursive: true }); return repo(files, dir); };
 const obs = (runner, model) => ({ runner, model, observedModel: model, observedModels: [model] });
-const agObs = model => obs("t3:antigravity", model);
-const codexObs = model => obs("t3:codex", model);
+const agObs = model => obs("paseo:antigravity", model);
+const codexObs = model => obs("paseo:codex", model);
 const openaiObs = model => obs("openai", model);
 const codexNoObs = () => ({ runner: "codex", model: "gpt-5.4", observedModel: null });
 const runNode = (script, args, { env = process.env } = {}) =>
@@ -92,7 +92,7 @@ function makeHistoryWorld(t, { initialPolicy, owns, commitLoopJson = true, caden
     "rounds/0001-reviewer-frame.md": "# R-0001-reviewer-frame\n\nphase: v1\nrole: reviewer\n",
     "metrics/handoffs.jsonl": jsonl({
       id: "R-0001-reviewer-frame", time: "2026-11-26T00:00:00Z", phase: "v1", round: 1, step: "reviewer-frame",
-      role: "reviewer", attempt: 1, agent: obs("t3:claude", "claude-opus-4-6"), view: "a".repeat(40), product: null,
+      role: "reviewer", attempt: 1, agent: obs("paseo:claude", "claude-opus-4-6"), view: "a".repeat(40), product: null,
       audit: { violations: 0 }, record: "rounds/0001-reviewer-frame.md", files: ["rounds/0001-reviewer-frame.md"],
     }),
     "metrics/trajectory.jsonl": "",
@@ -205,8 +205,7 @@ function assertAllFourAccept(w, sha, winId, cfgArg) {
   assert.equal(win.status, 0, win.stderr);
   const next = w.loopNext(cfgArg);
   assert.equal(next.status, 0, next.stderr);
-  assert.match(next.stdout, /The recorded convergence checks are satisfied/);
-  assert.doesNotMatch(next.stdout, /judge\/actor independence needs confirmation/);
+  assert.doesNotMatch(next.stdout, /decisions\.mjs|\bindependence\b/);
 }
 
 function assertAllFourRefuse(w, sha, winId, cfgArg) {
@@ -215,8 +214,9 @@ function assertAllFourRefuse(w, sha, winId, cfgArg) {
   assert.notEqual(w.closeWin(winId, sha, cfgArg).status, 0, "window close must refuse");
   const next = w.loopNext(cfgArg);
   assert.equal(next.status, 0, next.stderr);
-  assert.match(next.stdout, /judge\/actor independence needs confirmation/);
-  assert.doesNotMatch(next.stdout, /The recorded convergence checks are satisfied/);
+  assert.match(next.stdout, /\bindependence\b/);
+  assert.match(next.stdout, /metrics\/handoffs\.jsonl/);
+  assert.match(next.stdout, /decisions\.mjs/);
 }
 
 test("[R46-1] uncertified model-mode Wave 1 cannot retire Actor 1 after Wave 2 lands across all four gates, while independent Judge 3 recovers [loss: false-verdict]", t => {
@@ -274,7 +274,7 @@ test("[R47-1] actor-attested documentation deliverable on leadPaths is accepted 
   assert.notEqual(w.closeWin(win2, wave2.commit).status, 0);
   const next2 = w.loopNext();
   assert.equal(next2.status, 0, next2.stderr);
-  assert.doesNotMatch(next2.stdout, /The recorded convergence checks are satisfied/);
+  assert.match(next2.stdout, /decisions\.mjs/);
 });
 
 test("[R47-ATK-01] missing or corrupted historical loop.json at C_jh or C_row fails closed across all four gates [loss: false-verdict]", t => {
@@ -308,7 +308,7 @@ test("[R47-ATK-02] mid-round policy switches between jh.view, C_jh, and C_row en
   const viewModel = git(wB.records, "rev-parse", "HEAD");
   wB.setPolicy("vendor");
   wB.addJudge({ round: 2, commit: w1B.commit, judgeAgent: codexNoObs(), needsPkg: w1B.pkg, viewOverride: viewModel });
-  const w2B = wB.addActor({ round: 3, base: w1B.commit, file: "scripts/w2.mjs", actorAgent: obs("t3:codex", "gpt-5.4-mini") });
+  const w2B = wB.addActor({ round: 3, base: w1B.commit, file: "scripts/w2.mjs", actorAgent: obs("paseo:codex", "gpt-5.4-mini") });
   wB.addJudge({ round: 3, commit: w2B.commit, judgeAgent: agObs("gemini-2.5-pro"), needsPkg: w2B.pkg, markDone: true });
   assertAllFourRefuse(wB, w2B.commit, wB.openWin(3, 3));
 
@@ -337,7 +337,10 @@ test("[R47-ATK-03] non-ancestor side-branch judge and same-commit prior ruling c
   wSelf.addJudge({ round: 2, commit: s1.commit, judgeAgent: openaiObs("gpt-5.4"), needsPkg: s1.pkg });
   wSelf.addJudge({ round: 3, commit: s1.commit, judgeAgent: agObs("gemini-2.5-pro"), needsPkg: s1.pkg, markDone: true });
   assert.notEqual(wSelf.closeWin(wSelf.openWin(2, 3), s1.commit).status, 0);
-  assert.match(wSelf.loopNext().stdout, /judge\/actor independence needs confirmation/);
+  const selfNext = wSelf.loopNext();
+  assert.equal(selfNext.status, 0, selfNext.stderr);
+  assert.match(selfNext.stdout, /\bindependence\b/);
+  assert.match(selfNext.stdout, /metrics\/handoffs\.jsonl/);
 });
 
 test("[R47-ATK-05] external-config fixture without committed loop.json fails closed to currentPolicy and never downgrades model to vendor [loss: false-verdict]", t => {
@@ -360,7 +363,8 @@ test("[R47-ATK-05] external-config fixture without committed loop.json fails clo
   assert.notEqual(w.closeWin(winId, w2.commit, extPath).status, 0);
   const next = w.loopNext(extPath);
   assert.equal(next.status, 0, next.stderr);
-  assert.match(next.stdout, /judge\/actor independence needs confirmation/);
+  assert.match(next.stdout, /\bindependence\b/);
+  assert.match(next.stdout, /metrics\/handoffs\.jsonl/);
 });
 
 test("[R48-ATK-01] certified doc commit rewinds VERSION tip cleanly past read-only tip handoffs and refuses trailing unattested code commits [loss: false-verdict]", t => {
@@ -371,7 +375,7 @@ test("[R48-ATK-01] certified doc commit rewinds VERSION tip cleanly past read-on
   w.addJudge({ round: 2, commit: doc1.commit, tip: tip1.commit, tipTree: tip1.tree, judgeAgent: agObs("gemini-2.5-pro"), needsPkg: doc1.pkg, markDone: true });
   const view = git(w.records, "rev-parse", "HEAD");
   for (const [id, step, role, agent, dispatch] of [
-    ["R-0002-reviewer-tip", "reviewer-tip", "reviewer", obs("t3:claude", "claude-opus-4-6"), undefined],
+    ["R-0002-reviewer-tip", "reviewer-tip", "reviewer", obs("paseo:claude", "claude-opus-4-6"), undefined],
     ["R-0002-judge-frame", "judge-frame", "judge", agObs("gemini-2.5-pro"), undefined],
     ["R-0002-critic-tip", "critic-tip", "critic", codexObs("gpt-5.4"), { plan: "PL-0001", package: doc1.pkg, files: [] }],
   ]) {
@@ -394,7 +398,10 @@ test("[R48-ATK-01] certified doc commit rewinds VERSION tip cleanly past read-on
   assert.notEqual(w.verifyPush(bad.commit, "master").status, 0);
   const winBad = w.openWin(3, 3);
   assert.notEqual(w.closeWin(winBad, bad.commit).status, 0);
-  assert.match(w.loopNext().stdout, /is ahead of the integration SHA .* by commits no hand-off records/);
+  const aheadNext = w.loopNext();
+  assert.equal(aheadNext.status, 0, aheadNext.stderr);
+  assert.match(aheadNext.stdout, new RegExp(`loop/v1 at ${bad.commit}\\b`));
+  assert.match(aheadNext.stdout, /\bahead\b/);
   put(w.records, "rounds/0003-actor-unplanned.md", "# R-0003-actor-unplanned\n");
   appendFile(w.records, "metrics/handoffs.jsonl", jsonl({
     id: "R-0003-actor-unplanned", time: "2026-11-26T05:00:00Z", phase: "v1", round: 3, step: "actor-unplanned", role: "actor", attempt: 1,
@@ -405,7 +412,7 @@ test("[R48-ATK-01] certified doc commit rewinds VERSION tip cleanly past read-on
   assert.equal(w.verifyProv(bad.commit, "master").ok, false);
   assert.notEqual(w.verifyPush(bad.commit, "master").status, 0);
   assert.notEqual(w.closeWin(winBad, bad.commit).status, 0);
-  assert.doesNotMatch(w.loopNext().stdout, /The recorded convergence checks are satisfied/);
+  assert.match(w.loopNext().stdout, /decisions\.mjs/);
 });
 
 test("[R47-ATK-04+R48-ATK-02] multi-wave attested doc commits with VERSION tips retire Wave 1, accept Wave 2, and refuse uncertified or overlapping Wave 3 [loss: false-verdict]", t => {

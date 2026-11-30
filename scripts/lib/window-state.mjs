@@ -1,9 +1,9 @@
-// P-0011, D-0016, D-0058, D-0062, D-0064, D-0067, design/two-loop-rhythm.md#2, design/paseo-and-judge-policy.md#2
+// P-0011, P-0027, F-0023, D-0016, D-0058, D-0062, D-0064, D-0067, design/two-loop-rhythm.md#2, design/paseo-and-judge-policy.md#2
 export const WINDOWS = "metrics/windows.jsonl";
 export const WINDOW_ID = /^W-\d{4}$/;
 export const MIN_HORIZON = 2;
 export const MAX_HORIZON = 12;
-export const CLOSE_VERDICTS = Object.freeze(["verified", "reframed"]);
+export const CLOSE_VERDICTS = Object.freeze(["verified", "reframed", "retired"]);
 export const windowAlarmKey = (phase, id) => `window-horizon:${phase}:${id}`;
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -91,7 +91,9 @@ export function parseWindows(text, source = WINDOWS) {
       if (!oneLine(row.closedBy)) fail("closedBy must be a non-empty single-line string");
       if (!CLOSE_VERDICTS.includes(row.verdict)) fail(`verdict must be one of ${CLOSE_VERDICTS.join(", ")}, got ${JSON.stringify(row.verdict)}`);
       if (row.verdict === "verified" && !SHA.test(row.commit ?? "")) fail("verified close requires a 40-hex commit SHA");
-      if (row.verdict === "reframed" && row.commit != null && !SHA.test(row.commit)) fail("reframed close commit must be null or a 40-hex SHA");
+      if ((row.verdict === "reframed" || row.verdict === "retired") && row.commit != null && !SHA.test(row.commit))
+        fail(`${row.verdict} close commit must be null or a 40-hex SHA`);
+      if (row.verdict === "retired" && !oneLine(row.note)) fail("retired close requires a non-empty single-line note");
       for (const opt of ["suiteReceipt", "ciReceipt", "note"])
         if (row[opt] != null && typeof row[opt] !== "string") fail(`${opt} must be a string`);
       openById.delete(row.id);

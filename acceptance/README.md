@@ -12,8 +12,13 @@ cases with seeds 101, 202 and 303, and prints a timing and stability table. To r
 
 ## Living domain suites
 
-- **Foundation, entrypoints, and hooks**: `registry.test.mjs`, `tick.test.mjs`, `heartbeat.test.mjs`, `normal-entry.test.mjs`, `alarm-entry.test.mjs`, `alarm-gate.test.mjs`, `lead-guard.test.mjs`, `delegation-guard.test.mjs`, `operational-hygiene.test.mjs`, `driver-regressions.test.mjs`, `continuation.test.mjs`, `antigravity-*.test.mjs`, `paseo-*.test.mjs`
-- **Release, CI, and repository integration**: `closing.test.mjs`, `close-identity.test.mjs`, `ruling.test.mjs`, `prerelease.test.mjs`, `live-ci.test.mjs`, `codecommit-ci.test.mjs`, `push-destination.test.mjs`, `version-release-gate.test.mjs`, `suite-verification.test.mjs`, `suite-once.test.mjs`, `branch-integration.test.mjs`, `scoped-release*.test.mjs`
+- **Foundation, entrypoints, and hooks**: `registry.test.mjs`, `tick.test.mjs`, `heartbeat.test.mjs`,
+  `normal-entry.test.mjs`, `alarm-entry.test.mjs`, `alarm-gate.test.mjs`, `lead-guard.test.mjs`,
+  `delegation-guard.test.mjs`, `operational-hygiene.test.mjs`, `driver-regressions.test.mjs`,
+  `antigravity-*.test.mjs`, `paseo-*.test.mjs`
+- **Release, CI, and repository integration**: `closing.test.mjs`, `close-identity.test.mjs`, `ruling.test.mjs`,
+  `prerelease.test.mjs`, `live-ci.test.mjs`, `codecommit-ci.test.mjs`, `push-destination.test.mjs`,
+  `version-release-gate.test.mjs`, `suite-verification.test.mjs`, `suite-once.test.mjs`, `branch-integration.test.mjs`
 - **Comments and subtractive review**: `comment-admission.test.mjs`, `comment-directives.test.mjs`, `comment-resolution-and-subtraction.test.mjs`
 - **Owner intent, provenance, and cadence**: `owner-words-and-interventions.test.mjs`, `owner-decisions.test.mjs`, `provenance-gate.test.mjs`, `predicate-coverage-and-cadence.test.mjs`, `cadence-delta.test.mjs`, `batch-replacement.test.mjs`
 - **Planning, dispatch, capacity, and trajectory**: `plan-authority-batch.test.mjs`, `plan-file-ownership.test.mjs`, `plan-validation-and-overlap.test.mjs`, `dispatch-lifecycle.test.mjs`, `dispatch-holds-and-idle.test.mjs`, `host-capacity.test.mjs`, `judge-records.test.mjs`, `trajectory-and-blockers.test.mjs`, `measures-and-metrics.test.mjs`, `mandatory-control-plane.test.mjs`

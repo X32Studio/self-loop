@@ -1,6 +1,8 @@
-// design/alarm-gate.md#the-rule, D-0015, D-0017, D-0060
+// design/alarm-gate.md#the-rule, D-0015, D-0017, D-0060, F-0021
+import { withVerifiedArchivedHistory } from "./ci.mjs";
 import { git, run } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
+import { recordsSnapshot } from "./records-commit.mjs";
 import { alarms, parseRows, TRAJECTORY } from "../trajectory.mjs";
 
 export const DIAGNOSIS_STEP = /^reviewer-diagnosis(-[a-z]+)*$/;
@@ -91,9 +93,12 @@ export function undiagnosedAlarms(repo, commit, phase, options = {}) {
   const keys = new Set(open.map(a => a.key));
   const candidates = parseHandoffs(handoffText).map((h, i) => ({ h, i }))
     .filter(({ h }) => h.role === "reviewer" && DIAGNOSIS_STEP.test(h.step) && h.phase === phase);
-  const records = texts(repo, candidates.map(({ h }) => `${commit}:${h.record}`));
-  const naming = candidates.map((d, k) => ({ ...d, keys: new Set(records[k] === null ? [] : alarmKeys(taskOfRecord(records[k]))) }))
-    .filter(d => [...d.keys].some(key => keys.has(key)));
+  if (!candidates.length) return result();
+  const hist = withVerifiedArchivedHistory(repo, recordsSnapshot(repo, commit));
+  const naming = candidates.map(d => {
+    const rec = hist.files.has(d.h.record) ? hist.read(d.h.record) : null;
+    return { ...d, keys: new Set(rec === null ? [] : alarmKeys(taskOfRecord(rec))) };
+  }).filter(d => [...d.keys].some(key => keys.has(key)));
   if (!naming.length) return result();
   let held;
   const after = (d, a) => {

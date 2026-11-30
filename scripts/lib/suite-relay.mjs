@@ -66,7 +66,7 @@ const childEnvOf = (env = process.env) => withGitNoMaintenance(
 const commonDirOf = repo => realpathSync(git(resolve(repo), ["rev-parse", "--path-format=absolute", "--git-common-dir"]).trim());
 const isTestFile = relPath => !IGNORED_DIR_RE.test(relPath) && relPath.slice(relPath.lastIndexOf("/") + 1) !== "index.js" && TEST_FILE_RE.test(relPath);
 
-export function relayBaseDir(repo, env = process.env) {
+function relayBaseDir(repo, env = process.env) {
   return env.SELF_LOOP_RELAY_DIR ? resolve(env.SELF_LOOP_RELAY_DIR) : join(commonDirOf(repo), STORE, RELAY_DIR);
 }
 

@@ -1,9 +1,9 @@
-// F-0014, D-0057, design/ssot-authority.md: Single Source of Truth (SSOT) authority doc verification and drift gating.
-// Pure Node ESM with zero external dependencies. Every Git read uses --no-replace-objects on an explicit commit SHA.
+// F-0014, F-0020, P-0010, P-0023, D-0057, D-0016, R-0060-judge-frame-doc-system, design/ssot-authority.md#1
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { dirname, isAbsolute, resolve } from "node:path";
 import { node } from "./commands.mjs";
+import { validateMonoContractSchema, verifyMonoContract } from "./mono-contract.mjs";
 import { validateGlob } from "./plan-globs.mjs";
 import { appendJsonLines, commitRecords } from "./records-commit.mjs";
 import {
@@ -11,9 +11,9 @@ import {
   isAncestor, readCommittedRegularFile, resolveExternalRepo, runEntryCheck, SHORT_SHA_LEN, SsotConfigError,
 } from "./ssot-git.mjs";
 
-export { DISPLAY_SHA_LEN, fullShaNoReplace, SHORT_SHA_LEN, SsotConfigError };
+export { DISPLAY_SHA_LEN, SHORT_SHA_LEN, SsotConfigError };
 export const SSOT_SYNC = "metrics/ssot-sync.jsonl";
-export const SSOT_MODES = Object.freeze(["same-batch", "phase-close"]);
+const SSOT_MODES = Object.freeze(["same-batch", "phase-close"]);
 export const SSOT_DISPOSITIONS = Object.freeze(["updated", "no-contract-change"]);
 
 const ID_RE = /^[a-z0-9][a-z0-9-]*$/;
@@ -21,17 +21,21 @@ const SHA_RE = /^[0-9a-f]{40}$/;
 const DIGEST_RE = /^[0-9a-f]{64}$/;
 const MAX_SUMMARY_PATHS = 5;
 const SSOT_KEYS = new Set(["entries", "repos"]);
-const ENTRY_KEYS = new Set(["id", "doc", "repo", "watch", "ignore", "mode", "check", "anchors"]);
+const ENTRY_KEYS = new Set(["id", "doc", "diagram", "repo", "watch", "ignore", "mode", "check", "anchors", "monoContract"]);
 const ANCHOR_KEYS = new Set(["name", "docPattern", "source", "jsonPointer", "sourcePattern"]);
+const MONO_DRIFT_KINDS = new Set(["mono-unregistered-module", "mono-stale-unimplemented"]);
 const isObj = v => v !== null && typeof v === "object" && !Array.isArray(v);
 const oneLine = v => typeof v === "string" && v.trim().length > 0 && !/[\n\r\0]/.test(v);
 
-export const isSafeRepoPath = p => typeof p === "string" && p.length > 0 && !p.startsWith("/") && !p.endsWith("/")
+const isSafeRepoPath = p => typeof p === "string" && p.length > 0 && !p.startsWith("/") && !p.endsWith("/")
   && !p.includes("\\") && !p.includes("\0") && !/[\n\r]/.test(p) && !p.includes("//")
   && p.split("/").every(s => s !== "" && s !== "." && s !== "..");
 
 export function entryDigest(entry) {
-  const payload = JSON.stringify({ doc: entry.doc, repo: entry.repo, watch: entry.watch, ignore: entry.ignore });
+  const payload = JSON.stringify({
+    doc: entry.doc, ...(entry.diagram ? { diagram: entry.diagram } : {}), repo: entry.repo,
+    watch: entry.watch, ignore: entry.ignore, ...(entry.monoContract ? { monoContract: entry.monoContract } : {}),
+  });
   return createHash("sha256").update(payload).digest("hex");
 }
 
@@ -95,17 +99,19 @@ export function validateSsotSchema(raw, source = "loop.json") {
     const repo = e.repo ?? "product";
     if (typeof repo !== "string" || (repo !== "product" && !Object.hasOwn(repos, repo))) fail(`${at}.repo "${repo}" must be "product" or a key declared in ssot.repos`);
     if (!isSafeRepoPath(e.doc)) fail(`${at}.doc must be a safe repo-relative path, got ${JSON.stringify(e.doc)}`);
+    if (e.diagram !== undefined && !isSafeRepoPath(e.diagram)) fail(`${at}.diagram must be a safe repo-relative path, got ${JSON.stringify(e.diagram)}`);
     const watch = validateGlobs(e.watch, `${at}.watch`, true, fail);
     const ignore = validateGlobs(e.ignore ?? [], `${at}.ignore`, false, fail);
     const mode = e.mode ?? "same-batch";
     if (!SSOT_MODES.includes(mode)) fail(`${at}.mode must be one of ${SSOT_MODES.join(", ")}, got ${JSON.stringify(mode)}`);
     if (e.check !== undefined && !oneLine(e.check)) fail(`${at}.check must be a non-empty command string`);
-    return { id: e.id, doc: e.doc, repo, watch, ignore, mode, check: e.check ?? null, anchors: validateAnchors(e.anchors, at, fail) };
+    const monoContract = e.monoContract !== undefined ? validateMonoContractSchema(e.monoContract, `${source}: ssot ${at}.monoContract`) : null;
+    return { id: e.id, doc: e.doc, diagram: e.diagram ?? null, repo, watch, ignore, mode, check: e.check ?? null, anchors: validateAnchors(e.anchors, at, fail), monoContract };
   });
   return { entries, repos };
 }
 
-export function resolveJsonPointer(doc, pointer) {
+function resolveJsonPointer(doc, pointer) {
   let cur = doc;
   if (pointer !== "") {
     for (const rawTok of pointer.slice(1).split("/")) {
@@ -176,30 +182,20 @@ function parseSyncRow(line, lineNo, source) {
   return { row };
 }
 
-export function validateSyncLines(text, source = SSOT_SYNC) {
-  const errors = [];
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i]) continue;
-    const parsed = parseSyncRow(lines[i], i + 1, source);
-    if (parsed.error) errors.push({ line: i + 1, detail: parsed.error });
+function scanSyncLines(text, source, strict) {
+  const out = [];
+  for (const [i, line] of text.split("\n").entries()) {
+    if (!line) continue;
+    const parsed = parseSyncRow(line, i + 1, source);
+    if (parsed.error) { if (strict) throw new SsotConfigError(parsed.error); out.push({ line: i + 1, detail: parsed.error }); }
+    else if (strict) out.push(parsed.row);
   }
-  return errors;
+  return out;
 }
+const validateSyncLines = (text, source = SSOT_SYNC) => scanSyncLines(text, source, false);
+export const parseSyncRows = (text, source = SSOT_SYNC) => scanSyncLines(text, source, true);
 
-export function parseSyncRows(text, source = SSOT_SYNC) {
-  const rows = [];
-  const lines = text.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i]) continue;
-    const parsed = parseSyncRow(lines[i], i + 1, source);
-    if (parsed.error) throw new SsotConfigError(parsed.error);
-    rows.push(parsed.row);
-  }
-  return rows;
-}
-
-export function readSyncRows(records) {
+function readSyncRows(records) {
   if (!records || gitRaw(records, ["cat-file", "-e", `HEAD:${SSOT_SYNC}`]).status !== 0) return [];
   const show = gitRaw(records, ["show", `HEAD:${SSOT_SYNC}`]);
   if (show.status !== 0) throw new SsotConfigError(`cannot read HEAD:${SSOT_SYNC} from ${records}: ${show.stderr.trim()}`);
@@ -261,9 +257,9 @@ function requireConfigFile(configFile) {
 
 export function checkSsot({ product, records = null, configFile, ssot, sha, strict = false, runChecks = true }) {
   if (ssot === undefined)
-    return { configured: false, sha: sha ?? null, strict: Boolean(strict), ok: true, rung2Ok: true, rung3Ok: true, failures: [], drift: [], entries: [] };
+    return { configured: false, sha: sha ?? null, strict: Boolean(strict), ok: true, rung2Ok: true, rung3Ok: true, failures: [], drift: [], warnings: [], entries: [] };
   const absConfig = requireConfigFile(configFile);
-  const failures = [], drift = [], entries = [];
+  const failures = [], drift = [], warnings = [], entries = [];
   let parsed, fullSha, syncRows;
   try {
     parsed = validateSsotSchema(ssot, absConfig);
@@ -271,7 +267,7 @@ export function checkSsot({ product, records = null, configFile, ssot, sha, stri
     syncRows = readSyncRows(records);
   } catch (e) {
     failures.push({ entryId: null, kind: "config-error", detail: e.message });
-    return { configured: true, sha: fullSha ?? sha ?? null, strict: Boolean(strict), ok: false, rung2Ok: false, rung3Ok: true, failures, drift, entries };
+    return { configured: true, sha: fullSha ?? sha ?? null, strict: Boolean(strict), ok: false, rung2Ok: false, rung3Ok: true, failures, drift, warnings, entries };
   }
   const baseDir = dirname(absConfig);
   const extRepos = new Map();
@@ -280,13 +276,13 @@ export function checkSsot({ product, records = null, configFile, ssot, sha, stri
     catch (e) { failures.push({ entryId: null, kind: "repo-error", repo: name, detail: e.message }); }
   }
   for (const entry of parsed.entries) {
-    const ef = [];
+    const ef = [], monoDrift = [];
     let docText = null, docGitTop = product, docTreePath = entry.doc, docHeadSha = fullSha, docPrefix = "";
     if (entry.repo !== "product") {
       const ext = extRepos.get(entry.repo);
       if (!ext) { entries.push({ id: entry.id, doc: entry.doc, repo: entry.repo, mode: entry.mode, status: "failed" }); continue; }
       docGitTop = ext.gitTop; docPrefix = ext.prefix; docTreePath = ext.prefix ? `${ext.prefix}/${entry.doc}` : entry.doc;
-      try { assertNoDiskSymlinkEscape(ext.root, entry.doc); docHeadSha = fullShaNoReplace(docGitTop, "HEAD"); }
+      try { assertNoDiskSymlinkEscape(ext.root, entry.doc); if (entry.diagram) assertNoDiskSymlinkEscape(ext.root, entry.diagram); docHeadSha = fullShaNoReplace(docGitTop, "HEAD"); }
       catch (e) { ef.push({ entryId: entry.id, kind: "repo-error", doc: entry.doc, repo: entry.repo, detail: e.message }); }
     }
     if (!ef.length) {
@@ -295,6 +291,12 @@ export function checkSsot({ product, records = null, configFile, ssot, sha, stri
       else docText = readDoc.content;
     }
     if (docText !== null && entry.anchors.length) ef.push(...checkAnchors(entry, docText, product, fullSha));
+    if (docText !== null && (entry.diagram || entry.monoContract)) {
+      const diagPath = entry.diagram ? (docPrefix ? `${docPrefix}/${entry.diagram}` : entry.diagram) : null;
+      const diagRead = diagPath ? readCommittedRegularFile(docGitTop, docHeadSha, diagPath) : null;
+      const mc = verifyMonoContract({ product, records, extRepos, sha: fullSha, entry, monoText: docText, drawioText: diagRead?.ok ? diagRead.content : null });
+      ef.push(...mc.failures); monoDrift.push(...mc.drift); warnings.push(...mc.warnings);
+    }
     if (docText !== null && runChecks && entry.check) {
       const ce = runEntryCheck(entry, { product, sha: fullSha, docGitTop, docHeadSha, docPrefix });
       if (ce) ef.push(ce);
@@ -302,10 +304,11 @@ export function checkSsot({ product, records = null, configFile, ssot, sha, stri
     failures.push(...ef);
     const driftItem = ef.length ? null : detectDrift(entry, { product, fullSha, docGitTop, docTreePath, syncRows });
     if (driftItem) drift.push(driftItem);
-    entries.push({ id: entry.id, doc: entry.doc, repo: entry.repo, mode: entry.mode, status: ef.length ? "failed" : driftItem ? "drift" : "ok" });
+    if (monoDrift.length) drift.push(...monoDrift);
+    entries.push({ id: entry.id, doc: entry.doc, repo: entry.repo, mode: entry.mode, status: ef.length ? "failed" : (driftItem || monoDrift.length) ? "drift" : "ok" });
   }
   const rung2Ok = !failures.length, rung3Ok = !drift.length;
-  return { configured: true, sha: fullSha, strict: Boolean(strict), ok: rung2Ok && (!strict || rung3Ok), rung2Ok, rung3Ok, failures, drift, entries };
+  return { configured: true, sha: fullSha, strict: Boolean(strict), ok: rung2Ok && (!strict || rung3Ok), rung2Ok, rung3Ok, failures, drift, warnings, entries };
 }
 
 export function attestSsot({ product, records, configFile, ssot, id, sha, disposition, by, reason, round, indexOfTree, layoutText }) {
@@ -331,6 +334,12 @@ export function attestSsot({ product, records, configFile, ssot, id, sha, dispos
   }
   const docCheck = readCommittedRegularFile(docGitTop, docRepoSha, docTreePath);
   if (!docCheck.ok) throw new SsotConfigError(`cannot attest ${entry.id}: ${docCheck.error}`);
+  if (disposition === "no-contract-change" && entry.monoContract) {
+    const mc = verifyMonoContract({ product, records, extRepos: null, sha: productSha, entry, monoText: docCheck.content, drawioText: null });
+    const blocked = mc.drift.filter(d => MONO_DRIFT_KINDS.has(d.kind));
+    if (blocked.length)
+      throw new SsotConfigError(`cannot attest "no-contract-change" for "${entry.id}": ${blocked.map(d => d.detail).join("; ")}`);
+  }
   const row = { id: entry.id, productSha, docRepoSha, disposition, entryDigest: entryDigest(entry),
     ...(disposition === "updated" ? { docBlobSha: docCheck.blobSha } : {}),
     reason: reason.trim(), by: by.trim(), ...(round !== undefined ? { round } : {}),
@@ -360,17 +369,22 @@ export const ssotCheckCommand = (configFile, sha, { strict = false } = {}) =>
   node("ssot-check.mjs", "check", "--config", configFile, ...(sha ? ["--sha", sha] : []), ...(strict ? ["--strict"] : []));
 
 const samplePaths = d => d.changedPaths.slice(0, MAX_SUMMARY_PATHS).join(", ") || d.reason || "no sync receipt";
+const driftLabel = d => MONO_DRIFT_KINDS.has(d.kind) ? `[${d.kind}] ${d.id}: ${d.detail}` : `${d.id} (${d.doc}, ${d.mode}, ${d.behindCommits} commit(s): ${samplePaths(d)})`;
 
 export function formatSsotRefusal(result) {
   const parts = [];
   if (result.failures.length) parts.push(`SSOT Rung-2 failed: ${result.failures.map(f => f.detail).join("; ")}`);
   if (result.strict && result.drift.length)
-    parts.push(`SSOT Rung-3 ssot-drift (${result.drift.length}): ${result.drift.map(d => `${d.id} (${d.doc}, ${d.mode}, ${d.behindCommits} commit(s): ${samplePaths(d)})`).join("; ")}`);
+    parts.push(`SSOT Rung-3 ssot-drift (${result.drift.length}): ${result.drift.map(driftLabel).join("; ")}`);
   return parts.join(" | ");
 }
 
-export const ssotDriftWarnings = result => result.drift.map(d =>
-  `Warning: ssot-drift ${d.id} (${d.doc}, ${d.mode}) behind by ${d.behindCommits} commit(s): ${samplePaths(d)}`);
+export const ssotDriftWarnings = result => [
+  ...result.drift.map(d => MONO_DRIFT_KINDS.has(d.kind)
+    ? `Warning: ${d.kind} ${d.id}: ${d.detail}`
+    : `Warning: ssot-drift ${d.id} (${d.doc}, ${d.mode}) behind by ${d.behindCommits} commit(s): ${samplePaths(d)}`),
+  ...(result.warnings ?? []).map(w => `Warning: ${w.code ?? w.kind} (${w.doc ?? w.entryId ?? "ssot"}): ${w.detail}`),
+];
 
 export function ssotDriftAlarms({ product, records, configFile, ssot, sha, at = 0 }) {
   if (ssot === undefined) return [];
@@ -379,8 +393,8 @@ export function ssotDriftAlarms({ product, records, configFile, ssot, sha, at = 
   return [
     ...res.failures.map(f => ({ type: "ssot-drift", key: `ssot-gate:${f.entryId ?? "config"}`, count: 1, at,
       message: `SSOT Rung-2 failure (${f.entryId ?? "config"}): ${f.detail}`, evidence: { ...f, command: cmd } })),
-    ...res.drift.map(d => ({ type: "ssot-drift", key: `ssot-drift:${d.id}`, count: d.behindCommits, at,
-      message: `SSOT ${d.id} (${d.doc}, ${d.mode}) drifted behind by ${d.behindCommits} commit(s): ${samplePaths(d)}`, evidence: { ...d, command: cmd } })),
+    ...res.drift.map(d => ({ type: "ssot-drift", key: MONO_DRIFT_KINDS.has(d.kind) ? `${d.kind}:${d.id}` : `ssot-drift:${d.id}`, count: d.behindCommits || 1, at,
+      message: MONO_DRIFT_KINDS.has(d.kind) ? `SSOT ${d.kind} (${d.id}): ${d.detail}` : `SSOT ${d.id} (${d.doc}, ${d.mode}) drifted behind by ${d.behindCommits} commit(s): ${samplePaths(d)}`, evidence: { ...d, command: cmd } })),
   ];
 }
 
@@ -389,12 +403,12 @@ export function ssotNextSummary(cfg, configFile, sha) {
   const res = checkSsot({ product: cfg.product, records: cfg.records, configFile, ssot: cfg.ssot, sha, strict: true, runChecks: false });
   if (res.ok) return { ok: true, action: null, convergenceReason: null };
   const cmd = ssotCheckCommand(configFile, res.sha, { strict: true });
-  const ids = [...res.failures.map(f => f.entryId ?? "config"), ...res.drift.map(d => d.id)];
+  const ids = [...new Set([...res.failures.map(f => f.entryId ?? "config"), ...res.drift.map(d => d.id)])];
   return {
     ok: false,
     action: { title: `ssot-drift / SSOT sync required (${ids.join(", ")})`, steps: [
       ...res.failures.map(f => `Rung-2 failure (${f.entryId ?? "config"}): ${f.detail}`),
-      ...res.drift.map(d => `ssot-drift ${d.id} (${d.doc}, ${d.mode}): ${d.behindCommits} commit(s) behind — ${samplePaths(d)}`),
+      ...res.drift.map(d => MONO_DRIFT_KINDS.has(d.kind) ? `${d.kind} ${d.id}: ${d.detail}` : `ssot-drift ${d.id} (${d.doc}, ${d.mode}): ${d.behindCommits} commit(s) behind — ${samplePaths(d)}`),
       "Update the governing authority doc or record a one-shot no-contract-change attestation for this exact SHA:", cmd] },
     convergenceReason: `unresolved ssot-drift or Rung-2 failure on ${res.sha.slice(0, DISPLAY_SHA_LEN)}: ${ids.join(", ")} (ssot-check.mjs --strict)`,
   };
@@ -403,46 +417,29 @@ export function ssotNextSummary(cfg, configFile, sha) {
 export function renderSsotStatusMarkdown(cfg, { configFile, sha }) {
   if (!cfg || !Object.hasOwn(cfg, "ssot")) return null;
   let res;
-  try {
-    res = checkSsot({ product: cfg.product, records: cfg.records, configFile, ssot: cfg.ssot, sha, strict: false, runChecks: false });
-  } catch (e) {
-    const msg = String(e?.message ?? e).split("\n")[0];
+  try { res = checkSsot({ product: cfg.product, records: cfg.records, configFile, ssot: cfg.ssot, sha, strict: false, runChecks: false }); }
+  catch (e) {
     return {
-      ok: false,
-      summary: `evaluation error: ${msg}`,
-      markdown: [
-        "# SSOT Status", "",
-        `- Commit: \`${sha ?? "unknown"}\``,
-        "- Status: error", "",
-        "## Evaluation Error", "",
-        `- ${e?.message ?? e}`, "",
-      ].join("\n"),
+      ok: false, summary: `evaluation error: ${String(e?.message ?? e).split("\n")[0]}`,
+      markdown: ["# SSOT Status", "", `- Commit: \`${sha ?? "unknown"}\``, "- Status: error", "", "## Evaluation Error", "", `- ${e?.message ?? e}`, ""].join("\n"),
     };
   }
   if (!res.configured) return null;
-  const clean = res.entries.filter(e => e.status === "ok");
-  const parts = [];
+  const clean = res.entries.filter(e => e.status === "ok"), parts = [];
   if (res.failures.length) parts.push(`${res.failures.length} rung-2 failure(s): ${[...new Set(res.failures.map(f => f.entryId ?? "config"))].join(", ")}`);
   if (res.drift.length) parts.push(`${res.drift.length} ssot-drift: ${res.drift.map(d => d.id).join(", ")}`);
   parts.push(`${clean.length} clean`);
   const lines = [
-    "# SSOT Status", "",
-    `- Commit: \`${res.sha ?? sha ?? "unknown"}\``,
+    "# SSOT Status", "", `- Commit: \`${res.sha ?? sha ?? "unknown"}\``,
     `- Entries: ${res.entries.length} total (${clean.length} clean, ${res.failures.length} rung-2 failure(s), ${res.drift.length} drift)`,
     "- Scope: read-only snapshot (`runChecks: false`; custom `check` commands are verified by `ssot-check.mjs` and `gated-push.mjs`).",
   ];
-  if (res.failures.length) {
-    lines.push("", "## Rung-2 Failures", "");
-    for (const f of res.failures) lines.push(`- [${f.kind}] \`${f.entryId ?? "config"}\`${f.doc ? ` (\`${f.doc}\`)` : ""}: ${f.detail}`);
-  }
-  if (res.drift.length) {
-    lines.push("", "## Rung-3 Drift (`ssot-drift`)", "");
-    for (const d of res.drift) lines.push(`- \`${d.id}\` (\`${d.doc}\`, repo: \`${d.repo}\`, mode: \`${d.mode}\`, ${d.behindCommits} commit(s) behind): ${d.changedPaths.length ? d.changedPaths.join(", ") : d.reason ?? "no sync receipt"}`);
-  }
-  if (clean.length) {
-    lines.push("", `## Clean Entries (${clean.length})`, "");
-    for (const e of clean) lines.push(`- \`${e.id}\` (\`${e.doc}\`, repo: \`${e.repo}\`, mode: \`${e.mode}\`)`);
-  }
+  if (res.failures.length) lines.push("", "## Rung-2 Failures", "", ...res.failures.map(f => `- [${f.kind}] \`${f.entryId ?? "config"}\`${f.doc ? ` (\`${f.doc}\`)` : ""}: ${f.detail}`));
+  if (res.drift.length) lines.push("", "## Rung-3 Drift (`ssot-drift`)", "", ...res.drift.map(d => MONO_DRIFT_KINDS.has(d.kind)
+    ? `- [${d.kind}] \`${d.id}\` (\`${d.doc}\`): ${d.detail}`
+    : `- \`${d.id}\` (\`${d.doc}\`, repo: \`${d.repo}\`, mode: \`${d.mode}\`, ${d.behindCommits} commit(s) behind): ${d.changedPaths.length ? d.changedPaths.join(", ") : d.reason ?? "no sync receipt"}`));
+  if (res.warnings?.length) lines.push("", "## Warnings", "", ...res.warnings.map(w => `- [${w.code ?? w.kind}] \`${w.entryId ?? "ssot"}\`${w.doc ? ` (\`${w.doc}\`)` : ""}: ${w.detail}`));
+  if (clean.length) lines.push("", `## Clean Entries (${clean.length})`, "", ...clean.map(e => `- \`${e.id}\` (\`${e.doc}\`, repo: \`${e.repo}\`, mode: \`${e.mode}\`)`));
   if (!res.ok || res.drift.length) lines.push("", "## Verify", "", `\`${ssotCheckCommand(configFile, res.sha, { strict: true })}\``);
   return { ok: res.ok && !res.drift.length, summary: parts.join("; "), markdown: `${lines.join("\n")}\n` };
 }

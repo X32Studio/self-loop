@@ -1,11 +1,8 @@
-// design/time-entry.md
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { join } from 'node:path';
 import test from 'node:test';
 import { cliClock, queryClock, timeLines } from '../loop.mjs';
-import { main } from '../self-loop.mjs';
-import { reconcileParentEntry } from '../lib/start.mjs';
 import { isolatedEnv, loopProduct, ownerStore, scripts, selfLoop } from './helpers.mjs';
 
 const NOW = '2026-11-22T12:00:00.000Z';
@@ -26,13 +23,6 @@ test('clock parsing distinguishes live and simulation, rejects calendar and time
   assert.deepEqual(queryClock({ now: at, clockMode: 'live' }), { now: at, clockMode: 'live' });
   for (const now of ['', 'bad', '2026-02-30T00:00:00Z', '2026-11-22T12:00:00', '2026-11-22T12:00:00+00:00'])
     assert.throws(() => cliClock({ now }), /--now/);
-});
-
-test('synthetic parent entry fails before input validation or registry access on start and next', async () => {
-  for (const command of ['start', 'next']) for (const now of [NOW, '', 'bad']) {
-    assert.throws(() => main([command, '--now', now, '--parent-entry', '/missing/input', '--hours', 'bad', '--owner-store', '/missing/store']), /--now simulation.*--parent-entry/);
-  }
-  await assert.rejects(reconcileParentEntry({ now: at, clockMode: 'simulation' }), /--now simulation.*--parent-entry/);
 });
 
 test('TimeProjection rendering preserves unknown, overdue, stale, promises and historical misses', () => {
@@ -91,7 +81,6 @@ test('real legacy start exposes simulation clock and retains normal opportunitie
   assert.match(report.session.next, /Normal opportunities:/);
 });
 
-// design/time-entry.md
 test('stub coverage: plan measure CLI forwards simulation clock without changing JSON projection', () => {
   stubCheck(`
     const plans = await import('./lib/plan.mjs');

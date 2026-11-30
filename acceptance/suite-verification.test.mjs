@@ -144,9 +144,13 @@ test("R6-A28 a green normal parent receipt does not hide a child VERSION rejecte
   const p = versionWorld(t, { failTip: true });
   status(p.suite(), 0);
   p.editTip();
+  const tipSha = p.w.git(p.product, "rev-parse", "HEAD");
+  const tipTree = p.w.git(p.product, "rev-parse", `${tipSha}^{tree}`);
   const result = p.version(["release"]);
-  assert.notEqual(result.status, 0);
-  assert.match(output(result), /suite is not green|test.*fail|VERSION is rejected/i);
+  assert.equal(result.status, 2);
+  assert.match(output(result), new RegExp(tipSha.slice(0, 7)));
+  assert.match(output(result), new RegExp(tipTree));
+  assert.match(output(result), /\bsuite\b/i);
   assert.equal(p.refs(), "");
   assert.deepEqual(p.runs(), [p.versions.parent, p.versions.higher]);
 });
@@ -213,7 +217,7 @@ test("R6-A32 fresh · flow: D-0064 T6 pre-commit fast-passes VERSION and docs/*.
   p.w.git(p.product, "add", "VERSION", "scripts/test/probe.test.mjs");
   const brokenCommit = commit("Broken code alongside VERSION");
   assert.notEqual(brokenCommit.status, 0);
-  assert.match(brokenCommit.stderr, /staged skill tests failed/);
+  assert.match(brokenCommit.stderr, /^pre-commit: 0\/1 passed, 1 failed/m);
   assert.equal(p.w.git(p.product, "rev-parse", "HEAD"), tipBeforeBroken);
   assert.deepEqual(p.runs(), ["9.9.9"]);
 });

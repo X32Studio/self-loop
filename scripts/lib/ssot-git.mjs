@@ -6,10 +6,10 @@ import { isAbsolute, join, relative, resolve, sep } from "node:path";
 import { isAncestorFast } from "./dag.mjs";
 import { globMatch } from "./plan-globs.mjs";
 
-export const GIT_MAX_BUFFER = 1 << 28;
-export const CHECK_MAX_BUFFER = 1 << 26;
-export const CHECK_TIMEOUT_MS = 10 * 60_000;
-export const MAX_CHECK_OUTPUT_CHARS = 4000;
+const GIT_MAX_BUFFER = 1 << 28;
+const CHECK_MAX_BUFFER = 1 << 26;
+const CHECK_TIMEOUT_MS = 10 * 60_000;
+const MAX_CHECK_OUTPUT_CHARS = 4000;
 export const SHORT_SHA_LEN = 12;
 export const DISPLAY_SHA_LEN = 7;
 

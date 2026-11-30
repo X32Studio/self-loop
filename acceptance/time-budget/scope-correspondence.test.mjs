@@ -1,4 +1,4 @@
-// self-loop-records@7bcdbbf:evidence/0012/brief-r12-scope-acceptance.md
+// D-0030
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -97,7 +97,8 @@ for (const c of cases.filter(c => ['matching', 'missing-required-terminal', 'req
       assert.equal(result.status, 0, result.stderr || result.stdout);
       const text = result.stdout;
       assert.match(text, /Minimum delivery: delivered-on-time · evidence: verified/);
-      assert.match(text, /Continue authorized ready work under existing readiness and quality gates/);
+      assert.match(text, /Suggested time action:/);
+      assert.match(text, /\bready\b/);
       if (c.valid) assert.match(text, /Usable-release ETA \(scope verified\): earliest 2026-11-22T11:00:00.000Z · latest 2026-11-22T11:20:00.000Z/);
       else {
         assert.doesNotMatch(text, /Usable-release ETA \(scope verified\):/);

@@ -39,10 +39,10 @@ function triad(authority = "D-0002") {
 }
 
 async function makeBatchWorld({ agents = null } = {}) {
-  const t3 = p => ({ runner: "t3", provider: p, model: "m" });
+  const paseo = p => ({ runner: "paseo", provider: p, model: "m" });
   const s = await setup({}, {
     owns: { critic: ["test"], actor: ["src"] },
-    agents: agents ?? { critic: t3("codex"), actor: t3("claude"), judge: t3("codex"), reviewer: t3("claude") },
+    agents: agents ?? { critic: paseo("codex"), actor: paseo("claude"), judge: paseo("codex"), reviewer: paseo("claude") },
     recordFiles: {
       "design/spec.md": "# Spec\n\n## v1\n\nContract.\n",
       "owner/B-0001.md": "# B-0001\n\nphase: S5\nfrom: R-0001-reviewer-frame\n\n### 1. Approve?\nOptions: Yes / No\nRecommendation: Yes\n",

@@ -1,5 +1,4 @@
-// Unit and adversarial verification of AWS CodeCommit destination parsing, GRC region resolution,
-// anti-spoofing (including WHATWG/RFC 3986 parser-differential defense), credential redaction, and cross-forge rules.
+// D-0016, D-0052, D-0053, F-0013
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
@@ -80,7 +79,6 @@ test("AC-08 & AC-09: regionless GRC botocore precedence, AWS_REGION disagreement
     return { ...env, ...extra };
   };
 
-  // AC-08: AWS_REGION disagrees with profile work region -> DestinationError, zero sts/codebuild calls, profile redacted
   const disagree = ciGreenCli(["--repo", r, "--sha", sha, "--require", "codebuild/verify"], cleanEnv({ AWS_REGION: "eu-west-1" }));
   assert.equal(disagree.status, 2);
   const rd = JSON.parse(disagree.stdout);
@@ -89,7 +87,6 @@ test("AC-08 & AC-09: regionless GRC botocore precedence, AWS_REGION disagreement
   assert.doesNotMatch(rd.error, /\bwork\b/);
   assert.ok(aws.calls().every(c => c.argv[0] === "configure"), "zero sts/codebuild calls on region disagreement");
 
-  // AC-09: AWS_DEFAULT_REGION > profile region > missing > AWS_REGION alone
   aws.clearCalls();
   const defRes = JSON.parse(ciGreenCli(["--repo", r, "--sha", sha, "--require", "codebuild/verify"], cleanEnv({ AWS_DEFAULT_REGION: "us-west-2" })).stdout);
   assert.deepEqual([defRes.region, defRes.host], ["us-west-2", "git-codecommit.us-west-2.amazonaws.com"]);
@@ -100,8 +97,10 @@ test("AC-08 & AC-09: regionless GRC botocore precedence, AWS_REGION disagreement
 
   aws.serve({ account: ACCOUNT, profiles: {}, projects: {}, builds: {} });
   const noneRes = JSON.parse(ciGreenCli(["--repo", r, "--sha", sha, "--require", "codebuild/verify"], cleanEnv({})).stdout);
+  assert.equal(noneRes.ok, false);
   assert.equal(noneRes.ci, "unknown");
-  assert.match(noneRes.error, /could not be resolved/);
+  assert.match(noneRes.error, /AWS region/);
+  assert.match(noneRes.error, /codecommit:\/\/\*\*\*@MyRepo/);
   assert.doesNotMatch(noneRes.error, /\bwork\b/);
 
   const onlyAwsRegion = JSON.parse(ciGreenCli(["--repo", r, "--sha", sha, "--require", "codebuild/verify"], cleanEnv({ AWS_REGION: "us-east-1" })).stdout);
@@ -124,7 +123,6 @@ test("AC-10: malformed GRC profiles fail parseDestination and leak nothing throu
 
 test("AC-29 & B1: spoofed, malformed, backslash/control/whitespace parser-differential URLs return null and invoke zero aws/gh calls", () => {
   const hostile = [
-    // B1 parser-differential URLs (WHATWG vs RFC 3986 / curl / Git)
     "https://git-codecommit.us-east-1.amazonaws.com\\@127.0.0.1:9/v1/repos/MyRepo",
     "https://\\git-codecommit.us-east-1.amazonaws.com/v1/repos/MyRepo",
     "https://git-code\tcommit.us-east-1.amazonaws.com/v1/repos/MyRepo",
@@ -133,7 +131,6 @@ test("AC-29 & B1: spoofed, malformed, backslash/control/whitespace parser-differ
     "ssh://APKA123@git-codecommit.us-east-1.amazonaws.com\\@127.0.0.1/v1/repos/MyRepo",
     "codecommit://My\\Repo",
     "APKA123@git-codecommit.us-east-1.amazonaws.com:v1/repos/My\\Repo",
-    // Spoofing, non-default ports, partitions, traversal, percent-encoding, query/fragment, ext::, invalid regions
     "https://git-codecommit.us-east-1.amazonaws.com.evil.example/v1/repos/MyRepo",
     "https://evil-git-codecommit.us-east-1.amazonaws.com/v1/repos/MyRepo",
     "http://git-codecommit.us-east-1.amazonaws.com/v1/repos/MyRepo",
@@ -153,7 +150,6 @@ test("AC-29 & B1: spoofed, malformed, backslash/control/whitespace parser-differ
     "codecommit::bad_region://r",
     "codecommit::us-iso-east-1://r",
     "codecommit::eusc-de-east-1://r",
-    // J1: official git-remote-codecommit forwards repo verbatim without stripping .git; AWS forbids repo names ending in .git
     "codecommit::us-east-1://MyRepo.git",
     "codecommit::us-east-1://work@MyRepo.git/",
     "codecommit://MyRepo.git",
@@ -173,7 +169,6 @@ test("AC-29 & B1: spoofed, malformed, backslash/control/whitespace parser-differ
     assert.equal(parsed.ci, "unknown", url);
     assert.equal(parsed.ok, false, url);
   }
-  // Control chars rejected by parseDestination as well (not storable in git config newline-delimited)
   assert.equal(parseDestination("https://git-code\r\ncommit.us-east-1.amazonaws.com/v1/repos/MyRepo"), null);
   assert.equal(parseDestination("https://git-code\x00commit.us-east-1.amazonaws.com/v1/repos/MyRepo"), null);
   assert.deepEqual(aws.calls(), []);
@@ -198,7 +193,6 @@ test("AC-30: credential redaction covers all scheme:// authorities (including gi
   git(r, "remote", "set-url", "--add", "--push", "origin", "codecommit::us-east-1://secretprof@MyRepo");
   assert.throws(() => pushDestination(r), e => e instanceof DestinationError && !e.message.includes("APKASECRETKEY123456") && !e.message.includes("secretprof"));
 
-  // Unsupported git+ssh:// scheme still redacts SSH key ID in DestinationError / ci-green output
   const { r: r2, sha: sha2 } = makeRepo("git+ssh://APKASECRETKEY123456@git-codecommit.us-east-1.amazonaws.com/v1/repos/MyRepo");
   const out2 = JSON.parse(ciGreenCli(["--repo", r2, "--sha", sha2, "--require", "codebuild/verify"], process.env).stdout);
   assert.equal(out2.ci, "unknown");

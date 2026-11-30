@@ -163,9 +163,6 @@ function resolveAgentPreset({
   if (explicitRunner && !isPreparedRunner(explicitRunner) && hasProvider) {
     throw new UsageError(`--provider requires a prepared runner (${PREPARED_RUNNERS.join(" or ")}), got ${JSON.stringify(explicitRunner)}`);
   }
-  if (explicitRunner === "t3" && cleanProvider === "better-paseo-antigravity") {
-    throw new UsageError('provider "better-paseo-antigravity" requires harness "paseo"');
-  }
 
   let defaultIndependence = null;
   let agents;
@@ -183,15 +180,8 @@ function resolveAgentPreset({
       judge: { runner: explicitRunner },
       reviewer: { runner: explicitRunner === "codex" ? "claude" : explicitRunner },
     };
-  } else if (explicitRunner === "t3" && !hasProvider) {
-    agents = {
-      critic: { runner: "t3", provider: "codex" },
-      actor: { runner: "t3", provider: "claude" },
-      judge: { runner: "t3", provider: "codex" },
-      reviewer: { runner: "t3", provider: "claude" },
-    };
   } else if ((explicitRunner === "paseo" && !hasProvider) || (hasProvider && isAntigravityProvider(cleanProvider))) {
-    const resolvedRunner = explicitRunner ?? (cleanProvider === "better-paseo-antigravity" ? "paseo" : "t3");
+    const resolvedRunner = explicitRunner ?? "paseo";
     const resolvedProvider = cleanProvider ?? "better-paseo-antigravity";
     defaultIndependence = "model";
     agents = Object.fromEntries(
@@ -201,7 +191,7 @@ function resolveAgentPreset({
       ]),
     );
   } else {
-    const resolvedRunner = explicitRunner ?? "t3";
+    const resolvedRunner = explicitRunner ?? "paseo";
     agents = Object.fromEntries(
       ["critic", "actor", "judge", "reviewer"].map(role => [
         role,
@@ -239,7 +229,7 @@ function buildLoopConfig({ productField, branch, protectedBranches, workDir, pre
     },
     owns: {
       critic: [],
-      actor: ["GLOSSARY.md", "EXPERIENCE.md"],
+      actor: ["GLOSSARY.md", "EXPERIENCE.md", "docs/MONO.md", "docs/architecture.drawio"],
     },
     agents: preset.agents,
     setup: [],
@@ -248,6 +238,10 @@ function buildLoopConfig({ productField, branch, protectedBranches, workDir, pre
       suite: "",
       require: [],
       remote: "origin",
+    },
+    antiRotRatchet: {
+      enabled: true,
+      volume: { maxTestToProdRatio: 1.8, maxOversizedTests: 0, maxOversizedFixtures: 0 },
     },
   };
 }

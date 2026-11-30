@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 import { JUDGE_FRAME_STEP } from "./cadence.mjs";
-import { criticContradictedByTrajectory, criticConvergedAccepted, judgeAccepted } from "./ci.mjs";
+import { criticContradictedByTrajectory, criticConvergedAccepted, judgeAccepted, withVerifiedArchivedHistory } from "./ci.mjs";
 import { hasCommitFast, isAncestorFast, parentsOfFast } from "./dag.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
 import { recordsSnapshot } from "./records-commit.mjs";
@@ -209,8 +209,9 @@ export function evaluateCertifiedWaveCoverage({
   allRows = null, isAncestor: ancFn = null, requireActor = true, leadPaths = null, allowPreTrajectoryPriors = false,
   criticAllows = null, evaluateJudge = true,
 }) {
-  const resolvedSnap = snap ?? (!files && records ? recordsSnapshot(records, revision) : null);
-  const fileSet = files ?? resolvedSnap?.files ?? new Set(), readFile = read ?? resolvedSnap?.read ?? (() => "");
+  const baseSnap = snap ?? (records ? (files ? { head: revision, files, read: read ?? recordsSnapshot(records, revision).read } : recordsSnapshot(records, revision)) : null);
+  const resolvedSnap = baseSnap && records ? withVerifiedArchivedHistory(records, baseSnap) : baseSnap;
+  const fileSet = resolvedSnap?.files ?? files ?? new Set(), readFile = resolvedSnap?.read ?? read ?? (() => "");
   const merged = readLoopConfig({ cfg, records, snap: { read: readFile } }), pol = validateJudgeIndependence(merged.judgeIndependence);
   if (!pol.ok) return { ok: false, policy: null, baseline: null, judgedCommit: targetCommit, priorConverged: [], actors: [], problem: pol.error };
   const mv = validateModelVendors(merged.modelVendors);
@@ -390,7 +391,7 @@ function evaluateWaveGate({ repo, records, snap, handoffs, rows, windows, commit
 export function verifyWaveGate({ repo, records, sha, branch, cfg = null }) {
   const full = commitOf(repo, sha);
   if (!full) return { required: true, ok: false, missing: ["commit"], reasons: [`${sha} is not a commit in ${repo}`] };
-  const snap = records ? recordsSnapshot(records) : null, merged = readLoopConfig({ cfg, records, snap });
+  const snap = records ? withVerifiedArchivedHistory(records, recordsSnapshot(records)) : null, merged = readLoopConfig({ cfg, records, snap });
   const pol = validateJudgeIndependence(merged.judgeIndependence);
   if (!pol.ok) return { required: true, ok: false, missing: ["judgeIndependence"], reasons: [pol.error] };
   const mv = validateModelVendors(merged.modelVendors);
@@ -417,7 +418,7 @@ export function verifyProvenance({ repo, records, sha, branch = null, cfg = null
   if (!full) return result(false, { reasons: [`${sha} is not a commit in ${repo}`] });
   let snap = null;
   if (records) {
-    try { snap = recordsSnapshot(records); }
+    try { snap = withVerifiedArchivedHistory(records, recordsSnapshot(records)); }
     catch (e) { return result(false, { sha: full, reasons: [`cannot read records ${records}: ${e.message}`] }); }
   }
   const merged = readLoopConfig({ cfg, records, snap }), pol = validateJudgeIndependence(merged.judgeIndependence);

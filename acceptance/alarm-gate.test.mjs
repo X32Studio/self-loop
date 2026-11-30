@@ -7,7 +7,7 @@ import { has, json, jsonOutput, jsonl, output, put, status, world } from "./fixt
 
 const history = JSON.parse(readFileSync(new URL("./fixtures/round5-replay.json", import.meta.url), "utf8"));
 const handoffPath = "metrics/handoffs.jsonl";
-const t3 = { runner: "t3", provider: "codex" };
+const paseo = { runner: "paseo", provider: "codex" };
 const trigger = "2026-11-21T18:00:00Z";
 const earlier = "2026-11-21T17:00:00Z";
 const later = "2026-11-21T19:00:00Z";
@@ -50,7 +50,7 @@ function callWorld(t, { clock } = {}) {
     "loop.json": json({
       phase: "v1", branch: "main", product, records, workDir,
       briefs: Object.fromEntries(roles.map(role => [role, `engines/${role}.md`])),
-      agents: { critic: t3, actor: t3, judge: t3, reviewer: { runner: "claude" } },
+      agents: { critic: paseo, actor: paseo, judge: paseo, reviewer: { runner: "claude" } },
     }),
     "decisions/D-0001.md": "# D-0001 Replay authority\n\nid: D-0001\nby: owner\nstatus: active\n",
     "purpose/P-0001.md": "# P-0001 The phase progresses\n\nstatus: active\n",

@@ -146,12 +146,12 @@ test('ordinary next and start forward committed opportunities alongside existing
   const store=ownerStore([{name:'fixture',records:p.records}],{dir:join(root,'store'),bound:ROOMY});
   const env=isolatedEnv({SELF_LOOP_OWNER_STORE:store});
   const next=selfLoop(['next','--config',join(p.records,'loop.json')],{env,cwd:p.product});
-  assert.equal(next.status,0,next.stderr);assert.match(next.stdout,/Normal opportunities: pending/);assert.match(next.stdout,/pending\/absent/);assert.match(next.stdout,/building features without a recorded running call/);
+  assert.equal(next.status,0,next.stderr);assert.match(next.stdout,/Normal opportunities: pending/);assert.match(next.stdout,/pending\/absent/);assert.match(next.stdout,/building features.*running call/);
   write(manifestPath,'uncommitted bad bytes');
   const start=selfLoop(['start','--json'],{env,cwd:p.product});assert.equal(start.status,0,start.stderr);
   const report=JSON.parse(start.stdout);assert.equal(report.session.error,null);const section=text=>text.slice(text.indexOf("Normal opportunities:"),text.indexOf("\n\n-",text.indexOf("Normal opportunities:")));
   assert.equal(section(report.session.next),section(next.stdout));
-  assert.match(report.session.next,/building features without a recorded running call/);
+  assert.match(report.session.next,/building features.*running call/);
 });
 test('reordering physical JSONL rows revises moved clauses but preserves a separate unchanged blob', async t => {
   const {normalOpportunities}=await import('../lib/normal-entry.mjs');
@@ -218,12 +218,12 @@ test('snapshot repair: actual next/start recover the same version after a consum
   const check=state=>{
     const next=selfLoop(['next','--config',join(f.records,'loop.json')],{env,cwd:p.product});
     assert.equal(next.status,0,next.stderr); assert.match(next.stdout,new RegExp(`Normal opportunities: ${state}`));
-    assert.match(next.stdout,/building features without a recorded running call/);
+    assert.match(next.stdout,/building features.*running call/);
     const start=selfLoop(['start','--json'],{env,cwd:p.product});
     assert.equal(start.status,0,start.stderr); const report=JSON.parse(start.stdout);assert.equal(report.session.error,null);
     const section=text=>text.slice(text.indexOf('Normal opportunities:'),text.indexOf('\n\n-',text.indexOf('Normal opportunities:')));
     assert.equal(section(report.session.next),section(next.stdout));
-    assert.match(report.session.next,/building features without a recorded running call/);
+    assert.match(report.session.next,/building features.*running call/);
   };
   check('accounted');
   f.manifest.dispositions=[{...d,consumer:{...d.consumer,clauseSha256:'0'.repeat(64)}}];f.publish();

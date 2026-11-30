@@ -1,5 +1,5 @@
 // F-0009, D-0052, D-0060, R-0032-reviewer-architecture, design/antigravity-harness.md#adapter
-import { existsSync, readdirSync, statSync } from "node:fs";
+import { existsSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
@@ -55,7 +55,6 @@ const ANTIGRAVITY_NATIVE_DELEGATION_TOOLS = new Set([
 ]);
 
 // F-0008, F-0009, D-0060, D-0062, D-0066, design/mandatory-control-plane.md#2
-const T3_DELEGATION_BASES = ["delegate_task", "t3_thread_launch", "create_threads"];
 export const ANTIGRAVITY_DELEGATION_TOOLS = new Set([
   "invoke_subagent",
   "run_workflow",
@@ -63,29 +62,13 @@ export const ANTIGRAVITY_DELEGATION_TOOLS = new Set([
   "create_agent",
   "mcp_paseo_create_agent",
   "mcp__paseo__create_agent",
-  ...T3_DELEGATION_BASES.flatMap(base => [base, `mcp_t3-code_${base}`, `mcp__t3-code__${base}`]),
-]);
-
-export const T3_MCP_TOOL_PREFIX = /^(?:mcp_t3[-_]code_|mcp__t3[-_]code__)(.+)$/;
-
-// F-0009, design/antigravity-harness.md#audit
-const T3_MCP_READ_ONLY_ALLOWLIST = new Set([
-  "t3_thread_read", "t3_thread_list", "t3_thread_search", "t3_project_list", "t3_project_read",
-  "t3_environment_read", "t3_environment_links", "t3_worktree_status", "t3_worktree_list",
-  "list_scheduled_tasks", "orchestrator_capabilities", "pull_request_read", "pull_request_list",
-  "ci_logs", "list_issues", "read_issue", "list_thread_pull_requests", "list_thread_issues",
-  "read_pull_request_guide", "t3_preview_list", "preview_status", "html_preview",
 ]);
 
 export function isDisallowedRoleTool(name) {
   if (typeof name !== "string" || !name) return false;
   const trimmed = name.trim();
   if (!trimmed) return false;
-  if (ANTIGRAVITY_NATIVE_DELEGATION_TOOLS.has(trimmed) || trimmed === "create_agent") return true;
-  if (PASEO_MCP_TOOL_PREFIX.test(trimmed)) return true;
-  const m = T3_MCP_TOOL_PREFIX.exec(trimmed);
-  if (m) return !T3_MCP_READ_ONLY_ALLOWLIST.has(m[1]);
-  return false;
+  return ANTIGRAVITY_NATIVE_DELEGATION_TOOLS.has(trimmed) || trimmed === "create_agent" || PASEO_MCP_TOOL_PREFIX.test(trimmed);
 }
 
 const TOOL_CALL_ARG_KEYS = Object.freeze(["args", "arguments", "argumentsJson"]);
@@ -102,32 +85,6 @@ export function geminiHome(env = process.env, home = env?.HOME || homedir()) {
     : join(home, ".gemini");
 }
 
-function t3Home(env = process.env, home = env?.HOME || homedir()) {
-  if (env?.T3CODE_HOME === "") return null;
-  return env?.T3CODE_HOME !== undefined ? resolve(env.T3CODE_HOME) : join(home, ".t3");
-}
-
-export function t3AntigravityInstances({ env = process.env, home = env?.HOME || homedir() } = {}) {
-  const t3 = t3Home(env, home);
-  if (!t3) return [];
-  const base = join(t3, "userdata", "providers", "antigravity");
-  if (!existsSync(base)) return [];
-  let entries;
-  try { entries = readdirSync(base, { withFileTypes: true }); } catch { return []; }
-  return entries
-    .filter(e => e.isDirectory())
-    .sort((a, b) => a.name.localeCompare(b.name))
-    .map(e => {
-      const root = join(base, e.name);
-      return {
-        id: e.name,
-        root,
-        hooksFile: join(root, "config", "hooks.json"),
-        appDataDir: join(root, "antigravity-acp"),
-      };
-    });
-}
-
 export function antigravityAppDirs({ env = process.env, home = env?.HOME || homedir() } = {}) {
   const candidates = [];
   if (env?.ANTIGRAVITY_APP_DATA_DIR) candidates.push(resolve(env.ANTIGRAVITY_APP_DATA_DIR));
@@ -138,7 +95,6 @@ export function antigravityAppDirs({ env = process.env, home = env?.HOME || home
   }
   const gHome = geminiHome(env, home);
   for (const sub of APP_SUBDIRS) candidates.push(join(gHome, sub));
-  for (const inst of t3AntigravityInstances({ env, home })) candidates.push(inst.appDataDir);
   const seen = new Set();
   const out = [];
   for (const dir of candidates) {
@@ -249,45 +205,28 @@ export function readConversationSummaries(appDir, { sqliteLoader = loadSqlite } 
 // F-0009, design/antigravity-harness.md#envelope
 export function unwrapAntigravityUserText(raw) {
   if (typeof raw !== "string") return null;
-  if (!raw.startsWith("<USER_REQUEST>") && !raw.startsWith("<t3_code_instructions>")) return raw;
+  if (!raw.startsWith("<USER_REQUEST>")) return raw;
   let s = raw.trimEnd();
-  if (s.startsWith("<USER_REQUEST>")) {
-    for (;;) {
-      let cut = false;
-      for (const tag of ["USER_SETTINGS_CHANGE", "ADDITIONAL_METADATA"]) {
-        const close = `</${tag}>`;
-        const open = `<${tag}>`;
-        if (s.endsWith(close)) {
-          const idx = s.lastIndexOf(open);
-          if (idx !== -1) {
-            s = s.slice(0, idx).trimEnd();
-            cut = true;
-            break;
-          }
+  for (;;) {
+    let cut = false;
+    for (const tag of ["USER_SETTINGS_CHANGE", "ADDITIONAL_METADATA"]) {
+      const close = `</${tag}>`;
+      const open = `<${tag}>`;
+      if (s.endsWith(close)) {
+        const idx = s.lastIndexOf(open);
+        if (idx !== -1) {
+          s = s.slice(0, idx).trimEnd();
+          cut = true;
+          break;
         }
       }
-      if (!cut) break;
     }
-    const closeReq = "</USER_REQUEST>";
-    if (!s.endsWith(closeReq)) return null;
-    s = s.slice("<USER_REQUEST>".length, -closeReq.length);
-    s = s.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
+    if (!cut) break;
   }
-  if (s.startsWith("<t3_code_instructions>")) {
-    const endInstr = s.indexOf("</t3_code_instructions>");
-    if (endInstr === -1) return null;
-    s = s.slice(endInstr + "</t3_code_instructions>".length).replace(/^(?:\r?\n)+/, "");
-    const trimmed = s.trimEnd();
-    if (trimmed.endsWith("</runtime_info>")) {
-      const idx = trimmed.lastIndexOf("<runtime_info>");
-      if (idx !== -1) s = trimmed.slice(0, idx).replace(/\r?\n$/, "");
-    }
-    const req = s.trimEnd();
-    if (!req.startsWith("<user_request>") || !req.endsWith("</user_request>")) return null;
-    s = req.slice("<user_request>".length, -"</user_request>".length);
-    s = s.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
-  }
-  return s;
+  const closeReq = "</USER_REQUEST>";
+  if (!s.endsWith(closeReq)) return null;
+  s = s.slice("<USER_REQUEST>".length, -closeReq.length);
+  return s.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
 }
 
 export function antigravityFirstPrompt(rows) {

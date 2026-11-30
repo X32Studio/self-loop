@@ -1,19 +1,19 @@
 #!/usr/bin/env node
-// F-0004, F-0008, F-0009, F-0019, P-0021, D-0052, D-0060, R-0032-reviewer-architecture, design/mandatory-control-plane.md#2
+// F-0004, F-0008, F-0009, F-0019, F-0020, P-0021, P-0024, D-0052, D-0060, R-0032-reviewer-architecture, design/mandatory-control-plane.md#2
 import "./lib/unbind-git.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "./lib/args.mjs";
 import {
   ANTIGRAVITY_DELEGATION_TOOLS, ANTIGRAVITY_SHELL_TOOLS, ANTIGRAVITY_WRITE_TOOLS,
-  decodeToolCallArgs, extractHookDirs, extractStructuredToolPaths, isAntigravityHook, PRE_TOOL_USE_PASSTHROUGH, T3_MCP_TOOL_PREFIX,
+  decodeToolCallArgs, extractHookDirs, extractStructuredToolPaths, isAntigravityHook, PRE_TOOL_USE_PASSTHROUGH,
 } from "./lib/antigravity.mjs";
 import { antigravitySessionState } from "./lib/antigravity-words.mjs";
 import { activeForceLease, appendForceAudit, isForceLeaseTarget, shellTouchesForceLease } from "./lib/force-lease.mjs";
 import { hasGitPush } from "./lib/git-push-command.mjs";
-import { claudeAgentSession, delegatedThread } from "./lib/owner-words.mjs";
+import { claudeAgentSession } from "./lib/owner-words.mjs";
 import { canonical, commonGitDir } from "./lib/path-canonical.mjs";
 import { DEFAULT_HOOK_ALLOW, loadHookStore, real } from "./lib/registry.mjs";
 
@@ -70,26 +70,13 @@ function dedupePaths(list) {
   return out;
 }
 
-function delegationBase(tool) {
-  const m = T3_MCP_TOOL_PREFIX.exec(tool);
-  return m ? m[1] : tool;
-}
-
 export function isDelegationTool(tool) {
-  if (typeof tool !== "string" || !tool) return false;
-  if (DELEGATION_TOOLS.has(tool)) return true;
-  const base = delegationBase(tool);
-  return base !== tool && DELEGATION_TOOLS.has(base);
+  return typeof tool === "string" && DELEGATION_TOOLS.has(tool);
 }
 
 export function extractDelegationPrompts(tool, args) {
   if (!isPlainObject(args)) return [];
-  const base = delegationBase(tool);
-  if (base === "run_workflow" && typeof args.ScriptPath === "string" && args.ScriptPath.trim()) return [];
-  if (base === "create_threads" || Array.isArray(args.threads)) {
-    if (!Array.isArray(args.threads) || !args.threads.length) return [];
-    return args.threads.map(entry => (!entry || typeof entry !== "object" ? "" : typeof entry.prompt === "string" ? entry.prompt : typeof entry.message === "string" ? entry.message : ""));
-  }
+  if (tool === "run_workflow" && typeof args.ScriptPath === "string" && args.ScriptPath.trim()) return [];
   const prompts = [];
   for (const key of DELEGATION_PROMPT_KEYS) if (typeof args[key] === "string") prompts.push(args[key]);
   return prompts;
@@ -216,12 +203,136 @@ export function productCode(top, rel, { timeoutMs = GIT_TIMEOUT_MS } = {}) {
   return `Git could not tell whether it is ignored: ${failed(ignored)}`;
 }
 
+const SHELL_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
+const SHELL_LEADING = new Set(["if", "then", "elif", "else", "while", "until", "do", "!", "{"]);
+const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
+const GH_WORKFLOW_VALUE_FLAGS = new Set(["-f", "--field", "-F", "--raw-field", "-r", "--ref", "-R", "--repo", "--hostname"]);
+
+function skipHereDoc(command, start, { delimiter, stripTabs, quoted }) {
+  let continued = "";
+  while (start < command.length) {
+    const end = command.indexOf("\n", start);
+    if (end === -1) return command.length;
+    const line = command.slice(start, end);
+    start = end + 1;
+    if (!quoted && /(?:^|[^\\])(?:\\\\)*\\$/.test(line)) { continued += line.slice(0, -1); continue; }
+    const logical = continued + line;
+    if ((stripTabs ? logical.replace(/^\t+/, "") : logical) === delimiter) return start;
+    continued = "";
+  }
+  return start;
+}
+
+function noisyWatchInWords(words) {
+  let i = 0;
+  while (words[i]?.assignment || (words[i]?.plain && SHELL_LEADING.has(words[i].value))) i++;
+  if (words[i]?.value === "command" || words[i]?.value === "exec") { i++; if (words[i]?.value === "--") i++; }
+  if (words[i] && basename(words[i].value) === "env") {
+    i++;
+    while (words[i]) {
+      const arg = words[i].value;
+      if (arg === "-u" || arg === "--unset") i += 2;
+      else if (SHELL_ASSIGN_RE.test(arg) || ["-i", "--ignore-environment"].includes(arg) || arg.startsWith("--unset=")) i++;
+      else break;
+    }
+    if (words[i]?.value === "--") i++;
+  }
+  if (!words[i] || basename(words[i++].value) !== "gh") return null;
+  const skipGhFlags = () => {
+    while (words[i]) {
+      const arg = words[i].value;
+      if (arg === "-h" || arg === "--help" || arg === "--version") return false;
+      if (GH_VALUE_FLAGS.has(arg)) { i += 2; continue; }
+      if (arg.startsWith("--repo=") || arg.startsWith("--hostname=") || (arg.startsWith("-R") && arg.length > 2)) { i++; continue; }
+      return true;
+    }
+    return true;
+  };
+  if (!skipGhFlags() || !words[i]) return null;
+  const sub = words[i++].value;
+  if (sub === "run") {
+    if (!skipGhFlags() || words[i]?.value !== "watch") return null;
+    for (let j = i + 1; j < words.length; j++) {
+      if (words[j].value === "--") break;
+      if (words[j].value === "-h" || words[j].value === "--help") return null;
+    }
+    return "gh run watch";
+  }
+  if (sub === "workflow") {
+    if (!skipGhFlags() || words[i]?.value !== "run") return null;
+    let watch = false;
+    for (let j = i + 1; j < words.length; j++) {
+      const arg = words[j].value;
+      if (arg === "--") break;
+      if (arg === "-h" || arg === "--help") return null;
+      if (GH_WORKFLOW_VALUE_FLAGS.has(arg)) { j++; continue; }
+      if (arg === "-w" || arg === "--watch" || arg === "--watch=true") watch = true;
+    }
+    return watch ? "gh workflow run --watch" : null;
+  }
+  return null;
+}
+
+export function hasNoisyWatchCommand(command) {
+  if (typeof command !== "string" || !command) return null;
+  let words = [], value = "", quote = null, plain = true, started = false, assigns = false, redirect = false, stripTabs = null;
+  const heredocs = [];
+  const finishWord = () => {
+    if (!started) return;
+    if (stripTabs !== null) { heredocs.push({ delimiter: value, stripTabs, quoted: !plain }); stripTabs = null; }
+    else if (!redirect) words.push({ value, plain, assignment: assigns });
+    value = ""; started = false; plain = true; assigns = false; redirect = false;
+  };
+  for (let i = 0; i < command.length; i++) {
+    const c = command[i], next = command[i + 1];
+    if (c === quote) { quote = null; continue; }
+    if (quote !== "'" && c === "\\" && next && (!quote || /[\\"$`\n]/.test(next))) {
+      i++; if (next !== "\n") { value += next; started = true; plain = false; } continue;
+    }
+    if (quote) { value += c; continue; }
+    if (c === "'" || c === '"') { quote = c; started = true; plain = false; continue; }
+    if (c === "#" && !started) { const end = command.indexOf("\n", i); i = end < 0 ? command.length : end - 1; continue; }
+    if (c === "<" || c === ">" || (c === "&" && next === ">")) {
+      if (started && plain && /^\d+$/.test(value) && c !== "&") started = false;
+      else finishWord();
+      value = "";
+      if (stripTabs !== null) return null;
+      if (c === "<" && next === "<") {
+        i++;
+        if (command[i + 1] === "<") { i++; redirect = true; continue; }
+        stripTabs = command[i + 1] === "-";
+        if (stripTabs) i++;
+      } else { if (c === "&") i++; if (["&", ">", "|"].includes(command[i + 1])) i++; }
+      redirect = true;
+      continue;
+    }
+    if (/[\t \r]/.test(c)) { finishWord(); continue; }
+    if (/[\n;|&()]/.test(c)) {
+      finishWord();
+      const found = noisyWatchInWords(words);
+      if (found) return found;
+      words = []; redirect = false;
+      if (stripTabs !== null) return null;
+      if (c === "\n" && heredocs.length) {
+        let start = i + 1;
+        for (const heredoc of heredocs) start = skipHereDoc(command, start, heredoc);
+        heredocs.length = 0; i = start - 1;
+      }
+      continue;
+    }
+    if (c === "=" && plain && /^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) assigns = true;
+    started = true; value += c;
+  }
+  if (quote) return null;
+  finishWord();
+  return noisyWatchInWords(words);
+}
+
 export function isLeadPatchCommand(command) {
   return typeof command === "string" && LEAD_PATCH_CMD_RE.test(command);
 }
 
-function isDelegatedSession(input, format, env) {
-  if (delegatedThread(env)) return true;
+function isDelegatedSession(input, format) {
   if (format === "antigravity") {
     if (typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0) return true;
     if (typeof input?.transcriptPath === "string" && input.transcriptPath)
@@ -308,6 +419,13 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
       return "shell command targets protected force-lease storage; only the host owner-words capture hook may mint or revoke /force leases.";
     if (hasGitPush(cmd))
       return "A direct git push. Every push goes through gated-push.mjs (suite-green receipt, CI and protected branches checked).";
+    const noisyWatch = hasNoisyWatchCommand(cmd);
+    if (noisyWatch) {
+      const inChildWorktree = Boolean(cwd && allWorkspaces.some(w => withinStrict(canonical(cwd), w) && !withinStrict(canonical(cwd), join(w, "tasks"))));
+      if (!isDelegatedSession(input, hookFormat, env) && !inChildWorktree) {
+        return `Noisy streaming watch command (${noisyWatch}) floods main-agent context (P-0024, TB-15). Use ci-green.mjs or gh run view <id> --json status,conclusion,jobs instead.`;
+      }
+    }
     if (isLeadPatchCommand(cmd)) return null;
   }
   return null;

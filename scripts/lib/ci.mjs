@@ -1,7 +1,7 @@
 // D-0014, D-0052, D-0060, design/codecommit-forge-ci.md#forges-registry-contract, design/mandatory-control-plane.md#1
 import "./unbind-git.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
+import { realpathSync } from "node:fs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 import { ciWord, parseRequired, requiredChecks } from "./check-runs.mjs";
 import { fetchCodeBuildRuns, resolveAwsRegion } from "./ci-codebuild.mjs";
@@ -9,19 +9,15 @@ import {
   checkAppProblem, CODEBUILD_APP, codecommitHost, DestinationError, grcEndpointProblem, isGrcUrl,
   parseDestination, redactDestinationOutput, shownUrl, validateCodeBuildSpec,
 } from "./ci-destination.mjs";
-import { isAncestorFast } from "./dag.mjs";
+import { hasCommitFast, isAncestorFast } from "./dag.mjs";
 import { gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
 import { evaluateCertifiedWaveCoverage, verifyProvenance } from "./provenance.mjs";
+import { parsePruneManifests, PRUNE_FILE_RE, verifyPruneTombstones } from "./prune-tombstones.mjs";
 import { recordsSnapshot } from "./records-commit.mjs";
 import { checkSsot, formatSsotRefusal, ssotDriftWarnings } from "./ssot.mjs";
 import { tipCovers, tipProblem } from "./tip.mjs";
 import { validateJudgeIndependence, validateModelVendors } from "./vendor.mjs";
-
-const SCOPED_RELEASE_URL = new URL("./scoped-release.mjs", import.meta.url);
-const { verifyScopedRelease } = existsSync(SCOPED_RELEASE_URL)
-  ? await import("./scoped-release.mjs")
-  : { verifyScopedRelease: () => ({ ok: false, error: "SCOPED_RELEASE_UNAVAILABLE" }) };
 
 export { DestinationError, parseDestination, shownUrl };
 
@@ -309,9 +305,72 @@ function criticCertifiedCommit(handoff) {
   return typeof sha === "string" && SHA.test(sha) ? sha : null;
 }
 
+const ARCHIVED_HISTORY_CACHE = new WeakMap();
+const ARCHIVED_HISTORY_RE = /^(?:rounds\/\d{4}-.+\.md|plans\/PL-\d{4}\.md)$/;
+const ARCHIVED_TREE_DIR_RE = /^(?:rounds|plans)$/;
+
+// F-0021, D-0060
+export function withVerifiedArchivedHistory(records, snap) {
+  if (!records || !snap?.files || snap._withArchivedHistory) return snap;
+  const cached = ARCHIVED_HISTORY_CACHE.get(snap);
+  if (cached && cached.records === records) return cached.view;
+  const baseFiles = snap.files instanceof Map || snap.files instanceof Set ? snap.files : new Set(snap.files);
+  const head = snap.head ?? snap.revision ?? "HEAD";
+  const finish = view => { ARCHIVED_HISTORY_CACHE.set(snap, { records, view }); return view; };
+  const passthrough = () => finish({ ...snap, records, head, revision: snap.revision ?? head, files: baseFiles, _withArchivedHistory: true });
+  const manifestPaths = [...baseFiles.keys()].filter(p => PRUNE_FILE_RE.test(p));
+  if (!manifestPaths.length) return passthrough();
+  const prunedByPath = parsePruneManifests(manifestPaths, snap.read), checks = [], failures = [], screening = [];
+  for (const [p, entry] of prunedByPath) {
+    if (entry.action === "archive-history" && ARCHIVED_HISTORY_RE.test(p))
+      checks.push({ h: { id: entry.prId }, f: p, entry, rule: "prune", path: `prune/${entry.prId}.md` });
+  }
+  verifyPruneTombstones(records, checks, failures, screening, { prunedByPath });
+  const snapHead = hasCommitFast(records, head);
+  if (failures.length || screening.length || !snapHead) return passthrough();
+  const archivedSpecs = new Map();
+  for (const [p, entry] of prunedByPath) {
+    if (entry.action === "archive-history" && ARCHIVED_HISTORY_RE.test(p) && entry.bytes > 0) {
+      if (!isAncestorFast(records, entry.originCommit, snapHead)) return passthrough();
+      if (!baseFiles.has(p)) archivedSpecs.set(p, `${entry.originCommit}:${p}`);
+    } else if (entry.action === "prune-tree" && ARCHIVED_TREE_DIR_RE.test(entry.dirPath)) {
+      for (const t of entry.allTrees ?? [entry]) {
+        if (!isAncestorFast(records, t.originCommit, snapHead)) return passthrough();
+        const ls = spawnSync("git", ["-C", records, ORIGINAL_OBJECTS, "ls-tree", "-l", "-z", `${t.originCommit}:${t.dirPath}`],
+          { encoding: "utf8", env: gitEnv(), maxBuffer: 1 << 26 });
+        if (ls.status !== 0) return passthrough();
+        for (const raw of ls.stdout.split("\0")) {
+          const tab = raw.indexOf("\t");
+          if (tab < 0) continue;
+          const [mode, type, , sizeStr] = raw.slice(0, tab).trim().split(/\s+/);
+          const rel = `${t.dirPath}/${raw.slice(tab + 1)}`;
+          if (type === "blob" && (mode === "100644" || mode === "100755") && Number(sizeStr) > 0 && ARCHIVED_HISTORY_RE.test(rel) && !baseFiles.has(rel))
+            archivedSpecs.set(rel, `${t.originCommit}:${rel}`);
+        }
+      }
+    }
+  }
+  if (!archivedSpecs.size) return passthrough();
+  const files = baseFiles instanceof Map ? new Map(baseFiles) : new Set(baseFiles);
+  for (const [p, spec] of archivedSpecs) files instanceof Map ? files.set(p, spec) : files.add(p);
+  const bufCache = new Map();
+  const archivedBytes = path => {
+    const spec = archivedSpecs.get(path);
+    if (!spec) return null;
+    if (!bufCache.has(path)) {
+      const r = spawnSync("git", ["-C", records, ORIGINAL_OBJECTS, "cat-file", "blob", spec], { env: gitEnv(), maxBuffer: 1 << 26 });
+      bufCache.set(path, r.status === 0 && Buffer.isBuffer(r.stdout) ? r.stdout : null);
+    }
+    return bufCache.get(path);
+  };
+  const read = path => baseFiles.has(path) ? snap.read(path) : (archivedBytes(path)?.toString("utf8") ?? "");
+  const bytes = typeof snap.bytes === "function" ? (path => baseFiles.has(path) ? snap.bytes(path) : archivedBytes(path)) : undefined;
+  return finish({ ...snap, records, head: snapHead, revision: snap.revision ?? snapHead, files, read, ...(bytes ? { bytes } : {}), _withArchivedHistory: true });
+}
+
 // D-0009, D-0021, D-0064, design/version-tip.md#the-protected-push
 export function hasConvergence(repo, records, full, cfg = null) {
-  const snap = recordsSnapshot(records);
+  const snap = withVerifiedArchivedHistory(records, recordsSnapshot(records));
   const { files, read } = snap;
   const handoffs = parseHandoffs(read(HANDOFFS));
   const rows = parseRows(read(TRAJECTORY));
@@ -357,8 +416,7 @@ export function hasConvergence(repo, records, full, cfg = null) {
 }
 
 // design/version-tip.md#the-protected-push, D-0060, design/mandatory-control-plane.md#1
-export function pushCommit({ repo, records, remote = "origin", sha, branch, suite, protectedBranches = [], require = null, fetchRuns, dry = false, releaseAdmission, transaction, ssot, configFile, cfg = null }) {
-  if (releaseAdmission !== undefined || transaction !== undefined) return { pushed: false, refused: "ATOMIC_REQUIRED: use scoped version-gate release", scoped: verifyScopedRelease(transaction?.request) };
+export function pushCommit({ repo, records, remote = "origin", sha, branch, suite, protectedBranches = [], require = null, fetchRuns, dry = false, ssot, configFile, cfg = null }) {
   const full = fullSha(repo, sha);
   const problem = receiptProblem(suite, repo, full);
   if (problem) return { pushed: false, refused: problem };
