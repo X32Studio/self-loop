@@ -1,4 +1,4 @@
-// F-0003, F-0009, F-0015, F-0017, P-0019, D-0010, D-0052, D-0065, D-0066, D-0067, D-0068, D-0069, R-0033-judge-hooks, R-0055-judge-frame-alphax
+// F-0003, F-0009, F-0015, F-0017, F-0024, P-0019, D-0010, D-0052, D-0065, D-0066, D-0067, D-0068, D-0069, R-0033-judge-hooks, R-0055-judge-frame-alphax, R-0067-judge-frame-orca
 import { chmodSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
@@ -7,6 +7,7 @@ import { check } from "../records-check.mjs";
 import { UsageError } from "./args.mjs";
 import { ensureExcludeEntry, ensureGitignoreEntry, gitIgnoreTarget, gitTopLevel, isGitIgnored, isPathTracked } from "./git-exclude.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
+import { orcaInstalled, orcaModels } from "./orca.mjs";
 import { ADAPTERS, isAdapter, isAntigravityProvider, isPreparedRunner, PREPARED_RUNNERS } from "./paseo.mjs";
 import { canonical, commonGitDir } from "./path-canonical.mjs";
 import { addProduct, DEFAULT_RECORDS_DIR, initStore, loadRegistry, LOOP, PRODUCT_NAME, real, REGISTRY, resolveOwnerStore } from "./registry.mjs";
@@ -163,6 +164,7 @@ function resolveAgentPreset({
   if (explicitRunner && !isPreparedRunner(explicitRunner) && hasProvider) {
     throw new UsageError(`--provider requires a prepared runner (${PREPARED_RUNNERS.join(" or ")}), got ${JSON.stringify(explicitRunner)}`);
   }
+  if (explicitRunner === "orca" && !hasProvider) throw new UsageError("--harness orca needs --provider <Orca agent ID> (see orca agent installed --json)");
 
   let defaultIndependence = null;
   let agents;
@@ -180,7 +182,7 @@ function resolveAgentPreset({
       judge: { runner: explicitRunner },
       reviewer: { runner: explicitRunner === "codex" ? "claude" : explicitRunner },
     };
-  } else if ((explicitRunner === "paseo" && !hasProvider) || (hasProvider && isAntigravityProvider(cleanProvider))) {
+  } else if (explicitRunner !== "orca" && ((explicitRunner === "paseo" && !hasProvider) || (hasProvider && isAntigravityProvider(cleanProvider)))) {
     const resolvedRunner = explicitRunner ?? "paseo";
     const resolvedProvider = cleanProvider ?? "better-paseo-antigravity";
     defaultIndependence = "model";
@@ -208,6 +210,24 @@ function resolveAgentPreset({
     judgeIndependence: hasIndependence ? independence : defaultIndependence,
     agents,
   };
+}
+
+function verifyOrcaInventory(agents, { env, execFile }) {
+  const orca = Object.values(agents).filter(spec => spec.runner === "orca");
+  if (!orca.length) return;
+  const installed = orcaInstalled({ execFile, env });
+  if (!installed.ok) throw new InitError(`cannot read the installed Orca agents (orca agent installed --json): ${installed.error}; install Orca or set ORCA_CLI_COMMAND`, 2);
+  const offered = new Map();
+  for (const spec of orca) {
+    if (!installed.agents.includes(spec.provider))
+      throw new UsageError(`--provider ${JSON.stringify(spec.provider)} is not an installed Orca agent (installed: ${installed.agents.join(", ") || "none"})`);
+    if (!spec.model) continue;
+    if (!offered.has(spec.provider)) offered.set(spec.provider, orcaModels(spec.provider, { execFile, env }));
+    const models = offered.get(spec.provider);
+    if (!models.ok) throw new InitError(`cannot read the models of Orca agent ${spec.provider}: ${models.error}`, 2);
+    if (!models.models.includes(spec.model))
+      throw new UsageError(`model ${JSON.stringify(spec.model)} is not offered by Orca agent ${spec.provider} (offered: ${models.models.join(", ") || "none"})`);
+  }
 }
 
 function buildLoopConfig({ productField, branch, protectedBranches, workDir, preset }) {
@@ -267,6 +287,7 @@ export function initLoop({
   env = process.env,
   cwd = process.cwd(),
   home = env?.HOME || homedir(),
+  orcaExec = undefined,
 } = {}) {
   const preset = resolveAgentPreset({
     harness,
@@ -280,6 +301,7 @@ export function initLoop({
     reviewerModel,
     independence,
   });
+  verifyOrcaInventory(preset.agents, { env, execFile: orcaExec });
   const targetDir = product ? resolve(cwd, product) : resolve(cwd);
   if (!existsSync(targetDir)) throw new UsageError(`product directory does not exist: ${targetDir}`);
   const productRoot = gitTopLevel(targetDir);

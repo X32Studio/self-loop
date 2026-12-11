@@ -104,7 +104,7 @@ function strictObserved(agent, customVendors = null) {
   return vendor && norm ? { vendor, model: trimmed } : null;
 }
 
-const stripPreparedPrefix = runner => typeof runner === "string" ? runner.replace(/^(?:t3|paseo):/, "") : undefined;
+const stripPreparedPrefix = runner => typeof runner === "string" ? runner.replace(/^(?:t3|paseo|orca):/, "") : undefined;
 
 const isStrictObservedAgent = agent => {
   const runner = stripPreparedPrefix(agent?.runner);

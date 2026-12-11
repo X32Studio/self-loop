@@ -174,11 +174,11 @@ test("AG-WORD-03 & 05 (N6, N1): compact middle-truncation pending/reconcile and 
     userStep(12, wrapEnvelope("继续"), { created_at: "2026-11-23T03:01:00Z" }),
   ];
   const file = writeAgConversation(repApp, repConv, [rows[0]]), capRep = (invocationNum, initialNumSteps) => captureAg(repRec, repProj, preInv(repConv, repProj, file, "继续", { invocationNum, initialNumSteps }), repEnv);
-  assertEmpty(capRep(0, 1)); assertPending(capRep(0, 13));
+  assertEmpty(capRep(0, 1)); assertEmpty(capRep(0, 13));
   const nowMs = Math.floor(Date.now() / 1_000) * 1_000, freshRow0 = userStep(0, wrapEnvelope("继续"), { created_at: new Date(nowMs - 1_000).toISOString() });
   writeAgConversation(repApp, repConv, [freshRow0]);
   assertEmpty(capRep(1, 13));
-  assert.deepEqual([committedWords(repRec).map(w => w.event), pendingOwnerPrompts(repRec, repConv).length], [["step-0"], 1]);
+  assert.deepEqual([committedWords(repRec).map(w => w.event), pendingOwnerPrompts(repRec, repConv).length], [["step-0"], 0]);
 
   writeAgConversation(repApp, repConv, [freshRow0, rows[1], userStep(12, wrapEnvelope("继续"), { created_at: new Date(nowMs).toISOString() })]);
   assert.deepEqual([syncWords(repRec, repProj, repEnv).status, pendingOwnerPrompts(repRec, repConv).length], [0, 0]);

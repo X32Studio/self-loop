@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// P-0012, D-0059, D-0060, design/parallel-dispatch.md#5, design/mandatory-control-plane.md#4
+// P-0012, D-0059, D-0060, F-0024, design/parallel-dispatch.md#5, design/mandatory-control-plane.md#4
 import "./lib/unbind-git.mjs";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
@@ -9,6 +9,7 @@ import {
   analyzeDecoupling, computeDispatchPlan, integrateWave, prepareWave,
   readPlanWindow, recordWave, renderDispatchLines, reviewCoverage,
 } from "./lib/dispatch.mjs";
+import { node as nodeCommand } from "./lib/commands.mjs";
 import { git, gitOk } from "./lib/git-plumbing.mjs";
 import { loadPlan, planContext, snapshot } from "./lib/plan.mjs";
 import { hostLoad, resolveOwnerStore } from "./lib/registry.mjs";
@@ -64,7 +65,7 @@ export function main(argv = process.argv.slice(2)) {
     const res = prepareWave({ cfg, state, plan, context, wave, base, readyBase, host, log: m => console.error(m) });
     if (json) console.log(JSON.stringify(res, null, 2));
     else {
-      for (const p of res.prepared) console.log(`prepared ${p.id} (${p.handoff}) -> ${p.ws} [nonce ${p.nonce}]`);
+      for (const p of res.prepared) console.log(`prepared ${p.id} (${p.handoff}) -> ${p.ws} [nonce ${p.nonce}]${p.launch ? `; launch: ${nodeCommand("call.mjs", cfg.configFile ?? "<config.json>", "launch", "--ws", p.ws)}` : ""}`);
       for (const e of res.errors) console.error(`failed ${e.id} (${e.handoff}): ${e.message}`);
     }
     return res.ok ? 0 : 1;

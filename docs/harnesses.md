@@ -9,6 +9,7 @@ Harness adapters add earlier interception and lower friction: injecting `start` 
 | Capability | Claude Code | Codex | Antigravity (`F-0009`) |
 |---|---|---|---|
 | **Direct CLI runner** (`call.mjs`) | `runner: "claude"` (`--restricted --strict-mcp-config`) | `runner: "codex"` (`codex exec --json`) | Planned (Batch 2); use Paseo runner today |
+| **Orca child runner** (`call.mjs --prepare` / `launch` / `record`, `F-0024`) | `runner: "orca", provider: "claude"` (visible worker) | `runner: "orca", provider: "codex"` (visible worker; never a reviewer) | `runner: "orca", provider: "antigravity"` (visible worker, or reviewer chat in Orca `agy-sessions`) |
 | **Paseo child runner** (`call.mjs --prepare` / `record`) | `runner: "paseo", provider: "claude"` (`sessionId`) | `runner: "paseo", provider: "codex"` (`session_meta.payload.id`) | `runner: "paseo", provider: "better-paseo-antigravity"` / `"antigravity"` (`conversationId`, requires untruncated `transcript_full.jsonl`) |
 | **Frame Reviewer confinement** | **Supported** (`claude` CLI `--restricted` by construction; `paseo:claude` by fail-closed confined audit) | Refused (CLI sandbox confines writes, not reads; `paseo:codex` uses shell `command_execution`) | **Supported via `paseo:antigravity` / `paseo:better-paseo-antigravity`** (fail-closed confined audit on untruncated `transcript_full.jsonl`) |
 | **Lifecycle hooks** | `.claude/settings.local.json` (`UserPromptSubmit`, `PreToolUse`, `Stop`) | None required (landing gates + transcript sync) | `self-loop.mjs hooks install\|check\|uninstall --harness antigravity` (`SessionStart`, `PreInvocation`, `PreToolUse`, `Stop`) |
@@ -94,6 +95,38 @@ node scripts/call.mjs <loop.json> record --ws <prepared-ws> [--session <conversa
 - Audits every `PLANNER_RESPONSE.tool_calls` entry across all scalar path keys, `paths[]`, and embedded `file://` URLs.
 - Blocks native delegation/spawn tools (`invoke_subagent`, `run_workflow`, `define_subagent`, `swarm`, `send_message`, `browser_subagent`) and Paseo child-creation/messaging MCP tools as access violations in role audits.
 - Credits a denied tool call only when the step's `GENERIC` result count strictly equals `tool_calls.length` with a following turn step and `status === "ERROR"` (`CANCELED` and `RUNNING` count as executed).
+
+---
+
+## Orca Runner (`F-0024`)
+
+Orca runs every role as a child that the owner can see in Orca's UI. It sits beside Paseo: both are *prepared runners* (`PREPARED_RUNNERS` in `scripts/lib/paseo.mjs`), so `--prepare`, `record --ws`, `cancel --ws`, `dispatch.mjs prepare|record` and `loop.mjs next` treat them the same way. The difference is that an Orca child is started by `call.mjs launch`, never by hand.
+
+```json
+"actor":    { "runner": "orca", "provider": "antigravity", "model": "<id from orca agent models>", "effort": "low" },
+"reviewer": { "runner": "orca", "provider": "antigravity" }
+```
+
+`provider` is the Orca agent ID exactly as `orca agent installed --json` reports it. `model` and `effort` are passed only when configured. `adapter` overrides the transcript reader the same way it does for Paseo.
+
+```bash
+# One-time: validates every provider and every explicitly given model against the live Orca inventory; writes nothing on refusal
+node scripts/self-loop.mjs init --harness orca --provider antigravity [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--reviewer-model <id>]
+
+node scripts/call.mjs <loop.json> actor --round N --task <task.md> --plan PL-NNNN --package <id> --prepare   # prints { ..., launch: { runner, surface, cwd, worktree, argv } }
+node scripts/call.mjs <loop.json> launch --ws <prepared-ws> [--worktree <Orca worktree selector>]          # run from your registered Orca workspace
+node scripts/call.mjs <loop.json> record --ws <prepared-ws> [--session <native session ID>] [--transcript <file>]
+```
+
+- **Launch surfaces.** Actor, Critic and Judge start as visible workers: `orca orchestration worker-start --environment local --spec-file <ws>/child-prompt.md --worktree <selector> --agent <provider> [--model] [--effort] --keep-open --json`. The Reviewer starts as a chat: `orca agent launch --agent <provider> --surface chat --worktree <selector> [--model] [--effort] --prompt <exact child-prompt.md bytes> --json`. Orca keeps both visible until the owner closes them.
+- **Where launch runs.** `call.mjs launch` runs Orca with its own working directory, which must be a registered Orca workspace (`--worktree current` resolves against it). It never changes into `<ws>` or `<ws>/wt`; the child works there by absolute path. On `selector_not_found`, run it from the registered workspace or pass `--worktree <selector>`.
+- **Attested receipt.** A successful launch writes a host receipt next to the preparation snapshot (`<workDir>/.prepared/<ws>.json.launch.json`), bound to the snapshot bytes, and mirrors the normalized receipt into `call.json.launch`. Workers record `{ dispatchId, taskId, runId, mode, terminal, workspace }`; chats record `{ sessionId, handle, tabId, worktreeId, operationId, messageId }`. A `call.json.launch` that differs from the host receipt (forged, edited, or copied from another call) makes every later `launch`/`record` refuse.
+- **Exactly one start.** A launch claim (`…launch.lock`) serializes concurrent launches and `cancel`. A confirmed refusal by Orca releases it, so the launch can be retried. A timeout, a signal, or a reply without a valid receipt keeps it: confirm the child in Orca, or cancel and prepare again. A repeated `launch` reports the existing receipt and starts nothing.
+- **Record gate (shared by `call.mjs record` and `dispatch.mjs record`).** The gate runs three checks in order. (1) The attested launch must exist; otherwise the gate refuses with exit `2` and prints the `launch` command. (2) Orca visibility must be confirmed: `orca agent show orca_session_id:<id>` for a chat, or `orca orchestration worker-show --dispatch <id>` (plus a unique `agent list` row for a chat-mode worker) for a worker. The gate runs these queries from the launch's own working directory. (3) Exactly one native transcript must be linked to that launch. For a worker, the transcript's first prompt must be Orca's worker preamble naming the receipt's `Task ID`, followed by the exact prepared prompt. For an Antigravity chat, it must be the exact prompt with nothing in front of it, and the transcript must live in an Orca `agy-sessions/<d>`. Zero or several linked transcripts, or visibility that is still pending, keep the workspace for a retry (exit `1`). Visibility that Orca denies or contradicts refuses with exit `7`. The hand-off records `runner: "orca:<provider>"`, and its audit file keeps the receipt, its digest and the visibility evidence after the workspace is reclaimed.
+- **Transcript discovery.** Owner-word sync reads the existing Antigravity/Gemini roots first, then every Orca `agy-sessions/<d>` that contains `brain/` under `$ORCA_USER_DATA`, `$ORCA_USER_DATA_PATH`, `$XDG_CONFIG_HOME/orca`, `~/.config/orca` and, on macOS, `~/Library/Application Support/orca`. Duplicates are removed by canonical path. Child record searches only session directories modified at or after `preparedAt - 60 s`. It opens a transcript only when that transcript's conversation directory is that recent, so the bodies of stale sessions are never read.
+- **Not yet linkable.** A Claude or Codex *chat* reviewer under Orca has no captured native linkage yet, so recording one refuses. Use Antigravity, or a worker role, until that evidence exists.
+- **Hooks coexist.** `hooks install|check|uninstall --harness antigravity` touches only the `"self-loop"` key of `.agents/hooks.json` and preserves Orca's own entries (for example `"orca-status"`). Claude and Codex status hooks live in their own settings files and are not modified.
+- **Paseo is unchanged.** Paseo prepare JSON, messages and recording work exactly as before, and a Paseo call never invokes Orca.
 
 ---
 

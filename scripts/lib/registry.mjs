@@ -16,7 +16,7 @@ import { MAX_LOAD_RATIO, MIN_AVAILABLE_MEMORY_GB, MIN_AVAILABLE_MEMORY_SHARE, ON
 export const REGISTRY = "products.json";
 export const LOOP = "loop.json";
 export const DEFAULT_RECORDS_DIR = ".self-loop";
-export const STORE_ENV = "SELF_LOOP_OWNER_STORE";
+const STORE_ENV = "SELF_LOOP_OWNER_STORE";
 export const CONFIG_ENV = "SELF_LOOP_CONFIG";
 export const DEFAULT_HOOK_ALLOW = Object.freeze(["docs/", "AGENTS.md", "CLAUDE.md", "README.md"]);
 export const HOST_BOUND = { maxLoadRatio: MAX_LOAD_RATIO, minAvailableMemoryGB: MIN_AVAILABLE_MEMORY_GB, minAvailableMemoryShare: MIN_AVAILABLE_MEMORY_SHARE };
@@ -27,7 +27,7 @@ export const PRODUCT_NAME = /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/;
 const object = value => value !== null && typeof value === "object" && !Array.isArray(value);
 const oneLine = value => typeof value === "string" && value.trim().length > 0 && !/[\n\r\t]/.test(value);
 
-export class RegistryError extends UsageError {}
+class RegistryError extends UsageError {}
 export class LocalLoopError extends UsageError {}
 
 export const real = path => { try { return realpathSync(path); } catch { return resolve(path); } };

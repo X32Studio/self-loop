@@ -1,4 +1,4 @@
-// F-0008, F-0009, F-0010, D-0052, D-0060, D-0061, R-0041-judge-final, R-0042-judge-final
+// F-0008, F-0009, F-0010, F-0024, D-0052, D-0060, D-0061, R-0041-judge-final, R-0042-judge-final, R-0067-judge-frame-orca
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -410,4 +410,27 @@ test("F-0015 A1/A2: 34 KB x 1,032-path command stays bounded, preserves Tier-0 f
   assert.equal(parsedTight.id, "R-0062-actor");
   assert.equal(parsedTight.truncated, true);
   assert.equal(parsedTight.flags[0].forbidden, true);
+});
+
+test("A7: nested Orca delegation is a violation (denied when refused) on every harness; unknown verbs and opaque mentions are screened", () => {
+  const roots = ["/ws", "/ws/wt"], opts = { tools: null, cwd: "/ws/wt", env: { ORCA_CLI_COMMAND: "/opt/orca-local" } };
+  const nested = "(nested Orca delegation not allowed in role audit)";
+  const claude = (command, refused = false) => [
+    { id: "cl", event: { type: "assistant", message: { content: [{ type: "tool_use", id: "u1", name: "Bash", input: { command } }] } } },
+    ...(refused ? [{ id: "cl", event: { type: "user", message: { content: [{ type: "tool_result", tool_use_id: "u1", is_error: true }] } } }] : []),
+  ];
+  const codex = command => [{ id: "cx", event: { type: "item.completed", item: { type: "command_execution", command } } }];
+  const ag = command => agTurn([{ name: "run_command", args: { CommandLine: command } }]);
+  for (const events of [claude("orca-local agent launch --agent x"), codex("/bin/bash -lc 'orca orchestration worker-start'"),
+    ag("cd /ws/wt && node ../scripts/call.mjs /r/loop.json launch --ws /ws")]) {
+    const res = auditAccess(roots, events, opts);
+    assert.deepEqual([res.violations.map(v => v.path), res.denied], [[nested], []], JSON.stringify(events));
+  }
+  const refused = auditAccess(roots, claude("orca agent launch", true), opts);
+  assert.deepEqual([refused.violations, refused.denied.map(d => [d.tool, d.path, d.detail])], [[], [["Bash", nested, "orca agent launch"]]]);
+  const screened = auditAccess(roots, [...codex("orca orchestration send --type status"), ...codex(`echo "$(orca agent launch)"`)], opts);
+  assert.deepEqual(screened.violations, []);
+  assert.deepEqual(screened.flags.map(f => [f.path, f.detail ?? null]), [["(unclassified Orca command)", "orca orchestration send"], ["(unscreened Orca shell construct)", null]]);
+  for (const command of ["orca orchestration send --type worker_done", "orca agent list", "printf '%s' 'orca agent launch'", "orca agent launch --help"])
+    assert.deepEqual(auditAccess(roots, codex(command), opts), auditAccess(roots, codex("true"), opts), command);
 });

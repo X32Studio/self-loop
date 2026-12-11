@@ -1,9 +1,10 @@
-// F-0009, D-0052, D-0060, R-0032-reviewer-architecture, design/antigravity-harness.md#adapter
-import { existsSync, statSync } from "node:fs";
+// F-0009, F-0024, D-0052, D-0060, R-0032-reviewer-architecture, R-0067-judge-frame-orca, design/antigravity-harness.md#adapter
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { orcaAgySessionDirs } from "./orca.mjs";
 import { isPaseoFramed, PASEO_MCP_TOOL_PREFIX, unwrapPaseoAgentMessage } from "./paseo.mjs";
 import { canonical } from "./path-canonical.mjs";
 
@@ -85,7 +86,7 @@ export function geminiHome(env = process.env, home = env?.HOME || homedir()) {
     : join(home, ".gemini");
 }
 
-export function antigravityAppDirs({ env = process.env, home = env?.HOME || homedir() } = {}) {
+export function antigravityAppDirs({ env = process.env, home = env?.HOME || homedir(), orcaSessions = true, minMtimeMs = null } = {}) {
   const candidates = [];
   if (env?.ANTIGRAVITY_APP_DATA_DIR) candidates.push(resolve(env.ANTIGRAVITY_APP_DATA_DIR));
   if (typeof env?.ANTIGRAVITY_HOME === "string" && env.ANTIGRAVITY_HOME.trim()) {
@@ -105,7 +106,31 @@ export function antigravityAppDirs({ env = process.env, home = env?.HOME || home
     seen.add(key);
     out.push(dir);
   }
+  for (const dir of orcaSessions ? orcaAgySessionDirs({ env, home, minMtimeMs }) : []) {
+    if (Number.isFinite(minMtimeMs) && !modifiedSince(dir, minMtimeMs)) continue;
+    const key = canonical(dir);
+    if (!seen.has(key)) { seen.add(key); out.push(dir); }
+  }
   return out;
+}
+
+const modifiedSince = (path, minMtimeMs) => { try { return statSync(path).mtimeMs >= minMtimeMs; } catch { return false; } };
+const childDirs = path => { try { return readdirSync(path, { withFileTypes: true }).filter(d => d.isDirectory()).map(d => d.name); } catch { return []; } };
+
+export function antigravityConversationsSince(minMtimeMs, { env = process.env, home = env?.HOME || homedir() } = {}) {
+  const found = [];
+  for (const appDir of antigravityAppDirs({ env, home, minMtimeMs }))
+    for (const session of childDirs(join(appDir, "brain")).sort()) {
+      const logs = join(appDir, "brain", session, ".system_generated", "logs");
+      const file = ["transcript_full.jsonl", "transcript.jsonl"].map(name => join(logs, name)).find(f => existsSync(f));
+      if (file && modifiedSince(join(appDir, "brain", session), minMtimeMs)) found.push({ appDir, session, file });
+    }
+  return found;
+}
+
+export function orcaSessionDirOf(file, { env = process.env, home = env?.HOME || homedir() } = {}) {
+  const path = canonical(file);
+  return orcaAgySessionDirs({ env, home }).find(dir => path.startsWith(`${dir}/`)) ?? null;
 }
 
 export function resolveAuthoritativeTranscript(file) {

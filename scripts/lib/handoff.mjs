@@ -1,5 +1,6 @@
 // D-0016, D-0064, D-0067
 import { FEATURE_ID } from "./blueprint.mjs";
+import { git, gitOk } from "./git-plumbing.mjs";
 
 export const HANDOFFS = "metrics/handoffs.jsonl";
 export const ROLES = ["reviewer", "critic", "actor", "judge"];
@@ -78,3 +79,16 @@ export function parseHandoffs(text) {
 
 export const hasPhaseFrame = (handoffs, phase, hasRecord) =>
   handoffs.some(h => h.role === "reviewer" && h.step === "reviewer-frame" && h.phase === phase && hasRecord(h.record));
+
+export function handoffsAttestTree(records, product, tree) {
+  if (!gitOk(records, "cat-file", "-e", `HEAD:${HANDOFFS}`)) return false;
+  const shas = new Set();
+  for (const h of parseHandoffs(git(records, "show", `HEAD:${HANDOFFS}`))) {
+    if (h.product?.commit) shas.add(h.product.commit);
+  }
+  for (const sha of shas) {
+    if (gitOk(product, "--no-replace-objects", "cat-file", "-e", `${sha}^{commit}`)
+      && git(product, "--no-replace-objects", "rev-parse", `${sha}^{tree}`) === tree) return true;
+  }
+  return false;
+}

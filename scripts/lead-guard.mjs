@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// F-0004, F-0008, F-0009, F-0019, F-0020, P-0021, P-0024, D-0052, D-0060, R-0032-reviewer-architecture, design/mandatory-control-plane.md#2
+// F-0004, F-0008, F-0009, F-0019, F-0020, F-0024, P-0021, P-0024, D-0052, D-0060, R-0032-reviewer-architecture, R-0067-judge-frame-orca, design/mandatory-control-plane.md#2, design/orca-guards.md#2
 import "./lib/unbind-git.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
@@ -12,10 +12,10 @@ import {
 } from "./lib/antigravity.mjs";
 import { antigravitySessionState } from "./lib/antigravity-words.mjs";
 import { activeForceLease, appendForceAudit, isForceLeaseTarget, shellTouchesForceLease } from "./lib/force-lease.mjs";
-import { hasGitPush } from "./lib/git-push-command.mjs";
+import { commandIndex, hasGitPush, orcaShellScreen, shellCommandSegments } from "./lib/git-push-command.mjs";
 import { claudeAgentSession } from "./lib/owner-words.mjs";
 import { canonical, commonGitDir } from "./lib/path-canonical.mjs";
-import { DEFAULT_HOOK_ALLOW, loadHookStore, real } from "./lib/registry.mjs";
+import { DEFAULT_HOOK_ALLOW, LOOP, loadHookStore, matchHookProduct, real } from "./lib/registry.mjs";
 
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", ...ANTIGRAVITY_WRITE_TOOLS]);
 const SHELL_TOOLS = new Set(["Bash", ...ANTIGRAVITY_SHELL_TOOLS]);
@@ -26,6 +26,8 @@ const LEAD_PATCH_CMD_RE = /(?:^|[\s;|&])(?:[^\s;|&]*\/)?node\s+(?:[^\s;|&]*\/)?(
 const NONCE_RE = /^[0-9a-f]{16}$/;
 const NONCE_TOKEN_RE = /\b[0-9a-f]{16}\b/g;
 const GIT_TIMEOUT_MS = 2_000;
+const CALL_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), "call.mjs");
+const shellWord = s => (/^[\w@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll("'", "'\\''")}'`);
 const isPlainObject = v => v !== null && typeof v === "object" && !Array.isArray(v);
 
 export function normalizeHookInput(input, formatFlag = null) {
@@ -147,21 +149,34 @@ function hasGitSegment(root, target) {
   return relative(root, target).split(sep).some(part => part.toLowerCase() === ".git");
 }
 
-function resolveChildWriteScope(input, format, allWorkspaces) {
-  if (format !== "antigravity") return null;
-  if (typeof input?.transcriptPath !== "string" || !input.transcriptPath) return null;
-  const session = antigravitySessionState(input.transcriptPath, { conversationId: input?.conversationId ?? null });
-  if (session.state !== "confirmed-child" || typeof session.firstPrompt !== "string" || !session.firstPrompt) return null;
-  const tokens = new Set();
-  for (const match of session.firstPrompt.matchAll(NONCE_TOKEN_RE)) tokens.add(match[0]);
-  if (!tokens.size) return null;
+function childWriteScope(proof) {
+  if (!proof?.matched || !proof.active || typeof proof.ws !== "string") return null;
+  const ws = canonical(proof.ws), rawOut = canonical(join(ws, "out"));
+  const out = withinStrict(rawOut, ws) ? rawOut : null;
+  const wt = CHILD_WT_ROLES.has(proof.role) && typeof proof.wt === "string" && proof.wt && withinStrict(canonical(proof.wt), ws) ? canonical(proof.wt) : null;
+  return { ws, out, wt, role: proof.role };
+}
+
+function promptlessScope(prompt, allWorkspaces) {
+  const tokens = new Set(prompt.match(NONCE_TOKEN_RE) ?? []);
   const matches = liveCallManifests(allWorkspaces).filter(m => m.ws && tokens.has(m.nonce));
-  if (matches.length !== 1) return null;
-  const [manifest] = matches;
-  const rawOut = canonical(join(manifest.ws, "out"));
-  const out = withinStrict(rawOut, manifest.ws) ? rawOut : null;
-  const wt = CHILD_WT_ROLES.has(manifest.role) && manifest.wt && withinStrict(manifest.wt, manifest.ws) ? manifest.wt : null;
-  return { ws: manifest.ws, out, wt };
+  if (matches.length !== 1 || existsSync(join(matches[0].ws, "child-prompt.md"))) return null;
+  return childWriteScope({ matched: true, active: true, ...matches[0] });
+}
+
+function sessionChild(input, format, allWorkspaces) {
+  if (format === "antigravity") {
+    const parent = typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0;
+    if (typeof input?.transcriptPath !== "string" || !input.transcriptPath) return { delegated: parent, scope: null };
+    const session = antigravitySessionState(input.transcriptPath, { conversationId: input?.conversationId ?? null, workDirs: allWorkspaces });
+    const prompt = typeof session.firstPrompt === "string" ? session.firstPrompt : "";
+    const structural = session.state === "confirmed-child";
+    const scope = childWriteScope(session.proof) ?? (structural && prompt && !session.proof?.matched ? promptlessScope(prompt, allWorkspaces) : null);
+    return { delegated: parent || structural, scope };
+  }
+  if (input?.agent_id || input?.agent_transcript_path) return { delegated: true, scope: null };
+  if (typeof input?.transcript_path !== "string" || !input.transcript_path) return { delegated: false, scope: null };
+  try { return { delegated: claudeAgentSession(input.transcript_path, { workDirs: allWorkspaces }), scope: null }; } catch { return { delegated: true, scope: null }; }
 }
 
 function allowedByChildScope(path, scope) {
@@ -203,40 +218,11 @@ export function productCode(top, rel, { timeoutMs = GIT_TIMEOUT_MS } = {}) {
   return `Git could not tell whether it is ignored: ${failed(ignored)}`;
 }
 
-const SHELL_ASSIGN_RE = /^[A-Za-z_][A-Za-z0-9_]*=/;
-const SHELL_LEADING = new Set(["if", "then", "elif", "else", "while", "until", "do", "!", "{"]);
 const GH_VALUE_FLAGS = new Set(["-R", "--repo", "--hostname"]);
 const GH_WORKFLOW_VALUE_FLAGS = new Set(["-f", "--field", "-F", "--raw-field", "-r", "--ref", "-R", "--repo", "--hostname"]);
 
-function skipHereDoc(command, start, { delimiter, stripTabs, quoted }) {
-  let continued = "";
-  while (start < command.length) {
-    const end = command.indexOf("\n", start);
-    if (end === -1) return command.length;
-    const line = command.slice(start, end);
-    start = end + 1;
-    if (!quoted && /(?:^|[^\\])(?:\\\\)*\\$/.test(line)) { continued += line.slice(0, -1); continue; }
-    const logical = continued + line;
-    if ((stripTabs ? logical.replace(/^\t+/, "") : logical) === delimiter) return start;
-    continued = "";
-  }
-  return start;
-}
-
 function noisyWatchInWords(words) {
-  let i = 0;
-  while (words[i]?.assignment || (words[i]?.plain && SHELL_LEADING.has(words[i].value))) i++;
-  if (words[i]?.value === "command" || words[i]?.value === "exec") { i++; if (words[i]?.value === "--") i++; }
-  if (words[i] && basename(words[i].value) === "env") {
-    i++;
-    while (words[i]) {
-      const arg = words[i].value;
-      if (arg === "-u" || arg === "--unset") i += 2;
-      else if (SHELL_ASSIGN_RE.test(arg) || ["-i", "--ignore-environment"].includes(arg) || arg.startsWith("--unset=")) i++;
-      else break;
-    }
-    if (words[i]?.value === "--") i++;
-  }
+  let i = commandIndex(words);
   if (!words[i] || basename(words[i++].value) !== "gh") return null;
   const skipGhFlags = () => {
     while (words[i]) {
@@ -275,75 +261,33 @@ function noisyWatchInWords(words) {
 
 export function hasNoisyWatchCommand(command) {
   if (typeof command !== "string" || !command) return null;
-  let words = [], value = "", quote = null, plain = true, started = false, assigns = false, redirect = false, stripTabs = null;
-  const heredocs = [];
-  const finishWord = () => {
-    if (!started) return;
-    if (stripTabs !== null) { heredocs.push({ delimiter: value, stripTabs, quoted: !plain }); stripTabs = null; }
-    else if (!redirect) words.push({ value, plain, assignment: assigns });
-    value = ""; started = false; plain = true; assigns = false; redirect = false;
-  };
-  for (let i = 0; i < command.length; i++) {
-    const c = command[i], next = command[i + 1];
-    if (c === quote) { quote = null; continue; }
-    if (quote !== "'" && c === "\\" && next && (!quote || /[\\"$`\n]/.test(next))) {
-      i++; if (next !== "\n") { value += next; started = true; plain = false; } continue;
-    }
-    if (quote) { value += c; continue; }
-    if (c === "'" || c === '"') { quote = c; started = true; plain = false; continue; }
-    if (c === "#" && !started) { const end = command.indexOf("\n", i); i = end < 0 ? command.length : end - 1; continue; }
-    if (c === "<" || c === ">" || (c === "&" && next === ">")) {
-      if (started && plain && /^\d+$/.test(value) && c !== "&") started = false;
-      else finishWord();
-      value = "";
-      if (stripTabs !== null) return null;
-      if (c === "<" && next === "<") {
-        i++;
-        if (command[i + 1] === "<") { i++; redirect = true; continue; }
-        stripTabs = command[i + 1] === "-";
-        if (stripTabs) i++;
-      } else { if (c === "&") i++; if (["&", ">", "|"].includes(command[i + 1])) i++; }
-      redirect = true;
-      continue;
-    }
-    if (/[\t \r]/.test(c)) { finishWord(); continue; }
-    if (/[\n;|&()]/.test(c)) {
-      finishWord();
-      const found = noisyWatchInWords(words);
-      if (found) return found;
-      words = []; redirect = false;
-      if (stripTabs !== null) return null;
-      if (c === "\n" && heredocs.length) {
-        let start = i + 1;
-        for (const heredoc of heredocs) start = skipHereDoc(command, start, heredoc);
-        heredocs.length = 0; i = start - 1;
-      }
-      continue;
-    }
-    if (c === "=" && plain && /^[A-Za-z_][A-Za-z0-9_]*$/.test(value)) assigns = true;
-    started = true; value += c;
+  for (const segment of shellCommandSegments(command)) {
+    if (segment.broken) return null;
+    const found = noisyWatchInWords(segment.words);
+    if (found) return found;
   }
-  if (quote) return null;
-  finishWord();
-  return noisyWatchInWords(words);
+  return null;
 }
 
 export function isLeadPatchCommand(command) {
   return typeof command === "string" && LEAD_PATCH_CMD_RE.test(command);
 }
 
-function isDelegatedSession(input, format) {
-  if (format === "antigravity") {
-    if (typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0) return true;
-    if (typeof input?.transcriptPath === "string" && input.transcriptPath)
-      return antigravitySessionState(input.transcriptPath, { conversationId: input?.conversationId ?? null }).state === "confirmed-child";
-    return false;
-  }
-  if (input?.agent_id || input?.agent_transcript_path) return true;
-  if (typeof input?.transcript_path === "string" && input.transcript_path) {
-    try { return claudeAgentSession(input.transcript_path); } catch { return true; }
-  }
-  return false;
+function launchCommand(cwd, products, records) {
+  const match = cwd ? matchHookProduct([cwd], products.filter(p => p.projects)) : { status: "skip" };
+  const recordsDir = match.status === "matched" ? match.product.records : records.length === 1 ? records[0] : null;
+  return `node ${shellWord(CALL_SCRIPT)} ${recordsDir ? shellWord(join(recordsDir, LOOP)) : "<config.json>"} launch --ws <prepared workspace>`;
+}
+
+function orcaShellRefusal(cmd, child, { env, launch, liveReviewer }) {
+  const orca = orcaShellScreen(cmd, { env }), nested = orca.spawn.length > 0 || orca.launch;
+  if (!nested && !liveReviewer()) return null;
+  const { delegated, scope } = child();
+  if (scope?.role === "reviewer") return `a confirmed reviewer child (${scope.ws}) has no shell: review with file tools only and write under its out/ folder.`;
+  const what = orca.spawn[0] ?? "call.mjs launch";
+  if (delegated && nested) return `nested delegation (${what}) is not allowed from a delegated child session. Report back with orca orchestration send --type worker_done or --type escalation.`;
+  if (orca.spawn.length) return `raw Orca spawn (${what}) bypasses the attesting launch wrapper. Prepare the role call, then run ${launch()}.`;
+  return null;
 }
 
 export function refusal(input, { product = null, workspaces = [], allow = null, records = null, ownerStore = null, format = null, gitTimeoutMs = GIT_TIMEOUT_MS, env = process.env } = {}) {
@@ -364,6 +308,8 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
     allProducts.push({ name: null, product, repoCommon: prodRepo ? real(prodRepo.common) : null, allow: explicitAllow ?? [...DEFAULT_HOOK_ALLOW] });
   }
   const allWorkspaces = dedupePaths(rawWorkspaces), allRecords = dedupePaths(rawRecords);
+  let identity = null;
+  const child = () => (identity ??= sessionChild(input, hookFormat, allWorkspaces));
   if (isDelegationTool(tool)) {
     const liveNonces = liveCallNonces(allWorkspaces, allRecords), prompts = extractDelegationPrompts(tool, args);
     if (!prompts.length || !prompts.every(p => promptContainsLiveNonce(p, liveNonces))) {
@@ -374,7 +320,7 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
   if (WRITE_TOOLS.has(tool)) {
     const files = extractStructuredToolPaths(args);
     if (!files.length) return `${tool} requires a structured destination path`;
-    const childScope = resolveChildWriteScope(input, hookFormat, allWorkspaces);
+    const childScope = hookFormat === "antigravity" ? child().scope : null;
     for (const file of files) {
       if (!isAbsolute(file) && !cwd) return `relative write path "${file}" requires hook cwd`;
       const rawPath = resolve(cwd ?? "/", file);
@@ -401,7 +347,7 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
       if (!why) continue;
       if (!childScope && typeof sessionId === "string" && sessionId) {
         const lease = activeForceLease(sessionId, { env });
-        if (lease && !isDelegatedSession(input, hookFormat, env)) {
+        if (lease && !child().delegated) {
           appendForceAudit({
             event: "allow-write", time: new Date().toISOString(), sessionId, harness: hookFormat,
             mode: lease.mode, repo: repo.top, path: rel, promptSha256: lease.promptSha256,
@@ -417,12 +363,15 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
     const cmd = String(args.command ?? args.CommandLine ?? "");
     if (shellTouchesForceLease(cmd, env))
       return "shell command targets protected force-lease storage; only the host owner-words capture hook may mint or revoke /force leases.";
+    const orcaRefusal = orcaShellRefusal(cmd, child, { env, launch: () => launchCommand(cwd, allProducts, allRecords),
+      liveReviewer: () => hookFormat === "antigravity" && liveCallManifests(allWorkspaces).some(m => m.role === "reviewer") });
+    if (orcaRefusal) return orcaRefusal;
     if (hasGitPush(cmd))
       return "A direct git push. Every push goes through gated-push.mjs (suite-green receipt, CI and protected branches checked).";
     const noisyWatch = hasNoisyWatchCommand(cmd);
     if (noisyWatch) {
       const inChildWorktree = Boolean(cwd && allWorkspaces.some(w => withinStrict(canonical(cwd), w) && !withinStrict(canonical(cwd), join(w, "tasks"))));
-      if (!isDelegatedSession(input, hookFormat, env) && !inChildWorktree) {
+      if (!inChildWorktree && !child().delegated) {
         return `Noisy streaming watch command (${noisyWatch}) floods main-agent context (P-0024, TB-15). Use ci-green.mjs or gh run view <id> --json status,conclusion,jobs instead.`;
       }
     }

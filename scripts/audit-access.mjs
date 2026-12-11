@@ -1,4 +1,4 @@
-// D-0061, F-0015, R-0032-reviewer-architecture, R-0041-judge-final, R-0055-judge-frame-alphax, design/suite-once.md#2, design/antigravity-multi-product-hooks.md#1
+// D-0061, F-0015, F-0024, R-0032-reviewer-architecture, R-0041-judge-final, R-0055-judge-frame-alphax, R-0067-judge-frame-orca, design/suite-once.md#2, design/antigravity-multi-product-hooks.md#1, design/orca-guards.md#4
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -15,6 +15,7 @@ import {
   extractToolPaths,
   isDisallowedRoleTool,
 } from "./lib/antigravity.mjs";
+import { orcaShellScreen } from "./lib/git-push-command.mjs";
 import { canonical } from "./lib/path-canonical.mjs";
 
 export { canonical };
@@ -104,7 +105,7 @@ export function serializeBoundedAudit(audit, maxBytes = MAX_AUDIT_JSON_BYTES) {
   return render(copy, 0);
 }
 
-export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = null, cwd = undefined, stagedSuiteCommand = null } = {}) {
+export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = null, cwd = undefined, stagedSuiteCommand = null, env = process.env } = {}) {
   const roots = [visible].flat().map(canonical);
   const banned = forbidden ? [forbidden].flat().map(canonical) : [];
   const unknownCwd = cwd === null;
@@ -141,7 +142,7 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
     if (event.type === "user") for (const part of event.message?.content ?? []) if (part.type === "tool_result" && part.is_error) refused.add(part.tool_use_id);
   const KNOWN = new Set(["assistant", "user", "system", "result", "rate_limit_event", "stream_event", "thread.started", "turn.started", "turn.completed", "turn.failed", "item.started", "item.updated", "item.completed", "error", ...ANTIGRAVITY_STEP_TYPES]);
   let unrecognized = 0, toolEvents = 0, unparsedCalls = 0;
-  const screenCommand = (id, command, rejected = false) => {
+  const screenCommand = (id, tool, command, rejected = false) => {
     const seen = new Set(), matched = [];
     let ordinaryTotal = 0;
     for (const match of command.matchAll(/(?:^|[\s'"=])((?:\/|~\/)[^\s'"]*)/g)) {
@@ -167,6 +168,11 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
       }
     }
     if (extraOrdinary) omittedFlags += extraOrdinary;
+    const orca = orcaShellScreen(command, { env });
+    if (orca.spawn.length || orca.launch)
+      (rejected ? denied : violations).push({ id, tool, path: "(nested Orca delegation not allowed in role audit)", detail: orca.spawn[0] ?? "call.mjs launch", ...(truncMeta ?? {}) });
+    for (const verb of orca.unknown) pushOrdinary({ id, command: preview, path: "(unclassified Orca command)", detail: verb, ...(truncMeta ?? {}) });
+    if (orca.unscreened) pushOrdinary({ id, command: preview, path: "(unscreened Orca shell construct)", ...(truncMeta ?? {}) });
     if (/(^|[\s'"/])\.\.(\/|$|[\s'"])/.test(command)) pushOrdinary({ id, command: preview, path: "(parent directory reference)", ...(truncMeta ?? {}) });
     if (!rejected && isDuplicateSuite(command)) {
       const entry = { id, command: preview, path: "(duplicate suite run)", detail: `re-ran staged suite command "${stagedTarget}" on unchanged worktree`, ...(truncMeta ?? {}) };
@@ -195,7 +201,7 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
         if (tools && !tools.includes(part.name)) record.push({ id, tool: part.name, path: "(tool not allowed)" });
         const isShell = SHELL_TOOLS.includes(part.name);
         const isFile = FILE_TOOLS.includes(part.name) || WRITE_TOOLS.has(part.name);
-        if (isShell && typeof part.input?.command === "string") screenCommand(id, part.input.command, rejected);
+        if (isShell && typeof part.input?.command === "string") screenCommand(id, part.name, part.input.command, rejected);
         const paths = (isFile || isShell) ? extractStructuredToolPaths(part.input) : extractToolPaths(part.input);
         for (const value of paths) {
           filePath(id, part.name, value, rejected);
@@ -253,12 +259,12 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
         if (isShell) {
           const cmd = decodedArgs.CommandLine ?? decodedArgs.command;
           if (shellDecodeFailed || typeof cmd !== "string" || !cmd) { unparsedCalls++; if (stepTruncated) record.push({ id, tool: tc.name, path: "(truncated/unparseable tool argument)" }); }
-          else screenCommand(id, cmd, rejected);
+          else screenCommand(id, tc.name, cmd, rejected);
         }
       }
     }
     if (event.type !== "item.completed") continue;
-    if (event.item?.type === "command_execution") { toolEvents++; screenCommand(id, event.item.command, false); }
+    if (event.item?.type === "command_execution") { toolEvents++; screenCommand(id, "command_execution", event.item.command, false); }
     if (event.item?.type === "file_change") {
       const { changes, status } = event.item;
       const entries = Array.isArray(changes) ? changes.map(change => [change?.path, change])

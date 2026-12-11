@@ -1,16 +1,11 @@
-// F-0009, F-0015, D-0052, R-0032-reviewer-architecture, design/antigravity-harness.md#owner-words-capture-and-sync
+// F-0009, F-0015, F-0024, D-0052, R-0032-reviewer-architecture, R-0067-judge-frame-orca, design/antigravity-harness.md#owner-words-capture-and-sync
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { antigravityAppDirs, appDirFromTranscriptPath, conversationIdFromPath, extractHookDirs, readConversationSummaries, resolveAuthoritativeTranscript, unwrapAntigravityUserText } from "./antigravity.mjs";
-import { DELEGATED, DELEGATED_NOTICE, captureOwnerText, handoffMessage, inside, numberWords, ownerPrompt } from "./owner-words-core.mjs";
+import { captureOwnerText, childFirstPrompt, handoffMessage, inside, isHumanOrigin, numberWords, ownerPrompt, screenedMail } from "./owner-words-core.mjs";
 import { isPaseoFramed, unwrapPaseoAgentMessage } from "./paseo.mjs";
 
 const TRUNCATED_REASON = "compact transcript has truncated USER_INPUT without transcript_full.jsonl";
-const PASEO_CHILD_HEADER = /^(?:Act as the (?:critic|actor|judge|reviewer)\.(?:\r?\n){1,2})?self-loop call R-\d{4}-[a-z]+(?:-[a-z]+)* · nonce [0-9a-f]{16}(?:\r?\n|$)/;
-const isStructuralChildPrompt = text => {
-  const trimmed = text.trim();
-  return DELEGATED_NOTICE.test(trimmed) || DELEGATED.test(trimmed) || PASEO_CHILD_HEADER.test(trimmed);
-};
 const isChildSummary = summary => Boolean(summary && (summary.parent_conversation_id || summary.nesting_depth > 0));
 const isExplicitUserRow = row => row?.type === "USER_INPUT" && row.source === "USER_EXPLICIT";
 const isUserRow = row => isExplicitUserRow(row) && typeof row.content === "string";
@@ -51,35 +46,22 @@ function parseFirstPrompt(rows, parseErrors = 0) {
   return { ok: true, unresolved: false, unparseableFirstPrompt: false, truncatedFirstPrompt: false, reason: null, text: unwrapped };
 }
 
-function firstPromptForChild(text) {
-  const unwrapped = unwrapHandoffText(text.trim());
-  if (isPaseoFramed(unwrapped)) return unwrapPaseoAgentMessage(unwrapped)?.body ?? null;
-  return text;
-}
-
-function antigravityAgent(rows, summary = null, { parseErrors = 0 } = {}) {
-  const res = (agent, extra = {}) => ({ agent, unresolved: false, unparseableFirstPrompt: false, truncatedFirstPrompt: false, reason: null, firstPrompt: null, ...extra });
+function antigravityAgent(rows, summary = null, { parseErrors = 0, workDirs = [], session = null } = {}) {
+  const res = (agent, extra = {}) => ({ agent, unresolved: false, unparseableFirstPrompt: false, truncatedFirstPrompt: false, reason: null, firstPrompt: null, proof: null, ...extra });
   const parsed = parseFirstPrompt(rows, parseErrors);
-  if (isChildSummary(summary)) return res(true, { firstPrompt: parsed.ok ? firstPromptForChild(parsed.text) : null });
   if (!parsed.ok) {
+    if (isChildSummary(summary)) return res(true);
     if (parsed.unresolved) return res(false, { unresolved: true, unparseableFirstPrompt: parsed.unparseableFirstPrompt, truncatedFirstPrompt: parsed.truncatedFirstPrompt, reason: parsed.reason });
     return Number.isInteger(summary?.last_user_input_step_index) && summary.last_user_input_step_index >= 0
       ? res(false, { unresolved: true, reason: "transcript is missing first USER_INPUT step" })
       : res(false);
   }
-  const unwrapped = unwrapHandoffText(parsed.text.trim());
-  if (isPaseoFramed(unwrapped)) {
-    const paseo = unwrapPaseoAgentMessage(unwrapped);
-    const body = paseo?.body ?? "";
-    if (paseo && isStructuralChildPrompt(unwrapHandoffText(body.trim()))) {
-      return res(true, { firstPrompt: body });
-    }
-    return res(false, { firstPrompt: parsed.text });
-  }
-  if (isStructuralChildPrompt(unwrapped)) {
-    return res(true, { firstPrompt: parsed.text });
-  }
-  return res(false, { firstPrompt: parsed.text });
+  const unwrapped = unwrapHandoffText(parsed.text.trim()), framed = isPaseoFramed(unwrapped);
+  const body = framed ? unwrapPaseoAgentMessage(unwrapped)?.body ?? null : null;
+  const { child, proof } = framed && body === null ? { child: false, proof: null }
+    : childFirstPrompt(framed ? unwrapHandoffText(body.trim()) : unwrapped, workDirs, session, "antigravity");
+  const agent = isChildSummary(summary) || child;
+  return res(agent, { firstPrompt: agent && framed ? body : parsed.text, proof });
 }
 
 function lookupConversationSummary(actual, conversationId = null) {
@@ -89,8 +71,8 @@ function lookupConversationSummary(actual, conversationId = null) {
   return db?.state === "ok" ? (db.rows.get(id) ?? null) : null;
 }
 
-export function antigravitySessionState(file, { summary = undefined, conversationId = null } = {}) {
-  const empty = { agent: false, unresolved: false, unparseableFirstPrompt: false, truncatedFirstPrompt: false, reason: null, firstPrompt: null };
+export function antigravitySessionState(file, { summary = undefined, conversationId = null, workDirs = [] } = {}) {
+  const empty = { agent: false, unresolved: false, unparseableFirstPrompt: false, truncatedFirstPrompt: false, reason: null, firstPrompt: null, proof: null };
   if (!file) {
     return isChildSummary(summary)
       ? { state: "confirmed-child", ...empty, agent: true }
@@ -111,32 +93,32 @@ export function antigravitySessionState(file, { summary = undefined, conversatio
       ? { state: "confirmed-child", ...empty, agent: true }
       : { state: "unresolved", ...empty, unresolved: true, reason: error?.message ?? String(error) };
   }
-  const status = antigravityAgent(read.rows, resolved, { parseErrors: read.parseErrors });
+  const status = antigravityAgent(read.rows, resolved, { parseErrors: read.parseErrors, workDirs, session: conversationId || conversationIdFromPath(actual) });
   return { state: status.agent ? "confirmed-child" : status.unresolved ? "unresolved" : "owner", ...status };
 }
 
-export function antigravityChildSession(file, summary = undefined) {
-  return antigravitySessionState(file, { summary }).state === "confirmed-child";
+export function antigravityChildSession(file, { summary = undefined, workDirs = [] } = {}) {
+  return antigravitySessionState(file, { summary, workDirs }).state === "confirmed-child";
 }
 
-export function antigravityHookSession(input, projects) {
+export function antigravityHookSession(input, projects, { workDirs = [] } = {}) {
   if (typeof input?.conversationId !== "string" || !input.conversationId) return false;
   const dirs = extractHookDirs(input);
   if (!dirs.length || !dirs.some(d => inside(d, projects))) return false;
   if (typeof input.parentConversationId === "string" && input.parentConversationId.length > 0) return false;
-  if (input.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId }).state === "confirmed-child") return false;
+  if (input.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId, workDirs }).state === "confirmed-child") return false;
   return true;
 }
 
-export function antigravityTranscript(file, _roots = null, expectedSession = null, { summary = null } = {}) {
-  const empty = { words: [], echoes: [], skippedTruncated: 0, unparseableFirstPrompt: false, unresolved: false, unresolvedReason: null };
+export function antigravityTranscript(file, _roots = null, expectedSession = null, { summary = null, workDirs = [] } = {}) {
+  const empty = { words: [], echoes: [], filteredMail: [], skippedTruncated: 0, unparseableFirstPrompt: false, unresolved: false, unresolvedReason: null };
   if (!file) return empty;
   const actual = resolveAuthoritativeTranscript(file);
   if (!existsSync(actual)) return empty;
   const session = expectedSession ?? conversationIdFromPath(actual);
   if (!session) return empty;
   const { rows, parseErrors } = readTranscriptRows(actual);
-  const status = antigravityAgent(rows, summary, { parseErrors });
+  const status = antigravityAgent(rows, summary, { parseErrors, workDirs, session });
   if (status.agent || status.unresolved) {
     return {
       ...empty,
@@ -146,59 +128,60 @@ export function antigravityTranscript(file, _roots = null, expectedSession = nul
       unresolvedReason: status.reason,
     };
   }
-  const items = [];
+  const items = [], filteredMail = [];
   let skippedTruncated = 0;
   for (const row of rows) {
     if (!isUserRow(row)) continue;
     if (isTruncatedContent(row)) { skippedTruncated++; continue; }
     const unwrapped = unwrapAntigravityUserText(row.content);
     if (unwrapped === null) continue;
-    const prompt = ownerPrompt(unwrapped);
-    if (!prompt) continue;
+    const human = isHumanOrigin(row), prompt = ownerPrompt(unwrapped, { human });
     const event = Number.isInteger(row.step_index) ? `step-${row.step_index}` : null;
-    items.push({ ...prompt, time: row.created_at ?? null, event });
+    const mail = prompt ? null : screenedMail(unwrapped, { human });
+    if (mail) filteredMail.push({ source: "antigravity", session, event, ...mail });
+    if (prompt) items.push({ ...prompt, time: row.created_at ?? null, event });
   }
-  return { ...empty, words: numberWords(session, items, "antigravity"), skippedTruncated };
+  return { ...empty, words: numberWords(session, items, "antigravity"), filteredMail, skippedTruncated };
 }
 
 export function latestAntigravityUserStep(transcriptPath) {
-  if (!transcriptPath) return null;
-  const actual = resolveAuthoritativeTranscript(transcriptPath);
-  if (!existsSync(actual)) return null;
-  let rows;
-  try { ({ rows } = readTranscriptRows(actual)); } catch { return null; }
-  for (let i = rows.length - 1; i >= 0; i--) {
-    if (isExplicitUserRow(rows[i]) && Number.isInteger(rows[i].step_index)) return rows[i].step_index;
-  }
-  return -1;
+  const rows = transcriptRows(transcriptPath);
+  return rows ? (rows.findLast(r => isExplicitUserRow(r) && Number.isInteger(r.step_index))?.step_index ?? -1) : null;
 }
 
-export function checkAntigravityTurnConfirmation({ transcriptPath, text, initialNumSteps, words = [], echoes = [] }) {
-  if (!transcriptPath) return { confirmed: false, event: null, latestUserStep: null };
-  const actual = resolveAuthoritativeTranscript(transcriptPath);
-  if (!existsSync(actual)) return { confirmed: false, event: null, latestUserStep: null };
-  let rows;
-  try { ({ rows } = readTranscriptRows(actual)); } catch { return { confirmed: false, event: null, latestUserStep: null }; }
-  let lastExplicit = null;
-  let lastRow = null;
-  for (let i = rows.length - 1; i >= 0; i--) {
-    if (!lastExplicit && isExplicitUserRow(rows[i])) lastExplicit = rows[i];
-    if (!lastRow && isUserRow(rows[i])) lastRow = rows[i];
-    if (lastExplicit && lastRow) break;
-  }
+const ownerRowText = row => {
+  if (typeof row?.content !== "string" || isTruncatedContent(row)) return null;
+  const unwrapped = unwrapAntigravityUserText(row.content);
+  return unwrapped === null ? null : captureOwnerText(unwrapped, { human: isHumanOrigin(row) });
+};
+
+function transcriptRows(transcriptPath) {
+  const actual = transcriptPath ? resolveAuthoritativeTranscript(transcriptPath) : null;
+  if (!actual || !existsSync(actual)) return null;
+  try { return readTranscriptRows(actual).rows; } catch { return null; }
+}
+
+export function checkAntigravityTurnConfirmation({ transcriptPath, text, initialNumSteps, session = null, words = [], echoes = [] }) {
+  const rows = transcriptRows(transcriptPath), none = { confirmed: false, replay: false, event: null, latestUserStep: null };
+  if (!rows) return none;
+  const lastExplicit = rows.findLast(isExplicitUserRow) ?? null, lastRow = rows.findLast(isUserRow) ?? null;
   const latestUserStep = Number.isInteger(lastExplicit?.step_index) ? lastExplicit.step_index : -1;
-  if (!lastRow) return { confirmed: false, event: null, latestUserStep };
+  if (!lastRow) return { ...none, latestUserStep };
   const event = Number.isInteger(lastRow.step_index) ? `step-${lastRow.step_index}` : null;
+  const matched = Boolean(event) && ownerRowText(lastRow) === text
+    && [...words, ...echoes].some(item => item.event === event && item.text === text && (!session || item.session === session));
   const isCurrentTurn = typeof initialNumSteps === "number"
     ? (Number.isInteger(lastRow.step_index) && lastRow.step_index >= initialNumSteps - 1)
     : true;
-  if (!isCurrentTurn) return { confirmed: false, event: null, latestUserStep };
-  if (isTruncatedContent(lastRow)) return { confirmed: false, event, latestUserStep };
-  const unwrapped = unwrapAntigravityUserText(lastRow.content);
-  const rowText = unwrapped === null ? null : captureOwnerText(unwrapped);
-  if (rowText !== text || !event) return { confirmed: false, event, latestUserStep };
-  const confirmed = [...words, ...echoes].some(item => item.event === event && item.text === text);
-  return { confirmed, event, latestUserStep };
+  if (!isCurrentTurn) return { ...none, latestUserStep, replay: matched && latestUserStep === lastRow.step_index };
+  return { ...none, confirmed: matched, event, latestUserStep };
+}
+
+export function deferredTurnState(transcriptPath, anchorStep) {
+  const rows = transcriptRows(transcriptPath), stepped = (rows ?? []).filter(r => Number.isInteger(r?.step_index) && r.step_index >= anchorStep);
+  const row = stepped.findLast(isExplicitUserRow);
+  if (row) return { state: "turn", event: `step-${row.step_index}`, text: ownerRowText(row), truncated: isTruncatedContent(row) };
+  return { state: stepped.length ? "replay" : "waiting" };
 }
 
 function brainTranscripts(appDir) {
@@ -217,8 +200,8 @@ function brainTranscripts(appDir) {
   return out;
 }
 
-export function collectAntigravityWords(roots, { env = process.env, home, sqliteLoader } = {}) {
-  const words = [];
+export function collectAntigravityWords(roots, { env = process.env, home, sqliteLoader, workDirs = [] } = {}) {
+  const words = [], filteredMail = [];
   const reasons = [];
   let skipped = 0;
   const note = reason => { if (reason && !reasons.includes(reason)) reasons.push(reason); };
@@ -247,7 +230,7 @@ export function collectAntigravityWords(roots, { env = process.env, home, sqlite
       if (isChildSummary(summary)) continue;
       if (roots && summary && !summary.workspaces.some(ws => inside(ws, roots))) continue;
       try {
-        const result = antigravityTranscript(file, roots, id, { summary });
+        const result = antigravityTranscript(file, roots, id, { summary, workDirs });
         if (result.unresolved) {
           skipped++;
           note(result.unresolvedReason ?? "unresolved Antigravity transcript");
@@ -258,17 +241,18 @@ export function collectAntigravityWords(roots, { env = process.env, home, sqlite
           note(TRUNCATED_REASON);
         }
         words.push(...result.words);
+        filteredMail.push(...result.filteredMail);
       } catch (error) {
         skipped++;
         note(error?.message ?? String(error));
       }
     }
   }
-  return { words, skipped, reason: reasons.length ? reasons.join("; ") : null };
+  return { words, filteredMail, skipped, reason: reasons.length ? reasons.join("; ") : null };
 }
 
-export function collectAntigravityStoreWords(storeProducts, { routeProduct, env = process.env, home, sqliteLoader } = {}) {
-  const byProduct = new Map(storeProducts.map(p => [p.name, { words: [], skipped: 0, reasons: [] }]));
+export function collectAntigravityStoreWords(storeProducts, { routeProduct, env = process.env, home, sqliteLoader, workDirs = storeProducts.map(p => p.workDir) } = {}) {
+  const byProduct = new Map(storeProducts.map(p => [p.name, { words: [], filteredMail: [], skipped: 0, reasons: [] }]));
   const unresolved = [];
   const storeReasons = [];
   let storeSkipped = 0;
@@ -307,7 +291,7 @@ export function collectAntigravityStoreWords(storeProducts, { routeProduct, env 
         let isAgent = false;
         try {
           const { rows, parseErrors } = readTranscriptRows(resolveAuthoritativeTranscript(file));
-          isAgent = antigravityAgent(rows, summary, { parseErrors }).agent;
+          isAgent = antigravityAgent(rows, summary, { parseErrors, workDirs, session: id }).agent;
         } catch {}
         if (isAgent) continue;
         unresolved.push({
@@ -322,7 +306,7 @@ export function collectAntigravityStoreWords(storeProducts, { routeProduct, env 
       }
       const bucket = byProduct.get(routed.product.name);
       try {
-        const result = antigravityTranscript(file, null, id, { summary });
+        const result = antigravityTranscript(file, null, id, { summary, workDirs });
         if (result.unresolved) {
           bucket.skipped++;
           const reason = result.unresolvedReason ?? "unresolved Antigravity transcript";
@@ -336,6 +320,7 @@ export function collectAntigravityStoreWords(storeProducts, { routeProduct, env 
           unresolved.push({ status: "unresolved", source: "antigravity", session: id, workspaces: summary?.workspaces ?? [], products: [routed.product.name], reason: TRUNCATED_REASON });
         }
         bucket.words.push(...result.words);
+        bucket.filteredMail.push(...result.filteredMail);
       } catch (error) {
         bucket.skipped++;
         const reason = error?.message ?? String(error);

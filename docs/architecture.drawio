@@ -186,7 +186,7 @@
             <mxGeometry x="360" y="46" width="330" height="52" as="geometry"/>
           </mxCell>
         </object>
-        <object id="node-harness-adapters" label="harness-adapters&#xa;paseo · claude · codex · antigravity" ssotId="harness-adapters" status="implemented">
+        <object id="node-harness-adapters" label="harness-adapters&#xa;paseo · claude · codex · antigravity · orca protocol" ssotId="harness-adapters" status="implemented">
           <mxCell style="rounded=1;whiteSpace=wrap;html=0;fillColor=#ffffff;strokeColor=#333333;strokeWidth=1.2;fontSize=11;" vertex="1" parent="sec2-inner">
             <mxGeometry x="360" y="130" width="330" height="52" as="geometry"/>
           </mxCell>

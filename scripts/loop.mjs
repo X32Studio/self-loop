@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// F-0003, F-0015, F-0019, P-0014, P-0015, P-0022, D-0015, D-0016, D-0058, D-0060, D-0064, D-0066, D-0067, R-0055-judge-frame-hygiene
+// F-0003, F-0015, F-0019, P-0014, P-0015, P-0022, D-0015, D-0016, D-0058, D-0060, D-0064, D-0066, D-0067, F-0024, R-0055-judge-frame-hygiene
 import { createHash } from "node:crypto";
 import { normalOpportunities } from "./lib/normal-entry.mjs";
 import { ALARM_DETECTOR_REVISION, buildAlarmContext, readNormalEntry } from "./lib/normal-entry-source.mjs";
@@ -417,7 +417,11 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
       ...callFor("reviewer", "reviewer-architecture", round),
     );
   }
-  for (const p of pending)
+  for (const p of pending.filter(p => p.agent?.runner === "orca" && !p.launch))
+    action(`unlaunched Orca preparation ${p.id}`, join(p.ws, "call.json"),
+      "Launch it from your registered Orca workspace so the child is visible in Orca; record it after it has finished.",
+      node("call.mjs", config, "launch", "--ws", p.ws));
+  for (const p of pending.filter(p => p.agent?.runner !== "orca" || p.launch))
     action(`unrecorded prepared workspace ${p.id}${p.phase ? "" : " (phase unverified)"}`, join(p.ws, "call.json"),
       "Record after the child has finished (--session optional when nonce uniquely matches).",
       node("call.mjs", config, "record", "--ws", p.ws));

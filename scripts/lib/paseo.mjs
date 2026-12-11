@@ -1,7 +1,10 @@
-// F-0008, F-0009, F-0015, D-0016, D-0062, D-0066, D-0068, design/paseo-and-judge-policy.md#1
+// F-0008, F-0009, F-0015, F-0024, D-0016, D-0062, D-0066, D-0068, R-0067-judge-frame-orca, design/paseo-and-judge-policy.md#1
+import { readFileSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { launchClaimFile } from "./orca-launch.mjs";
 
-export const PREPARED_RUNNERS = Object.freeze(["paseo"]);
-export const isPreparedRunner = runner => runner === "paseo";
+export const PREPARED_RUNNERS = Object.freeze(["paseo", "orca"]);
+export const isPreparedRunner = runner => PREPARED_RUNNERS.includes(runner);
 export const ANTIGRAVITY_PROVIDERS = Object.freeze(["antigravity", "better-paseo-antigravity"]);
 export const isAntigravityProvider = provider => provider === "antigravity" || provider === "better-paseo-antigravity";
 export const ADAPTERS = Object.freeze(["antigravity", "claude", "codex", "generic"]);
@@ -110,4 +113,54 @@ export function isChatHistorySummaryEnvelope(text) {
   if (stripped === text) return false;
   const rest = stripped.trim();
   return !rest || isPaseoSystemEnvelope(rest);
+}
+
+// F-0008, F-0024, D-0068, design/orca-launch.md#runner-registry
+const EXIT = Object.freeze({ gate: 2, usage: 64 });
+const refuse = (code, message) => Object.assign(new Error(message), { code });
+
+export function runnerArgv(agent, { confined, cwd, addDirs, fileTools }) {
+  if (agent.runner === "claude") return ["claude", ["-p", "--restricted", "--strict-mcp-config",
+    ...(confined ? ["--tools", fileTools.join(",")] : ["--tools", [...fileTools, "Bash"].join(","), "--allowedTools", "Bash"]),
+    "--permission-mode", "acceptEdits", ...addDirs.flatMap(d => ["--add-dir", d]),
+    ...(agent.model ? ["--model", agent.model] : []), ...(agent.effort ? ["--effort", agent.effort] : []),
+    "--output-format", "stream-json", "--verbose"]];
+  if (agent.runner === "codex" && agent.sandbox && !["workspace-write", "danger-full-access"].includes(agent.sandbox))
+    throw refuse(EXIT.usage, `unknown codex sandbox ${agent.sandbox} (workspace-write or danger-full-access)`);
+  if (agent.runner === "codex") return ["codex", ["exec", "--json", "--skip-git-repo-check", "-C", cwd,
+    "-c", `sandbox_mode="${agent.sandbox ?? "workspace-write"}"`, ...addDirs.flatMap(d => ["--add-dir", d]),
+    ...(agent.model ? ["-m", agent.model] : []), ...(agent.effort ? ["-c", `model_reasoning_effort="${agent.effort}"`] : []), "-"]];
+  if (isPreparedRunner(agent.runner)) {
+    if (typeof agent.provider !== "string" || !agent.provider.trim()) {
+      throw refuse(EXIT.usage, `the ${agent.runner} runner needs a non-empty provider string (a Paseo provider or an Orca agent ID)`);
+    }
+    if (agent.adapter !== undefined && agent.adapter !== null && !isAdapter(agent.adapter)) {
+      throw refuse(EXIT.usage, `unknown adapter ${JSON.stringify(agent.adapter)} (expected ${ADAPTERS.join(", ")})`);
+    }
+    return null;
+  }
+  if (agent.runner === "cmd") {
+    if (process.env.SELF_LOOP_TEST !== "1") throw refuse(EXIT.usage, "the cmd runner is a test stand-in and is refused unless SELF_LOOP_TEST=1; use claude or codex");
+    return [agent.cmd[0], agent.cmd.slice(1)];
+  }
+  throw refuse(EXIT.usage, `unknown runner ${agent.runner} (claude, codex, paseo or cmd)`);
+}
+
+const pidAlive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e?.code === "EPERM"; } };
+
+export function holdCancelClaim(ws, snapshotPath) {
+  let runner = null;
+  try { runner = JSON.parse(readFileSync(join(ws, "call.json"), "utf8")).agent?.runner; } catch {}
+  if (runner !== "orca") return () => {};
+  const claim = launchClaimFile(snapshotPath);
+  try { writeFileSync(claim, `${JSON.stringify({ state: "cancelled", pid: process.pid, reason: "the call was cancelled" })}\n`, { flag: "wx" }); }
+  catch (e) {
+    if (e?.code !== "EEXIST") throw e;
+    let held = null;
+    try { held = JSON.parse(readFileSync(claim, "utf8")); } catch {}
+    if (held?.state === "launching" && Number.isInteger(held.pid) && held.pid !== process.pid && pidAlive(held.pid))
+      throw refuse(EXIT.gate, `an Orca launch of ${ws} is in progress; wait for it to finish, then cancel`);
+    return () => {};
+  }
+  return () => rmSync(claim, { force: true });
 }

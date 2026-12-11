@@ -38,7 +38,7 @@ test("PASEO_MCP_TOOL_PREFIX matches Paseo MCP tool naming variants only", () => 
 });
 
 test("D-0066: single-source Paseo runner/provider helpers, ANTIGRAVITY_HOME discovery, and better-paseo-antigravity transcripts", t => {
-  assert.deepEqual([PREPARED_RUNNERS, Object.isFrozen(PREPARED_RUNNERS)], [["paseo"], true]);
+  assert.deepEqual([PREPARED_RUNNERS, Object.isFrozen(PREPARED_RUNNERS)], [["paseo", "orca"], true]);
   assert.deepEqual([isPreparedRunner("t3"), isPreparedRunner("paseo")], [false, true]);
   for (const r of ["claude", "codex", "t3", "cmd", "", null, undefined]) assert.equal(isPreparedRunner(r), false, String(r));
 

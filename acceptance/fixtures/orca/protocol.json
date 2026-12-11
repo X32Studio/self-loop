@@ -1,0 +1,131 @@
+{
+  "version": "1.4.304",
+  "workerPreamble": [
+    "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.",
+    "Coordinator session ID: structured-agent-session-11111111-1111-4111-8111-111111111111",
+    "Task ID: task_222222222222",
+    "=== CLI COMMANDS ===",
+    "Use orca orchestration check and orca orchestration send --type worker_done to report completion.",
+    "=== AFTER YOU SEND worker_done ===",
+    "End your turn.",
+    "=== SUB-DISPATCH ===",
+    "Orca supports worker dispatch.",
+    "---",
+    "=== TASK ===",
+    ""
+  ],
+  "workerDone": [
+    "──── From: TERM_55555555-5555-4555-8555-555555555555 (term_55555555-5555-4555-8555-555555555555) (worker_done) ────",
+    "Subject: probe ok",
+    "Completed the read-only Orca protocol probe. Nothing left to do.",
+    "[Payload: {\"taskId\":\"task_222222222222\",\"dispatchId\":\"ctx_333333333333\",\"outcome\":\"succeeded\"}]",
+    "[To give this worker more work: orca orchestration send --to dispatch:ctx_333333333333 --subject '...' --body '...']",
+    "────────────────────────────────────────────────────────────",
+    "",
+    "[Agent mail. Status never wakes: put where your work stands on your item (bot) or task (worker), and read theirs there. To answer an agent waiting on you, whether accepting or reporting the result, reply to its message (orca orchestration reply --id <msg>); to make one act, or to pass on your owner's decision or an instruction, send a question or handoff (--item <n> only for the recipient's item it is about). When you answer agent mail, answer only what it asks (you can reply to the same message id again with a later result); never send acknowledgements or thanks; write plain sentences with normal spacing.]"
+  ],
+  "mailControls": {
+    "leadIn": "Please review this worker mail.\n",
+    "tail": "\nPlease compare it with the newer report.",
+    "unknownKind": "unobserved_kind",
+    "bareMention": "Please inspect why the worker_done notice arrived twice."
+  },
+  "workerStartTerminal": {
+    "ok": true,
+    "result": {
+      "dispatchId": "ctx_333333333333",
+      "taskId": "task_222222222222",
+      "runId": "run_444444444444",
+      "runCreated": true,
+      "state": "ready",
+      "agent": "antigravity",
+      "model": "gemini-2.5-pro",
+      "effort": "low",
+      "mode": "terminal",
+      "terminal": "term_55555555-5555-4555-8555-555555555555",
+      "workspace": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
+      "next": "Orca wakes you when workers report; end your turn when you're done."
+    }
+  },
+  "workerStartChat": {
+    "ok": true,
+    "result": {
+      "dispatchId": "ctx_333333333333",
+      "taskId": "task_222222222222",
+      "runId": "run_444444444444",
+      "runCreated": true,
+      "state": "ready",
+      "agent": "antigravity",
+      "model": "gemini-2.5-pro",
+      "effort": "low",
+      "mode": "chat",
+      "workspace": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
+      "next": "Orca wakes you when workers report; end your turn when you're done."
+    }
+  },
+  "chatLaunch": {
+    "ok": true,
+    "result": {
+      "outcome": {
+        "kind": "structured",
+        "sessionId": "77777777-7777-4777-8777-777777777777",
+        "handle": "structured-agent-session-77777777-7777-4777-8777-777777777777",
+        "tabId": "structured-agent-session-77777777-7777-4777-8777-777777777777"
+      },
+      "worktreeId": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
+      "receipt": { "mode": "structured", "preferred": "structured", "reason": "requested", "detail": "Started a structured chat session, as requested." },
+      "prompt": { "delivery": "submit", "outcome": "journaled", "messageId": "1796985107144-88888888888888888888888888888888" },
+      "operationId": "1796985107021-99999999999999999999999999999999"
+    }
+  },
+  "workerShow": {
+    "ok": true,
+    "result": {
+      "dispatchId": "ctx_333333333333",
+      "taskId": "task_222222222222",
+      "runId": "run_444444444444",
+      "state": "completed",
+      "stage": "done",
+      "liveness": "exited",
+      "mode": "terminal",
+      "terminal": "term_55555555-5555-4555-8555-555555555555",
+      "workspace": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace"
+    }
+  },
+  "agentShow": {
+    "ok": true,
+    "result": {
+      "orcaSessionId": "77777777-7777-4777-8777-777777777777",
+      "kind": "chat",
+      "agent": "antigravity",
+      "state": "done",
+      "worktreeId": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
+      "workspace": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
+      "repo": "/fixture/registered-workspace",
+      "hostId": "local",
+      "paneKey": "workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
+      "title": "Protocol probe",
+      "lastAssistantMessage": "Done.",
+      "updatedAt": "2026-12-11T14:45:00.000Z"
+    }
+  },
+  "agentList": {
+    "ok": true,
+    "result": [
+      {
+        "orcaSessionId": "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb",
+        "kind": "terminal",
+        "agent": "antigravity",
+        "state": "done",
+        "worktreeId": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
+        "workspace": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
+        "repo": "/fixture/registered-workspace",
+        "hostId": "local",
+        "paneKey": "workspace:55555555-5555-4555-8555-555555555555",
+        "title": "worker-task_222222222222",
+        "lastAssistantMessage": "Done.",
+        "updatedAt": "2026-12-11T14:45:00.000Z"
+      }
+    ]
+  }
+}

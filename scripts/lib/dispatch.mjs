@@ -1,8 +1,8 @@
-// P-0012, D-0059, D-0060, D-0063, D-0064, D-0066, design/parallel-dispatch.md#1, design/mandatory-control-plane.md#4, design/dispatch.md#file-ownership
+// P-0012, D-0059, D-0060, D-0063, D-0064, D-0066, F-0024, design/parallel-dispatch.md#1, design/mandatory-control-plane.md#4, design/dispatch.md#file-ownership
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
-import { call, preparedIn, recordCall } from "../call.mjs";
+import { call, EXIT, preparedIn, recordCall, Stop } from "../call.mjs";
 import { batchesFrom } from "../decisions.mjs";
 import { buildImportGraph } from "./arch-facts.mjs";
 import { withVerifiedArchivedHistory } from "./ci.mjs";
@@ -10,7 +10,11 @@ import { node as nodeCommand } from "./commands.mjs";
 import { isAncestorFast } from "./dag.mjs";
 import { git, gitOk, regularFiles } from "./git-plumbing.mjs";
 import { HANDOFFS, idOf, parseHandoffs } from "./handoff.mjs";
-import { isPreparedRunner } from "./paseo.mjs";
+import { antigravityConversationsSince } from "./antigravity.mjs";
+import { orcaPreambleKnown } from "./orca.mjs";
+import { ORCA_SESSION_SLACK_MS, orcaChatCorrelated, orcaRuntimeLocators, settleOrcaVisibility } from "./orca-launch.mjs";
+import { canonical } from "./path-canonical.mjs";
+import { isPreparedRunner, resolveAdapter } from "./paseo.mjs";
 import {
   criticCausalBase, HANDOFF_ID, isCodeJudge, judgeJoinProblems,
   loadPlan, packageOrder, PLAN_ID, planCallCommand, planContext, planPackageMap, plansFrom,
@@ -18,7 +22,7 @@ import {
 } from "./plan.mjs";
 import { fileOverlap, globMatch } from "./plan-globs.mjs";
 import { hostLoad, resolveOwnerStore } from "./registry.mjs";
-import { findTranscripts, transcriptEvents } from "./paseo-child.mjs";
+import { childIdentity, findTranscripts, preparationFile, resolveChildSession, transcriptEvents } from "./paseo-child.mjs";
 
 export { readPlanWindow, reviewCoverage };
 
@@ -434,14 +438,16 @@ export function recordWave({ cfg, state, plan, wave = null, integrate = false, l
   const recorded = [], pending = [], errors = [];
   for (const w of candidates) {
     const pkg = byRef.get(w.dispatch?.package) ?? byRef.get(w.id), provider = w.agent?.provider;
-    if (!provider) { errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, code: 1, message: "prepared call has no paseo provider" }); continue; }
-    const matches = findTranscripts(w.agent, w.nonce, w.preparedAt);
-    if (!matches.length) { pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, reason: "no matching transcript" }); continue; }
+    if (!provider) { errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, code: 1, message: `prepared call has no ${w.agent?.runner ?? "paseo"} provider` }); continue; }
+    const orca = w.agent.runner === "orca", matches = orca ? [] : findTranscripts(w.agent, w.nonce, w.preparedAt);
+    if (!orca && !matches.length) { pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, reason: "no matching transcript" }); continue; }
     if (matches.length > 1) { errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, code: 1, message: `ambiguous: ${matches.length} transcripts match nonce ${w.nonce}` }); continue; }
-    if (transcriptEvents(w.id, matches[0]).status === "pending") { pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, session: matches[0].session, reason: "transcript pending" }); continue; }
-    const res = recordCall(cfg, w.ws, { session: matches[0].session, transcript: matches[0].file, log });
-    if (res.code === 0) recorded.push({ id: pkg.id, handoff: w.id, role: pkg.role, wave: waveMap.get(pkg.id), ws: w.ws, session: matches[0].session, handoffRecord: res.handoff });
-    else errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, session: matches[0].session, code: res.code, message: res.message });
+    if (!orca && transcriptEvents(w.id, matches[0]).status === "pending") { pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, session: matches[0].session, reason: "transcript pending" }); continue; }
+    const res = recordCall(cfg, w.ws, orca ? { log } : { session: matches[0].session, transcript: matches[0].file, log });
+    const session = orca ? res.handoff?.agent?.session ?? null : matches[0].session;
+    if (res.code === 0) recorded.push({ id: pkg.id, handoff: w.id, role: pkg.role, wave: waveMap.get(pkg.id), ws: w.ws, session, handoffRecord: res.handoff });
+    else if (orca && [EXIT.gate, EXIT.failure].includes(res.code)) pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, reason: res.message });
+    else errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, session, code: res.code, message: res.message });
   }
   let integration = null;
   if (integrate && !errors.length) {
@@ -457,4 +463,36 @@ export function recordWave({ cfg, state, plan, wave = null, integrate = false, l
     }
   }
   return { ok: errors.length === 0, plan: plan.id, wave, recorded, pending, errors, ...(integration ? { integration } : {}) };
+}
+
+// F-0024, D-0060, R-0067-judge-frame-orca, design/orca-launch.md#record-gate
+function nativeLinked(cfg, ctx, launch, match, seen, bound, explicit) {
+  const t = transcriptEvents(ctx.id, match), who = childIdentity(t.firstPrompt, cfg.workDir);
+  if (!who.matched || who.id !== ctx.id || who.nonce !== ctx.nonce) return false;
+  if (launch.surface === "worker") return orcaPreambleKnown(who.prefix) && [`Task ID: ${launch.taskId}`, `Your task ID is: ${launch.taskId}`].some(l => who.prefix.split(/\r?\n/).includes(l));
+  return who.prefix === "" && match.adapter === "antigravity" && orcaChatCorrelated(launch, seen, { session: t.session, file: match.file, events: t.events, bound, explicit });
+}
+
+export function orcaRecordable(cfg, ctx, attested, { session = null, transcript = null } = {}) {
+  const config = cfg.configFile ?? "<config.json>";
+  if (!attested) throw new Stop(EXIT.gate, `${ctx.id} has no attested Orca launch, so its visibility cannot be proven; start it with ${nodeCommand("call.mjs", config, "launch", "--ws", ctx.ws)} from your registered Orca workspace`);
+  const retry = `run ${nodeCommand("call.mjs", config, "record", "--ws", ctx.ws)} again (the workspace is kept)`;
+  const snapshot = preparationFile(cfg, ctx.ws), seen = settleOrcaVisibility(snapshot, attested);
+  if (!seen.ok) throw new Stop(seen.pending ? EXIT.failure : EXIT.records, `${ctx.id} Orca visibility is not proven (${seen.code}: ${seen.reason}). ${seen.recovery} Then ${retry}.`);
+  const ev = orcaRuntimeLocators(seen), chat = attested.launch.surface === "chat";
+  for (const [given, known, same, flag] of [[transcript, ev.transcript, (a, b) => canonical(a) === canonical(b), "--transcript"], [session, ev.session, (a, b) => a === b, "--session"]])
+    if (given && known && !same(given, known)) throw new Stop(EXIT.records, `${ctx.id} ${flag} ${given} contradicts the Orca runtime locator ${known}; pass the runtime value or omit ${flag}`);
+  const knownTranscript = transcript ?? ev.transcript, knownSession = session ?? ev.session;
+  const found = knownTranscript ? [resolveChildSession(ctx.agent, ctx.nonce, ctx.preparedAt, knownSession, knownTranscript)]
+    : knownSession || ev.appDataDir ? findTranscripts(ctx.agent, ctx.nonce, ctx.preparedAt, knownSession, { extraAppDirs: ev.appDataDir ? [ev.appDataDir] : [] })
+    : resolveAdapter(ctx.agent) === "antigravity"
+      ? antigravityConversationsSince(ctx.preparedAt - ORCA_SESSION_SLACK_MS).map(c => ({ runner: ctx.agent.provider, adapter: "antigravity", file: c.file, session: c.session }))
+        .filter(match => transcriptEvents(ctx.id, match).firstPrompt.includes(ctx.nonce))
+      : findTranscripts(ctx.agent, ctx.nonce, ctx.preparedAt, null);
+  const bound = existsSync(`${snapshot}.session`) ? readFileSync(`${snapshot}.session`, "utf8") : null, explicit = Boolean(session && transcript);
+  const linked = found.filter(match => nativeLinked(cfg, ctx, attested.launch, match, seen, bound, explicit));
+  const unlocated = chat && !linked.length && !ev.session && !ev.appDataDir && !ev.transcript && bound === null && !explicit;
+  if (linked.length !== 1)
+    throw new Stop(EXIT.failure, `${ctx.id} has no unique native linkage to its Orca ${attested.launch.surface}: ${linked.length} of ${found.length} native transcript(s) holding nonce ${ctx.nonce} carry the ${chat ? "exact prompt in an Orca chat session" : `Orca worker preamble for ${attested.launch.taskId}`}; ${unlocated ? `Orca exposes no native locator for chat ${attested.launch.sessionId}, so a same-workspace chat cannot be told apart: wait until Orca reports one, or pass --session <native-id> --transcript <path> of that chat, then ${retry}` : `when the child has written it, ${retry}`}.`);
+  return { match: linked[0], evidence: { launch: attested.launch, digest: attested.digest, visibility: seen.evidence, ...(seen.persisted ? { visibilityAt: seen.at } : {}) } };
 }

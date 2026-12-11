@@ -7,13 +7,13 @@
 ### 面向编程 Agent 集群的确定性交付控制面
 
 **AI 写代码失败的从来不是智商，而是验证失真、组织失序与长程熵增。**
-`self-loop` 用零依赖的 Git 与 CLI 物理门禁，将任意编程 Agent（Claude Code、Codex、Antigravity、Paseo）编排成并行推进、独立验真、长期自洁的工程交付组织——把最稀缺的人类注意力，只留给只有人能拍板的战略取舍。
+`self-loop` 用零依赖的 Git 与 CLI 物理门禁，将任意编程 Agent（Claude Code、Codex、Antigravity、Orca、Paseo）编排成并行推进、独立验真、长期自洁的工程交付组织——把最稀缺的人类注意力，只留给只有人能拍板的战略取舍。
 
 <p>
   <a href="README.md">English</a> · <b>中文</b> · <a href="#3-分钟快速上手">快速开始</a> · <a href="docs/MONO.md">架构设计</a> · <a href="docs/METHODOLOGY.md">方法论</a> · <a href="SKILL.md">Skill 规范</a>
 </p>
 
-<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.14</sub>
+<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.16</sub>
 
 </div>
 
@@ -61,7 +61,7 @@
 - **共享内存提交图 DAG 与单次 Git 历史扫描（`scripts/lib/dag.mjs`）**：按仓一次加载提交图（全仓除 `dag.mjs` 外零 `merge-base --is-ancestor`，由机械门禁守卫），并以单次 `git log --raw` 取代全历史循环 `ls-tree`/`snapshot`，将 1,100+ 提交记录仓上的 `loop.mjs next` 与每小时 `tick` 从 `>6 分钟` 卡顿压至 `4–9 秒`。
 - **持久化工程经验、Rung-2 技术选项黑名单与全仓反腐化硬棘轮（`EXPERIENCE.md`、`scripts/lib/anti-rot-gate.mjs`）**：把反复出现的底层踩坑固化为结构化条款（`TB-01`–`TB-13`：禁用朴素选项 → 强制更优选项 → 观测失效模式 → 机械化阶梯），直接接入 `SKILL.md`、角色简报与 Rung-2 静态门禁（`experience-guard.test.mjs` + `anti-rot-gate.mjs`），每次发版硬阻断全仓 `commentBloat`、`>= 500`L 库文件与测试腐化，彻底终结“推给阶段收尾”的无限期拖延。
 - **可移植记录仓 `pre-commit` 防线**：`self-loop.mjs init` 与 `hooks install --records` 自动安装无私密路径的 `.githooks/pre-commit`，提交前拦截未声明杂散文件及 `INDEX.md`/`BLUEPRINT.md` 漂移。
-- **零模型与零 Harness 绑定**：在 `loop.json` 中自由配置任意 `runner`（`paseo`、`claude`、`codex`）、`provider`（`better-paseo-antigravity`、`antigravity`、`claude`、`codex`、`cursor`、`opencode`、`pi` 或自定义插件）、`adapter`、路由前缀模型与独立性策略（`vendor` | `model` | `session`）。
+- **零模型与零 Harness 绑定**：在 `loop.json` 中自由配置任意 `runner`（`orca`、`paseo`、`claude`、`codex`）、`provider`（`better-paseo-antigravity`、`antigravity`、`claude`、`codex`、`cursor`、`opencode`、`pi` 或自定义插件）、`adapter`、路由前缀模型与独立性策略（`vendor` | `model` | `session`）。
 
 ---
 
@@ -111,7 +111,7 @@ flowchart TD
 
 ### 1. 环境要求
 - **Node.js `>= 22`**（读取 Antigravity 会话需要 `>= 22.13` 内置 `node:sqlite`；CI 基于 Node 24 验证）与 **Git** —— **零 `npm install`**。
-- 可选：`gh`（GitHub Actions）、`aws`（AWS CodeCommit + CodeBuild），以及你偏好的 Agent Harness（`paseo`、`antigravity`、`claude`、`codex`）。
+- 可选：`gh`（GitHub Actions）、`aws`（AWS CodeCommit + CodeBuild），以及你偏好的 Agent Harness（`orca`、`paseo`、`antigravity`、`claude`、`codex`）。
 
 ### 2. 克隆并运行 5 秒无 Key 门禁演示
 无需任何 API Key 或网络请求，亲眼看到记录校验、轨迹报警硬拦截（`exit 7`）、精确树测试回执与受保护分支推送门禁（`exit 2`）：
@@ -119,7 +119,7 @@ flowchart TD
 ```bash
 git clone https://github.com/X32Studio/self-loop.git ~/tools/self-loop
 cd ~/tools/self-loop
-git checkout v0.9.14
+git checkout v0.9.16
 npm run demo
 ```
 
@@ -188,7 +188,7 @@ node ~/tools/self-loop/scripts/self-loop.mjs clean --config .self-loop/loop.json
 | [`assets/reference-cli-and-gates.md`](assets/reference-cli-and-gates.md) | 完整 CLI 参数、JSON 协议、派发门禁与适配器参考 |
 | [`README.md`](#3-分钟快速上手) | 从 `init` 到受保护分支晋升的端到端指南 |
 | [`docs/MONO.md`](docs/MONO.md) | 五层机械化阶梯、角色视图隔离、`sealed/` 封存与零依赖设计 |
-| [`docs/harnesses.md`](docs/harnesses.md) | Paseo、Antigravity、Claude Code 与 Codex 接入、钩子与成绩单级独立性校验 |
+| [`docs/harnesses.md`](docs/harnesses.md) | Orca（可见子会话）、Paseo、Antigravity、Claude Code 与 Codex 接入、钩子与成绩单级独立性校验 |
 | [`docs/forges-and-ci.md`](docs/forges-and-ci.md) | GitHub Actions、AWS CodeCommit + CodeBuild 与通用 Git 托管平台指南 |
 | [`docs/MONO.md`](docs/MONO.md) 与 [`docs/architecture.drawio`](docs/architecture.drawio) | 机械校验 SSOT 架构契约、draw.io 一致性、SemVer 发版与 Hygiene Engine 3.0（`self-loop.mjs hygiene audit` + `window.mjs retire`） |
 | [`RECORDS.md`](RECORDS.md) | 记录仓布局（`purpose`、`decisions`、`blueprint`、`plans`、`rounds`、`evidence`、`prune`、`sealed`） |

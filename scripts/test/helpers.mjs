@@ -276,7 +276,9 @@ export async function setup(scenario = {}, overrides = {}) {
     scenarioSet: s => writeFileSync(scenarioFile, JSON.stringify(s)),
   };
 }
-const CLEAR_ENV = ["SELF_LOOP_OWNER_STORE", "SELF_LOOP_CONFIG", "NODE_TEST_CONTEXT", "GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_LS_VERSION", "CLAUDE_CONFIG_DIR", "CODEX_HOME"];
+const CLEAR_ENV = ["SELF_LOOP_OWNER_STORE", "SELF_LOOP_CONFIG", "NODE_TEST_CONTEXT", "GEMINI_HOME", "ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_LS_VERSION",
+  "ANTIGRAVITY_HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME", "XDG_CONFIG_HOME", "ORCA_USER_DATA", "ORCA_USER_DATA_PATH", "ORCA_AGENT_SESSION_ID",
+  "ORCA_STRUCTURED_SESSION", "ORCA_CLI_COMMAND", "ORCA_ENVIRONMENT", "ORCA_PAIRING_CODE", "ORCA_APP_VERSION", "ORCA_VERSION"];
 export function isolatedEnv(extra = {}) {
   const env = { ...process.env, HOME: temp("self-loop-home-") };
   for (const k of CLEAR_ENV) delete env[k];

@@ -292,17 +292,24 @@ function runRegistry(args, env) {
   throw new UsageError("registry init [--roots <dir>,...] | add --name <name> --records <dir> [--aliases a,b] | list [--json]");
 }
 
+function startWorkDirs(args, env, hookDirs) {
+  const local = dir => { try { return discoverLocalLoop(dir); } catch { return null; } };
+  const configs = [args.config || env[CONFIG_ENV], ...hookDirs.map(local)].filter(Boolean);
+  const store = loadHookStore(args["owner-store"] || resolveOwnerStore({ env }).path);
+  return [...configs.flatMap(c => { try { return [load(c).workDir]; } catch { return []; } }), ...(store.ok ? store.workspaces : [])];
+}
+
 function runStartAntigravityHook(args, env) {
   try {
     let input;
     try { input = JSON.parse(readFileSync(0, "utf8") || "{}"); }
     catch { console.log("{}"); return 0; }
+    const hookDirs = extractHookDirs(input);
     if ((typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0)
-      || (input?.transcriptPath && antigravityChildSession(input.transcriptPath))) {
+      || (input?.transcriptPath && antigravityChildSession(input.transcriptPath, { workDirs: startWorkDirs(args, env, hookDirs) }))) {
       console.log("{}");
       return 0;
     }
-    const hookDirs = extractHookDirs(input);
     if (!hookDirs.length) { console.log("{}"); return 0; }
     const clock = cliClock(args), hours = hoursOf(args);
     const hasConfig = "config" in args;

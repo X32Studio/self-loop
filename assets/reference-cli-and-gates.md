@@ -9,6 +9,7 @@ Complete technical reference for `self-loop` CLI flags, JSON envelopes, dispatch
 ```bash
 # Role calls, preparation, recording & cancellation
 node scripts/call.mjs <config.json> <role> --round N --task <file> [--step <role>-<mode>] [--view <records rev>] [--base <product rev>] [--plan PL-NNNN --package <id>] [--dry-run | --prepare]
+node scripts/call.mjs <config.json> launch --ws <prepared workspace> [--worktree <Orca worktree selector>]
 node scripts/call.mjs <config.json> record --ws <prepared workspace> [--session <provider session ID>] [--transcript <file>]
 node scripts/call.mjs <config.json> cancel --ws <prepared workspace> --reason "<text>"
 
@@ -29,7 +30,7 @@ node scripts/ssot-check.mjs attest --config <loop.json> --id <entry-id> --sha <c
 node scripts/records-check.mjs --repo <records> [--write] [--fast] [--staged] [--prune [--retain-rounds N] [--dry-run | --apply]] [--json]
 
 # Unified front-door (self-loop.mjs), hygiene & bounded Lead micro-patch
-node scripts/self-loop.mjs init [--product <dir>] [--records <dir>] [--name <name>] [--branch <branch>] [--harness paseo] [--runner claude|codex|paseo] [--provider <name>] [--adapter antigravity|claude|codex|generic] [--model <id>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--reviewer-model <id>] [--independence vendor|model|session] [--local-exclude] [--register] [--owner-store <dir>] [--json]
+node scripts/self-loop.mjs init [--product <dir>] [--records <dir>] [--name <name>] [--branch <branch>] [--harness paseo|orca] [--runner claude|codex|paseo|orca] [--provider <name>] [--adapter antigravity|claude|codex|generic] [--model <id>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--reviewer-model <id>] [--independence vendor|model|session] [--local-exclude] [--register] [--owner-store <dir>] [--json]
 node scripts/self-loop.mjs start [--config <loop.json>] [--full] [--hours N] [--now <ISO time>] [--json] [--owner-store <dir>]
 node scripts/self-loop.mjs next [--config <loop.json> | --all] [--full] [--owner-store <dir>]
 node scripts/self-loop.mjs stall [--hours N] [--config <loop.json> | --all] [--now <ISO time>] [--json] [--owner-store <dir>]
@@ -127,12 +128,12 @@ Prior converged waves are authenticated against the historical `judgeIndependenc
 
 ---
 
-## 3. Runner, Harness & Hook Protocols (Paseo, Antigravity, Claude, Codex)
+## 3. Runner, Harness & Hook Protocols (Paseo, Orca, Antigravity, Claude, Codex)
 
 ### Decoupled Agent Configuration (`D-0066`, `D-0068`)
 
 Each role in `loop.json` configures:
-`{ "runner": "paseo" | "claude" | "codex", "provider": "<any non-empty string>", "adapter": "antigravity" | "claude" | "codex" | "generic" (optional), "model": "<id>", "effort": "<level>", "vendor": "<optional>" }`.
+`{ "runner": "paseo" | "orca" | "claude" | "codex", "provider": "<any non-empty string>", "adapter": "antigravity" | "claude" | "codex" | "generic" (optional), "model": "<id>", "effort": "<level>", "vendor": "<optional>" }`.
 
 - `resolveAdapter` infers `"antigravity"` (`*antigravity*`, including `better-paseo-antigravity`), `"claude"` (`*claude*`), or `"codex"` (`*codex*`), or falls back to `"generic"` for any other provider (`pi`, `cursor`, `opencode`, `gemini-cli`, custom Paseo plugins). Explicit `agent.adapter` overrides inference.
 - **Frame reviewer confinement**: runs on Claude CLI (`--restricted`, file tools only) or on `paseo` with non-`codex` adapters (`antigravity`, `claude`, or explicit `adapter`) with fail-closed confined transcript auditing (`auditAccess([ws])`, file tools only). Codex CLI and any `codex`-adapter prepared role are refused for the frame reviewer.
@@ -143,6 +144,12 @@ Each role in `loop.json` configures:
   4. **Paseo envelope unwrapping**: for Paseo-launched Antigravity children, a single well-formed outermost `<paseo-system ... kind="agent-message">...</paseo-system>` envelope is stripped with single-pass XML entity unescaping (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&apos;`, `&#39;`); non-`agent-message`, malformed, unclosed, concatenated, or trailing-text envelopes fail closed.
   5. **Authentic provenance**: `metrics/handoffs.jsonl` records `runner: "<runner>:<provider>"` (e.g. `paseo:better-paseo-antigravity`).
   6. **Cancellation**: `call.mjs <config> cancel --ws <ws> --reason "<text>"` removes the worktree and frees `G3` / `Load N`. Unstarted prior-round workspaces with dead PIDs expire automatically from `preparedIn`.
+- **Prepared child workflow (`runner: "orca"`, `F-0024`, details in [`docs/harnesses.md`](../docs/harnesses.md#orca-runner-f-0024))**:
+  1. `--prepare` is the same as for Paseo, but the child prompt names an Orca child, and the JSON adds a preview `launch: { runner: "orca", surface: "worker" | "chat", cwd, worktree, argv }`. `dispatch.mjs prepare` passes the preview through. `loop.mjs next` lists an unlaunched Orca preparation with its `call.mjs <config> launch --ws <ws>` command.
+  2. `call.mjs <config> launch --ws <ws> [--worktree <selector>]` re-reads the preparation and checks it against the snapshot. It then runs `orca` without a shell, from the caller's working directory (`--keep-open` worker for Actor, Critic and Judge; `--surface chat` with the exact prompt bytes for the Reviewer). Exit `0` prints the normalized receipt, writes the host receipt `<snapshot>.launch.json` (bound to the snapshot bytes) and mirrors it into `call.json.launch`. A confirmed Orca refusal exits `1` and leaves the preparation retryable. An uncertain outcome exits `1` and keeps the single-start claim `<snapshot>.launch.lock`. A repeated launch reports the existing receipt.
+  3. Verification of a launched preparation strips `launch` from `call.json` only when it deep-equals the host receipt. The remaining bytes must still match the snapshot's manifest digest. Every other `readPreparation` check runs unchanged. Any other `launch` value refuses with exit `7`.
+  4. `call.mjs record` and `dispatch.mjs record` share one gate (`orcaRecordable` in `scripts/lib/dispatch.mjs`). No attested launch exits `2`. Pending Orca visibility (Orca unreachable or without a usable reply) exits `1` and keeps the workspace. Visibility that Orca denies or contradicts exits `7`. The record also needs exactly one native transcript linked to the launch: Orca's worker preamble with the receipt's `Task ID` for workers, or the bare prompt inside an Orca `agy-sessions/<d>` for Antigravity chats. Otherwise it exits `1`. The hand-off is `runner: "orca:<provider>"`, and `*-audit.json` keeps `orca: { launch, digest, visibility }`.
+  5. `cancel` takes the launch claim first. It refuses (exit `2`) while another live process is launching, and once a call is cancelled it can never be launched.
 
 ### Lead Hooks (Antigravity & Claude Code)
 

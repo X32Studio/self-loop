@@ -1,23 +1,29 @@
 #!/usr/bin/env node
-// F-0002, F-0009, F-0015, F-0019, P-0021, D-0052, R-0032-reviewer-architecture
+// F-0002, F-0009, F-0015, F-0019, F-0024, P-0021, D-0052, R-0032-reviewer-architecture, R-0067-judge-frame-orca
 import "./lib/unbind-git.mjs";
 import { existsSync, readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { appendJsonLines, commitRecords, recordsSnapshot } from "./lib/records-commit.mjs";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { extractHookDirs, isAntigravityHook, resolveAuthoritativeTranscript, unwrapAntigravityUserText } from "./lib/antigravity.mjs";
-import { antigravityHookSession, checkAntigravityTurnConfirmation } from "./lib/antigravity-words.mjs";
+import { antigravityHookSession, checkAntigravityTurnConfirmation, deferredTurnState } from "./lib/antigravity-words.mjs";
 import { mintForceLease, parseForceDirective, revokeForceLease } from "./lib/force-lease.mjs";
-import { appendWords, captureOwnerText, claudeHookSession, CLASSES, committedWords, discardOwnerPrompt, findVerbatimQuoteMatches,
-  hasPendingForSession, isRoutineCheckInCandidate, LINKS, MARKS, markProblem, parseWords, pendingOwnerPrompts, projectRoots,
-  queueOwnerPrompt, reconcileOwnerPrompts, sameClass, sha, syncPromptSession, transcriptStoreWordsReport, transcriptWordsReport,
+import { appendWords, captureOwnerText, claudeHookSession, CLASSES, committedWords, deferOwnerTurn, deferredOwnerTurn, discardOwnerPrompt,
+  findVerbatimQuoteMatches, hasPendingForSession, isRoutineCheckInCandidate, LINKS, MARKS, markProblem, parseWords, pendingOwnerPrompts, projectRoots,
+  queueOwnerPrompt, reconcileOwnerPrompts, recordFilteredMail, sameClass, sha, syncPromptSession, transcriptStoreWordsReport, transcriptWordsReport,
   wordClasses, WORDS } from "./lib/owner-words.mjs";
-import { loadHookStore, matchHookProduct } from "./lib/registry.mjs";
+import { isHumanOrigin, screenedMail } from "./lib/owner-words-core.mjs";
+import { loadHookStore, matchHookProduct, productState } from "./lib/registry.mjs";
 import { openWords } from "./records-check.mjs";
 
 export { findVerbatimQuoteMatches, isRoutineCheckInCandidate };
 
+const mailDiagnostic = n => `owner-words: screening filtered ${n} Orca mail-shaped turn(s) without positive origin proof; review filteredMail.entries and record any the owner wrote`;
 const agInject = message => JSON.stringify({ injectSteps: [{ systemMessage: { systemMessage: message } }] });
+const joinNotes = (...notes) => notes.filter(Boolean).join("\n") || null;
+const agNotices = (...notes) => joinNotes(...notes) ? agInject(joinNotes(...notes)) : "{}";
+export const recordsWorkDirs = records => [productState({ name: null, records: resolve(records) }).cfg?.workDir].filter(Boolean);
 
 function parseMarkIds(argv) {
   const raw = [];
@@ -46,20 +52,47 @@ function pendingStepBound(prompt) {
   return -1;
 }
 
-export function hookWord(input, projects, _records, env = process.env, harness = null) {
+const NONE = { word: null, mail: null };
+const turnOf = (source, session, raw, human, event) => {
+  const text = raw === null ? null : captureOwnerText(raw, { human }), mail = text === null ? screenedMail(raw, { human }) : null;
+  return { word: text === null ? null : { source, session, time: new Date().toISOString(), text, event }, mail: mail && { source, session, event, ...mail } };
+};
+
+function hookTurn(input, projects, harness, workDirs) {
   if (isAntigravityHook(input, harness)) {
-    if (typeof input?.lastUserInput !== "string" || !antigravityHookSession(input, projects, env)) return null;
-    const unwrapped = unwrapAntigravityUserText(input.lastUserInput);
-    const text = unwrapped === null ? null : captureOwnerText(unwrapped);
-    if (text === null) return null;
-    return { source: "antigravity", session: input.conversationId, time: new Date().toISOString(), text, event: null };
+    if (typeof input?.lastUserInput !== "string" || !antigravityHookSession(input, projects, { workDirs })) return NONE;
+    return turnOf("antigravity", input.conversationId, unwrapAntigravityUserText(input.lastUserInput), isHumanOrigin(input), null);
   }
-  if (typeof input?.prompt !== "string" || !claudeHookSession(input, projects, env)) return null;
-  if (input.promptSource === "system" || input.origin?.kind) return null;
-  const text = captureOwnerText(input.prompt);
-  if (text === null) return null;
-  return { source: "claude", session: input.session_id, time: new Date().toISOString(), text,
-    event: input.prompt_id ?? input.promptId ?? input.message_id ?? input.uuid ?? null };
+  if (typeof input?.prompt !== "string" || !claudeHookSession(input, projects, { workDirs })) return NONE;
+  if (input.promptSource === "system" || input.origin?.kind) return NONE;
+  return turnOf("claude", input.session_id, input.prompt, isHumanOrigin(input), input.prompt_id ?? input.promptId ?? input.message_id ?? input.uuid ?? null);
+}
+
+export const hookWord = (input, projects, _records, _env = process.env, harness = null, { workDirs = [] } = {}) => hookTurn(input, projects, harness, workDirs).word;
+
+function keepFilteredMail(records, mail) {
+  if (!mail) return;
+  const { file } = recordFilteredMail(records, [mail]);
+  console.error(`owner-words: screening filtered an Orca mail-shaped turn (${mail.kind}) without positive origin proof; the candidate is kept in ${file}`);
+}
+
+function reportFilteredMail(records, found) {
+  const { file, fresh } = recordFilteredMail(records, found);
+  return { count: found.length, ledger: file, entries: fresh };
+}
+
+const timedGrant = text => { const directive = parseForceDirective(text); return directive?.action === "grant" && directive.mode === "ttl" ? directive : null; };
+const unexpiredGrant = held => Date.now() - Date.parse(held?.time ?? "") < (timedGrant(held?.text)?.ttlMs ?? 0);
+
+export function settleDeferredTurn(records, session, transcriptPath, { holdTimedGrant = false } = {}) {
+  const deferred = deferredOwnerTurn(records, session);
+  if (!deferred || deferred.confirmedEvent) return deferred ? { deferred, state: "turn", event: deferred.confirmedEvent, text: deferred.text } : null;
+  const settled = deferredTurnState(transcriptPath, deferred.anchorStep);
+  if (settled.truncated) queueOwnerPrompt(records, { ...deferred, event: settled.event });
+  const confirmed = settled.state === "turn" && settled.text === deferred.text;
+  if (holdTimedGrant && confirmed && timedGrant(deferred.text)) deferOwnerTurn(records, session, { ...deferred, confirmedEvent: settled.event });
+  else if (settled.state !== "waiting") deferOwnerTurn(records, session, null);
+  return { deferred, ...settled };
 }
 
 function applyForceHook(prompt, harness, records, env = process.env) {
@@ -85,24 +118,48 @@ function applyForceHook(prompt, harness, records, env = process.env) {
   return null;
 }
 
-function captureAntigravity(input, projects, records, env = process.env) {
+function applyHeldGrant(records, session, env) {
+  const held = typeof session === "string" && session ? deferredOwnerTurn(records, session) : null;
+  if (!held?.confirmedEvent) return { held: null, notice: null };
+  deferOwnerTurn(records, session, null);
+  return { held, notice: unexpiredGrant(held) ? applyForceHook(held, "antigravity", records, env) : null };
+}
+
+function resolveDeferredTurn(input, records, env) {
+  const { held, notice } = applyHeldGrant(records, input.conversationId, env);
+  if (held) return agNotices(notice);
+  const settled = settleDeferredTurn(records, input.conversationId, input.transcriptPath);
+  return agNotices(settled?.state === "turn" && settled.text === settled.deferred.text ? applyForceHook(settled.deferred, "antigravity", records, env) : null);
+}
+
+function captureAntigravity(input, { projects, records, workDirs = [], env = process.env }) {
   const invocationNum = typeof input?.invocationNum === "number" ? input.invocationNum : null;
+  const scope = { workDirs };
   if (invocationNum !== null && invocationNum > 0) {
-    if (!hasPendingForSession(records, input?.conversationId)) return "{}";
-    if (!antigravityHookSession(input, projects, env)) return "{}";
+    const deferred = deferredOwnerTurn(records, input?.conversationId);
+    if (!deferred && !hasPendingForSession(records, input?.conversationId)) return "{}";
+    if (!antigravityHookSession(input, projects, scope)) return "{}";
     const actual = input.transcriptPath ? resolveAuthoritativeTranscript(input.transcriptPath) : null;
-    if (actual && existsSync(actual)) syncPromptSession("antigravity", records, projects, input);
-    return "{}";
+    if (actual && existsSync(actual)) syncPromptSession("antigravity", records, projects, input, scope);
+    return deferred ? resolveDeferredTurn(input, records, env) : "{}";
   }
-  const prompt = hookWord(input, projects, records, env, "antigravity");
-  if (!prompt) return "{}";
-  const forceNotice = applyForceHook(prompt, "antigravity", records, env);
+  const { held, notice: heldNotice } = applyHeldGrant(records, input?.conversationId, env);
+  if (typeof input?.conversationId === "string" && input.conversationId) deferOwnerTurn(records, input.conversationId, null);
+  const { word: prompt, mail } = hookTurn(input, projects, "antigravity", workDirs);
+  keepFilteredMail(records, mail);
+  if (!prompt) return agNotices(heldNotice);
   const actual = input.transcriptPath ? resolveAuthoritativeTranscript(input.transcriptPath) : null;
-  const synced = actual && existsSync(actual) ? syncPromptSession("antigravity", records, projects, input) : { words: [], echoes: [] };
-  const { confirmed, event, latestUserStep } = checkAntigravityTurnConfirmation({
-    transcriptPath: actual, text: prompt.text, initialNumSteps: input.initialNumSteps, words: synced.words, echoes: synced.echoes,
+  const synced = actual && existsSync(actual) ? syncPromptSession("antigravity", records, projects, input, scope) : { words: [], echoes: [] };
+  const { confirmed, replay, event, latestUserStep } = checkAntigravityTurnConfirmation({
+    transcriptPath: actual, text: prompt.text, initialNumSteps: input.initialNumSteps, session: prompt.session, words: synced.words, echoes: synced.echoes,
   });
-  if (confirmed) return forceNotice ? agInject(forceNotice) : "{}";
+  if (replay) {
+    deferOwnerTurn(records, prompt.session, { ...prompt, anchorStep: input.initialNumSteps - 1 });
+    return agNotices(heldNotice);
+  }
+  const sameHeldEvent = held && held.text === prompt.text && event === held.confirmedEvent;
+  const forceNotice = sameHeldEvent ? heldNotice : joinNotes(heldNotice, applyForceHook(prompt, "antigravity", records, env));
+  if (confirmed) return agNotices(forceNotice);
   const activePending = pendingOwnerPrompts(records, prompt.session);
   if (activePending.length) {
     const latest = activePending.reduce((a, b) => {
@@ -111,7 +168,7 @@ function captureAntigravity(input, projects, records, env = process.env) {
       return String(b.time ?? "") >= String(a.time ?? "") ? b : a;
     });
     if (latest.text === prompt.text && (latestUserStep === null || latestUserStep <= pendingStepBound(latest)))
-      return forceNotice ? agInject(forceNotice) : "{}";
+      return agNotices(forceNotice);
   }
   const anchorStep = Number.isInteger(input.initialNumSteps) && input.initialNumSteps >= 1 ? input.initialNumSteps - 1 : null;
   const pendingEvent = event ?? (anchorStep !== null ? `step-${anchorStep}` : null);
@@ -126,13 +183,14 @@ function captureAntigravity(input, projects, records, env = process.env) {
   return agInject(forceNotice ? `${forceNotice}\n${pendingNotice}` : pendingNotice);
 }
 
-function runCaptureScoped(input, isAg, projects, records) {
-  if (isAg) { console.log(captureAntigravity(input, projects, records)); return; }
-  const prompt = hookWord(input, projects, records);
+function runCaptureScoped(input, isAg, projects, records, workDirs) {
+  if (isAg) { console.log(captureAntigravity(input, { projects, records, workDirs })); return; }
+  const { word: prompt, mail } = hookTurn(input, projects, null, workDirs);
+  keepFilteredMail(records, mail);
   if (!prompt) return;
   const forceNotice = applyForceHook(prompt, "claude", records);
   const queued = queueOwnerPrompt(records, { ...prompt, text: input.prompt });
-  const { pending, words } = input.transcript_path ? syncPromptSession("claude", records, projects, input) : { pending: [queued], words: [] };
+  const { pending, words } = input.transcript_path ? syncPromptSession("claude", records, projects, input, { workDirs }) : { pending: [queued], words: [] };
   if (forceNotice) console.log(forceNotice);
   if (queued && pending.includes(queued) && !words.some(word => word.text === prompt.text))
     console.log("owner-words: prompt saved pending transcript confirmation; run owner-words.mjs sync if it is still pending after the turn");
@@ -158,11 +216,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           const routed = matchHookProduct(hookDirs, loaded.products);
           if (routed.status === "skip") { if (isAg) console.log("{}"); }
           else if (routed.status === "ambiguous") throw new Error(routed.error);
-          else runCaptureScoped(input, isAg, routed.projects, routed.product.records);
+          else runCaptureScoped(input, isAg, routed.projects, routed.product.records, loaded.workspaces);
         }
       } else {
         need(args, "records", "project");
-        runCaptureScoped(input, isAg, projectRoots(args.project), args.records);
+        runCaptureScoped(input, isAg, projectRoots(args.project), args.records, recordsWorkDirs(args.records));
       }
     } catch (e) {
       const firstLine = String(e?.message ?? e).split("\n")[0];
@@ -177,10 +235,12 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       const loaded = loadHookStore(args["owner-store"]);
       if (!loaded.ok) throw new UsageError(loaded.error);
       const synced = transcriptStoreWordsReport(loaded.products, { routeProduct: matchHookProduct });
+      let mailNotes = 0;
       const reports = loaded.products.map(p => {
         const bucket = synced.byProduct.get(p.name);
         const { added, commit } = appendWords(p.records, bucket.words, { message: "owner: record the owner's words from the session transcripts" });
-        const pending = reconcileOwnerPrompts(p.records, bucket.words);
+        const pending = reconcileOwnerPrompts(p.records, bucket.words), filteredMail = reportFilteredMail(p.records, bucket.filteredMail);
+        mailNotes += filteredMail.entries.length;
         return {
           product: p.name,
           records: p.records,
@@ -191,9 +251,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
           pending,
           antigravity: bucket.antigravity,
           unresolved: bucket.unresolved,
+          filteredMail,
         };
       });
       console.log(JSON.stringify(reports));
+      if (mailNotes) console.error(mailDiagnostic(mailNotes));
       for (const item of synced.unresolved) {
         const target = item.session ? `${item.source} session ${item.session}` : item.source;
         console.error(`owner-words: ${item.status} ${target}: ${item.reason}`);
@@ -203,10 +265,11 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     need(args, "records");
     if (command === "sync") {
       need(args, "project");
-      const { words, antigravity } = transcriptWordsReport(projectRoots(args.project));
+      const { words, antigravity, filteredMail: found } = transcriptWordsReport(projectRoots(args.project), { workDirs: recordsWorkDirs(args.records) });
       const { added, commit } = appendWords(args.records, words, { message: "owner: record the owner's words from the session transcripts" });
-      const pending = reconcileOwnerPrompts(args.records, words);
-      console.log(JSON.stringify({ found: words.length, added, recorded: committedWords(args.records).length, commit, pending, antigravity }));
+      const pending = reconcileOwnerPrompts(args.records, words), filteredMail = reportFilteredMail(args.records, found);
+      console.log(JSON.stringify({ found: words.length, added, recorded: committedWords(args.records).length, commit, pending, antigravity, filteredMail }));
+      if (filteredMail.entries.length) console.error(mailDiagnostic(filteredMail.entries.length));
       if (antigravity.skipped > 0) {
         console.error(`owner-words: skipped ${antigravity.skipped} Antigravity item(s): ${antigravity.reason}`);
         return 1;

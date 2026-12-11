@@ -1,18 +1,16 @@
-// F-0002, F-0009, F-0015, D-0006, D-0007, D-0052, R-0033-judge-hooks
+// F-0002, F-0009, F-0015, F-0024, D-0006, D-0007, D-0052, R-0033-judge-hooks, R-0067-judge-frame-orca
 import { randomUUID } from "node:crypto";
-import { existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, linkSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, join, resolve } from "node:path";
-import { antigravityHookSession, antigravityTranscript, collectAntigravityStoreWords, collectAntigravityWords } from "./antigravity-words.mjs";
+import { antigravityTranscript, collectAntigravityStoreWords, collectAntigravityWords } from "./antigravity-words.mjs";
 import { git } from "./git-plumbing.mjs";
 import {
   captureOwnerText,
+  childFirstPrompt,
   codexAgentSession,
-  DELEGATED_NOTICE,
-  handoffMessage,
-  HARNESS_ENVELOPE,
   inside,
-  isLeadPrompt,
+  isHumanOrigin,
   isRoutineCheckInCandidate,
   isSubstantiveOwnerWord,
   MARKS,
@@ -20,10 +18,9 @@ import {
   ownerPrompt,
   ownerPromptText,
   projectRoots,
-  ROUTINE_CHECKIN_RE,
   rowsOf,
+  screenedMail,
   sha,
-  stripChatHistorySummary,
   textOf,
   wordId,
   WORDS,
@@ -32,82 +29,82 @@ import { appendJsonLines, commitRecords, recordsSnapshot } from "./records-commi
 
 export {
   captureOwnerText,
-  codexAgentSession,
-  DELEGATED_NOTICE,
-  handoffMessage,
-  HARNESS_ENVELOPE,
-  inside,
-  isLeadPrompt,
   isRoutineCheckInCandidate,
   isSubstantiveOwnerWord,
   MARKS,
-  numberWords,
   ownerPrompt,
-  ownerPromptText,
   projectRoots,
-  ROUTINE_CHECKIN_RE,
-  rowsOf,
   sha,
-  stripChatHistorySummary,
   wordId,
   WORDS,
 };
 
 const CODEX_INJECTED = /^(?:<environment_context>|# AGENTS\.md instructions\b|<user_instructions>|<permissions instructions>|<turn_aborted>|<user_shell_command>)/;
 
-function claudeOwnerPrompt(row) {
-  if (row?.type !== "user" || row.toolUseResult || row.isMeta || row.isCompactSummary || row.isSidechain) return null;
-  if (row.promptSource === "system" || row.origin?.kind || row.source?.subagent) return null;
-  return ownerPrompt(textOf(row.message?.content), { claude: true });
-}
+const claudeTurn = row => row?.type === "user" && !row.toolUseResult && !row.isMeta && !row.isCompactSummary && !row.isSidechain
+  && row.promptSource !== "system" && !row.origin?.kind && !row.source?.subagent;
+const claudeOwnerPrompt = row => claudeTurn(row) ? ownerPrompt(textOf(row.message?.content), { claude: true, human: isHumanOrigin(row) }) : null;
+const mailOf = (source, session, event, text, cwd, human) => {
+  const mail = screenedMail(text, { human });
+  return mail ? [{ cwd, entry: { source, session, event: event ?? null, ...mail } }] : [];
+};
+const scopedMail = (mail, roots) => mail.filter(m => !roots || (m.cwd && inside(m.cwd, roots))).map(m => m.entry);
+const uniqueMail = list => [...new Map(list.map(m => [[m.source, m.session, m.event, m.sha256].join("\0"), m])).values()];
 
 export const claudeOwnerText = row => claudeOwnerPrompt(row)?.text ?? null;
 
-const claudeAgent = rows => rows.some(row => row.type === "session_meta" && row.source?.subagent)
-  || isLeadPrompt(rows.map(claudeOwnerText).find(text => text !== null) ?? "");
+const claudeNativeSession = (rows, file) => rows.find(r => r.type === "user" && r.sessionId)?.sessionId ?? basename(file, ".jsonl");
+const claudeAgent = (rows, workDirs, session) => rows.some(row => row.type === "session_meta" && row.source?.subagent)
+  || childFirstPrompt(rows.map(claudeOwnerText).find(text => text !== null) ?? "", workDirs, session, "claude").child;
 
-export const claudeAgentSession = file => existsSync(file) && claudeAgent(rowsOf(file));
+export const claudeAgentSession = (file, { workDirs = [] } = {}) => {
+  if (!existsSync(file)) return false;
+  const rows = rowsOf(file);
+  return claudeAgent(rows, workDirs, claudeNativeSession(rows, file));
+};
 
-export function claudeHookSession(input, projects) {
+export function claudeHookSession(input, projects, { workDirs = [] } = {}) {
   return Boolean(input?.session_id && input.cwd && inside(input.cwd, projects)
-    && !(input.transcript_path && claudeAgentSession(input.transcript_path)));
+    && !(input.transcript_path && claudeAgentSession(input.transcript_path, { workDirs })));
 }
 
-function claudeSessionItems(file, expected = null) {
-  if (!existsSync(file)) return { session: null, items: [], words: [], echoes: [] };
+function claudeSessionItems(file, expected = null, workDirs = []) {
+  const none = { session: null, items: [], words: [], echoes: [], mail: [] };
+  if (!existsSync(file)) return none;
   const rows = rowsOf(file);
-  if (claudeAgent(rows)) return { session: null, items: [], words: [], echoes: [] };
+  if (claudeAgent(rows, workDirs, claudeNativeSession(rows, file))) return none;
   const fileSession = basename(file, ".jsonl");
   const session = expected ?? (rows.some(r => r.sessionId === fileSession) ? fileSession : rows.find(r => r.sessionId)?.sessionId ?? fileSession);
-  const seen = new Set(), items = [];
+  const seen = new Set(), items = [], mail = [];
   for (const row of rows) {
     if (row.sessionId && row.sessionId !== session || expected && !row.sessionId) continue;
     const prompt = claudeOwnerPrompt(row), event = row.promptId ?? row.uuid;
+    if (!prompt && claudeTurn(row)) mail.push(...mailOf("claude", session, event, textOf(row.message?.content), row.cwd, isHumanOrigin(row)));
     if (!prompt || event && seen.has(event)) continue;
     if (event) seen.add(event);
     items.push({ ...prompt, time: row.timestamp ?? null, cwd: row.cwd, event });
   }
-  return { session, items, words: numberWords(session, items, "claude"), echoes: [] };
+  return { session, items, words: numberWords(session, items, "claude"), echoes: [], mail };
 }
 
-function claudeTranscript(file, roots, expected) {
-  const { items, words, echoes } = claudeSessionItems(file, expected);
+function claudeTranscript(file, roots, expected, workDirs = []) {
+  const { items, words, echoes, mail } = claudeSessionItems(file, expected, workDirs);
   const inScope = item => item.cwd && inside(item.cwd, roots);
-  return { words: roots ? words.filter((_, i) => inScope(items[i])) : words, echoes: roots ? echoes.filter(inScope) : echoes };
+  return { words: roots ? words.filter((_, i) => inScope(items[i])) : words, echoes: roots ? echoes.filter(inScope) : echoes, filteredMail: scopedMail(mail, roots) };
 }
 
-export function claudeSessionWords(file, roots = null, { session = null } = {}) {
-  return claudeTranscript(file, roots, session).words;
+export function claudeSessionWords(file, roots = null, { session = null, workDirs = [] } = {}) {
+  return claudeTranscript(file, roots, session, workDirs).words;
 }
 
 function codexMessages(file) {
   const rows = rowsOf(file);
   const meta = rows.find(r => r.type === "session_meta")?.payload ?? {};
   let cwd = meta.cwd;
-  const submitted = [], completed = [], rawResponses = [];
+  const submitted = [], completed = [], rawResponses = [], session = meta.id ?? meta.session_id ?? file;
   const collect = (items, text, time, event) => {
     const owner = CODEX_INJECTED.test(text.trimStart()) ? null : ownerPromptText(text);
-    items.push({ text: owner, time, cwd, event });
+    items.push({ text: owner, time, cwd, event, mail: owner === null ? mailOf("codex", session, event, text, cwd) : [] });
   };
   for (const row of rows) {
     const p = row.payload;
@@ -120,11 +117,11 @@ function codexMessages(file) {
       collect(rawResponses, textOf(p.content), row.timestamp, p.id);
   }
   const messages = completed.length ? completed : submitted.length ? submitted : rawResponses;
-  return { meta, session: meta.id ?? meta.session_id ?? file, items: messages.filter(i => i.text) };
+  return { meta, session, items: messages.filter(i => i.text), mail: messages.flatMap(i => i.mail) };
 }
 
-function codexSessionItems({ meta, session, items }, sessions) {
-  if (codexAgentSession(meta) || !items.length) return { session, items: [], words: [] };
+function codexSessionItems({ meta, session, items, mail }, sessions, workDirs = []) {
+  if (codexAgentSession(meta) || !items.length && !mail.length) return { session, items: [], words: [], mail: [] };
   if (meta.forked_from_id) {
     const parent = sessions.get(meta.forked_from_id);
     if (parent) {
@@ -140,16 +137,16 @@ function codexSessionItems({ meta, session, items }, sessions) {
       items = items.filter(item => Date.parse(item.time ?? "") > forkedAt);
     }
   }
-  if (!items.length || isLeadPrompt(items[0].text)) return { session, items: [], words: [] };
-  return { session, items, words: numberWords(session, items, "codex") };
+  if (items.length && childFirstPrompt(items[0].text, workDirs, session, "codex").child) return { session, items: [], words: [], mail: [] };
+  return { session, items, words: numberWords(session, items, "codex"), mail };
 }
 
-function codexWords(sessionData, roots, sessions) {
-  const { items, words } = codexSessionItems(sessionData, sessions);
-  return words.filter((_, i) => items[i].cwd && inside(items[i].cwd, roots));
+function codexWords(sessionData, roots, sessions, workDirs = []) {
+  const { items, words, mail } = codexSessionItems(sessionData, sessions, workDirs);
+  return { words: words.filter((_, i) => items[i].cwd && inside(items[i].cwd, roots)), filteredMail: scopedMail(mail, roots) };
 }
 
-export const codexSessionWords = (file, roots) => codexWords(codexMessages(file), roots, new Map());
+export const codexSessionWords = (file, roots, { workDirs = [] } = {}) => codexWords(codexMessages(file), roots, new Map(), workDirs).words;
 
 const entries = dir => existsSync(dir) ? readdirSync(dir, { withFileTypes: true }) : [];
 const jsonl = dir => entries(dir).filter(f => f.isFile() && f.name.endsWith(".jsonl")).map(f => join(dir, f.name));
@@ -169,21 +166,23 @@ function loadCodexSessions(codexHome) {
   return sessions;
 }
 
-export function transcriptWordsReport(roots, { claudeHome = defaultClaude(), codexHome = defaultCodex(), env = process.env, home, sqliteLoader } = {}) {
-  const claude = projectSessions(join(claudeHome, "projects")).flatMap(file => claudeSessionWords(file, roots));
+export function transcriptWordsReport(roots, { claudeHome = defaultClaude(), codexHome = defaultCodex(), env = process.env, home, sqliteLoader, workDirs = [] } = {}) {
+  const claude = projectSessions(join(claudeHome, "projects")).map(file => claudeTranscript(file, roots, null, workDirs));
   const sessions = loadCodexSessions(codexHome);
-  const codex = [...sessions.values()].flatMap(s => codexWords(s, roots, sessions));
-  const antigravity = collectAntigravityWords(roots, { env, ...(home !== undefined ? { home } : {}), ...(sqliteLoader ? { sqliteLoader } : {}) });
-  const words = [...claude, ...codex, ...antigravity.words].sort((a, b) => String(a.time).localeCompare(String(b.time)));
-  return { words, antigravity: { skipped: antigravity.skipped, reason: antigravity.reason } };
+  const codex = [...sessions.values()].map(s => codexWords(s, roots, sessions, workDirs));
+  const antigravity = collectAntigravityWords(roots, { env, workDirs, ...(home !== undefined ? { home } : {}), ...(sqliteLoader ? { sqliteLoader } : {}) });
+  const words = [...claude.flatMap(r => r.words), ...codex.flatMap(r => r.words), ...antigravity.words].sort((a, b) => String(a.time).localeCompare(String(b.time)));
+  const filteredMail = uniqueMail([...claude, ...codex, antigravity].flatMap(r => r.filteredMail ?? []));
+  return { words, filteredMail, antigravity: { skipped: antigravity.skipped, reason: antigravity.reason } };
 }
 
-export function transcriptStoreWordsReport(storeProducts, { routeProduct, claudeHome = defaultClaude(), codexHome = defaultCodex(), env = process.env, home, sqliteLoader } = {}) {
-  const byProduct = new Map(storeProducts.map(p => [p.name, { words: [], antigravity: { skipped: 0, reason: null }, unresolved: [] }]));
+export function transcriptStoreWordsReport(storeProducts, { routeProduct, claudeHome = defaultClaude(), codexHome = defaultCodex(), env = process.env, home, sqliteLoader,
+  workDirs = storeProducts.map(p => p.workDir) } = {}) {
+  const byProduct = new Map(storeProducts.map(p => [p.name, { words: [], filteredMail: [], antigravity: { skipped: 0, reason: null }, unresolved: [] }]));
   const unresolved = [];
-  const routeSession = (source, session, items, words) => {
-    if (!items.length) return;
-    const dirs = [...new Set(items.map(i => i.cwd).filter(Boolean))];
+  const routeSession = (source, session, items, words, mail = []) => {
+    if (!items.length && !mail.length) return;
+    const dirs = [...new Set([...items, ...mail].map(i => i.cwd).filter(Boolean))];
     const routed = routeProduct(dirs, storeProducts);
     if (routed.status === "skip") return;
     if (routed.status === "ambiguous") {
@@ -192,17 +191,18 @@ export function transcriptStoreWordsReport(storeProducts, { routeProduct, claude
     }
     const matched = words.filter((_, i) => items[i].cwd && inside(items[i].cwd, routed.projects));
     byProduct.get(routed.product.name).words.push(...matched);
+    byProduct.get(routed.product.name).filteredMail.push(...scopedMail(mail, routed.projects));
   };
   for (const file of projectSessions(join(claudeHome, "projects"))) {
-    const { session, items, words } = claudeSessionItems(file);
-    routeSession("claude", session, items, words);
+    const { session, items, words, mail } = claudeSessionItems(file, null, workDirs);
+    routeSession("claude", session, items, words, mail);
   }
   const sessions = loadCodexSessions(codexHome);
   for (const s of sessions.values()) {
-    const { session, items, words } = codexSessionItems(s, sessions);
-    routeSession("codex", session, items, words);
+    const { session, items, words, mail } = codexSessionItems(s, sessions, workDirs);
+    routeSession("codex", session, items, words, mail);
   }
-  const ag = collectAntigravityStoreWords(storeProducts, { routeProduct, env, ...(home !== undefined ? { home } : {}), ...(sqliteLoader ? { sqliteLoader } : {}) });
+  const ag = collectAntigravityStoreWords(storeProducts, { routeProduct, env, workDirs, ...(home !== undefined ? { home } : {}), ...(sqliteLoader ? { sqliteLoader } : {}) });
   unresolved.push(...ag.unresolved);
   let totalAgSkipped = ag.storeSkipped;
   const allAgReasons = [...ag.storeReasons];
@@ -212,6 +212,7 @@ export function transcriptStoreWordsReport(storeProducts, { routeProduct, claude
     totalAgSkipped += agBucket.skipped;
     for (const r of agBucket.reasons) if (!allAgReasons.includes(r)) allAgReasons.push(r);
     bucket.words.push(...agBucket.words);
+    bucket.filteredMail = uniqueMail([...bucket.filteredMail, ...(agBucket.filteredMail ?? [])]);
     bucket.words.sort((a, b) => String(a.time).localeCompare(String(b.time)));
     const reasons = [...ag.storeReasons];
     for (const r of agBucket.reasons) if (!reasons.includes(r)) reasons.push(r);
@@ -225,8 +226,20 @@ export function transcriptWords(roots, opts = {}) {
   return transcriptWordsReport(roots, opts).words;
 }
 
-const pendingDir = records => join(git(records, "rev-parse", "--absolute-git-dir"), "self-loop-owner-pending");
+const gitDirs = new Map();
+const pendingDir = records => {
+  if (!gitDirs.has(records)) gitDirs.set(records, git(records, "rev-parse", "--absolute-git-dir"));
+  return join(gitDirs.get(records), "self-loop-owner-pending");
+};
 const discardedPath = path => join(path, "..", "discarded", basename(path));
+const mailLedger = records => join(pendingDir(records), "..", "self-loop-owner-mail-filtered.jsonl");
+
+export function recordFilteredMail(records, list, time = new Date().toISOString()) {
+  const file = mailLedger(records), key = m => [m.source, m.session, m.event, m.sha256].join("\0");
+  const known = new Set(existsSync(file) ? rowsOf(file).map(row => key({ ...row, kind: row.mailKind })) : []), fresh = uniqueMail(list).filter(m => !known.has(key(m)));
+  if (fresh.length) appendFileSync(file, fresh.map(m => `${JSON.stringify({ ...m, kind: "orca-mail-candidate", mailKind: m.kind, time })}\n`).join(""), { mode: 0o600 });
+  return { file, fresh };
+}
 export const pendingKey = prompt => basename(prompt.path, ".json");
 
 function savePending(path, value) {
@@ -248,6 +261,17 @@ export function queueOwnerPrompt(records, prompt) {
   rmSync(path, { force: true });
   return null;
 }
+
+const deferredPath = (records, session) => join(pendingDir(records), "deferred", `${sha(String(session))}.json`);
+
+export function deferOwnerTurn(records, session, turn) {
+  const path = deferredPath(records, session);
+  if (!turn) return rmSync(path, { force: true });
+  mkdirSync(join(path, ".."), { recursive: true, mode: 0o700 });
+  writeFileSync(path, JSON.stringify(turn), { mode: 0o600 });
+}
+
+export const deferredOwnerTurn = (records, session) => readPending(deferredPath(records, session));
 
 function readPending(path) {
   try { return JSON.parse(readFileSync(path, "utf8")); }
@@ -349,22 +373,20 @@ const HARNESS_ADAPTERS = {
   claude: {
     sessionId: input => input?.session_id,
     transcriptPath: input => input?.transcript_path,
-    hookSession: (...a) => claudeHookSession(...a),
-    transcript: (file, projects, session) => claudeTranscript(file, projects, session),
+    transcript: (file, projects, session, workDirs) => claudeTranscript(file, projects, session, workDirs),
   },
   antigravity: {
     sessionId: input => input?.conversationId,
     transcriptPath: input => input?.transcriptPath,
-    hookSession: (...a) => antigravityHookSession(...a),
-    transcript: (file, projects, session) => antigravityTranscript(file, projects, session),
+    transcript: (file, projects, session, workDirs) => antigravityTranscript(file, projects, session, { workDirs }),
   },
 };
 
-export function syncPromptSession(harness, records, projects, input) {
+export function syncPromptSession(harness, records, projects, input, { workDirs = [] } = {}) {
   const adapter = HARNESS_ADAPTERS[harness];
   const session = adapter.sessionId(input);
   const path = adapter.transcriptPath(input);
-  const { words, echoes } = path ? adapter.transcript(path, projects, session) : { words: [], echoes: [] };
+  const { words, echoes } = path ? adapter.transcript(path, projects, session, workDirs) : { words: [], echoes: [] };
   if (words.length) appendWords(records, words);
   return { pending: reconcileOwnerPrompts(records, words, session, echoes), words, echoes };
 }

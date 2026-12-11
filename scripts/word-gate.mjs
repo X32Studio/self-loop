@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// F-0002, F-0009, F-0019, P-0021, D-0007, D-0052, R-0032-reviewer-architecture
+// F-0002, F-0009, F-0019, F-0024, P-0021, D-0007, D-0052, R-0032-reviewer-architecture, R-0067-judge-frame-orca
 import "./lib/unbind-git.mjs";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -11,6 +11,7 @@ import { antigravityHookSession, antigravitySessionState } from "./lib/antigravi
 import { revokeForceLease } from "./lib/force-lease.mjs";
 import { claudeAgentSession, claudeHookSession, pendingKey, pendingOwnerPrompts, projectRoots, syncPromptSession } from "./lib/owner-words.mjs";
 import { loadHookStore, matchHookProduct } from "./lib/registry.mjs";
+import { recordsWorkDirs, settleDeferredTurn } from "./owner-words.mjs";
 import { openWords } from "./records-check.mjs";
 
 const ownerWordsPath = fileURLToPath(new URL("./owner-words.mjs", import.meta.url));
@@ -21,23 +22,25 @@ function antigravityStopBlocked(input) {
   return Boolean(input?.terminationReason && input.terminationReason !== "NO_TOOL_CALL" && !String(input.terminationReason).endsWith("_NO_TOOL_CALL"));
 }
 
-function isClaudeDelegated(input) {
+function isClaudeDelegated(input, workDirs = []) {
   if (input?.agent_id || input?.agent_transcript_path) return true;
   if (typeof input?.transcript_path === "string" && input.transcript_path) {
-    try { return claudeAgentSession(input.transcript_path); } catch { return true; }
+    try { return claudeAgentSession(input.transcript_path, { workDirs }); } catch { return true; }
   }
   return false;
 }
 
-export function sessionOpenWords(input, { records, projects, env, harness = null, warn = console.error }) {
-  const isAg = isAntigravityHook(input, harness);
+export function sessionOpenWords(input, { records, projects, harness = null, workDirs = [], warn = console.error }) {
+  const isAg = isAntigravityHook(input, harness), scope = { workDirs };
   if (isAg) {
-    if (antigravityStopBlocked(input) || !antigravityHookSession(input, projects, env)) return { open: [], pending: [] };
-  } else if (isClaudeDelegated(input) || !claudeHookSession(input, projects, env)) return { open: [], pending: [] };
+    if (antigravityStopBlocked(input) || !antigravityHookSession(input, projects, scope)) return { open: [], pending: [] };
+  } else if (isClaudeDelegated(input, workDirs) || !claudeHookSession(input, projects, scope)) return { open: [], pending: [] };
   const sessionId = isAg ? input.conversationId : input.session_id;
   if (typeof sessionId !== "string" || !sessionId) return { open: [], pending: [] };
-  try { syncPromptSession(isAg ? "antigravity" : "claude", records, projects, input); }
+  try { syncPromptSession(isAg ? "antigravity" : "claude", records, projects, input, scope); }
   catch (error) { warn(`word-gate: sync failed: ${error.message}`); }
+  if (isAg) try { settleDeferredTurn(records, sessionId, input.transcriptPath, { holdTimedGrant: true }); }
+  catch (error) { warn(`word-gate: could not settle a deferred wakeup: ${error.message}`); }
   let open = [], pending = [];
   try { open = openWords(records).filter(w => w.session === sessionId); }
   catch (error) { warn(`word-gate: could not read committed words: ${error.message}`); }
@@ -73,24 +76,21 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     const sessionId = isAg ? input.conversationId : input.session_id;
     const max = Number(args["max-blocks"] || 3);
     let emitted = false, recordsPath = null, projects = null, storeError = null;
-    const skip = (isAg && antigravityStopBlocked(input)) || (!isAg && isClaudeDelegated(input))
+    const hookDirs = isAg ? extractHookDirs(input) : (typeof input?.cwd === "string" && input.cwd ? [input.cwd] : []);
+    const loaded = hasOwnerStore && hookDirs.length ? loadHookStore(args["owner-store"]) : null;
+    const workDirs = hasOwnerStore ? (loaded?.ok ? loaded.workspaces : []) : args.records ? recordsWorkDirs(args.records) : [];
+    const skip = (isAg && antigravityStopBlocked(input)) || (!isAg && isClaudeDelegated(input, workDirs))
       || (isAg && ((typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0)
-        || (input?.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId }).state === "confirmed-child")));
+        || (input?.transcriptPath && antigravitySessionState(input.transcriptPath, { conversationId: input.conversationId, workDirs }).state === "confirmed-child")));
     if (!skip && typeof sessionId === "string" && sessionId) {
       revokeForceLease(sessionId, { mode: "turn", reason: "turn-stop" });
     }
     if (hasOwnerStore) {
-      if (!skip) {
-        const hookDirs = isAg ? extractHookDirs(input) : (typeof input?.cwd === "string" && input.cwd ? [input.cwd] : []);
-        if (hookDirs.length) {
-          const loaded = loadHookStore(args["owner-store"]);
-          if (!loaded.ok) storeError = loaded.error;
-          else {
-            const routed = matchHookProduct(hookDirs, loaded.products);
-            if (routed.status === "ambiguous") storeError = routed.error;
-            else if (routed.status === "matched") { recordsPath = routed.product.records; projects = routed.projects; }
-          }
-        }
+      if (!skip && loaded && !loaded.ok) storeError = loaded.error;
+      else if (!skip && loaded) {
+        const routed = matchHookProduct(hookDirs, loaded.products);
+        if (routed.status === "ambiguous") storeError = routed.error;
+        else if (routed.status === "matched") { recordsPath = routed.product.records; projects = routed.projects; }
       }
     } else { recordsPath = resolve(args.records); projects = projectRoots(args.project); }
     if (storeError) {
@@ -104,7 +104,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         } else console.error(`word-gate: ${storeError} (still failing after ${max} refusals)`);
       } else console.error(`word-gate: ${storeError}`);
     } else if (!skip && recordsPath) {
-      const { open, pending } = sessionOpenWords(input, { records: recordsPath, projects, harness: harnessFlag });
+      const { open, pending } = sessionOpenWords(input, { records: recordsPath, projects, harness: harnessFlag, workDirs });
       if ((open.length || pending.length) && typeof sessionId === "string" && sessionId) {
         const file = gateStateFile(sessionId), state = readGateState(file);
         const previousWordBlocks = state.wordBlocks ?? Object.fromEntries((state.key ?? "").split(",").filter(Boolean).map(id => [id, state.blocks]));

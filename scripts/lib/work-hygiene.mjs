@@ -1,6 +1,7 @@
-// F-0015, P-0014, P-0015, D-0016, D-0064, D-0069, R-0055-judge-frame-hygiene
-import { existsSync, lstatSync, readdirSync, readFileSync, rmSync } from "node:fs";
-import { basename, join } from "node:path";
+// F-0015, F-0024, P-0014, P-0015, D-0016, D-0064, D-0069, R-0055-judge-frame-hygiene, R-0067-judge-frame-orca
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 const EXCLUDED_DIR_SEGMENT = /^(?:\.git|tmp|temp|scratch|pg_wal|pg_xact|pg_multixact|pg_logical|pg_replslot|pg_snapshots|pg_stat_tmp|pg_subtrans|pg_tblspc|pg_twophase|node_modules|vendor|\.pnpm|\.yarn|\.venv|venv|__pycache__|\.pytest_cache|\.next|\.nuxt|\.turbo|coverage|dist|build|out-tsc)$/;
 const CACHE_SEGMENT = /(?:^|[-_.])cache(?:$|[-_.])/i;
@@ -16,7 +17,30 @@ const RECLAIM_CHILDREN = [
 ];
 const RESERVED_WORK_DIRS = new Set(["tasks", ".prepared"]);
 
-const hasInvalidSegment = name => INVALID_PATH_CHAR.test(name) || name !== name.trim();
+const DIGEST = /^[0-9a-f]{64}$/;
+const readJson = file => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+export const promptDigest = text => createHash("sha256").update(String(text ?? "").replace(/\r\n/g, "\n").trimEnd()).digest("hex");
+export const historyFile = ws => join(dirname(ws), ".prepared", `${basename(ws)}.history.json`);
+const nativeSession = value => (typeof value === "string" && value.trim() ? value.trim() : null);
+
+export function boundSession(ws, ctx = null) {
+  if (nativeSession(ctx?.session)) return nativeSession(ctx.session);
+  try { return nativeSession(readFileSync(join(dirname(ws), ".prepared", `${basename(ws)}.json.session`), "utf8")); } catch { return null; }
+}
+
+export function persistHistoricalIdentity(ws, ctx = readJson(join(ws, "call.json"))) {
+  if (!ctx || typeof ctx.id !== "string" || typeof ctx.nonce !== "string") return null;
+  const prompt = existsSync(join(ws, "child-prompt.md")) ? promptDigest(readFileSync(join(ws, "child-prompt.md"), "utf8")) : null;
+  const snapshot = readJson(join(dirname(ws), ".prepared", `${basename(ws)}.json`))?.prompt;
+  const promptSha256 = [ctx.promptSha256, prompt, snapshot].find(d => typeof d === "string" && DIGEST.test(d));
+  if (!promptSha256) return null;
+  const record = { id: ctx.id, nonce: ctx.nonce, role: ctx.role ?? null, ws: ctx.ws ?? ws, promptSha256, session: boundSession(ws, ctx), settled: true };
+  mkdirSync(dirname(historyFile(ws)), { recursive: true });
+  writeFileSync(historyFile(ws), `${JSON.stringify(record)}\n`);
+  return record;
+}
+
+const hasInvalidSegment = name =>INVALID_PATH_CHAR.test(name) || name !== name.trim();
 const isCanonicalOut = rel => CANONICAL_FILES.has(rel) || CANONICAL_PATTERNS.some(re => re.test(rel));
 const isExcludedFile = name => name === ".git" || name === ".DS_Store" || /^LICENSE/i.test(name)
   || EXCLUDED_FILE_EXT.test(name) || PG_WAL_SEGMENT.test(name) || SOURCE_EXT.test(name);
@@ -186,6 +210,7 @@ export function cleanWorkDir(
       join(preparedDir, `${base}.json.session`),
       join(preparedDir, `${base}.session`),
     ];
+    if (existsSync(manifest)) persistHistoricalIdentity(ws);
     let freed = treeBytes(ws);
     rmSync(ws, { recursive: true, force: true });
     for (const file of sidecars) {

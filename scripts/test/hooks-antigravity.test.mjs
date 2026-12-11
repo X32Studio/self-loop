@@ -259,3 +259,40 @@ test("D-0067/D-0069: stray non-repo ancestor .git directory does not pollute exc
   const checked = checkHooks({ harness: "antigravity", scope: "global", ownerStore: store, env });
   assert.equal(checked.ok, true, JSON.stringify(checked.findings));
 });
+
+test("A9: install, check and uninstall change only the self-loop entry beside a foreign orca-status entry, in workspace and global scope", () => {
+  const { product, records, file } = fixture();
+  const foreign = { SessionStart: [{ type: "command", command: "orca-status session-start" }], Stop: [{ type: "command", command: "orca-status stop" }] };
+  const gHome = temp("ag-orca-gem-");
+  mkdirSync(join(gHome, "config", "skills", "self-loop"), { recursive: true });
+  writeFileSync(join(gHome, "config", "skills", "self-loop", "SKILL.md"), "# self-loop\n");
+  const env = isolatedEnv({ GEMINI_HOME: gHome, ANTIGRAVITY_HOME: "" });
+  const globalFile = join(gHome, "config", "hooks.json");
+  mkdirSync(join(product, ".agents"), { recursive: true });
+  for (const target of [file, globalFile]) writeFileSync(target, JSON.stringify({ "orca-status": foreign }));
+  const statusBefore = git(product, "status", "--porcelain");
+  const keysOf = target => Object.keys(JSON.parse(readFileSync(target, "utf8"))).sort();
+  const orcaOf = target => JSON.parse(readFileSync(target, "utf8"))["orca-status"];
+  const run = (action, scope) => selfLoop(["hooks", action, "--harness", "antigravity", "--scope", scope, "--config", join(records, "loop.json"), "--json"], { cwd: product, env });
+  for (const [scope, target] of [["workspace", file], ["global", globalFile]]) {
+    assert.equal(run("install", scope).status, 0, scope);
+    assert.deepEqual([keysOf(target), orcaOf(target)], [["orca-status", "self-loop"], foreign], scope);
+    const checked = run("check", scope);
+    assert.equal(checked.status, 0, `${scope}: ${checked.stdout}${checked.stderr}`);
+    assert.equal(JSON.parse(checked.stdout).ok, true, scope);
+    assert.equal(run("uninstall", scope).status, 0, scope);
+    assert.deepEqual([existsSync(target), keysOf(target), orcaOf(target)], [true, ["orca-status"], foreign], scope);
+  }
+  assert.equal(git(product, "status", "--porcelain"), statusBefore);
+});
+
+test("A9: Claude and Codex settings have no hook installer, so install, check and uninstall refuse instead of claiming health", () => {
+  const { product } = fixture();
+  for (const harness of ["claude", "codex"]) {
+    for (const action of [installHooks, checkHooks, uninstallHooks]) {
+      assert.throws(() => action({ harness, scope: "workspace", cfg: { product }, scriptsDir: scripts, env: isolatedEnv() }), /--harness must be one of antigravity/, `${harness} ${action.name}`);
+    }
+  }
+  assert.equal(existsSync(join(product, ".claude")), false);
+  assert.equal(existsSync(join(product, ".codex")), false);
+});

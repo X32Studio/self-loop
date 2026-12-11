@@ -90,7 +90,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
 ### Step 5 — Configurable Models & Harnesses (`D-0068`, `D-0066`)
 
 - `loop.json` is the single configurable source for every role — zero hardcoded model or harness lock-ins.
-- Configure any `runner` (`paseo`, `claude`, `codex`), any non-empty `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `pi`, `cursor`, `opencode`, or custom Paseo plugins), optional `adapter` (`antigravity | claude | codex | generic`), router-prefixed `model` IDs, custom `modelVendors`, and `judgeIndependence: "vendor" | "model" | "session"`.
+- Configure any `runner` (`paseo`, `orca`, `claude`, `codex`), any non-empty `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `pi`, `cursor`, `opencode`, or custom Paseo plugins), optional `adapter` (`antigravity | claude | codex | generic`), router-prefixed `model` IDs, custom `modelVendors`, and `judgeIndependence: "vendor" | "model" | "session"`.
 - Example role & policy configuration in `loop.json`:
   ```json
   {
@@ -102,9 +102,10 @@ node scripts/self-loop.mjs hooks install --records <dir>
     }
   }
   ```
+- `runner: "orca"` (`F-0024`): `--prepare`, then `call.mjs <config> launch --ws <ws>` from your registered Orca workspace (visible `--keep-open` worker; Reviewer as `--surface chat`), then `record --ws`; record refuses unlaunched, invisible or unlinked children. See [`docs/harnesses.md`](docs/harnesses.md#orca-runner-f-0024).
 - Bootstrap cleanly with CLI flags:
   ```bash
-  node scripts/self-loop.mjs init --harness paseo --runner <...> --provider <...> [--adapter <...>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--independence vendor|model|session]
+  node scripts/self-loop.mjs init --harness paseo|orca --runner <...> --provider <...> [--adapter <...>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--independence vendor|model|session]
   node scripts/self-loop.mjs hooks install|check|uninstall --harness antigravity [--scope workspace|global] [--owner-store <dir>]
   ```
 

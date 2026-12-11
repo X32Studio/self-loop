@@ -1,11 +1,12 @@
 #!/usr/bin/env node
-// F-0008, F-0015, P-0014, P-0015, D-0015, D-0016, D-0058, D-0060, D-0061, D-0066, D-0068, D-0069, R-0055-judge-frame-hygiene
+// F-0008, F-0015, F-0024, P-0014, P-0015, D-0015, D-0016, D-0058, D-0060, D-0061, D-0066, D-0068, D-0069, R-0055-judge-frame-hygiene, R-0067-judge-frame-orca
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDeepStrictEqual } from "node:util";
 import { gzipSync } from "node:zlib";
 import "./lib/unbind-git.mjs";
 import { auditAccess, canonical, eventsOf, FILE_TOOLS, serializeBoundedAudit } from "./audit-access.mjs";
@@ -17,17 +18,19 @@ import { archBaselineFacts, lastOuterBaselineSha, refuseDocAlignOverdue, refuseE
 import { node as nodeCommand } from "./lib/commands.mjs";
 import { addedProse, commentResolutions } from "./lib/comments.mjs";
 import { isAncestorFast } from "./lib/dag.mjs";
-import { validateDispatchCall } from "./lib/dispatch.mjs";
+import { orcaRecordable, validateDispatchCall } from "./lib/dispatch.mjs";
 import { blobs, git, gitOk, regularFiles, writeFiles } from "./lib/git-plumbing.mjs";
-import { HANDOFFS, hasPhaseFrame, idOf, parseHandoffs, recordOf, ROLES, validateHandoff } from "./lib/handoff.mjs";
-import { ADAPTERS, isAdapter, isPreparedRunner, resolveAdapter } from "./lib/paseo.mjs";
+import { HANDOFFS, handoffsAttestTree, hasPhaseFrame, idOf, parseHandoffs, recordOf, ROLES, validateHandoff } from "./lib/handoff.mjs";
+import { orcaLaunchArgv } from "./lib/orca.mjs";
+import { readAttestedLaunch, runOrcaLaunch, scopeDigest } from "./lib/orca-launch.mjs";
+import { holdCancelClaim, isPreparedRunner, PREPARED_RUNNERS, resolveAdapter, runnerArgv } from "./lib/paseo.mjs";
 import { plansFrom, snapshot as planSnapshot } from "./lib/plan.mjs";
 import { globMatch } from "./lib/plan-globs.mjs";
 import { verifyProvenance } from "./lib/provenance.mjs";
 import { appendJsonLines, commitRecords, RecordsConflict } from "./lib/records-commit.mjs";
 import { parsePruneManifests } from "./lib/records-prune.mjs";
 import { DISPLAY_SHA_LEN, parseSyncRows, renderSsotStatusMarkdown, SSOT_SYNC } from "./lib/ssot.mjs";
-import { cancelPreparedCall, childPrompt, preparationFile, preparationScope, preparedIn, readPreparation, resolveChildSession, transcriptEvents } from "./lib/paseo-child.mjs";
+import { cancelPreparedCall, childPrompt, preparationFile, preparationScope, preparedIn, readPreparation, resolveChildSession, settlePreparedManifest, transcriptEvents } from "./lib/paseo-child.mjs";
 import { validateJudgeIndependence, validateModelVendors } from "./lib/vendor.mjs";
 import { collectCleanOutFiles, reclaimWorkspacePayloads } from "./lib/work-hygiene.mjs";
 import { classify, DEFAULT_LAYOUT, inspect, isPublicKind, parseLayout, renderIndex } from "./records-check.mjs";
@@ -51,6 +54,13 @@ const digest = text => createHash("sha256").update(text).digest("hex");
 const pad = n => String(n).padStart(4, "0");
 
 export class Stop extends Error { constructor(code, message) { super(message); this.code = code; } }
+
+function guarded(run) {
+  try { return run(); } catch (e) {
+    if (e instanceof Stop || Number.isInteger(e?.code)) return { code: e.code, message: e.message };
+    return { code: EXIT.failure, message: String(e.stack ?? e) };
+  }
+}
 
 export function load(configPath) {
   const abs = resolve(configPath);
@@ -106,32 +116,7 @@ function recordsConfig(cfg, commit) {
   return gitOk(cfg.records, "cat-file", "-e", `${commit}:records.json`) ? JSON.parse(git(cfg.records, "show", `${commit}:records.json`)) : {};
 }
 
-export function argv(agent, { confined, cwd, addDirs }) {
-  if (agent.runner === "claude") return ["claude", ["-p", "--restricted", "--strict-mcp-config",
-    ...(confined ? ["--tools", FILE_TOOLS.join(",")] : ["--tools", [...FILE_TOOLS, "Bash"].join(","), "--allowedTools", "Bash"]),
-    "--permission-mode", "acceptEdits", ...addDirs.flatMap(d => ["--add-dir", d]),
-    ...(agent.model ? ["--model", agent.model] : []), ...(agent.effort ? ["--effort", agent.effort] : []),
-    "--output-format", "stream-json", "--verbose"]];
-  if (agent.runner === "codex" && agent.sandbox && !["workspace-write", "danger-full-access"].includes(agent.sandbox))
-    throw new Stop(EXIT.usage, `unknown codex sandbox ${agent.sandbox} (workspace-write or danger-full-access)`);
-  if (agent.runner === "codex") return ["codex", ["exec", "--json", "--skip-git-repo-check", "-C", cwd,
-    "-c", `sandbox_mode="${agent.sandbox ?? "workspace-write"}"`, ...addDirs.flatMap(d => ["--add-dir", d]),
-    ...(agent.model ? ["-m", agent.model] : []), ...(agent.effort ? ["-c", `model_reasoning_effort="${agent.effort}"`] : []), "-"]];
-  if (isPreparedRunner(agent.runner)) {
-    if (typeof agent.provider !== "string" || !agent.provider.trim()) {
-      throw new Stop(EXIT.usage, "a paseo agent needs a non-empty provider string");
-    }
-    if (agent.adapter !== undefined && agent.adapter !== null && !isAdapter(agent.adapter)) {
-      throw new Stop(EXIT.usage, `unknown adapter ${JSON.stringify(agent.adapter)} (expected ${ADAPTERS.join(", ")})`);
-    }
-    return null;
-  }
-  if (agent.runner === "cmd") {
-    if (process.env.SELF_LOOP_TEST !== "1") throw new Stop(EXIT.usage, "the cmd runner is a test stand-in and is refused unless SELF_LOOP_TEST=1; use claude or codex");
-    return [agent.cmd[0], agent.cmd.slice(1)];
-  }
-  throw new Stop(EXIT.usage, `unknown runner ${agent.runner} (claude, codex, paseo or cmd)`);
-}
+export const argv = (agent, options) => runnerArgv(agent, { ...options, fileTools: FILE_TOOLS });
 
 function prompt({ role, step = role, round, phase, ws, view, base, owns, sealed, wt = null, ssotHint = null, suiteHint = null }) {
   const isArchReviewer = role === "reviewer" && ARCH_STEP.test(step);
@@ -197,11 +182,7 @@ function designOutputs(ws, role, layout) {
 }
 
 export function call(cfg, role, opts, { log = () => {}, now = () => new Date() } = {}) {
-  try { return callInner(cfg, role, opts, { log, now }); }
-  catch (e) {
-    if (e instanceof Stop || Number.isInteger(e?.code)) return { code: e.code, message: e.message };
-    return { code: EXIT.failure, message: String(e.stack ?? e) };
-  }
+  return guarded(() => callInner(cfg, role, opts, { log, now }));
 }
 
 function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD", base: baseRev, dry = false, prepare = false, plan: planId = null, package: pkgOpt = null, pkg: pkgArg = null }, { log, now }) {
@@ -218,8 +199,8 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
   if (role === "reviewer" && isPreparedRunner(agent.runner) && resolveAdapter(agent) === "codex")
     throw new Stop(EXIT.usage, `the frame reviewer cannot run on ${agent.runner}:codex: Codex transcripts use shell command_execution rather than structured file-only tools and cannot be strictly file-confined`);
   if (isPreparedRunner(agent.runner) !== Boolean(prepare) && !dry) throw new Stop(EXIT.usage, isPreparedRunner(agent.runner)
-    ? `agents.${role} runs as a Paseo child agent: prepare it with --prepare, start the child with the printed prompt, then \`record --ws\``
-    : "--prepare is only for a role whose runner is paseo");
+    ? `agents.${role} runs as ${agent.runner === "orca" ? "an Orca child agent: prepare it with --prepare, start it with `launch --ws`" : "a Paseo child agent: prepare it with --prepare, start the child with the printed prompt"}, then \`record --ws\``
+    : `--prepare is only for a role whose runner is ${PREPARED_RUNNERS.join(" or ")}`);
   const id = idOf(round, step);
   const record = recordOf(round, step);
   if (gitOk(cfg.records, "cat-file", "-e", `HEAD:${record}`) || existsSync(join(cfg.records, record)))
@@ -360,7 +341,7 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       ...(suiteReceipt ? { suiteReceipt } : {}) };
     if (prepare) {
       const nonce = createHash("sha256").update(`${ws}\n${now().toISOString()}\n${Math.random()}`).digest("hex").slice(0, 16);
-      const renderedPrompt = childPrompt({ id, nonce, wt, ws, text });
+      const renderedPrompt = childPrompt({ id, nonce, wt, ws, text, runner: agent.runner });
       const manifest = `${JSON.stringify({ version: 2, ...ctx, nonce, preparedAt: now().getTime() }, null, 1)}\n`;
       const snapshot = preparationFile(cfg, ws);
       mkdirSync(dirname(snapshot), { recursive: true, mode: 0o700 });
@@ -369,8 +350,10 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       writeFileSync(join(ws, "child-prompt.md"), renderedPrompt);
       writeFileSync(join(ws, "call.json"), manifest);
       keep = true;
-      return { code: EXIT.done, message: `${id} prepared for a Paseo child in ${ws}; start it with child-prompt.md, then: call.mjs <config> record --ws ${ws}`,
-        prepared: { id, ws, wt, nonce, prompt: renderedPrompt, target: { provider: agent.provider, model: agent.model ?? null, effort: agent.effort ?? null, ...(agent.adapter ? { adapter: agent.adapter } : {}) }, ...(suiteReceipt ? { suiteReceipt } : {}) } };
+      const launch = agent.runner === "orca" ? { ...orcaLaunchArgv(ctx, { worktree: "current", promptText: renderedPrompt }), cwd: process.cwd() } : null;
+      return { code: EXIT.done, message: launch ? `${id} prepared for an Orca child in ${ws}; from your registered Orca workspace run: call.mjs <config> launch --ws ${ws}, then: call.mjs <config> record --ws ${ws}`
+        : `${id} prepared for a Paseo child in ${ws}; start it with child-prompt.md, then: call.mjs <config> record --ws ${ws}`,
+        prepared: { id, ws, wt, nonce, prompt: renderedPrompt, target: { provider: agent.provider, model: agent.model ?? null, effort: agent.effort ?? null, ...(agent.adapter ? { adapter: agent.adapter } : {}) }, ...(launch ? { launch } : {}), ...(suiteReceipt ? { suiteReceipt } : {}) } };
     }
     const confined = role === "reviewer";
     const cwd = confined ? ws : wt;
@@ -435,44 +418,61 @@ function proseChanges(wt, base, paths, records) {
   }), { resolutions: commentResolutions(records) });
 }
 
-function treeAttestedInHandoffs(cfg, tree) {
-  if (!gitOk(cfg.records, "cat-file", "-e", `HEAD:${HANDOFFS}`)) return false;
-  const shas = new Set();
-  for (const h of parseHandoffs(git(cfg.records, "show", `HEAD:${HANDOFFS}`))) {
-    if (h.product?.commit) shas.add(h.product.commit);
-  }
-  for (const sha of shas) {
-    if (gitOk(cfg.product, "--no-replace-objects", "cat-file", "-e", `${sha}^{commit}`)
-      && git(cfg.product, "--no-replace-objects", "rev-parse", `${sha}^{tree}`) === tree) return true;
-  }
-  return false;
-}
-
 function moveBranch(cfg, name, from, to) {
   return gitOk(cfg.product, "update-ref", `refs/heads/${name}`, to, from);
 }
 
-// D-0060, F-0015, design/mandatory-control-plane.md#5
-export function cancelCall(cfg, wsDir, { reason, now = () => new Date() } = {}) {
+// F-0024, D-0060, R-0067-judge-frame-orca, design/orca-launch.md#attested-preparation
+export function readPrepared(cfg, ws) {
+  const raw = readFileSync(join(ws, "call.json"), "utf8"), { launch, ...rest } = JSON.parse(raw);
+  if (launch === undefined || rest.recorded === true || rest.cancelled === true) return { ...readPreparation(cfg, ws), attested: null };
+  const snapshot = preparationFile(cfg, ws), saved = JSON.parse(readFileSync(snapshot, "utf8"));
+  const attested = readAttestedLaunch(snapshot, { expectedScopeDigest: scopeDigest(preparationScope(cfg)) });
+  if (!attested.ok || !isDeepStrictEqual(attested.launch, launch) || saved.manifest !== digest(`${JSON.stringify(rest, null, 1)}\n`))
+    throw new Stop(EXIT.records, `call.json carries a launch that is not the attested Orca launch of this preparation (${attested.ok ? "it differs from the host receipt" : attested.reason}); cancel and prepare the call again`);
+  const shadow = mkdtempSync(join(dirname(snapshot), ".launched-"));
   try {
-    const cancelled = cancelPreparedCall({ ws: wsDir, product: cfg.product, reason, now });
+    mkdirSync(join(shadow, ".prepared"));
+    writeFileSync(join(shadow, ".prepared", basename(snapshot)), JSON.stringify({ ...saved, manifest: digest(raw) }));
+    return { ...readPreparation({ ...cfg, workDir: shadow }, ws), binding: `${snapshot}.session`, attested };
+  } finally { rmSync(shadow, { recursive: true, force: true }); }
+}
+
+export function launchCall(cfg, wsDir, { worktree = "current", cwd = process.cwd(), execFile, env = process.env, now = () => new Date() } = {}) {
+  return guarded(() => {
+    const ws = resolve(wsDir), { ctx, expected, attested } = readPrepared(cfg, ws);
+    if (ctx.agent?.runner !== "orca") throw new Stop(EXIT.usage, `${ctx.id} runs on ${ctx.agent?.runner}; call.mjs launch starts only a role whose runner is orca`);
+    const result = runOrcaLaunch({ prep: ctx, promptText: expected, snapshotPath: preparationFile(cfg, ws), cwd, worktree, execFile, env, now });
+    if (!result.ok) throw new Stop(EXIT.failure, `${ctx.id} was not launched in Orca (${result.code}: ${result.reason}). ${result.recovery}`);
+    if (!attested) {
+      const manifest = join(ws, "call.json"), staged = `${manifest}.${process.pid}.tmp`;
+      writeFileSync(staged, `${JSON.stringify({ ...JSON.parse(readFileSync(manifest, "utf8")), launch: result.launch }, null, 1)}\n`);
+      renameSync(staged, manifest);
+    }
+    return { code: EXIT.done, launch: result.launch, message: `${ctx.id} ${result.alreadyLaunched ? "was already launched" : "launched"} as an Orca ${result.launch.surface} from ${result.launch.cwd}; when it has finished: call.mjs <config> record --ws ${ws}` };
+  });
+}
+
+// D-0060, F-0015, F-0024, design/mandatory-control-plane.md#5
+export function cancelCall(cfg, wsDir, { reason, now = () => new Date() } = {}) {
+  return guarded(() => {
+    const release = holdCancelClaim(resolve(wsDir), preparationFile(cfg, resolve(wsDir)));
+    let cancelled;
+    try { cancelled = cancelPreparedCall({ ws: wsDir, product: cfg.product, reason, now }); } catch (e) { release(); throw e; }
     reclaimWorkspacePayloads(cancelled.ws);
     return { code: EXIT.done, message: `${cancelled.id} cancelled (${cancelled.ws}): ${cancelled.cancelReason}`, cancelled };
-  } catch (e) {
-    if (e instanceof Stop || Number.isInteger(e?.code)) return { code: e.code, message: e.message };
-    return { code: EXIT.failure, message: String(e.stack ?? e) };
-  }
+  });
 }
 
 export function recordCall(cfg, wsDir, { transcript = null, session = null, log = () => {}, now = () => new Date() } = {}) {
-  try {
+  return guarded(() => {
     const ws = resolve(wsDir);
     const manifest = join(ws, "call.json");
     if (existsSync(manifest)) {
       const { record } = JSON.parse(readFileSync(manifest, "utf8"));
       if (gitOk(cfg.records, "cat-file", "-e", `HEAD:${record}`)) throw new Stop(EXIT.records, `${record} already exists: this call was recorded`);
     }
-    const { ctx, expected, binding } = readPreparation(cfg, ws);
+    const { ctx, expected, binding, attested } = readPrepared(cfg, ws);
     if (!isPreparedRunner(ctx.agent?.runner))
       throw new Stop(EXIT.usage, `unknown runner ${ctx.agent?.runner} (claude, codex, paseo or cmd)`);
     const runner = ctx.agent.provider;
@@ -480,7 +480,8 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
     const bound = existsSync(binding) ? readFileSync(binding, "utf8") : null;
     if (bound && session && bound !== session) throw new Stop(EXIT.records, "the call is already bound to a different provider session");
     session ??= bound;
-    const match = resolveChildSession(ctx.agent, ctx.nonce, ctx.preparedAt, session, transcript);
+    const orca = ctx.agent.runner === "orca" ? orcaRecordable(cfg, ctx, attested, { session, transcript }) : null;
+    const match = orca?.match ?? resolveChildSession(ctx.agent, ctx.nonce, ctx.preparedAt, session, transcript);
     const t = transcriptEvents(ctx.id, { ...match, adapter, session });
     if (t.nonAuthoritative || t.truncated)
       throw new Stop(EXIT.records, t.refusalReason ?? `the transcript is not authoritative (${match.file})`);
@@ -494,18 +495,15 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
       catch (error) { if (error.code !== "EEXIST" || readFileSync(binding, "utf8") !== resolvedSession) throw error; }
     }
     if (t.status === "pending") throw new Stop(EXIT.failure, `the child's transcript has no terminal event yet; its ${ctx.wt ? "worktree" : "workspace"} is still available`);
-    const run = { status: t.status === "failed" ? 1 : 0, error: null, log: t.text, events: t.events, cwd: t.cwd ?? ctx.wt ?? null,
-      facts: { runner: `paseo:${runner}`, session: resolvedSession, model: ctx.agent.model ?? null, effort: ctx.agent.effort ?? null,
+    const run = { status: t.status === "failed" ? 1 : 0, error: null, log: t.text, events: t.events, cwd: t.cwd ?? ctx.wt ?? null, orca: orca?.evidence ?? null,
+      facts: { runner: `${ctx.agent.runner}:${runner}`, session: resolvedSession, model: ctx.agent.model ?? null, effort: ctx.agent.effort ?? null,
         ...(ctx.agent.vendor ? { vendor: ctx.agent.vendor } : {}),
         ...(ctx.agent.adapter ? { adapter: ctx.agent.adapter } : {}),
         observedModel: t.observedModel, ...(t.observedModels ? { observedModels: t.observedModels } : {}),
         costUsd: null, seconds: t.seconds } };
-    log(`${ctx.id}: recording the Paseo child's transcript ${match.file}`);
+    log(`${ctx.id}: recording the ${orca ? "Orca" : "Paseo"} child's transcript ${match.file}`);
     return finish(cfg, ctx, run, { log, now, reclaim: true });
-  } catch (e) {
-    if (e instanceof Stop || Number.isInteger(e?.code)) return { code: e.code, message: e.message };
-    return { code: EXIT.failure, message: String(e.stack ?? e) };
-  }
+  });
 }
 
 function finish(cfg, ctx, run, { log, now, reclaim = false }) {
@@ -564,7 +562,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
         Object.assign(product, { commit: committed.commit, outside: committed.outside.slice(0, 50) });
         if (committed.commit !== base) {
           const committedTree = git(cfg.product, "--no-replace-objects", "rev-parse", `${committed.commit}^{tree}`);
-          if (!treeAttestedInHandoffs(cfg, committedTree)) purgeTreeReceipts(cfg.product, committedTree);
+          if (!handoffsAttestTree(cfg.records, cfg.product, committedTree)) purgeTreeReceipts(cfg.product, committedTree);
         }
       }
     }
@@ -591,7 +589,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
       put(`${tag}.log.gz`, gzipSync(run.log));
       if (prose.length) put(`${tag}-comments.json`, `${JSON.stringify({ id, role, attempt, base, prose }, null, 1)}\n`);
       const auditPayload = {
-        id, role, attempt, exit: run.status, nonce: ctx.nonce ?? null, agent: agentFacts, ...audit,
+        id, role, attempt, exit: run.status, nonce: ctx.nonce ?? null, agent: agentFacts, ...(run.orca ? { orca: run.orca } : {}), ...audit,
         ...(outCollected.excludedCount ? { excludedOutPaths: outCollected.excludedPaths, excludedOutCount: outCollected.excludedCount, ...(outCollected.truncated ? { outIngestionTruncated: true } : {}) } : {}),
       };
       put(`${tag}-audit.json`, serializeBoundedAudit(auditPayload, 1048576));
@@ -664,12 +662,8 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
         : `${integration} moved meanwhile, so it was not moved (the commit is ${product.commit})`);
     }
   }
-  const manifest = join(ws, "call.json");
-  if (existsSync(manifest)) {
-    try {
-      const saved = JSON.parse(readFileSync(manifest, "utf8"));
-      writeFileSync(manifest, `${JSON.stringify({ ...saved, recorded: true, recordedAt: now().toISOString() }, null, 1)}\n`);
-    } catch {}
+  if (existsSync(join(ws, "call.json"))) {
+    try { settlePreparedManifest(ws, { recorded: true, recordedAt: now().toISOString(), session: agentFacts?.session ?? null }); } catch {}
   }
   removeWorktree(cfg, wt);
   if (reclaim) reclaimWorkspacePayloads(ws);
@@ -691,6 +685,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     if (role === "record") {
       if (!configPath || !args.ws) throw new Stop(EXIT.usage, "node call.mjs <config.json> record --ws <prepared workspace> [--session <provider session ID>] [--transcript <file>]");
       result = recordCall(load(configPath), args.ws, { transcript: args.transcript || null, session: args.session || null, log: m => console.error(m) });
+    } else if (role === "launch") {
+      if (!configPath || !args.ws) throw new Stop(EXIT.usage, "node call.mjs <config.json> launch --ws <prepared workspace> [--worktree <Orca worktree selector>]");
+      result = launchCall(load(configPath), args.ws, { worktree: args.worktree || "current" });
     } else if (role === "cancel") {
       if (!configPath || !args.ws || !args.reason) throw new Stop(EXIT.usage, "node call.mjs <config.json> cancel --ws <prepared workspace> --reason <text>");
       result = cancelCall(load(configPath), args.ws, { reason: args.reason });
@@ -705,6 +702,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
   if (result.prepared) console.log(JSON.stringify(result.prepared));
   if (result.handoff) console.log(JSON.stringify(result.handoff));
   if (result.cancelled) console.log(JSON.stringify(result.cancelled));
+  if (result.launch) console.log(JSON.stringify(result.launch));
   console.error(result.message);
   process.exitCode = result.code;
 }

@@ -1,20 +1,23 @@
-// F-0002, F-0009, F-0015, D-0016, D-0062, design/paseo-and-judge-policy.md#1
+// F-0002, F-0009, F-0015, F-0024, D-0016, D-0062, design/paseo-and-judge-policy.md#1, R-0067-judge-frame-orca
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
+import { orcaMailEnvelope } from "./orca.mjs";
+import { childIdentity } from "./paseo-child.mjs";
 import { isPaseoSystemEnvelope, stripChatHistorySummary } from "./paseo.mjs";
 import { canonical } from "./path-canonical.mjs";
 
-export { stripChatHistorySummary };
 export const WORDS = "owner/words.jsonl";
 export const MARKS = "owner/word-marks.jsonl";
 const LEAD_MARKERS = ["self-loop call ", "[lead", "Your task is the file "];
+const LEAD_MARKER_HARNESSES = new Set(["claude", "codex"]);
 const HANDOFF = /^Context handoff \([a-z_]+\):(?:\r?\n|$)/;
 const SLASH_COMMAND = /^<command-name>(\/[^<]+)<\/command-name>\s*<command-message>[\s\S]*?<\/command-message>\s*<command-args>([\s\S]*)<\/command-args>$/;
-export const DELEGATED = /^Act as the [\w -]+ sub-agent for this task\./;
-export const DELEGATED_NOTICE = /^Delegated task (?:node:|thread:)?delegated-task:\S+(?: \([^\r\n]*\))?(?: in child thread \S+)? (?:\[(?:completed|failed|cancelled|interrupted)\](?::|\. Use task_status\b)|asked a question and is still working\.)/;
-export const HARNESS_ENVELOPE = /^\s*(?:Delegated task node:delegated-task:|<CONTEXT_SUMMARY>|<SYSTEM_MESSAGE>)/;
-export const ROUTINE_CHECKIN_RE = /^(?:进展如何|进度如何|进度|如何了|怎么样了|到哪了|继续|继续吧|继续跑|继续跑吧|去做|去做吧|跑吧|好|好的|可以|行|收到|明白|ok|okay|go ahead|continue|status|progress)[!！。？?，,~～.\s]*$/iu;
+const DELEGATED = /^Act as the [\w -]+ sub-agent for this task\./;
+const DELEGATED_NOTICE = /^Delegated task (?:node:|thread:)?delegated-task:\S+(?: \([^\r\n]*\))?(?: in child thread \S+)? (?:\[(?:completed|failed|cancelled|interrupted)\](?::|\. Use task_status\b)|asked a question and is still working\.)/;
+const CALL_HEADER = /^(?:Act as the (?:critic|actor|judge|reviewer)\.(?:\r?\n){1,2})?self-loop call R-\d{4}-[a-z]+(?:-[a-z]+)* · nonce [0-9a-f]{16}(?:\r?\n|$)/;
+const HARNESS_ENVELOPE = /^\s*(?:Delegated task node:delegated-task:|<CONTEXT_SUMMARY>|<SYSTEM_MESSAGE>)/;
+const ROUTINE_CHECKIN_RE = /^(?:进展如何|进度如何|进度|如何了|怎么样了|到哪了|继续|继续吧|继续跑|继续跑吧|去做|去做吧|跑吧|好|好的|可以|行|收到|明白|ok|okay|go ahead|continue|status|progress)[!！。？?，,~～.\s]*$/iu;
 
 const ROUTINE_ACKS = new Set([
   "ok", "okay", "k", "kk", "go", "go ahead", "yes", "y", "yep", "yeah", "sure", "done", "ack",
@@ -30,7 +33,18 @@ export const textOf = content => typeof content === "string" ? content : Array.i
 
 export const projectRoots = value => String(value ?? "").split(",").map(s => s.trim()).filter(Boolean).map(p => resolve(p));
 
-export const isLeadPrompt = text => DELEGATED.test(text.trimStart()) || LEAD_MARKERS.some(m => text.trimStart().startsWith(m));
+const isLeadPrompt = text => DELEGATED.test(text.trimStart()) || LEAD_MARKERS.some(m => text.trimStart().startsWith(m));
+const isDelegationPrompt = text => DELEGATED.test(text.trimStart()) || DELEGATED_NOTICE.test(text.trimStart());
+const isStructuralChildPrompt = (text, harness) => isDelegationPrompt(text) || CALL_HEADER.test(text.trimStart())
+  || (LEAD_MARKER_HARNESSES.has(harness) && isLeadPrompt(text));
+
+export function childFirstPrompt(text, workDirs, session, harness) {
+  const prompt = String(text ?? "");
+  const proof = [workDirs].flat().some(Boolean) ? childIdentity(prompt, workDirs, { includeInactive: true, session }) : null;
+  if (proof?.matched) return { child: true, proof };
+  if (proof?.reason === "historical-session-mismatch" || proof?.reason === "body-mismatch") return { child: isDelegationPrompt(prompt), proof };
+  return { child: isStructuralChildPrompt(prompt, harness), proof };
+}
 export const codexAgentSession = meta => meta.thread_source === "subagent" || Boolean(meta.source?.subagent)
   || Boolean(meta.parent_thread_id && !meta.forked_from_id) || meta.source === "exec" || meta.originator === "codex_exec";
 
@@ -54,8 +68,9 @@ export function handoffMessage(text) {
   return message?.trim() ? message : null;
 }
 
-export function ownerPrompt(text, { claude = false } = {}) {
-  if (typeof text !== "string") return null;
+export const isHumanOrigin = item => item?.origin === "human" || item?.sourceOrigin === "human";
+
+function unwrapTransfers(text) {
   for (;;) {
     if (HANDOFF.test(text.trimStart())) {
       text = handoffMessage(text);
@@ -67,8 +82,20 @@ export function ownerPrompt(text, { claude = false } = {}) {
       text = stripped;
       continue;
     }
-    break;
+    return text;
   }
+}
+
+export function screenedMail(text, { human = false } = {}) {
+  const unwrapped = typeof text === "string" && !human ? unwrapTransfers(text) : null;
+  const mail = unwrapped === null ? null : orcaMailEnvelope(unwrapped);
+  return mail ? { kind: mail.kind, sha256: sha(unwrapped), text: unwrapped } : null;
+}
+
+export function ownerPrompt(text, { claude = false, human = false } = {}) {
+  if (typeof text !== "string") return null;
+  text = unwrapTransfers(text);
+  if (text === null || (!human && orcaMailEnvelope(text))) return null;
   const content = text.trim();
   if (!content
     || (claude && /^\[Request interrupted by user(?: for tool use)?\]$/.test(content))
@@ -82,11 +109,11 @@ export function ownerPrompt(text, { claude = false } = {}) {
   return { text };
 }
 
-export const ownerPromptText = text => ownerPrompt(text)?.text ?? null;
+export const ownerPromptText = (text, options) => ownerPrompt(text, options)?.text ?? null;
 
-export function captureOwnerText(text) {
+export function captureOwnerText(text, { human = false } = {}) {
   if (typeof text !== "string" || HARNESS_ENVELOPE.test(text) || isPaseoSystemEnvelope(text)) return null;
-  const owner = ownerPrompt(text, { claude: true })?.text ?? null;
+  const owner = ownerPrompt(text, { claude: true, human })?.text ?? null;
   return owner && !isLeadPrompt(owner) ? owner : null;
 }
 

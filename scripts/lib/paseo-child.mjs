@@ -1,4 +1,4 @@
-// F-0008, F-0022, P-0026, D-0060, D-0066, D-0068, design/mandatory-control-plane.md#5
+// F-0008, F-0022, F-0024, P-0026, D-0060, D-0066, D-0068, design/mandatory-control-plane.md#5, R-0067-judge-frame-orca
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -8,9 +8,12 @@ import { antigravityAppDirs, antigravityFirstPrompt, antigravityStatus, appDirFr
 import { ARCH_STEP } from "./cadence.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, recordOf, ROLES } from "./handoff.mjs";
+import { orcaAgySessionDirs } from "./orca.mjs";
 import { resolveAdapter, unwrapPaseoAgentMessage } from "./paseo.mjs";
 import { canonical } from "./path-canonical.mjs";
-import { reclaimWorkspacePayloads } from "./work-hygiene.mjs";
+import { boundSession, persistHistoricalIdentity, promptDigest, reclaimWorkspacePayloads } from "./work-hygiene.mjs";
+
+export { promptDigest };
 
 const EXIT = { failure: 1, records: 7, usage: 64 }, TRAJECTORY = "metrics/trajectory.jsonl";
 const INJECTED = /^(?:<environment_context>|# AGENTS\.md instructions\b|<user_instructions>|<permissions instructions>)/;
@@ -32,6 +35,7 @@ const distinctModels = list => [...new Set(list.filter(m => typeof m === "string
 const readDirs = dir => { try { return readdirSync(dir, { withFileTypes: true }).filter(d => d.isDirectory()); } catch { return []; } };
 
 export const preparationFile = (cfg, ws) => join(cfg.workDir, ".prepared", `${basename(ws)}.json`);
+export const preparationLaunchFile = (cfg, ws) => `${preparationFile(cfg, ws)}.launch.json`;
 export const preparationScope = cfg => [canonical(cfg.records), canonical(cfg.product), cfg.phase, ...cfg.sealed.map(canonical)];
 
 function preparedPhase(ctx, ws) {
@@ -53,22 +57,48 @@ const claudePrompt = r => r.type === "user" && !r.toolUseResult && !r.isMeta && 
   && (typeof r.message?.content === "string" || (Array.isArray(r.message?.content) && r.message.content.some(p => p?.type === "text")));
 const claudeFirstPrompt = rows => textOf(rows.find(claudePrompt)?.message?.content);
 
-function candidateFiles(runnerOrAgent, since) {
-  const kind = resolveAdapter(runnerOrAgent);
-  since -= 2_000;
-  if (kind === "claude") return readDirs(join(claudeHome(), "projects")).flatMap(p => recent(join(claudeHome(), "projects", p.name), since));
-  if (kind === "antigravity") {
-    const files = [];
-    for (const appDir of antigravityAppDirs()) {
-      for (const d of readDirs(join(appDir, "brain"))) {
-        const logs = join(appDir, "brain", d.name, ".system_generated", "logs");
-        const full = join(logs, "transcript_full.jsonl"), compact = join(logs, "transcript.jsonl");
-        const file = existsSync(full) ? full : existsSync(compact) ? compact : null;
-        if (file) try { if (statSync(file).mtimeMs >= since) files.push(file); } catch {}
-      }
-    }
-    return files;
+const mtimeOf = path => { try { return statSync(path).mtimeMs; } catch { return -Infinity; } };
+const SESSION_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+
+function transcriptIn(appDir, conversation) {
+  const logs = join(appDir, "brain", conversation, ".system_generated", "logs");
+  const full = join(logs, "transcript_full.jsonl"), compact = join(logs, "transcript.jsonl");
+  return existsSync(full) ? full : existsSync(compact) ? compact : null;
+}
+
+function antigravityRoots(extraAppDirs, dirCutoff) {
+  const seen = new Set(), roots = [], bounded = dirCutoff !== null;
+  const known = bounded ? [...antigravityAppDirs({ orcaSessions: false }), ...orcaAgySessionDirs({ home: process.env.HOME || homedir(), minMtimeMs: dirCutoff }).filter(d => mtimeOf(d) >= dirCutoff)] : antigravityAppDirs();
+  for (const [dir, extra] of [...known.map(d => [d, false]), ...[extraAppDirs].flat().filter(d => typeof d === "string" && d).map(d => [resolve(d), true])]) {
+    if (extra && bounded && mtimeOf(dir) < dirCutoff) continue;
+    const key = canonical(dir);
+    if (!seen.has(key)) { seen.add(key); roots.push(dir); }
   }
+  return roots;
+}
+
+function antigravityCandidates(since, session, { extraAppDirs = [], minMtimeMs = null } = {}) {
+  const dirCutoff = Number.isFinite(minMtimeMs) ? minMtimeMs : null, files = [];
+  for (const appDir of antigravityRoots(extraAppDirs, session === null ? dirCutoff : null)) {
+    if (session !== null) {
+      const file = SESSION_SEGMENT.test(session) ? transcriptIn(appDir, session) : null;
+      if (file) files.push(file);
+      continue;
+    }
+    for (const d of readDirs(join(appDir, "brain"))) {
+      if (dirCutoff !== null && mtimeOf(join(appDir, "brain", d.name)) < dirCutoff) continue;
+      const file = transcriptIn(appDir, d.name);
+      if (file && mtimeOf(file) >= since) files.push(file);
+    }
+  }
+  return files;
+}
+
+function candidateFiles(runnerOrAgent, since, session = null, options = {}) {
+  const kind = resolveAdapter(runnerOrAgent);
+  since = !Number.isFinite(since) && Number.isFinite(options.minMtimeMs) ? options.minMtimeMs : since - 2_000;
+  if (kind === "claude") return readDirs(join(claudeHome(), "projects")).flatMap(p => recent(join(claudeHome(), "projects", p.name), since));
+  if (kind === "antigravity") return antigravityCandidates(since, session, options);
   if (kind !== "codex") return [];
   const files = recent(join(codexHome(), "archived_sessions"), since);
   for (let t = since - 86_400_000; t <= Date.now() + 86_400_000; t += 86_400_000) {
@@ -78,23 +108,23 @@ function candidateFiles(runnerOrAgent, since) {
   return files;
 }
 
-export function findTranscripts(runnerOrAgent, nonce, since, session = null) {
+export function findTranscripts(runnerOrAgent, nonce, since, session = null, options = {}) {
   const provider = providerNameOf(runnerOrAgent), kind = resolveAdapter(runnerOrAgent);
   if (!kind || kind === "generic") return [];
   const first = kind === "codex" ? codexFirstPrompt : kind === "antigravity" ? antigravityFirstPrompt : claudeFirstPrompt;
   const identity = kind === "codex" ? codexSession : kind === "antigravity" ? ((_r, f) => conversationIdFromPath(f)) : claudeSession;
-  return [...new Set(candidateFiles(kind, since))].flatMap(file => {
+  return [...new Set(candidateFiles(kind, since, session || null, options ?? {}))].flatMap(file => {
     const rows = lines(file), nativeId = identity(rows, file);
     return (!session || session === nativeId) && first(rows).includes(nonce) ? [{ runner: provider, adapter: kind, file, session: nativeId }] : [];
   });
 }
 
 // D-0060, D-0068, design/mandatory-control-plane.md#5
-export function resolveChildSession(runnerOrAgent, nonce, since, explicitSession = null, explicitTranscript = null) {
+export function resolveChildSession(runnerOrAgent, nonce, since, explicitSession = null, explicitTranscript = null, options = {}) {
   const provider = providerNameOf(runnerOrAgent), kind = resolveAdapter(runnerOrAgent);
   if (explicitTranscript) return { runner: provider, adapter: kind, file: resolve(explicitTranscript), session: explicitSession || null };
   if (kind === "generic") throw stop(EXIT.failure, `provider ${provider} uses the generic adapter and does not auto-discover transcripts; pass --transcript <file> (and --session <id> if not recorded in the transcript)`);
-  const matches = findTranscripts(runnerOrAgent, nonce, since, explicitSession || null);
+  const matches = findTranscripts(runnerOrAgent, nonce, since, explicitSession || null, options);
   if (matches.length === 1) return matches[0];
   throw stop(EXIT.failure, matches.length
     ? `${matches.length} transcripts hold nonce ${nonce} (${matches.map(f => `${f.file} [${f.session}]`).join(", ")}); pass --session and, if needed, --transcript`
@@ -216,13 +246,91 @@ export function transcriptEvents(id, { runner, file, adapter = null, session: ex
     ...(observedModels.length ? { observedModels } : {}), seconds, cwd: typeof cwdRow?.cwd === "string" ? cwdRow.cwd : (typeof cwdRow?.payload?.cwd === "string" ? cwdRow.payload.cwd : null), text };
 }
 
-export function childPrompt({ id, nonce, wt, ws, text }) {
+const RUNNER_SURFACE = Object.freeze({ paseo: "a Paseo child agent", orca: "an Orca child agent" });
+
+export function childPrompt({ id, nonce, wt, ws, text, runner = "paseo" }) {
+  if (!Object.hasOwn(RUNNER_SURFACE, runner)) throw stop(EXIT.usage, `no child prompt phrasing for runner ${JSON.stringify(runner)}`);
   return [`self-loop call ${id} · nonce ${nonce}`, "",
-    "You run as a Paseo child agent whose session starts in another directory. Work only in the folders below, by absolute path.",
+    `You run as ${RUNNER_SURFACE[runner]} whose session starts in another directory. Work only in the folders below, by absolute path.`,
     `- Your working folder: ${ws} (brief-shared.md, brief.md, task.md, records/${wt ? "" : ", purpose/"}; write under ${ws}/out).`,
     wt ? `- The product worktree: ${wt}. Run every shell command as \`cd ${wt} && ...\`.`
       : `- Confined reviewer mode: use file tools only (no shell, web, delegation, or MCP tools) and stay strictly inside ${ws} (write only under ${ws}/out). Any disallowed tool call or path outside ${ws} fails the access audit.`,
     "- Do not commit, push, stash or switch branches: when you finish, the lead records your work from this folder and your transcript.", "", text].filter(l => l !== null).join("\n");
+}
+
+// F-0024, D-0060, R-0067-judge-frame-orca
+const CHILD_HEADER = /^self-loop call (R-\d{4}-[a-z]+(?:-[a-z]+)*) · nonce ([0-9a-f]{16})(?:\n|$)/m;
+const normalizePrompt = text => String(text ?? "").replace(/\r\n/g, "\n").trimEnd();
+const readText = file => { try { return readFileSync(file, "utf8"); } catch { return null; } };
+const readJson = file => { try { return JSON.parse(readFileSync(file, "utf8")); } catch { return null; } };
+const HISTORY = ".history.json", historyIndexes = new Map();
+
+function historyIndex(workDir) {
+  const dir = join(workDir, ".prepared"), mtime = mtimeOf(dir), hit = historyIndexes.get(dir);
+  if (hit?.mtime === mtime) return hit.index;
+  const index = new Map();
+  for (const name of (() => { try { return readdirSync(dir).filter(n => n.endsWith(HISTORY)); } catch { return []; } })()) {
+    const held = readJson(join(dir, name)), key = `${held?.id}\0${held?.nonce}`;
+    if (held?.settled === true) index.set(key, [...(index.get(key) ?? []), [name.slice(0, -HISTORY.length), held]]);
+  }
+  historyIndexes.set(dir, { mtime, index });
+  return index;
+}
+
+function preparedCalls(workDirs, id, nonce, includeInactive) {
+  const seen = new Map();
+  const add = (workDir, name, ctx) => {
+    const ws = join(workDir, name);
+    if (!ctx || ctx.id !== id || ctx.nonce !== nonce || !(samePath(ctx.ws, ws) || (typeof ctx.ws === "string" && basename(ctx.ws) === name))) return;
+    const key = canonical(ws);
+    if (!seen.has(key)) seen.set(key, { ws, ctx, snapshot: readJson(join(workDir, ".prepared", `${name}.json`)) });
+  };
+  for (const workDir of [workDirs].flat().filter(d => typeof d === "string" && d)) {
+    for (const entry of readDirs(workDir)) add(workDir, entry.name, readJson(join(workDir, entry.name, "call.json")));
+    if (includeInactive) for (const [name, held] of historyIndex(workDir).get(`${id}\0${nonce}`) ?? [])
+      if (!existsSync(join(workDir, name, "call.json"))) add(workDir, name, held);
+  }
+  return [...seen.values()];
+}
+
+function provenBody(call, slice, includeInactive) {
+  const live = call.ctx.recorded !== true && call.ctx.cancelled !== true && call.ctx.settled !== true;
+  if (!live && !includeInactive) return { ok: false, reason: "inactive-call" };
+  const raw = readText(join(call.ws, "child-prompt.md"));
+  if (raw !== null) {
+    if (call.snapshot?.prompt && call.snapshot.prompt !== digest(raw)) return { ok: false, reason: "prompt-not-attested" };
+    return normalizePrompt(raw) === normalizePrompt(slice) ? { ok: true, live } : { ok: false, reason: "body-mismatch" };
+  }
+  if (live) return { ok: false, reason: "prompt-missing" };
+  const held = [call.ctx.promptSha256, call.snapshot?.prompt].filter(d => typeof d === "string" && /^[0-9a-f]{64}$/.test(d));
+  if (!held.length) return { ok: false, reason: "prompt-unverifiable" };
+  const lf = String(slice).replace(/\r\n/g, "\n"), offered = new Set([promptDigest(slice), digest(lf), digest(`${lf.trimEnd()}\n`)]);
+  return held.some(d => offered.has(d)) ? { ok: true, live: false } : { ok: false, reason: "body-mismatch" };
+}
+
+export function childIdentity(firstUserText, workDirs, { includeInactive = false, session = null } = {}) {
+  const text = String(firstUserText ?? "").replace(/\r\n/g, "\n"), header = CHILD_HEADER.exec(text);
+  const miss = reason => ({ matched: false, active: false, reason });
+  if (!header) return miss("no-line-initial-header");
+  const [, id, nonce] = header, slice = text.slice(header.index), calls = preparedCalls(workDirs, id, nonce, includeInactive);
+  if (!calls.length) return miss("unknown-call");
+  if (calls.length > 1) return miss("ambiguous-call");
+  const [call] = calls, proof = provenBody(call, slice, includeInactive);
+  if (!proof.ok) return miss(proof.reason);
+  const known = proof.live ? null : boundSession(call.ws, call.ctx);
+  if (known && !(typeof session === "string" && session === known)) return miss("historical-session-mismatch");
+  return { matched: true, active: proof.live, reason: null, id, nonce, ws: call.ws, wt: call.ctx.wt ?? null, role: call.ctx.role ?? null,
+    step: call.ctx.step ?? null, round: call.ctx.round ?? null, prefix: text.slice(0, header.index) };
+}
+
+export function settlePreparedManifest(ws, fields) {
+  const manifest = join(ws, "call.json"), saved = JSON.parse(readFileSync(manifest, "utf8")), prompt = readText(join(ws, "child-prompt.md"));
+  const merged = { ...saved, ...(prompt !== null && !saved.promptSha256 ? { promptSha256: promptDigest(prompt) } : {}), ...fields };
+  const settled = merged.recorded === true || merged.cancelled === true, session = settled ? boundSession(ws, merged) : null;
+  const updated = { ...merged, ...(settled ? { session } : {}) };
+  writeFileSync(manifest, `${JSON.stringify(updated, null, 1)}\n`);
+  if (settled) persistHistoricalIdentity(ws, updated);
+  return updated;
 }
 
 // D-0060, design/mandatory-control-plane.md#5
@@ -310,8 +418,7 @@ export function cancelPreparedCall({ ws, product, reason, now = () => new Date()
     spawnSync("git", ["-C", product, "worktree", "remove", "--force", ctx.wt], { stdio: "ignore" });
     if (existsSync(ctx.wt)) { rmSync(ctx.wt, { recursive: true, force: true }); spawnSync("git", ["-C", product, "worktree", "prune"], { stdio: "ignore" }); }
   }
-  const updated = { ...ctx, cancelled: true, cancelledAt: now().toISOString(), cancelReason: reason.trim() };
-  writeFileSync(manifest, `${JSON.stringify(updated, null, 1)}\n`);
+  const updated = settlePreparedManifest(wsDir, { cancelled: true, cancelledAt: now().toISOString(), cancelReason: reason.trim() });
   reclaimWorkspacePayloads(wsDir);
   return { id: ctx.id, ws: wsDir, cancelled: true, cancelReason: updated.cancelReason };
 }
