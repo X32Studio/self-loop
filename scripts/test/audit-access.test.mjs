@@ -434,3 +434,30 @@ test("A7: nested Orca delegation is a violation (denied when refused) on every h
   for (const command of ["orca orchestration send --type worker_done", "orca agent list", "printf '%s' 'orca agent launch'", "orca agent launch --help"])
     assert.deepEqual(auditAccess(roots, codex(command), opts), auditAccess(roots, codex("true"), opts), command);
 });
+
+test("F-0025: a confined Orca reviewer may run only a pure Orca coordination command on Antigravity, Claude and Codex; other reviewers stay zero-shell", () => {
+  const ws = "/ws", env = { ORCA_CLI_COMMAND: "/opt/orca/bin/orca" }, notAllowed = res => res.violations.filter(v => v.path === "(tool not allowed)").length;
+  const harnesses = {
+    claude: command => [{ id: "cl", event: { type: "assistant", message: { content: [{ type: "tool_use", id: "u1", name: "Bash", input: { command } }] } } }],
+    antigravity: command => agTurn([{ name: "run_command", args: { CommandLine: command } }]),
+    shellExec: command => agTurn([{ name: "shell_exec", args: { command } }]),
+    codex: command => [{ id: "cx", event: { type: "item.completed", item: { type: "command_execution", command } } }],
+  };
+  const pure = ["orca orchestration send --type worker_done --subject done --body 'Wrote out/report.md.'", "orca orchestration check --terminal term_1",
+    "/usr/bin/orca orchestration ask --question 'Which round?'", "$ORCA_CLI_COMMAND orchestration task-update --note reading", "/opt/orca/bin/orca orchestration reply --id m1 --body yes",
+    "/bin/bash -lc 'orca orchestration send --type escalation --subject blocked'"];
+  const impure = ["ls /ws", "cat /ws/brief.md", "orca orchestration check && ls", "orca orchestration check; cat x", "orca orchestration check > /ws/out/x",
+    "orca orchestration send --type worker_done --body \"$(cat /ws/brief.md)\"", "orca orchestration send --type status", "orca orchestration worker-read",
+    "LD_PRELOAD=/ws/out/x.so orca orchestration check", "env orca orchestration check", "/ws/out/orca orchestration check", "/tmp/out/bash -lc 'orca orchestration check'",
+    "orca orchestration worker-start --spec-file /ws/child-prompt.md", "orca orchestration check &"];
+  for (const [name, events] of Object.entries(harnesses)) {
+    for (const command of pure) {
+      assert.deepEqual(auditAccess([ws], events(command), { cwd: ws, allowOrcaCompleteOnly: true, env }).violations, [], `${name}: ${command}`);
+      if (name !== "codex") assert.equal(notAllowed(auditAccess([ws], events(command), { cwd: ws, env })), 1, `${name} paseo: ${command}`);
+    }
+    for (const command of impure) assert.ok(auditAccess([ws], events(command), { cwd: ws, allowOrcaCompleteOnly: true, env }).violations.length > 0, `${name}: ${command}`);
+  }
+  assert.equal(notAllowed(auditAccess([ws], harnesses.codex("ls /ws"), { cwd: ws, env })), 0);
+  assert.equal(notAllowed(auditAccess([ws], harnesses.codex("ls /ws"), { tools: null, cwd: ws, allowOrcaCompleteOnly: true, env })), 0);
+  assert.equal(notAllowed(auditAccess([ws], harnesses.claude("orca orchestration check"), { tools: null, cwd: ws, allowOrcaCompleteOnly: true, env })), 0);
+});

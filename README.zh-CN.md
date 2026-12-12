@@ -13,7 +13,7 @@
   <a href="README.md">English</a> · <b>中文</b> · <a href="#3-分钟快速上手">快速开始</a> · <a href="docs/MONO.md">架构设计</a> · <a href="docs/METHODOLOGY.md">方法论</a> · <a href="SKILL.md">Skill 规范</a>
 </p>
 
-<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.16</sub>
+<sub>由 <a href="https://x32studio.com">X32 Studio</a> 构建 · MIT 协议 · 零外部依赖（Node.js &gt;= 22 + Git）· v0.9.17</sub>
 
 </div>
 
@@ -119,7 +119,7 @@ flowchart TD
 ```bash
 git clone https://github.com/X32Studio/self-loop.git ~/tools/self-loop
 cd ~/tools/self-loop
-git checkout v0.9.16
+git checkout v0.9.17
 npm run demo
 ```
 

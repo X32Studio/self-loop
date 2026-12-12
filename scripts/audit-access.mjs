@@ -1,4 +1,4 @@
-// D-0061, F-0015, F-0024, R-0032-reviewer-architecture, R-0041-judge-final, R-0055-judge-frame-alphax, R-0067-judge-frame-orca, design/suite-once.md#2, design/antigravity-multi-product-hooks.md#1, design/orca-guards.md#4
+// D-0061, F-0015, F-0024, F-0025, R-0032-reviewer-architecture, R-0041-judge-final, R-0067-judge-frame-orca, design/suite-once.md#2, design/antigravity-multi-product-hooks.md#1, design/orca-guards.md#4
 import { createHash } from "node:crypto";
 import { readFileSync, readdirSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
@@ -15,7 +15,7 @@ import {
   extractToolPaths,
   isDisallowedRoleTool,
 } from "./lib/antigravity.mjs";
-import { orcaShellScreen } from "./lib/git-push-command.mjs";
+import { isPureOrcaCompleteCommand, orcaShellScreen } from "./lib/git-push-command.mjs";
 import { canonical } from "./lib/path-canonical.mjs";
 
 export { canonical };
@@ -105,7 +105,9 @@ export function serializeBoundedAudit(audit, maxBytes = MAX_AUDIT_JSON_BYTES) {
   return render(copy, 0);
 }
 
-export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = null, cwd = undefined, stagedSuiteCommand = null, env = process.env } = {}) {
+export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = null, cwd = undefined, stagedSuiteCommand = null, allowOrcaCompleteOnly = false, env = process.env } = {}) {
+  const completionOnly = Boolean(tools && allowOrcaCompleteOnly);
+  const pureCompletion = cmd => completionOnly && typeof cmd === "string" && isPureOrcaCompleteCommand(cmd, { env });
   const roots = [visible].flat().map(canonical);
   const banned = forbidden ? [forbidden].flat().map(canonical) : [];
   const unknownCwd = cwd === null;
@@ -198,8 +200,8 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
         const rejected = refused.has(part.id);
         const record = rejected ? denied : violations;
         if (isDisallowedRoleTool(part.name)) record.push({ id, tool: part.name, path: "(delegation/disallowed tool not allowed in role audit)" });
-        if (tools && !tools.includes(part.name)) record.push({ id, tool: part.name, path: "(tool not allowed)" });
         const isShell = SHELL_TOOLS.includes(part.name);
+        if (tools && !tools.includes(part.name) && !(isShell && pureCompletion(part.input?.command))) record.push({ id, tool: part.name, path: "(tool not allowed)" });
         const isFile = FILE_TOOLS.includes(part.name) || WRITE_TOOLS.has(part.name);
         if (isShell && typeof part.input?.command === "string") screenCommand(id, part.name, part.input.command, rejected);
         const paths = (isFile || isShell) ? extractStructuredToolPaths(part.input) : extractToolPaths(part.input);
@@ -248,7 +250,8 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
           }
         }
         if (isDisallowedRoleTool(tc.name)) record.push({ id, tool: tc.name, path: "(delegation/disallowed tool not allowed in role audit)" });
-        if (tools && !tools.includes(tc.name) && !(fileSpec && tools.includes(fileSpec.canonical))) record.push({ id, tool: tc.name, path: "(tool not allowed)" });
+        const shellCommand = isShell && !shellDecodeFailed ? decodedArgs.CommandLine ?? decodedArgs.command : null;
+        if (tools && !tools.includes(tc.name) && !(fileSpec && tools.includes(fileSpec.canonical)) && !pureCompletion(shellCommand)) record.push({ id, tool: tc.name, path: "(tool not allowed)" });
         const paths = (fileSpec || isShell) ? extractStructuredToolPaths(decodedArgs) : extractToolPaths(decodedArgs);
         for (const p of paths) {
           filePath(id, tc.name, p, rejected);
@@ -264,7 +267,11 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
       }
     }
     if (event.type !== "item.completed") continue;
-    if (event.item?.type === "command_execution") { toolEvents++; screenCommand(id, "command_execution", event.item.command, false); }
+    if (event.item?.type === "command_execution") {
+      toolEvents++;
+      if (completionOnly && !pureCompletion(event.item.command)) violations.push({ id, tool: "command_execution", path: "(tool not allowed)" });
+      screenCommand(id, "command_execution", event.item.command, false);
+    }
     if (event.item?.type === "file_change") {
       const { changes, status } = event.item;
       const entries = Array.isArray(changes) ? changes.map(change => [change?.path, change])

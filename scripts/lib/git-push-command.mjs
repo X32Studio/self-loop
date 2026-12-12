@@ -1,4 +1,4 @@
-// F-0004, F-0024, D-0007, D-0060, R-0067-judge-frame-orca, design/mandatory-control-plane.md#2, design/orca-guards.md#1
+// F-0004, F-0024, F-0025, D-0007, D-0060, R-0067-judge-frame-orca, design/mandatory-control-plane.md#2, design/orca-guards.md#1
 import { basename } from "node:path";
 import { parseArgs } from "./args.mjs";
 import { classifyOrcaCommand } from "./orca.mjs";
@@ -15,6 +15,9 @@ const orcaVariable = new Set(["$ORCA_CLI_COMMAND", "${ORCA_CLI_COMMAND}"]);
 const shells = new Set(["sh", "bash", "zsh", "dash", "ksh"]);
 const transparent = new Set(["nohup", "time"]);
 const SCRIPT_DEPTH = 3;
+const TRUSTED_BIN_DIRS = ["/bin", "/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"];
+const trustedBinary = (value, names) => [...names].some(name => value === name || TRUSTED_BIN_DIRS.some(dir => value === `${dir}/${name}`));
+const SHELL_SCRIPT_FLAGS = new Set(["-c", "-lc"]);
 
 export function commandIndex(words) {
   let i = 0;
@@ -73,7 +76,7 @@ function skipHereDocument(command, start, { delimiter, stripTabs, quoted }) {
 export function shellCommandSegments(command) {
   const segments = [];
   if (typeof command !== "string") return segments;
-  let words = [], opaque = false, value = "", quote = null, plain = true, started = false, assigns = false, redirect = false;
+  let words = [], opaque = false, redirected = false, value = "", quote = null, plain = true, started = false, assigns = false, redirect = false;
   const heredocs = [];
   let stripTabs = null;
   const finishWord = () => {
@@ -88,10 +91,11 @@ export function shellCommandSegments(command) {
     assigns = false;
     redirect = false;
   };
-  const endSegment = (broken = false) => {
-    if (words.length || opaque || broken) segments.push({ words, opaque, broken });
+  const endSegment = (broken = false, terminated = false) => {
+    if (words.length || opaque || broken) segments.push({ words, opaque, broken, redirected, terminated });
     words = [];
     opaque = false;
+    redirected = false;
     return segments;
   };
   for (let i = 0; i < command.length; i++) {
@@ -114,6 +118,7 @@ export function shellCommandSegments(command) {
       if (started && plain && /^\d+$/.test(value) && c !== "&") started = false;
       else finishWord();
       value = "";
+      redirected = true;
       if (stripTabs !== null) return endSegment(true);
       if (c === "<" && next === "<") {
         i++;
@@ -131,7 +136,7 @@ export function shellCommandSegments(command) {
     if (/[\n;|&()]/.test(c)) {
       if (c === "(" || c === ")") opaque = true;
       finishWord();
-      endSegment();
+      endSegment(false, true);
       redirect = false;
       if (stripTabs !== null) return endSegment(true);
       if (c === "\n" && heredocs.length) {
@@ -212,4 +217,25 @@ export function orcaShellScreen(command, { env = process.env } = {}, depth = 0) 
     if (isCallLaunchCommand(words)) found.launch = true;
   }
   return found;
+}
+
+export function isPureOrcaCompleteCommand(command, { env = process.env } = {}, depth = 0) {
+  if (typeof command !== "string" || !command.trim()) return false;
+  const segments = shellCommandSegments(command.trim());
+  if (segments.length !== 1) return false;
+  const [segment] = segments;
+  if (segment.opaque || segment.broken || segment.redirected || segment.terminated) return false;
+  const words = segment.words.map(w => (orcaVariable.has(w.value) ? { ...w, value: "orca" } : w));
+  let i = 0;
+  while (words[i] && !words[i].assignment && transparent.has(words[i].value)) i++;
+  const head = words[i];
+  if (!head || head.assignment) return false;
+  if (trustedBinary(head.value, shells)) {
+    const rest = words.slice(i + 1);
+    return depth < SCRIPT_DEPTH && rest.length === 2 && SHELL_SCRIPT_FLAGS.has(rest[0].value)
+      && isPureOrcaCompleteCommand(rest[1].value, { env }, depth + 1);
+  }
+  const cli = typeof env?.ORCA_CLI_COMMAND === "string" && env.ORCA_CLI_COMMAND.trim() ? env.ORCA_CLI_COMMAND : null;
+  if (!trustedBinary(head.value, ["orca"]) && head.value !== cli) return false;
+  return classifyOrcaCommand(words.slice(i), { env }).kind === "complete";
 }

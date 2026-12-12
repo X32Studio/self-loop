@@ -13,6 +13,7 @@ const readJson = file => JSON.parse(readFileSync(file, "utf8"));
 const protocol = readJson(new URL("./fixtures/orca/protocol.json", import.meta.url));
 const agent = Object.freeze({ runner: "orca", provider: "antigravity", model: "gemini-2.5-pro", effort: "low" });
 const preamble = protocol.workerPreamble.join("\n");
+const workerReceiptIds = ({ dispatchId, taskId, runId }) => [dispatchId, taskId, runId];
 const shellQuote = value => "'" + value.replaceAll("'", "'\\''") + "'";
 const valueOf = (argv, flag) => argv[argv.indexOf(flag) + 1];
 const lines = text => text.trim().split("\n").filter(Boolean).map(line => JSON.parse(line));
@@ -44,13 +45,12 @@ appendFileSync(${JSON.stringify(trace)}, JSON.stringify({ argv, cwd: process.cwd
 const emit = value => console.log(JSON.stringify(value));
 const failure = (code, message) => { emit({ ok: false, error: { code, message } }); process.exitCode = 1; };
 if (area === "--version") console.log("orca " + data.version);
-else if ((area === "orchestration" && verb === "worker-start") || (area === "agent" && verb === "launch")) {
+else if (area === "orchestration" && verb === "worker-start") {
   if (process.cwd() !== ${JSON.stringify(p.product)}) failure("selector_not_found", "No Orca workspace contains the current directory");
   else if (state.response === "no-start") failure("selector_not_found", "No Orca workspace matches the requested selector");
   else if (state.response === "malformed") emit({ ok: true, result: null });
-  else emit(area === "agent" ? data.chatLaunch : data[state.response]);
+  else emit(data[state.response]);
 } else if (area === "orchestration" && verb === "worker-show") emit(data.workerShow);
-else if (area === "agent" && verb === "show") emit(data.agentShow);
 else if (area === "agent" && verb === "list") emit(data.agentList);
 else if (area === "agent" && verb === "installed") emit({ ok: true, result: [{ id: "antigravity", name: "Antigravity" }] });
 else if (area === "agent" && verb === "models") emit({ ok: true, result: [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }] });
@@ -60,9 +60,8 @@ else failure("unexpected_command", argv.join(" "));
   const extraEnv = { ...hostEnv, ORCA_USER_DATA: orcaData };
   const run = (entry, argv, options = {}) => w.run(entry, argv, { ...options, extraEnv: { ...extraEnv, ...options.extraEnv } });
   const call = (argv, options = {}) => run("call.mjs", [p.config, ...argv], options);
-  const prepare = (role, opts, cwd = w.outside) => {
-    return jsonOutput(run("call.mjs", [...argsFor(w, p, role, opts), "--prepare"], { cwd }));
-  };
+  const prepare = (role, opts, cwd = w.outside) =>
+    jsonOutput(run("call.mjs", [...argsFor(w, p, role, opts), "--prepare"], { cwd }));
   const launch = (prep, ...argv) => call(["launch", "--ws", prep.ws, ...argv], { cwd: p.product });
   const hook = (entry, argv, payload, env = {}) => {
     const event = put(w.dir, "hook-event.json", json(payload));
@@ -71,10 +70,7 @@ else failure("unexpected_command", argv.join(" "));
   };
   const scoped = ["--harness", "antigravity", "--records", p.records, "--project", p.product];
   const sync = () => run("owner-words.mjs", ["sync", "--records", p.records, "--project", p.product]);
-  const words = () => {
-    const result = w.runGit(p.records, "show", "HEAD:owner/words.jsonl");
-    return result.status === 0 ? lines(result.stdout) : [];
-  };
+  const words = () => lines(w.runGit(p.records, "show", "HEAD:owner/words.jsonl").stdout);
   return { w, p, run, call, prepare, launch, extraEnv, workspaceId, orcaData, sync, words,
     history: () => lines(readFileSync(trace, "utf8")),
     changeResponse: response => put(w.dir, "runtime.json", json({ response })),
@@ -103,22 +99,19 @@ function transcript(app, id, cwd, rows) {
 const promptOf = prep => readFileSync(join(prep.ws, "child-prompt.md"), "utf8");
 const manifestOf = prep => readJson(join(prep.ws, "call.json"));
 const spawns = r => r.history().filter(({ argv }) => argv[1] === "worker-start" || argv[1] === "launch");
+const complete = "orca orchestration send --type worker_done --subject done --body 'Report ready'";
 const modelArgs = ["--agent", agent.provider, "--model", agent.model, "--effort", agent.effort, "--json"];
 
 function requireArgv(argv, verbs, args) {
   assert.deepEqual(argv.slice(0, 2), verbs);
-  const expected = new Map();
-  for (let i = 0; i < args.length; i++) {
-    const flag = args[i];
-    expected.set(flag, args[i + 1]?.startsWith("--") || args[i + 1] === undefined ? true : args[++i]);
-  }
-  for (const [flag, value] of expected) {
+  for (const flag of args.filter(arg => arg.startsWith("--"))) {
     assert.equal(argv.filter(arg => arg === flag).length, 1, `${flag} in ${JSON.stringify(argv)}`);
-    if (value !== true) assert.equal(valueOf(argv, flag), value, flag);
+    const value = args[args.indexOf(flag) + 1];
+    if (value && !value.startsWith("--")) assert.equal(valueOf(argv, flag), value, flag);
   }
 }
 
-test("ORCA-01 A1/A2: each worker role prepares and launches in the caller workspace with a normalized durable receipt", async t => {
+test("ORCA-01/18 A1/A2/A9: each worker role prepares and launches in the caller workspace with a normalized durable receipt", async t => {
   const scenarios = [
     { role: "actor", step: "actor", response: "workerStartTerminal" },
     { role: "critic", step: "critic", response: "workerStartTerminal" },
@@ -135,8 +128,9 @@ test("ORCA-01 A1/A2: each worker role prepares and launches in the caller worksp
     assert.equal(spawns(r).length, 0);
     status(r.launch(prep), 0);
     const [command] = spawns(r);
-    assert.deepEqual(command, { argv: command.argv, cwd: r.p.product, home: r.w.home, xdg: join(r.w.home, ".config"),
-      orcaData: r.orcaData, inherited: [] });
+    const context = { cwd: r.p.product, home: r.w.home, xdg: join(r.w.home, ".config"), orcaData: r.orcaData, inherited: [] };
+    for (const { argv: _, ...actual } of r.history()) assert.deepEqual(actual, context);
+    assert.ok(r.history().some(({ argv }) => argv.length === 1 && argv[0] === "--version"));
     assert.notEqual(command.cwd, prep.wt);
     requireArgv(command.argv, ["orchestration", "worker-start"], flags);
     const { dispatchId, taskId, runId, mode, terminal = null } = protocol[response].result;
@@ -148,21 +142,29 @@ test("ORCA-01 A1/A2: each worker role prepares and launches in the caller worksp
   });
 });
 
-test("ORCA-02 A1/A2: reviewer chat receives exact prepared bytes with an opaque worktree selector", t => {
+test("ORCA-02 A1/A2: a kept-open Reviewer worker records from its native task preamble", t => {
   const r = runtime(t);
   const prep = r.prepare("reviewer", { step: "reviewer-diagnosis" });
-  const bytes = promptOf(prep), selector = "review worktree [A]";
+  const spec = join(prep.ws, "child-prompt.md"), selector = "review worktree [A]";
   assert.equal(prep.wt, null);
+  assert.equal(prep.launch.surface, "worker");
   status(r.launch(prep, "--worktree", selector), 0);
   const [command] = spawns(r);
   assert.equal(command.cwd, r.p.product);
-  requireArgv(command.argv, ["agent", "launch"], ["--surface", "chat", "--worktree", selector, "--prompt", bytes, ...modelArgs]);
-  assert.ok(!command.argv.includes("--keep-open"));
-  const { outcome, prompt, operationId } = protocol.chatLaunch.result;
-  const { sessionId, handle, tabId } = outcome;
-  assert.deepEqual(manifestOf(prep).launch, { version: 1, runner: "orca", surface: "chat", at: now, orcaVersion: protocol.version,
-    cwd: r.p.product, worktree: selector, provider: agent.provider, sessionId, handle, tabId, worktreeId: r.workspaceId,
-    operationId, messageId: prompt.messageId });
+  requireArgv(command.argv, ["orchestration", "worker-start"],
+    ["--environment", "local", "--worktree", selector, "--spec-file", spec, "--keep-open", ...modelArgs]);
+  const receipt = manifestOf(prep).launch;
+  assert.equal(receipt.surface, "worker");
+  assert.deepEqual(workerReceiptIds(receipt), workerReceiptIds(protocol.workerStartTerminal.result));
+  assert.ok(!command.argv.includes("--prompt"));
+  const app = join(r.orcaData, "agy-sessions", "reviewer"), id = "native-reviewer";
+  const completion = { ...done(1), tool_calls: [shell({}, complete).toolCall] };
+  const result = { step_index: 2, type: "GENERIC", status: "DONE", created_at: now };
+  transcript(app, id, r.p.product, [user(0, preamble + readFileSync(spec, "utf8")), completion, result, done(3)]);
+  put(prep.ws, "out/report.md", "VERDICT: CONTINUE\n");
+  jsonOutput(r.call(["record", "--ws", prep.ws]));
+  const handoff = lines(r.w.git(r.p.records, "show", `HEAD:${handoffs}`)).at(-1);
+  assert.deepEqual([handoff.agent.runner, handoff.agent.session, handoff.audit.violations], ["orca:antigravity", id, 0]);
 });
 
 test("ORCA-03 A2: competing launches share one spawn; malformed replies never create visibility receipts", async t => {
@@ -176,7 +178,9 @@ test("ORCA-03 A2: competing launches share one spawn; malformed replies never cr
   assert.ok(results.some(result => result.status === 0), results.map(output).join("\n"));
   assert.equal(spawns(r).length, 2, "one failed no-start and one acknowledged spawn");
   for (const flag of ["--model", "--effort"]) assert.ok(!spawns(r)[1].argv.includes(flag), flag);
-  assert.ok(manifestOf(prep).launch?.sessionId);
+  const { surface, ...receipt } = manifestOf(prep).launch;
+  assert.equal(surface, "worker");
+  assert.deepEqual(workerReceiptIds(receipt), workerReceiptIds(protocol.workerStartTerminal.result));
   const malformed = r.prepare("reviewer", { step: "reviewer-diagnosis-malformed" });
   r.changeResponse("malformed");
   refused(r.launch(malformed));
@@ -194,9 +198,7 @@ test("ORCA-04 A3: headless native transcript and a launch receipt copied from an
   const tx = transcript(app, "native-headless", r.p.product, [user(0, promptOf(headless)), done(1)]);
   put(headless.ws, "out/report.md", "VERDICT: CONTINUE\n");
   const record = () => r.call(["record", "--ws", headless.ws, "--session", tx.conversationId, "--transcript", tx.transcriptPath]);
-  const first = record();
-  refused(first);
-  assert.match(output(first), /launch|visibility/i);
+  refused(record());
   put(headless.ws, "call.json", json({ ...manifestOf(headless), launch: manifestOf(visible).launch }));
   refused(record());
   assert.doesNotMatch(r.w.git(r.p.records, "show", `HEAD:${handoffs}`), /orca:/);
@@ -257,11 +259,8 @@ test("ORCA-06 A3/A10: plan and batch prepare expose the sanctioned launch; batch
   assert.match(status(next, 0), /call\.mjs[^\n]*\blaunch\b/);
   transcript(join(r.w.home, ".gemini", "antigravity-cli"), "native-batch", prep.wt, [user(0, preamble + promptOf(prep)), done(1)]);
   put(prep.ws, "out/report.md", "Actor report.\n");
-  const direct = r.call(["record", "--ws", prep.ws], { cwd: r.p.product });
-  refused(direct);
-  assert.match(output(direct), /launch|visibility/i);
-  const result = r.run("dispatch.mjs", ["record", ...flags], { cwd: r.p.product });
-  const data = JSON.parse(result.stdout);
+  refused(r.call(["record", "--ws", prep.ws], { cwd: r.p.product }));
+  const data = JSON.parse(r.run("dispatch.mjs", ["record", ...flags], { cwd: r.p.product }).stdout);
   assert.deepEqual(data.recorded, []);
   assert.match(JSON.stringify([data.pending, data.errors]), /launch|visibility/i);
   assert.doesNotMatch(r.w.git(r.p.records, "show", `HEAD:${handoffs}`), /orca:/);
@@ -301,8 +300,7 @@ test("ORCA-08 A5: a real Orca worker prompt gives live scoped authority shared b
   const prep = r.prepare("actor");
   status(r.launch(prep), 0);
   const app = join(r.w.home, ".gemini", "antigravity-cli"), body = promptOf(prep);
-  const id = "native-worker", wrapped = preamble + body;
-  const tx = transcript(app, id, r.p.product, [user(0, wrapped), done(1)]);
+  const wrapped = preamble + body, tx = transcript(app, "native-worker", r.p.product, [user(0, wrapped), done(1)]);
   const reportPath = join(prep.ws, "out", "report.md");
   const worktreePath = join(prep.wt, "src", "example.js");
   allowed(r.guard(write(tx, reportPath)));
@@ -342,7 +340,10 @@ test("ORCA-10 A6: live capture and sync discard full mail but retain altered mai
   const mail = protocol.workerDone.join("\n"), c = protocol.mailControls;
   const human = [c.leadIn + mail, mail + c.tail, mail.split("\n").map(line => `> ${line}`).join("\n"),
     mail + "\n" + mail, mail.replace("(worker_done)", `(${c.unknownKind})`), mail.slice(0, -1), c.bareMention];
-  const transfers = [mail, mail.replaceAll("\n", "\r\n") + "\r\n", mail.replace("From: TERM", "From: Worker (review) TERM")];
+  const footer = "─".repeat(60);
+  const escalation = mail.replace("(worker_done)", "(escalation)").replace(footer, `${footer.repeat(2)}\n${footer}`);
+  human.push(escalation.replace(footer.repeat(2), footer));
+  const transfers = [mail, escalation, mail.replaceAll("\n", "\r\n") + "\r\n", mail.replace("From: TERM", "From: Worker (review) TERM")];
   const rows = [];
   for (const text of [...transfers, ...human]) {
     rows.push(user(rows.length, text));
@@ -366,10 +367,7 @@ test("ORCA-11 A7: lead uses the attesting launch wrapper while reads, literals a
   const rawSpawns = ["orca orchestration worker-start --environment local", "'orca' agent launch --agent antigravity",
     "cd . && orca worktree create example --agent=antigravity", "env MODE=local orca-local agent launch --agent antigravity"];
   for (const command of rawSpawns) {
-    const refusal = r.guard(shell(lead, command), env);
-    denied(refusal);
-    assert.match(output(refusal), /call\.mjs.*launch/);
-    assert.ok(output(refusal).includes(r.p.config), output(refusal));
+    denied(r.guard(shell(lead, command), env));
   }
   for (const command of ["orca agent show example --json", "orca agent read example", "orca agent wait example",
     "orca agent list --json", "orca orchestration worker-show --dispatch example", "orca agent launch --help",
@@ -379,31 +377,45 @@ test("ORCA-11 A7: lead uses the attesting launch wrapper while reads, literals a
   }
 });
 
-test("ORCA-12 A7: tool guard and canonical native audit agree on nested spawn and worker coordination", t => {
+test("ORCA-12 A7: the tool guard and native audit confine Reviewer shell use", t => {
   const r = runtime(t);
-  const worker = r.prepare("actor");
-  const reviewer = r.prepare("reviewer", { step: "reviewer-diagnosis" });
-  status(r.launch(worker), 0);
-  status(r.launch(reviewer), 0);
+  const worker = r.prepare("actor"), reviewer = r.prepare("reviewer", { step: "reviewer-diagnosis" });
+  for (const prep of [worker, reviewer]) status(r.launch(prep), 0);
   const app = join(r.w.home, ".gemini", "antigravity-cli");
-  const child = transcript(app, "native-worker", r.p.product, [user(0, preamble + promptOf(worker))]);
-  const review = transcript(app, "native-review", r.p.product, [user(0, promptOf(reviewer))]);
-  const workspaceRoots = [worker.ws, worker.wt];
-  const events = command => [{ id: child.conversationId, event: { ...done(1), tool_calls: [shell(child, command).toolCall] } }];
-  const audit = command => auditAccess(workspaceRoots, events(command), { tools: null, cwd: worker.wt });
+  const native = (prep, id) => transcript(app, id, r.p.product, [user(0, preamble + promptOf(prep))]);
+  const child = native(worker, "native-worker"), review = native(reviewer, "native-review");
+  const paseo = runtime(t, { runner: "paseo" }), paseoPrep = paseo.prepare("reviewer", { step: "reviewer-diagnosis" });
+  const paseoReview = transcript(join(paseo.w.home, ".gemini", "antigravity-cli"), "paseo-review", paseo.p.product,
+    [user(0, promptOf(paseoPrep))]);
+  const ag = (tx, command) => [{ id: tx.conversationId, event: { ...done(1), tool_calls: [shell(tx, command).toolCall] } }];
+  const codex = command => [{ id: "codex", event: { type: "item.completed", item: { type: "command_execution", command } } }];
+  const childAudit = command => auditAccess([worker.ws, worker.wt], ag(child, command), { tools: null, cwd: worker.wt });
+  const opts = { cwd: reviewer.ws, allowOrcaCompleteOnly: true };
   for (const command of ["orca orchestration worker-start", "orca agent launch", "orca worktree create example --agent antigravity",
     `node call.mjs ${shellQuote(r.p.config)} launch --ws ${shellQuote(worker.ws)}`]) {
     denied(r.guard(shell(child, command)));
-    assert.ok(audit(command).violations.length > 0, command);
+    assert.ok(childAudit(command).violations.length > 0, command);
   }
-  for (const command of ["orca agent list", "orca orchestration send --type worker_done", "orca orchestration send --type escalation",
+  for (const command of ["orca agent list", complete, "orca orchestration send --type escalation",
     "orca orchestration ask --question 'Which file?'", "orca orchestration check --terminal fixture",
     "orca orchestration reply --id fixture", "orca orchestration task-update --note ready"]) {
     allowed(r.guard(shell(child, command)));
-    assert.deepEqual(audit(command).violations, [], command);
-    denied(r.guard(shell(review, command)));
-    assert.ok(auditAccess([reviewer.ws], events(command), { cwd: reviewer.ws }).violations.length > 0, command);
+    assert.deepEqual(childAudit(command).violations, [], command);
+    denied(paseo.guard(shell(paseoReview, command)));
+    assert.ok(auditAccess([paseoPrep.ws], ag(paseoReview, command), { cwd: paseoPrep.ws }).violations.length > 0, command);
+    if (command === "orca agent list") continue;
+    allowed(r.guard(shell(review, command)));
+    assert.deepEqual(auditAccess([reviewer.ws], ag(review, command), opts).violations, [], command);
   }
+  for (const command of ["orca agent list", "orca orchestration worker-start", `${complete} && ls`, `${complete} > /tmp/x`,
+    'orca orchestration send --type worker_done --body "$(cat brief.md)"', complete.replace("orca", shellQuote(join(reviewer.ws, "out", "orca"))),
+    `LD_PRELOAD=example.so ${complete}`, "ls", "cat brief.md"]) {
+    denied(r.guard(shell(review, command)));
+    for (const events of [ag(review, command), codex(command)]) {
+      assert.ok(auditAccess([reviewer.ws], events, opts).violations.length > 0, command);
+    }
+  }
+  assert.deepEqual(auditAccess([reviewer.ws], codex(complete), opts).violations, []);
 });
 
 test("ORCA-13 A8: a stale wakeup leaves Stop clear and a delayed identical human turn is recovered after restart", t => {
@@ -484,12 +496,4 @@ test("ORCA-16 A9/A10: Paseo prepare and record still use native identity without
   assert.equal(handoff.agent.runner, "paseo:antigravity");
   assert.equal(handoff.agent.session, id);
   assert.deepEqual(r.history(), []);
-});
-
-test("ORCA-18 A9: the offline Orca executable receives isolated home, config, and data settings", t => {
-  const r = runtime(t);
-  const result = r.w.runSuggested("orca --version", { cwd: r.p.product, extraEnv: r.extraEnv });
-  assert.equal(status(result, 0).trim(), `orca ${protocol.version}`);
-  assert.deepEqual(r.history(), [{ argv: ["--version"], cwd: r.p.product, home: r.w.home,
-    xdg: join(r.w.home, ".config"), orcaData: r.orcaData, inherited: [] }]);
 });

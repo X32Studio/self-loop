@@ -27,9 +27,9 @@ function isolateEnv(t, home) {
 function prepare(workDir, { id = "R-0067-actor", nonce = "0123456789abcdef", role = "actor", text = "Implement the package.\n", runner = "orca", name = null } = {}) {
   const ws = join(workDir, name ?? `${id.slice(7)}-${nonce.slice(0, 4)}`), wt = join(ws, "wt");
   mkdirSync(join(ws, "out"), { recursive: true });
-  const prompt = childPrompt({ id, nonce, wt: role === "reviewer" ? null : wt, ws, text, runner });
+  const prompt = childPrompt({ id, nonce, wt: role === "reviewer" ? null : wt, ws, text, runner, role });
   writeFileSync(join(ws, "child-prompt.md"), prompt);
-  writeFileSync(join(ws, "call.json"), `${JSON.stringify({ version: 2, role, round: 67, step: id.slice(7), id, ws, wt: role === "reviewer" ? null : wt, nonce, preparedAt: Date.now() }, null, 1)}\n`);
+  writeFileSync(join(ws, "call.json"), `${JSON.stringify({ version: 2, role, round: 67, step: id.slice(7), id, ws, wt: role === "reviewer" ? null : wt, nonce, agent: { runner, provider: "antigravity" }, preparedAt: Date.now() }, null, 1)}\n`);
   const snapshot = preparationFile({ workDir }, ws);
   mkdirSync(join(workDir, ".prepared"), { recursive: true });
   writeFileSync(snapshot, JSON.stringify({ manifest: "m", prompt: sha(prompt), task: "t", scope: [] }));
@@ -111,7 +111,7 @@ test("preparationLaunchFile is a host-side sidecar beside the immutable preparat
 test("childIdentity proves a live child from its nonce header and verbatim prepared body with or without an Orca preamble", t => {
   const workDir = mkTmp("orca-runner-id-", t), call = prepare(workDir), other = prepare(workDir, { id: "R-0067-critic", nonce: "fedcba9876543210", role: "critic" });
   const worker = childIdentity(PREAMBLE + call.prompt, workDir);
-  assert.deepEqual(worker, { matched: true, active: true, reason: null, id: call.id, nonce: call.nonce, ws: call.ws, wt: call.wt, role: "actor", step: "actor", round: 67, prefix: PREAMBLE });
+  assert.deepEqual(worker, { matched: true, active: true, reason: null, id: call.id, nonce: call.nonce, ws: call.ws, wt: call.wt, role: "actor", runner: "orca", step: "actor", round: 67, prefix: PREAMBLE });
   const chat = childIdentity(call.prompt, [join(workDir, "missing"), workDir]);
   assert.deepEqual([chat.matched, chat.active, chat.prefix, chat.ws, chat.role], [true, true, "", call.ws, "actor"]);
   assert.equal(childIdentity(PREAMBLE + other.prompt, workDir).role, "critic");
@@ -128,6 +128,10 @@ test("childIdentity treats a header quoted inside the prepared body as part of t
   const r = childIdentity(PREAMBLE + call.prompt, workDir);
   assert.deepEqual([r.matched, r.active, r.id, r.nonce, r.ws], [true, true, call.id, call.nonce, call.ws]);
   assert.deepEqual(childIdentity(decoy.prompt, workDir).id, decoy.id);
+  const pasted = `Please carry out this task from my Orca coordinator by following the brief I pasted below. \n\n<pasted_content id="faa1">\n${PREAMBLE}${call.prompt}\n</pasted_content id="faa1">\n`;
+  const p = childIdentity(pasted, workDir);
+  assert.deepEqual([p.matched, p.id, p.prefix], [true, call.id, PREAMBLE]);
+  assert.equal(childIdentity(`${pasted}\nExtra owner turn`, workDir).matched, false);
 });
 
 test("childIdentity fails closed on inactive, unknown, altered, quoted, displaced, competing or ambiguous prompts", t => {

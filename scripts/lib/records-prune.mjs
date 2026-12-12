@@ -1,4 +1,4 @@
-// F-0015, F-0020, F-0021, F-0023, P-0025, P-0027, D-0016, D-0069, R-0055-judge-frame-hygiene, R-0055-judge-frame-alphax, R-0060-judge-frame-doc-system
+// F-0015, F-0020, F-0021, F-0023, P-0025, P-0027, D-0016, D-0069, R-0055-judge-frame-hygiene, R-0060-judge-frame-doc-system
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// D-0015, D-0016, D-0064, D-0067, F-0015, F-0016, F-0020, F-0021, P-0024, P-0025, R-0055-judge-frame-hygiene, R-0055-judge-frame-alphax, R-0060-judge-frame-doc-system
+// D-0015, D-0016, D-0064, D-0067, F-0015, F-0016, F-0020, F-0021, P-0024, P-0025, R-0055-judge-frame-hygiene, R-0060-judge-frame-doc-system
 import "./lib/unbind-git.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";

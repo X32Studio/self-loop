@@ -1,4 +1,4 @@
-// F-0024, P-0028, D-0016, D-0060, R-0067-judge-frame-orca
+// F-0024, F-0025, P-0028, P-0029, D-0016, D-0060, R-0067-judge-frame-orca
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -132,6 +132,7 @@ export function runOrcaLaunch({ prep, promptText, snapshotPath, cwd = process.cw
 const NATIVE_LOCATORS = ["nativeConversationId", "appDataDir", "transcriptPath"];
 const CHAT_PLACE = ["workspace", "paneKey", "updatedAt", ...NATIVE_LOCATORS];
 const sameWhenExposed = (value, expected) => value === undefined || value === null || value === expected;
+const ORCA_HANDON_HOPS = 16;
 
 function sessionRow(rows, launch) {
   const kind = launch.mode;
@@ -140,6 +141,22 @@ function sessionRow(rows, launch) {
     || (str(row.terminal) && row.terminal === launch.terminal)
     || (row.title === `worker-${launch.taskId}` && row.agent === launch.provider && row.kind === kind && row.workspace === launch.workspace)));
   return matches.length === 1 ? matches[0] : null;
+}
+
+function followHandOn(first, launch, show) {
+  let cur = first;
+  for (const seen = new Set([first.dispatchId]); !str(cur.terminal) && str(cur.handedOnTo); ) {
+    if (seen.has(cur.handedOnTo) || seen.size > ORCA_HANDON_HOPS) return { wrong: ["handedOnTo"] };
+    seen.add(cur.handedOnTo);
+    const q = show(cur.handedOnTo);
+    if (!q.ok) return { query: q, dispatchId: cur.handedOnTo };
+    const next = q.result ?? {};
+    const wrong = [["dispatchId", next.dispatchId === cur.handedOnTo], ["followUpOf", next.followUpOf === cur.dispatchId],
+      ["runId", sameWhenExposed(next.runId, launch.runId)], ["workspace", next.workspace === launch.workspace]].filter(([, ok]) => !ok).map(([k]) => k);
+    if (wrong.length) return { wrong };
+    cur = next;
+  }
+  return { cur };
 }
 
 function unresolved(query, code, recovery) {
@@ -163,22 +180,28 @@ export function verifyOrcaVisibility(launch, { execFile = execFileSync, env = pr
     return { ok: true, surface: "chat", state: r.state ?? null, orcaSessionId: r.orcaSessionId,
       evidence: { orcaSessionId: r.orcaSessionId, agent: r.agent, kind: r.kind ?? null, worktreeId: r.worktreeId, state: r.state ?? null, ...exposed } };
   }
-  const recovery = `Run \`orca orchestration worker-show --dispatch ${launch.dispatchId} --json\` from ${where}.`;
-  const q = orcaQuery(["orchestration", "worker-show", "--dispatch", launch.dispatchId, "--json"], { execFile, env, cwd: where });
-  if (!q.ok) return unresolved(q, "visibility-missing", recovery);
+  const recovery = dispatchId => `Run \`orca orchestration worker-show --dispatch ${dispatchId} --json\` from ${where}.`;
+  const show = dispatchId => orcaQuery(["orchestration", "worker-show", "--dispatch", dispatchId, "--json"], { execFile, env, cwd: where });
+  const q = show(launch.dispatchId);
+  if (!q.ok) return unresolved(q, "visibility-missing", recovery(launch.dispatchId));
   const r = q.result ?? {};
   const wrong = [];
   if (r.dispatchId !== launch.dispatchId) wrong.push("dispatchId");
   for (const k of ["taskId", "runId", "workspace", "mode"]) if (!sameWhenExposed(r[k], launch[k])) wrong.push(k);
-  if (launch.mode === "terminal" && (r.terminal !== launch.terminal || r.workspace !== launch.workspace)) wrong.push("terminal");
+  const chain = launch.mode === "terminal" && !wrong.length ? followHandOn(r, launch, show) : { cur: r };
+  if (chain.query) return unresolved(chain.query, "visibility-missing", recovery(chain.dispatchId));
+  const cur = chain.cur;
+  if (chain.wrong) wrong.push(...chain.wrong);
+  else if (launch.mode === "terminal" && (cur.terminal !== launch.terminal || cur.workspace !== launch.workspace)) wrong.push("terminal");
   if (wrong.length) return mismatch([...new Set(wrong)]);
   const list = orcaQuery(["agent", "list", "--json"], { execFile, env, cwd: where });
   const row = list.ok ? sessionRow(listRows(list.result), launch) : null;
   if (launch.mode === "chat" && !row)
     return { ok: false, pending: true, code: "worker-chat-unresolved", reason: "the chat-mode worker has no uniquely corroborated Orca session yet", recovery: "Run `orca agent list --json` and retry the record." };
   return { ok: true, surface: "worker", state: r.state ?? null, orcaSessionId: row?.orcaSessionId ?? null,
-    evidence: { dispatchId: r.dispatchId, taskId: r.taskId ?? null, runId: r.runId ?? null, mode: r.mode ?? null, terminal: r.terminal ?? null,
-      workspace: r.workspace ?? null, state: r.state ?? null, stage: r.stage ?? null, liveness: r.liveness ?? null, orcaSessionId: row?.orcaSessionId ?? null } };
+    evidence: { dispatchId: r.dispatchId, taskId: r.taskId ?? null, runId: r.runId ?? null, mode: r.mode ?? null, terminal: cur.terminal ?? null,
+      workspace: r.workspace ?? null, state: r.state ?? null, stage: r.stage ?? null, liveness: r.liveness ?? null, orcaSessionId: row?.orcaSessionId ?? null,
+      ...(cur === r ? {} : { handedOnTo: cur.dispatchId }) } };
 }
 
 const listRows = result => (Array.isArray(result) ? result : Array.isArray(result?.agents) ? result.agents : []);

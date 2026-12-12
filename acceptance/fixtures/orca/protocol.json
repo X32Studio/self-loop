@@ -2,8 +2,8 @@
   "version": "1.4.304",
   "workerPreamble": [
     "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.",
-    "Coordinator session ID: structured-agent-session-11111111-1111-4111-8111-111111111111",
-    "Task ID: task_222222222222",
+    "Your coordinator's Orca session ID is: orca_session_id:11111111-1111-4111-8111-111111111111",
+    "Your task ID is: task_222222222222",
     "=== CLI COMMANDS ===",
     "Use orca orchestration check and orca orchestration send --type worker_done to report completion.",
     "=== AFTER YOU SEND worker_done ===",
@@ -63,21 +63,6 @@
       "next": "Orca wakes you when workers report; end your turn when you're done."
     }
   },
-  "chatLaunch": {
-    "ok": true,
-    "result": {
-      "outcome": {
-        "kind": "structured",
-        "sessionId": "77777777-7777-4777-8777-777777777777",
-        "handle": "structured-agent-session-77777777-7777-4777-8777-777777777777",
-        "tabId": "structured-agent-session-77777777-7777-4777-8777-777777777777"
-      },
-      "worktreeId": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
-      "receipt": { "mode": "structured", "preferred": "structured", "reason": "requested", "detail": "Started a structured chat session, as requested." },
-      "prompt": { "delivery": "submit", "outcome": "journaled", "messageId": "1796985107144-88888888888888888888888888888888" },
-      "operationId": "1796985107021-99999999999999999999999999999999"
-    }
-  },
   "workerShow": {
     "ok": true,
     "result": {
@@ -90,23 +75,6 @@
       "mode": "terminal",
       "terminal": "term_55555555-5555-4555-8555-555555555555",
       "workspace": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace"
-    }
-  },
-  "agentShow": {
-    "ok": true,
-    "result": {
-      "orcaSessionId": "77777777-7777-4777-8777-777777777777",
-      "kind": "chat",
-      "agent": "antigravity",
-      "state": "done",
-      "worktreeId": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
-      "workspace": "66666666-6666-4666-8666-666666666666::/fixture/registered-workspace",
-      "repo": "/fixture/registered-workspace",
-      "hostId": "local",
-      "paneKey": "workspace:aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
-      "title": "Protocol probe",
-      "lastAssistantMessage": "Done.",
-      "updatedAt": "2026-12-11T14:45:00.000Z"
     }
   },
   "agentList": {

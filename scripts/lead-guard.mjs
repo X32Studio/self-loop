@@ -1,24 +1,28 @@
 #!/usr/bin/env node
-// F-0004, F-0008, F-0009, F-0019, F-0020, F-0024, P-0021, P-0024, D-0052, D-0060, R-0032-reviewer-architecture, R-0067-judge-frame-orca, design/mandatory-control-plane.md#2, design/orca-guards.md#2
+// F-0004, F-0008, F-0009, F-0019, F-0020, F-0024, F-0025, P-0021, P-0024, D-0052, D-0060, R-0032-reviewer-architecture, R-0067-judge-frame-orca, design/mandatory-control-plane.md#2, design/orca-guards.md#2
 import "./lib/unbind-git.mjs";
 import { spawnSync } from "node:child_process";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "./lib/args.mjs";
 import {
-  ANTIGRAVITY_DELEGATION_TOOLS, ANTIGRAVITY_SHELL_TOOLS, ANTIGRAVITY_WRITE_TOOLS,
+  ANTIGRAVITY_DELEGATION_TOOLS, ANTIGRAVITY_FILE_TOOL_MAP, ANTIGRAVITY_SHELL_TOOLS, ANTIGRAVITY_WRITE_TOOLS,
   decodeToolCallArgs, extractHookDirs, extractStructuredToolPaths, isAntigravityHook, PRE_TOOL_USE_PASSTHROUGH,
 } from "./lib/antigravity.mjs";
 import { antigravitySessionState } from "./lib/antigravity-words.mjs";
 import { activeForceLease, appendForceAudit, isForceLeaseTarget, shellTouchesForceLease } from "./lib/force-lease.mjs";
-import { commandIndex, hasGitPush, orcaShellScreen, shellCommandSegments } from "./lib/git-push-command.mjs";
-import { claudeAgentSession } from "./lib/owner-words.mjs";
+import { commandIndex, hasGitPush, isPureOrcaCompleteCommand, orcaShellScreen, shellCommandSegments } from "./lib/git-push-command.mjs";
+import { claudeSessionState } from "./lib/owner-words.mjs";
 import { canonical, commonGitDir } from "./lib/path-canonical.mjs";
 import { DEFAULT_HOOK_ALLOW, LOOP, loadHookStore, matchHookProduct, real } from "./lib/registry.mjs";
 
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit", ...ANTIGRAVITY_WRITE_TOOLS]);
 const SHELL_TOOLS = new Set(["Bash", ...ANTIGRAVITY_SHELL_TOOLS]);
+const READ_CANONICAL = ["Read", "Glob", "Grep"];
+const READ_TOOLS = new Set([...READ_CANONICAL, ...Object.keys(ANTIGRAVITY_FILE_TOOL_MAP).filter(name => READ_CANONICAL.includes(ANTIGRAVITY_FILE_TOOL_MAP[name].canonical))]);
+const GLOB_META_RE = /[*?[\]{}]/, GLOB_BRACE_CAP = 256, GLOB_PATTERN_MAX = 4096;
 export const DELEGATION_TOOLS = new Set(["Agent", "spawn_agent", ...ANTIGRAVITY_DELEGATION_TOOLS]);
 const CHILD_WT_ROLES = new Set(["critic", "actor"]);
 const DELEGATION_PROMPT_KEYS = Object.freeze(["task", "prompt", "Prompt", "message", "brief", "Script", "initialPrompt"]);
@@ -154,7 +158,8 @@ function childWriteScope(proof) {
   const ws = canonical(proof.ws), rawOut = canonical(join(ws, "out"));
   const out = withinStrict(rawOut, ws) ? rawOut : null;
   const wt = CHILD_WT_ROLES.has(proof.role) && typeof proof.wt === "string" && proof.wt && withinStrict(canonical(proof.wt), ws) ? canonical(proof.wt) : null;
-  return { ws, out, wt, role: proof.role };
+  const readRoots = [ws, ...(proof.role === "reviewer" && typeof proof.wt === "string" && proof.wt ? [canonical(proof.wt)] : [])];
+  return { ws, out, wt, readRoots, role: proof.role, runner: proof.runner ?? null };
 }
 
 function promptlessScope(prompt, allWorkspaces) {
@@ -164,19 +169,25 @@ function promptlessScope(prompt, allWorkspaces) {
   return childWriteScope({ matched: true, active: true, ...matches[0] });
 }
 
+function attestedChild(session, structural, parent, allWorkspaces) {
+  const prompt = typeof session.firstPrompt === "string" ? session.firstPrompt : "";
+  const scope = childWriteScope(session.proof) ?? (structural && prompt && !session.proof?.matched ? promptlessScope(prompt, allWorkspaces) : null);
+  return { delegated: parent || structural, scope };
+}
+
 function sessionChild(input, format, allWorkspaces) {
   if (format === "antigravity") {
     const parent = typeof input?.parentConversationId === "string" && input.parentConversationId.length > 0;
     if (typeof input?.transcriptPath !== "string" || !input.transcriptPath) return { delegated: parent, scope: null };
     const session = antigravitySessionState(input.transcriptPath, { conversationId: input?.conversationId ?? null, workDirs: allWorkspaces });
-    const prompt = typeof session.firstPrompt === "string" ? session.firstPrompt : "";
-    const structural = session.state === "confirmed-child";
-    const scope = childWriteScope(session.proof) ?? (structural && prompt && !session.proof?.matched ? promptlessScope(prompt, allWorkspaces) : null);
-    return { delegated: parent || structural, scope };
+    return attestedChild(session, session.state === "confirmed-child", parent, allWorkspaces);
   }
-  if (input?.agent_id || input?.agent_transcript_path) return { delegated: true, scope: null };
-  if (typeof input?.transcript_path !== "string" || !input.transcript_path) return { delegated: false, scope: null };
-  try { return { delegated: claudeAgentSession(input.transcript_path, { workDirs: allWorkspaces }), scope: null }; } catch { return { delegated: true, scope: null }; }
+  const parent = Boolean(input?.agent_id || input?.agent_transcript_path);
+  if (typeof input?.transcript_path !== "string" || !input.transcript_path) return { delegated: parent, scope: null };
+  try {
+    const session = claudeSessionState(input.transcript_path, { workDirs: allWorkspaces });
+    return attestedChild(session, session.agent || Boolean(session.proof?.matched), parent, allWorkspaces);
+  } catch { return { delegated: true, scope: null }; }
 }
 
 function allowedByChildScope(path, scope) {
@@ -188,6 +199,36 @@ function childScopeRefusal(path, scope) {
   const granted = [scope.out && `${scope.out}/`, scope.wt && `${scope.wt}/ (excluding .git)`].filter(Boolean);
   const dirs = granted.length ? granted.join(" and ") : `no valid directories inside ${scope.ws}`;
   return `${path} is outside delegated child workspace scope (${scope.ws}). This child may write only under ${dirs}.`;
+}
+
+function braceAlternatives(pattern) {
+  const queue = [pattern], done = [];
+  for (let steps = 0, s, stack, g; (s = queue.pop()) !== undefined; steps++) {
+    for (let i = (stack = [], g = null, 0); i < s.length; i++)
+      if (s[i] === "\\") i++; else if (s[i] === "{") stack.push([i]); else if (s[i] === "," && stack.length) stack.at(-1).push(i);
+      else if (s[i] === "}" && stack.length && ((g = { cuts: stack.pop(), end: i }), !stack.length)) break;
+    if (g && (pattern.length > GLOB_PATTERN_MAX || steps >= 4 * GLOB_BRACE_CAP || done.length + queue.length + g.cuts.length > GLOB_BRACE_CAP)) return null;
+    if (g) queue.push(...g.cuts.map((start, k) => s.slice(0, g.cuts[0]) + s.slice(start + 1, g.cuts[k + 1] ?? g.end) + s.slice(g.end + 1))); else done.push(s);
+  } return done;
+}
+
+function reviewerReadRefusal(tool, args, cwd, scope, env) {
+  const home = env.HOME || homedir(), expand = p => p.replace(/^~(?=\/|$)/, home), literal = p => p.replace(/\\([^])/g, "$1");
+  const glob = tool === "Glob" && typeof args.pattern === "string", alternatives = glob ? braceAlternatives(args.pattern) : [""];
+  if (!alternatives) return `Glob pattern ${args.pattern} exceeds the brace expansion budget (${GLOB_BRACE_CAP} alternatives, ${4 * GLOB_BRACE_CAP} steps, ${GLOB_PATTERN_MAX} characters); a confirmed reviewer child must use narrower patterns.`;
+  const fixed = glob ? args.pattern.split("/").findIndex(part => GLOB_META_RE.test(part)) : -1, targets = extractStructuredToolPaths(args);
+  for (const parts of alternatives.map(alternative => alternative.split("/"))) {
+    const stop = parts.findIndex(part => GLOB_META_RE.test(part)), raw = (stop < 0 ? parts : parts.slice(0, stop)).join("/");
+    if (fixed >= 0 && parts.slice(fixed).some(part => literal(part) === "..")) return `Glob pattern ${args.pattern} climbs outside the view; a confirmed reviewer child reads only under ${scope.readRoots.join(" and ")}.`;
+    const prefix = /^~(?:\/|$)/.test(raw) ? home + literal(raw.slice(1)) : literal(raw) || (stop > 0 ? "/" : "");
+    for (const base of targets.length ? targets.map(expand) : ["."]) {
+      if (!isAbsolute(base) && (targets.length || !isAbsolute(prefix)) && !cwd) return `relative or omitted read target "${base}" requires hook cwd`;
+      const checks = targets.length && prefix ? [resolve(cwd ?? "/", base), resolve(cwd ?? "/", base, prefix)] : [resolve(cwd ?? "/", base, prefix)];
+      const path = checks.map(candidate => canonical(candidate)).find(candidate => !scope.readRoots.some(root => within(candidate, root)));
+      if (path) return `${path} is outside the confined reviewer view (${scope.ws}). This child may read only under ${scope.readRoots.join(" and ")}.`;
+    }
+  }
+  return null;
 }
 
 function promptContainsLiveNonce(text, liveNonces) {
@@ -283,6 +324,8 @@ function orcaShellRefusal(cmd, child, { env, launch, liveReviewer }) {
   const orca = orcaShellScreen(cmd, { env }), nested = orca.spawn.length > 0 || orca.launch;
   if (!nested && !liveReviewer()) return null;
   const { delegated, scope } = child();
+  if (scope?.role === "reviewer" && scope.runner === "orca")
+    return isPureOrcaCompleteCommand(cmd, { env }) ? null : `a confirmed Orca reviewer child (${scope.ws}) may run only one unchained Orca coordination command (orca orchestration send --type worker_done or escalation, ask, reply, task-update, check): review with file tools and write under its out/ folder.`;
   if (scope?.role === "reviewer") return `a confirmed reviewer child (${scope.ws}) has no shell: review with file tools only and write under its out/ folder.`;
   const what = orca.spawn[0] ?? "call.mjs launch";
   if (delegated && nested) return `nested delegation (${what}) is not allowed from a delegated child session. Report back with orca orchestration send --type worker_done or --type escalation.`;
@@ -310,7 +353,15 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
   const allWorkspaces = dedupePaths(rawWorkspaces), allRecords = dedupePaths(rawRecords);
   let identity = null;
   const child = () => (identity ??= sessionChild(input, hookFormat, allWorkspaces));
+  let liveReviewer = null;
+  const hasLiveReviewer = () => (liveReviewer ??= liveCallManifests(allWorkspaces).some(m => m.role === "reviewer"));
+  if (allWorkspaces.length && !WRITE_TOOLS.has(tool) && !SHELL_TOOLS.has(tool) && hasLiveReviewer() && child().scope?.role === "reviewer") {
+    const { scope } = child();
+    if (!READ_TOOLS.has(tool)) return `a confirmed reviewer child (${scope.ws}) may not use ${tool}: it reads with file tools inside its view, writes under its out/ folder and completes through its runner.`;
+    return reviewerReadRefusal(tool, args, cwd, scope, env);
+  }
   if (isDelegationTool(tool)) {
+    if (allWorkspaces.length && child().delegated) return `nested delegation (${tool}) is not allowed from a delegated child session. Report back to the coordinator instead.`;
     const liveNonces = liveCallNonces(allWorkspaces, allRecords), prompts = extractDelegationPrompts(tool, args);
     if (!prompts.length || !prompts.every(p => promptContainsLiveNonce(p, liveNonces))) {
       return `${tool} requires a live, unrecorded 16-hex call.json nonce in every prompt/task. Prepare the role call first with call.mjs <role> --prepare or dispatch.mjs prepare.`;
@@ -320,7 +371,7 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
   if (WRITE_TOOLS.has(tool)) {
     const files = extractStructuredToolPaths(args);
     if (!files.length) return `${tool} requires a structured destination path`;
-    const childScope = hookFormat === "antigravity" ? child().scope : null;
+    const childScope = allWorkspaces.length ? child().scope : null;
     for (const file of files) {
       if (!isAbsolute(file) && !cwd) return `relative write path "${file}" requires hook cwd`;
       const rawPath = resolve(cwd ?? "/", file);
@@ -364,7 +415,7 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
     if (shellTouchesForceLease(cmd, env))
       return "shell command targets protected force-lease storage; only the host owner-words capture hook may mint or revoke /force leases.";
     const orcaRefusal = orcaShellRefusal(cmd, child, { env, launch: () => launchCommand(cwd, allProducts, allRecords),
-      liveReviewer: () => hookFormat === "antigravity" && liveCallManifests(allWorkspaces).some(m => m.role === "reviewer") });
+      liveReviewer: hasLiveReviewer });
     if (orcaRefusal) return orcaRefusal;
     if (hasGitPush(cmd))
       return "A direct git push. Every push goes through gated-push.mjs (suite-green receipt, CI and protected branches checked).";

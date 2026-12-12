@@ -248,13 +248,16 @@ export function transcriptEvents(id, { runner, file, adapter = null, session: ex
 
 const RUNNER_SURFACE = Object.freeze({ paseo: "a Paseo child agent", orca: "an Orca child agent" });
 
-export function childPrompt({ id, nonce, wt, ws, text, runner = "paseo" }) {
+export function childPrompt({ id, nonce, wt, ws, text, runner = "paseo", role = null }) {
   if (!Object.hasOwn(RUNNER_SURFACE, runner)) throw stop(EXIT.usage, `no child prompt phrasing for runner ${JSON.stringify(runner)}`);
+  const confined = role === null ? !wt : role === "reviewer", area = confined && wt ? `${ws} and the read-only product worktree ${wt}` : ws;
+  const scope = runner === "orca"
+    ? `- Confined reviewer mode: use file tools only inside ${area} (write only under ${ws}/out). The only shell command you may run is one Orca coordination command from the preamble above (orca orchestration send --type worker_done or --type escalation, ask, reply, task-update, check), alone, with no chaining, redirection or command substitution. Any other shell, web, delegation or MCP tool call, or any path outside ${area}, fails the access audit.`
+    : `- Confined reviewer mode: use file tools only (no shell, web, delegation, or MCP tools) and stay strictly inside ${area} (write only under ${ws}/out). Any disallowed tool call or path outside ${area} fails the access audit.`;
   return [`self-loop call ${id} · nonce ${nonce}`, "",
     `You run as ${RUNNER_SURFACE[runner]} whose session starts in another directory. Work only in the folders below, by absolute path.`,
-    `- Your working folder: ${ws} (brief-shared.md, brief.md, task.md, records/${wt ? "" : ", purpose/"}; write under ${ws}/out).`,
-    wt ? `- The product worktree: ${wt}. Run every shell command as \`cd ${wt} && ...\`.`
-      : `- Confined reviewer mode: use file tools only (no shell, web, delegation, or MCP tools) and stay strictly inside ${ws} (write only under ${ws}/out). Any disallowed tool call or path outside ${ws} fails the access audit.`,
+    `- Your working folder: ${ws} (brief-shared.md, brief.md, task.md, records/${confined ? ", purpose/" : ""}; write under ${ws}/out).`,
+    confined ? scope : `- The product worktree: ${wt}. Run every shell command as \`cd ${wt} && ...\`.`,
     "- Do not commit, push, stash or switch branches: when you finish, the lead records your work from this folder and your transcript.", "", text].filter(l => l !== null).join("\n");
 }
 
@@ -308,8 +311,11 @@ function provenBody(call, slice, includeInactive) {
   return held.some(d => offered.has(d)) ? { ok: true, live: false } : { ok: false, reason: "body-mismatch" };
 }
 
+const ORCA_CLAUDE_PASTE = /^Please carry out this task from my Orca coordinator by following the brief I pasted below\.[ \t]*\n\n<pasted_content id="([^"\s]+)">\n([\s\S]*?)\n<\/pasted_content(?: id="\1")?>[ \t]*\n?$/;
+const unwrapOrcaPaste = text => ORCA_CLAUDE_PASTE.exec(text)?.[2] ?? text;
+
 export function childIdentity(firstUserText, workDirs, { includeInactive = false, session = null } = {}) {
-  const text = String(firstUserText ?? "").replace(/\r\n/g, "\n"), header = CHILD_HEADER.exec(text);
+  const text = unwrapOrcaPaste(String(firstUserText ?? "").replace(/\r\n/g, "\n")), header = CHILD_HEADER.exec(text);
   const miss = reason => ({ matched: false, active: false, reason });
   if (!header) return miss("no-line-initial-header");
   const [, id, nonce] = header, slice = text.slice(header.index), calls = preparedCalls(workDirs, id, nonce, includeInactive);
@@ -319,7 +325,7 @@ export function childIdentity(firstUserText, workDirs, { includeInactive = false
   if (!proof.ok) return miss(proof.reason);
   const known = proof.live ? null : boundSession(call.ws, call.ctx);
   if (known && !(typeof session === "string" && session === known)) return miss("historical-session-mismatch");
-  return { matched: true, active: proof.live, reason: null, id, nonce, ws: call.ws, wt: call.ctx.wt ?? null, role: call.ctx.role ?? null,
+  return { matched: true, active: proof.live, reason: null, id, nonce, ws: call.ws, wt: call.ctx.wt ?? null, role: call.ctx.role ?? null, runner: call.ctx.agent?.runner ?? null,
     step: call.ctx.step ?? null, round: call.ctx.round ?? null, prefix: text.slice(0, header.index) };
 }
 

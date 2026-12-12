@@ -90,7 +90,7 @@ test("orcaAgySessionDirs keeps one level of brain-bearing sessions and bounds st
   assert.deepEqual(orcaAgySessionDirs({ env: {}, home, platform: "linux" }), []);
 });
 
-test("orcaMailEnvelope accepts whole Orca mail turns in LF or CRLF with one transport newline", () => {
+test("orcaMailEnvelope accepts whole Orca mail turns in LF or CRLF with one transport newline and TUI divider lines in the body", () => {
   const m = orcaMailEnvelope(mail());
   assert.deepEqual(m, { matched: true, label: "TERM_B39C", handle: "term_b39c", kind: "worker_done", subject: "probe ok",
     body: "Done.\n[Payload: {\"taskId\":\"task_1\"}]" });
@@ -103,6 +103,9 @@ test("orcaMailEnvelope accepts whole Orca mail turns in LF or CRLF with one tran
   assert.deepEqual(orcaMailEnvelope(mail({ ...live, badge: " [HIGH]" })), { matched: true, ...live, subject: "probe ok",
     body: "Done.\n[Payload: {\"taskId\":\"task_1\"}]" });
   assert.equal(orcaMailEnvelope(mail({ badge: " [LOW]" }))?.kind, "worker_done");
+  const screen = ["Blocked on the review.", BAR.repeat(120), "> ", BAR.repeat(120), "  ? for shortcuts"];
+  assert.equal(orcaMailEnvelope(mail({ ...live, body: screen }))?.body, screen.join("\n"));
+  for (const width of [1, 59, 61]) assert.equal(orcaMailEnvelope(mail({ body: [BAR.repeat(width)] }))?.kind, "worker_done", width);
 });
 
 test("orcaMailEnvelope fails closed on near-miss, quoted, truncated and concatenated mail", () => {
@@ -177,17 +180,18 @@ test("classifyOrcaCommand recognizes spawn, completion, read and unknown verbs b
   assert.equal(classifyOrcaCommand(["orca", "orchestration", "send", "--type", "worker_done"], { env: {} }).type, "worker_done");
 });
 
-test("orcaLaunchArgv builds the worker and reviewer argv from the preparation", () => {
+test("orcaLaunchArgv launches every role, reviewer included, through worker-start --keep-open", () => {
   const worker = { role: "critic", ws: "/work/R-0001", agent: { provider: "claude", model: "opus", effort: "high" } };
   assert.deepEqual(orcaLaunchArgv(worker, { env: {} }), { runner: "orca", surface: "worker", worktree: "current", argv: ["orca", "orchestration",
     "worker-start", "--environment", "local", "--spec-file", "/work/R-0001/child-prompt.md", "--worktree", "current", "--agent", "claude",
     "--model", "opus", "--effort", "high", "--keep-open", "--json"] });
   const reviewer = { role: "reviewer", ws: "/work/R-0002", target: { provider: "antigravity" } };
-  assert.deepEqual(orcaLaunchArgv(reviewer, { worktree: "review [A]", promptText: "self-loop call\nbody", env: { ORCA_CLI_COMMAND: "/b/orca" } }),
-    { runner: "orca", surface: "chat", worktree: "review [A]", argv: ["/b/orca", "agent", "launch", "--agent", "antigravity", "--surface", "chat",
-      "--worktree", "review [A]", "--prompt", "self-loop call\nbody", "--json"] });
+  assert.deepEqual(orcaLaunchArgv(reviewer, { worktree: "review [A]", env: { ORCA_CLI_COMMAND: "/b/orca" } }),
+    { runner: "orca", surface: "worker", worktree: "review [A]", argv: ["/b/orca", "orchestration", "worker-start", "--environment", "local",
+      "--spec-file", "/work/R-0002/child-prompt.md", "--worktree", "review [A]", "--agent", "antigravity", "--keep-open", "--json"] });
+  for (const role of ["actor", "critic", "judge", "reviewer"]) assert.equal(orcaLaunchArgv({ ...worker, role }, { env: {} }).argv.includes("--keep-open"), true, role);
   assert.deepEqual(orcaTarget({ provider: "codex" }), { provider: "codex", model: null, effort: null });
-  assert.throws(() => orcaLaunchArgv(reviewer, { env: {} }), /prompt/);
+  assert.throws(() => orcaLaunchArgv({ ...reviewer, ws: null }, { env: {} }), /absolute/);
   assert.throws(() => orcaLaunchArgv({ ...worker, role: "lead" }, { env: {} }), /no Orca launch surface/);
   assert.throws(() => orcaLaunchArgv({ ...worker, ws: "relative" }, { env: {} }), /absolute/);
   assert.throws(() => orcaLaunchArgv({ role: "actor", ws: "/w" }, { env: {} }), /provider/);
@@ -242,7 +246,7 @@ function prepared(t, role = "actor") {
   const prep = { role, ws, agent: { provider: "antigravity", model: "gemini-2.5-pro", effort: "low" } };
   return { base, ws, caller, snapshotPath, prep, at: new Date("2026-12-11T00:00:00Z") };
 }
-const launchWith = (p, orca, extra = {}) => runOrcaLaunch({ prep: p.prep, promptText: "self-loop call body", snapshotPath: p.snapshotPath,
+const launchWith = (p, orca, extra = {}) => runOrcaLaunch({ prep: p.prep, snapshotPath: p.snapshotPath,
   cwd: p.caller, execFile: orca.execFile, env: { ORCA_APP_VERSION: "1.4.304" }, now: () => p.at, ...extra });
 
 test("runOrcaLaunch spawns once from the caller cwd and persists a receipt bound to the preparation", t => {
@@ -287,17 +291,17 @@ test("readAttestedLaunch refuses absent, copied, edited and corrupt receipts", t
 test("runOrcaLaunch releases the claim on confirmed no-start and retries cleanly", t => {
   const p = prepared(t, "reviewer");
   let response = failed({ status: 1, stdout: refusal("selector_not_found", "No Orca workspace contains the current directory") });
-  const orca = fakeOrca({ "agent launch": () => { if (response instanceof Error) throw response; return response; } });
+  const orca = fakeOrca({ "orchestration worker-start": () => { if (response instanceof Error) throw response; return response; } });
   const refused = launchWith(p, orca, { worktree: "nope" });
   assert.deepEqual([refused.ok, refused.pending, refused.code], [false, false, "selector_not_found"]);
   assert.match(refused.recovery, /--worktree/);
   assert.equal(readAttestedLaunch(p.snapshotPath).code, "absent");
   response = failed({ code: "ENOENT" });
   assert.equal(launchWith(p, orca).code, "orca_missing");
-  response = reply(CHAT_LAUNCH);
+  response = reply(WORKER_START);
   const ok = launchWith(p, orca);
-  assert.equal(ok.launch.sessionId, "sess-1");
-  assert.equal(orca.spawned().at(-1).args.at(-2), "self-loop call body");
+  assert.deepEqual([ok.launch.surface, ok.launch.dispatchId], ["worker", "ctx_1"]);
+  assert.deepEqual(orca.spawned().at(-1).args.slice(-2), ["--keep-open", "--json"]);
   assert.equal(orca.spawned().length, 3);
   assert.equal(launchWith(p, fakeOrca({}), { env: {} }).alreadyLaunched, true);
 });

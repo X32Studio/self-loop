@@ -1,5 +1,6 @@
-// F-0024, P-0028, D-0060, D-0068, R-0067-judge-frame-orca, design/orca-launch.md#module-map
+// F-0024, F-0025, P-0028, P-0029, D-0060, D-0068, R-0067-judge-frame-orca, design/orca-launch.md#module-map
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -9,9 +10,9 @@ import { cancelCall, EXIT, launchCall, readPrepared, recordCall } from "../call.
 import { antigravityAppDirs, antigravityConversationsSince, orcaSessionDirOf } from "../lib/antigravity.mjs";
 import { handoffsAttestTree } from "../lib/handoff.mjs";
 import { initLoop } from "../lib/init.mjs";
-import { launchClaimFile, launchReceiptFile, orcaChatCorrelated, readAttestedVisibility, settleOrcaVisibility, visibilityReceiptFile, writeAttestedVisibility } from "../lib/orca-launch.mjs";
+import { launchClaimFile, launchReceiptFile, orcaChatCorrelated, parseOrcaLaunchReceipt, readAttestedVisibility, scopeDigest, settleOrcaVisibility, verifyOrcaVisibility, visibilityReceiptFile, writeAttestedVisibility } from "../lib/orca-launch.mjs";
 import { holdCancelClaim, isPreparedRunner, PREPARED_RUNNERS, runnerArgv } from "../lib/paseo.mjs";
-import { preparationFile } from "../lib/paseo-child.mjs";
+import { preparationFile, preparationScope } from "../lib/paseo-child.mjs";
 import { git, mkTmp, repo, setup } from "./helpers.mjs";
 
 const VERSION = "1.4.304";
@@ -86,6 +87,15 @@ function writeClaude(home, sid, prompt, cwd) {
   return file;
 }
 
+function legacyChatReceipt(cfg, ws, cwd) {
+  const snapshotPath = preparationFile(cfg, ws), sha256 = text => createHash("sha256").update(text).digest("hex");
+  const { launch } = parseOrcaLaunchReceipt("chat", JSON.stringify({ ok: true, result: { ...CHAT, agent: "antigravity" } }),
+    { orcaVersion: VERSION, cwd, worktree: "current", provider: "antigravity", at: new Date().toISOString() });
+  const body = { version: 1, snapshotSha256: sha256(readFileSync(snapshotPath, "utf8")), scope: scopeDigest(preparationScope(cfg)), launch };
+  writeFileSync(launchReceiptFile(snapshotPath), JSON.stringify({ ...body, digest: sha256(JSON.stringify(body)) }));
+  writeFileSync(launchClaimFile(snapshotPath), JSON.stringify({ state: "launched", pid: process.pid, surface: "chat" }));
+}
+
 async function orcaWorld(agents) {
   const cmd = { runner: "cmd", cmd: ["true"] };
   return setup({}, { agents: { critic: cmd, actor: cmd, judge: cmd, reviewer: cmd, ...agents } });
@@ -108,19 +118,19 @@ test("Orca prepare previews the launch; launch runs from the caller, mirrors the
   assert.equal(prep.code, EXIT.done, prep.message);
   const { ws, launch: preview } = prep.prepared;
   assert.match(prep.message, /launch --ws/);
-  assert.deepEqual({ ...preview, argv: preview.argv.slice(0, 3) }, { runner: "orca", surface: "chat", worktree: "current", cwd: process.cwd(), argv: ["orca", "agent", "launch"] });
-  assert.equal(preview.argv[preview.argv.indexOf("--prompt") + 1], readFileSync(join(ws, "child-prompt.md"), "utf8"));
+  assert.deepEqual({ ...preview, argv: preview.argv.slice(0, 3) }, { runner: "orca", surface: "worker", worktree: "current", cwd: process.cwd(), argv: ["orca", "orchestration", "worker-start"] });
+  assert.deepEqual([preview.argv[preview.argv.indexOf("--spec-file") + 1], preview.argv.includes("--keep-open"), preview.argv.includes("--prompt")], [join(ws, "child-prompt.md"), true, false]);
   assert.equal(readPrepared(s.cfg, ws).attested, null);
 
-  const caller = mkTmp("orca-caller-", t), exec = fakeExec(() => ({ ...CHAT, agent: "antigravity" }));
+  const caller = mkTmp("orca-caller-", t), exec = fakeExec(() => ({ ...WORKER, agent: "antigravity" }));
   const at = new Date("2026-12-11T10:00:00.000Z");
   const first = launchCall(s.cfg, ws, { cwd: caller, worktree: "review [A]", execFile: exec.execFile, env: orcaEnv, now: () => at });
   assert.equal(first.code, EXIT.done, first.message);
-  assert.deepEqual(exec.calls.map(c => [c.cwd, c.args[0], c.args[c.args.indexOf("--worktree") + 1]]), [[caller, "agent", "review [A]"]]);
+  assert.deepEqual(exec.calls.map(c => [c.cwd, c.args[0], c.args[c.args.indexOf("--worktree") + 1]]), [[caller, "orchestration", "review [A]"]]);
   const manifest = readJson(join(ws, "call.json"));
   assert.deepEqual(manifest.launch, first.launch);
   assert.deepEqual(Object.keys(manifest).at(-1), "launch");
-  assert.deepEqual([manifest.launch.surface, manifest.launch.sessionId, manifest.launch.cwd, manifest.launch.at], ["chat", CHAT.outcome.sessionId, caller, at.toISOString()]);
+  assert.deepEqual([manifest.launch.surface, manifest.launch.dispatchId, manifest.launch.cwd, manifest.launch.at], ["worker", WORKER.dispatchId, caller, at.toISOString()]);
   assert.deepEqual(readPrepared(s.cfg, ws).attested.launch, manifest.launch);
   assert.deepEqual(readPrepared(s.cfg, ws).binding, `${preparationFile(s.cfg, ws)}.session`);
 
@@ -128,7 +138,7 @@ test("Orca prepare previews the launch; launch runs from the caller, mirrors the
   assert.deepEqual([again.code, exec.calls.length], [EXIT.done, 1]);
   assert.match(again.message, /already launched/);
 
-  writeFileSync(join(ws, "call.json"), `${JSON.stringify({ ...manifest, launch: { ...manifest.launch, tabId: "forged" } }, null, 1)}\n`);
+  writeFileSync(join(ws, "call.json"), `${JSON.stringify({ ...manifest, launch: { ...manifest.launch, dispatchId: "ctx_forged" } }, null, 1)}\n`);
   assert.throws(() => readPrepared(s.cfg, ws), error => error.code === EXIT.records && /not the attested Orca launch/.test(error.message));
   const record = recordCall(s.cfg, ws);
   assert.deepEqual([record.code, /attested Orca launch/.test(record.message)], [EXIT.records, true]);
@@ -282,7 +292,9 @@ async function reviewerChat(t) {
   const s = await orcaWorld({ reviewer: { runner: "orca", provider: "antigravity", model: "fixture-model" } });
   const { ws } = s.run("reviewer", { round: 1, step: "reviewer-diagnosis", prepare: true }).prepared;
   const home = mkTmp("orca-ag-home-", t), data = mkTmp("orca-ag-data-", t), cli = fakeOrcaCli(t, "antigravity");
-  assert.equal(launchCall(s.cfg, ws, { cwd: mkTmp("orca-caller-", t), execFile: fakeExec(() => ({ ...CHAT, agent: "antigravity" })).execFile, env: orcaEnv }).code, EXIT.done);
+  const caller = mkTmp("orca-caller-", t);
+  legacyChatReceipt(s.cfg, ws, caller);
+  assert.equal(launchCall(s.cfg, ws, { cwd: caller, execFile: () => assert.fail("a legacy chat receipt never relaunches"), env: orcaEnv }).code, EXIT.done);
   put(ws, "out/report.md", "# Review\n\nDone.\n");
   const env = { HOME: home, ORCA_USER_DATA: data, ORCA_CLI_COMMAND: cli.bin }, snapshot = preparationFile(s.cfg, ws);
   const show = extra => cli.reply("show", { orcaSessionId: CHAT.outcome.sessionId, kind: "chat", places: [{ orcaSessionId: "other-pane", agent: "antigravity", worktreeId: "other::/x" },
@@ -356,6 +368,41 @@ test("A4-known-locator: exact runtime locators reach a restored Reviewer root wh
   const recorded = record();
   assert.equal(recorded.code, EXIT.done, recorded.message);
   assert.deepEqual([recorded.handoff.agent.session, bound()], ["native-restored", "native-restored"]);
+});
+
+test("verifyOrcaVisibility follows a --keep-open worker's handedOnTo chain to its retained terminal and refuses every broken hop", () => {
+  const launch = parseOrcaLaunchReceipt("worker", JSON.stringify({ ok: true, result: { ...WORKER, agent: "claude" } }),
+    { orcaVersion: VERSION, cwd: "/fixture/caller", worktree: "current", provider: "claude", at: "2026-12-12T00:00:00.000Z" }).launch;
+  const { terminal, mode, ...settled } = WORKER, ids = Array.from({ length: 18 }, (_, i) => `ctx_follow_${i + 1}`);
+  const initial = { ...settled, state: "succeeded", stage: "settled", liveness: "unverifiable", handedOnTo: ids[0] };
+  const hop = (i, extra = {}) => ({ dispatchId: ids[i], taskId: `task_follow_${i}`, runId: WORKER.runId, followUpOf: i ? ids[i - 1] : WORKER.dispatchId,
+    state: "succeeded", stage: "settled", liveness: "live", terminal, terminalState: "retained", workspace: WORKSPACE, ...extra });
+  const relay = (i, extra = {}) => hop(i, { terminal: undefined, handedOnTo: ids[i + 1], ...extra });
+  const verify = (rows, { down = null, first = initial } = {}) => {
+    const byId = new Map([[WORKER.dispatchId, first], ...rows.map((r, i) => [ids[i], r])]);
+    const execFile = (file, args) => {
+      if (args[1] !== "worker-show") return JSON.stringify({ ok: true, result: [] });
+      if (args[3] === down) throw Object.assign(new Error("spawn orca ENOENT"), { code: "ENOENT" });
+      if (!byId.has(args[3])) throw Object.assign(new Error("orca failed"), { status: 1, stdout: JSON.stringify({ ok: false, error: { code: "not_found", message: `no dispatch ${args[3]}` } }) });
+      return JSON.stringify({ ok: true, result: byId.get(args[3]) });
+    };
+    return verifyOrcaVisibility(launch, { execFile, env: {} });
+  };
+  const chain = n => [...ids.slice(0, n - 1).map((_, i) => relay(i)), hop(n - 1)];
+  for (const n of [1, 2, 16]) {
+    const seen = verify(chain(n));
+    assert.deepEqual([seen.ok, seen.state, seen.evidence.dispatchId, seen.evidence.terminal, seen.evidence.handedOnTo], [true, "succeeded", WORKER.dispatchId, terminal, ids[n - 1]], `${n} hops`);
+  }
+  assert.equal(verify([], { first: { ...initial, terminal, handedOnTo: undefined } }).evidence.handedOnTo, undefined);
+  for (const [field, rows] of [["followUpOf", [hop(0, { followUpOf: "ctx_elsewhere" })]], ["terminal", [relay(0), hop(1, { terminal: "term_other" })]],
+    ["workspace", [hop(0, { workspace: "other::/x" })]], ["runId", [relay(0), hop(1, { runId: "run_other" })]], ["dispatchId", [hop(0, { dispatchId: "ctx_other" })]],
+    ["handedOnTo", [relay(0, { handedOnTo: WORKER.dispatchId })]], ["handedOnTo", [relay(0), relay(1, { handedOnTo: ids[0] })]], ["handedOnTo", chain(17)]]) {
+    const seen = verify(rows);
+    assert.deepEqual([seen.ok, seen.contradicted, seen.code, seen.reason], [false, true, "visibility-mismatch", `Orca reports different ${field}`], field);
+  }
+  const missing = verify([relay(0)]), down = verify(chain(2), { down: ids[1] });
+  assert.deepEqual([missing.ok, missing.pending, missing.code, missing.recovery.includes(`--dispatch ${ids[1]}`)], [false, false, "visibility-missing", true]);
+  assert.deepEqual([down.ok, down.pending, down.code], [false, true, "visibility-unavailable"]);
 });
 
 test("init --harness orca validates providers and explicit models against the Orca inventory before writing anything", t => {

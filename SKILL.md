@@ -102,7 +102,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
     }
   }
   ```
-- `runner: "orca"` (`F-0024`): `--prepare`, then `call.mjs <config> launch --ws <ws>` from your registered Orca workspace (visible `--keep-open` worker; Reviewer as `--surface chat`), then `record --ws`; record refuses unlaunched, invisible or unlinked children. See [`docs/harnesses.md`](docs/harnesses.md#orca-runner-f-0024).
+- `runner: "orca"` (`F-0024`, `F-0025`): `--prepare`, then `call.mjs <config> launch --ws <ws>` from your registered Orca workspace (every role, Reviewer included, a visible `worker-start --keep-open` worker whose `worker_done` mail wakes you: never poll), then `record --ws`; record refuses unlaunched, invisible or unlinked children. An Orca Reviewer's only shell is one pure Orca coordination command. See [`docs/harnesses.md`](docs/harnesses.md#orca-runner-f-0024).
 - Bootstrap cleanly with CLI flags:
   ```bash
   node scripts/self-loop.mjs init --harness paseo|orca --runner <...> --provider <...> [--adapter <...>] [--actor-model <id>] [--critic-model <id>] [--judge-model <id>] [--independence vendor|model|session]

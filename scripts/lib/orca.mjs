@@ -1,4 +1,4 @@
-// F-0024, P-0028, D-0016, D-0060, D-0068, R-0067-judge-frame-orca
+// F-0024, F-0025, P-0028, P-0029, D-0016, D-0060, D-0068, R-0067-judge-frame-orca
 import { execFileSync } from "node:child_process";
 import { accessSync, constants, lstatSync, readdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
@@ -11,7 +11,6 @@ const BAR = "─";
 const FOOTER = BAR.repeat(60);
 const HEADER = new RegExp(`^${BAR}{4} From: (.+) \\(([^\\s()]+)\\)(?: \\[[A-Z]+\\])? \\(([^\\s()]+)\\) ${BAR}{4}$`);
 const HEADER_LIKE = new RegExp(`^${BAR}+ From: `);
-const ONLY_BARS = new RegExp(`^${BAR}+$`);
 const MAIL_TAIL = "[Agent mail. ";
 const PREAMBLE_OPENING = "You are working inside Orca, a multi-agent IDE. You are a dispatched worker.";
 const PREAMBLE_TASK = /(?:^|\n)=== TASK ===[ \t]*\n?$/;
@@ -88,7 +87,7 @@ export function orcaMailEnvelope(text) {
   if (lines[lines.length - 3] !== FOOTER || lines[lines.length - 2] !== "") return null;
   if (!last.startsWith(MAIL_TAIL) || !last.endsWith("]") || !last.slice(MAIL_TAIL.length, -1).trim()) return null;
   const inner = lines.slice(1, -3);
-  if (inner.some(line => HEADER_LIKE.test(line) || ONLY_BARS.test(line) || line.startsWith(MAIL_TAIL))) return null;
+  if (inner.some(line => HEADER_LIKE.test(line) || line === FOOTER || line.startsWith(MAIL_TAIL))) return null;
   return { matched: true, label, handle, kind, subject: lines[1].slice("Subject: ".length), body: inner.slice(1).join("\n") };
 }
 
@@ -180,24 +179,19 @@ export function classifyOrcaCommand(words, { env = process.env } = {}) {
   return { kind: "unknown", ...base };
 }
 
-const WORKER_ROLES = ["actor", "critic", "judge"];
+const WORKER_ROLES = ["actor", "critic", "judge", "reviewer"];
 
 export const orcaTarget = prep => {
   const target = prep?.agent ?? prep?.target ?? prep ?? {};
   return { provider: target.provider ?? null, model: target.model ?? null, effort: target.effort ?? null };
 };
 
-export function orcaLaunchArgv(prep, { worktree = "current", promptText = null, env = process.env } = {}) {
+export function orcaLaunchArgv(prep, { worktree = "current", env = process.env } = {}) {
   const { provider, model, effort } = orcaTarget(prep);
   if (!nonEmpty(provider)) throw new Error("the prepared call names no Orca provider");
   if (!nonEmpty(worktree)) throw new Error("the Orca worktree selector is empty");
   const tuning = [...(nonEmpty(model) ? ["--model", model] : []), ...(nonEmpty(effort) ? ["--effort", effort] : [])];
   const bin = orcaBinary(env);
-  if (prep.role === "reviewer") {
-    if (typeof promptText !== "string" || !promptText) throw new Error("a reviewer launch needs the exact prepared prompt bytes");
-    return { runner: "orca", surface: "chat", worktree,
-      argv: [bin, "agent", "launch", "--agent", provider, "--surface", "chat", "--worktree", worktree, ...tuning, "--prompt", promptText, "--json"] };
-  }
   if (!WORKER_ROLES.includes(prep.role)) throw new Error(`role ${prep.role} has no Orca launch surface`);
   if (!nonEmpty(prep.ws) || !isAbsolute(prep.ws)) throw new Error("a worker launch needs the absolute prepared workspace");
   return { runner: "orca", surface: "worker", worktree,

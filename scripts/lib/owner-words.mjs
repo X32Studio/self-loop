@@ -54,14 +54,19 @@ const uniqueMail = list => [...new Map(list.map(m => [[m.source, m.session, m.ev
 export const claudeOwnerText = row => claudeOwnerPrompt(row)?.text ?? null;
 
 const claudeNativeSession = (rows, file) => rows.find(r => r.type === "user" && r.sessionId)?.sessionId ?? basename(file, ".jsonl");
-const claudeAgent = (rows, workDirs, session) => rows.some(row => row.type === "session_meta" && row.source?.subagent)
-  || childFirstPrompt(rows.map(claudeOwnerText).find(text => text !== null) ?? "", workDirs, session, "claude").child;
-
-export const claudeAgentSession = (file, { workDirs = [] } = {}) => {
-  if (!existsSync(file)) return false;
-  const rows = rowsOf(file);
-  return claudeAgent(rows, workDirs, claudeNativeSession(rows, file));
+const claudeState = (rows, workDirs, session) => {
+  const firstPrompt = rows.map(claudeOwnerText).find(text => text !== null) ?? null;
+  const { child, proof } = childFirstPrompt(firstPrompt ?? "", workDirs, session, "claude");
+  return { agent: rows.some(row => row.type === "session_meta" && row.source?.subagent) || child, firstPrompt, proof };
 };
+const claudeAgent = (rows, workDirs, session) => claudeState(rows, workDirs, session).agent;
+
+export function claudeSessionState(file, { workDirs = [] } = {}) {
+  if (!existsSync(file)) return { agent: false, firstPrompt: null, proof: null };
+  const rows = rowsOf(file);
+  return claudeState(rows, workDirs, claudeNativeSession(rows, file));
+}
+export const claudeAgentSession = (file, opts) => claudeSessionState(file, opts).agent;
 
 export function claudeHookSession(input, projects, { workDirs = [] } = {}) {
   return Boolean(input?.session_id && input.cwd && inside(input.cwd, projects)

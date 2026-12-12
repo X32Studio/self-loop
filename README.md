@@ -13,7 +13,7 @@
   <b>English</b> · <a href="README.zh-CN.md">中文</a> · <a href="#3-minute-quick-start">Getting Started</a> · <a href="docs/MONO.md">Architecture</a> · <a href="docs/METHODOLOGY.md">Methodology</a> · <a href="SKILL.md">Skill Spec</a>
 </p>
 
-<sub>By <a href="https://x32studio.com">X32 Studio</a> · MIT Licensed · Zero Dependencies (Node.js &gt;= 22 + Git) · v0.9.16</sub>
+<sub>By <a href="https://x32studio.com">X32 Studio</a> · MIT Licensed · Zero Dependencies (Node.js &gt;= 22 + Git) · v0.9.17</sub>
 
 </div>
 
@@ -119,7 +119,7 @@ No API keys or network calls needed — watch records validation, trajectory ala
 ```bash
 git clone https://github.com/X32Studio/self-loop.git ~/tools/self-loop
 cd ~/tools/self-loop
-git checkout v0.9.16
+git checkout v0.9.17
 npm run demo
 ```
 

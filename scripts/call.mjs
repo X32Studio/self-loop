@@ -341,7 +341,7 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       ...(suiteReceipt ? { suiteReceipt } : {}) };
     if (prepare) {
       const nonce = createHash("sha256").update(`${ws}\n${now().toISOString()}\n${Math.random()}`).digest("hex").slice(0, 16);
-      const renderedPrompt = childPrompt({ id, nonce, wt, ws, text, runner: agent.runner });
+      const renderedPrompt = childPrompt({ id, nonce, wt, ws, text, runner: agent.runner, role });
       const manifest = `${JSON.stringify({ version: 2, ...ctx, nonce, preparedAt: now().getTime() }, null, 1)}\n`;
       const snapshot = preparationFile(cfg, ws);
       mkdirSync(dirname(snapshot), { recursive: true, mode: 0o700 });
@@ -350,7 +350,7 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       writeFileSync(join(ws, "child-prompt.md"), renderedPrompt);
       writeFileSync(join(ws, "call.json"), manifest);
       keep = true;
-      const launch = agent.runner === "orca" ? { ...orcaLaunchArgv(ctx, { worktree: "current", promptText: renderedPrompt }), cwd: process.cwd() } : null;
+      const launch = agent.runner === "orca" ? { ...orcaLaunchArgv(ctx, { worktree: "current" }), cwd: process.cwd() } : null;
       return { code: EXIT.done, message: launch ? `${id} prepared for an Orca child in ${ws}; from your registered Orca workspace run: call.mjs <config> launch --ws ${ws}, then: call.mjs <config> record --ws ${ws}`
         : `${id} prepared for a Paseo child in ${ws}; start it with child-prompt.md, then: call.mjs <config> record --ws ${ws}`,
         prepared: { id, ws, wt, nonce, prompt: renderedPrompt, target: { provider: agent.provider, model: agent.model ?? null, effort: agent.effort ?? null, ...(agent.adapter ? { adapter: agent.adapter } : {}) }, ...(launch ? { launch } : {}), ...(suiteReceipt ? { suiteReceipt } : {}) } };
@@ -440,9 +440,9 @@ export function readPrepared(cfg, ws) {
 
 export function launchCall(cfg, wsDir, { worktree = "current", cwd = process.cwd(), execFile, env = process.env, now = () => new Date() } = {}) {
   return guarded(() => {
-    const ws = resolve(wsDir), { ctx, expected, attested } = readPrepared(cfg, ws);
+    const ws = resolve(wsDir), { ctx, attested } = readPrepared(cfg, ws);
     if (ctx.agent?.runner !== "orca") throw new Stop(EXIT.usage, `${ctx.id} runs on ${ctx.agent?.runner}; call.mjs launch starts only a role whose runner is orca`);
-    const result = runOrcaLaunch({ prep: ctx, promptText: expected, snapshotPath: preparationFile(cfg, ws), cwd, worktree, execFile, env, now });
+    const result = runOrcaLaunch({ prep: ctx, snapshotPath: preparationFile(cfg, ws), cwd, worktree, execFile, env, now });
     if (!result.ok) throw new Stop(EXIT.failure, `${ctx.id} was not launched in Orca (${result.code}: ${result.reason}). ${result.recovery}`);
     if (!attested) {
       const manifest = join(ws, "call.json"), staged = `${manifest}.${process.pid}.tmp`;
@@ -513,7 +513,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
   const layoutText = readFileSync(DEFAULT_LAYOUT, "utf8");
   const visible = confined ? (isArchReviewer && wt ? [ws, wt] : [ws]) : [ws, wt, ...(role === "judge" ? cfg.sealed : [])];
   const audit = auditAccess(visible, run.events, confined
-    ? { cwd: run.cwd }
+    ? { cwd: run.cwd, allowOrcaCompleteOnly: agent.runner === "orca" }
     : { tools: null, cwd: run.cwd, forbidden: role === "judge" ? [cfg.records] : [cfg.records, ...cfg.sealed], stagedSuiteCommand: suiteReceipt?.command ?? null });
   const summary = { violations: audit.violations.length, denied: audit.denied.length, flags: audit.flags.length, unrecognized: audit.unrecognized };
   const reportFile = join(ws, "out", "report.md");
