@@ -3,6 +3,7 @@ import "./unbind-git.mjs";
 import { execFileSync, spawnSync } from "node:child_process";
 import { realpathSync } from "node:fs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
+import { pendingActorAppeals, topFields } from "./blockers.mjs";
 import { ciWord, parseRequired, requiredChecks } from "./check-runs.mjs";
 import { fetchCodeBuildRuns, resolveAwsRegion } from "./ci-codebuild.mjs";
 import {
@@ -232,27 +233,16 @@ export function receiptProblem(receipt, repo, full) {
   return null;
 }
 
-const REPORT_DELIMITER = "\n```\n\n## Report (verbatim)\n\n";
 const CLEAR_FIELD = /^(?:-|none)$/i;
 const PASSING_SUITE = /^[1-9]\d*\/0$/;
 const SHA = /^[0-9a-f]{40}$/;
-
-function reportBody(full) {
-  const boundary = full.indexOf(REPORT_DELIMITER);
-  return boundary < 0 ? full : full.slice(boundary + REPORT_DELIMITER.length);
-}
-
-function headerFields(report, name) {
-  return [...report.matchAll(new RegExp(`^${name}:[ \t]*(.*)$`, "gm"))].map(m => m[1].trim());
-}
 
 // D-0021, design/version-tip.md#the-protected-push
 export function judgeAccepted(handoff, { read, has }) {
   const round = String(handoff.round).padStart(4, "0");
   const file = `sealed/judge/${round}/${handoff.step}-${handoff.attempt}.md`;
   if (!has(handoff.record) || !handoff.files.includes(file) || !has(file)) return false;
-  const report = reportBody(read(file));
-  const verdict = headerFields(report, "VERDICT"), acceptance = headerFields(report, "ACCEPTANCE");
+  const { VERDICT: verdict, ACCEPTANCE: acceptance } = topFields(read(file), ["VERDICT", "ACCEPTANCE"]);
   return verdict.length === 1 && verdict[0] === "CONVERGED" && acceptance.length === 1 && acceptance[0] === "pass";
 }
 
@@ -267,9 +257,7 @@ export function criticConvergedAccepted(handoff, { read, has }) {
   if (!handoff.files.includes(file) || !has(file)) return false;
   const full = read(file);
   if (typeof full !== "string" || !full) return false;
-  const report = reportBody(full);
-  const verdict = headerFields(report, "VERDICT"), acceptance = headerFields(report, "ACCEPTANCE");
-  const disputes = headerFields(report, "DISPUTES"), opened = headerFields(report, "OPENED");
+  const { VERDICT: verdict, ACCEPTANCE: acceptance, DISPUTES: disputes, OPENED: opened } = topFields(full, ["VERDICT", "ACCEPTANCE", "DISPUTES", "OPENED"]);
   return verdict.length === 1 && (verdict[0] === "CONVERGED" || verdict[0] === "PASS")
     && acceptance.length === 1 && acceptance[0] === "pass"
     && disputes.length <= 1 && disputes.every(v => CLEAR_FIELD.test(v))
@@ -368,7 +356,7 @@ export function withVerifiedArchivedHistory(records, snap) {
   return finish({ ...snap, records, head: snapHead, revision: snap.revision ?? snapHead, files, read, ...(bytes ? { bytes } : {}), _withArchivedHistory: true });
 }
 
-// D-0009, D-0021, D-0064, design/version-tip.md#the-protected-push
+// D-0009, D-0021, D-0064, P-0030, design/version-tip.md#the-protected-push
 export function hasConvergence(repo, records, full, cfg = null) {
   const snap = withVerifiedArchivedHistory(records, recordsSnapshot(records));
   const { files, read } = snap;
@@ -380,8 +368,9 @@ export function hasConvergence(repo, records, full, cfg = null) {
     return row?.verdict === "CONVERGED" && handoffs.some(h => h.role === "judge" && h.product?.base === sha
       && h.round === row.round && h.phase === row.phase && judgeAccepted(h, { has: path => files.has(path), read }));
   };
+  const appeals = loopInfo.invalid ? [] : pendingActorAppeals({ handoffs, read, has: path => files.has(path), phase: loopInfo.phase });
   const criticJudged = sha => {
-    if (loopInfo.invalid) return false;
+    if (loopInfo.invalid || appeals.some(a => a.commit && (a.commit === sha || isAncestorFast(repo, a.commit, sha)))) return false;
     const phase = loopInfo.phase;
     const candidates = handoffs.filter(h => h.role === "critic"
       && (!phase || h.phase === phase)

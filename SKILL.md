@@ -83,7 +83,8 @@ node scripts/self-loop.mjs hooks install --records <dir>
   DISPUTES: -
   OPENED: -
   ```
-- **Invoke Judge ONLY when needed**: real Actor/Critic disputes (`DISPUTES:` non-empty), unresolved/open defects, non-independent Critic, held-out `sealed/` verification, `judge-frame` derivation review, or explicit owner request.
+- **Invoke Judge ONLY when needed**: real Actor/Critic disputes (`DISPUTES:` non-empty), an unsettled Actor `APPEAL:` or repeated Critic tail (`P-0030`), unresolved/open defects, non-independent Critic, held-out `sealed/` verification, `judge-frame` derivation review, or explicit owner request.
+- **Anti-nitpicking appeal & product-side lubrication (`P-0030`, `F-0026`)**: Critics attack without self-censoring; an Actor may appeal a contrived or disproportionate finding with a top-of-report `APPEAL: <class:id or ID, ...>` line plus an `## Appeals` section proposing product-side lubrication. `loop.mjs next` routes each unsettled appeal to an admitted Judge package (`--plan`/`--package`, D-0060; or tells the Lead to add one) and withholds convergence until a later code-ruling Judge hand-off (not a `judge-frame*` or `judge-comments*` meta call); header lines inside a matched fence (same character, at least the opener's length) and the recorded task (`task-lines:`) are never read as the report; `gated-push.mjs` refuses no-dispute Critic convergence on a commit containing an unsettled appealed commit. When `>= 2` consecutive Critic `CONTINUE` passes keep the same finding or class open with no code-ruling Judge, `next` recommends Judge arbitration. The Judge rules `KEEP` / `PRODUCT-LUBRICATE` / `SHELVED` / `REJECT`; `PRODUCT-LUBRICATE` and `REJECT` keep findings off `OPENED:`; a `PRODUCT-LUBRICATE` round converges only once its named remedy is in the ruled commit, otherwise it rules `CONTINUE` with the remedy as the Actor's to-do.
 - **Once-per-tree suite, checkpoint relay & `codeTree` reuse (D-0061, T6, F-0016, W-ee79c72dc0)**: `suite-green.mjs --relay` caches per-file green checkpoints under `.relay/<codeTree>/<runtimeKey>/` (or `SELF_LOOP_RELAY_DIR`) so retries execute only failed/unrun files and synthesize a full-tree green receipt; `VERSION`-only release tips reuse `codeTree`-equivalent suite and CI receipts; `pre-commit` fast-passes on `VERSION`/docs-only commits.
 - **Phase close & Owner interface**: run `reviewer-subtraction` (zero prose comments + every requirement retains mechanism & test), promote protected branches solely via `gated-push.mjs`, record lessons (`lessons/L-NNNN.md`), and quote `next`'s `Measures` header verbatim in the owner report. Batch owner-only decisions via `decisions.mjs validate|send|answer|replace` (intent batches `D-0031`: `1` initial + at most `1` follow-up per requirement per phase) and log unbatched owner reframes in `interventions/I-NNNN.md`.
 
@@ -117,7 +118,7 @@ node scripts/self-loop.mjs hooks install --records <dir>
 | Frame reviewer | report, `out/blueprint/F-NNNN.md`, `out/decisions.json` | First-principles FRAME/DIAGNOSIS/SUBTRACTION/ARCHITECTURE/DISTILL; default `>= 2` surfaces to `2–4` parallel packages; Management Zeroing |
 | Critic | `acceptance/` living domain suites, structured verdict header | White-box defect-class attacks + horizontal sweep (`< 500`L, `0` prose); emit `VERDICT`/`ACCEPTANCE`/`DISPUTES`/`OPENED`; delete redundant tests |
 | Actor | implementation, unit tests, `out/design/<area>.md` | Derive from requirements; Dual-Five Zeroing + horizontal grep sweep; T1 self-check (targeted tests, `0` prose, `G5` scope); subtract superseded code |
-| Judge | `out/report.md` (sealed), `out/public.md`, `out/decisions.json` | Neutral dispute arbitrator (not a rubber-stamp on clean Critic passes); rule KEEP/REJECT/GAP, BLOCKER/SHELVED, MERGE/RETIRE, GENERAL/HACK; drive `judge-frame` |
+| Judge | `out/report.md` (sealed), `out/public.md`, `out/decisions.json` | Neutral dispute arbitrator (not a rubber-stamp on clean Critic passes); rule KEEP/PRODUCT-LUBRICATE/REJECT/GAP (Actor `APPEAL:` and repeated Critic tails, `P-0030`), BLOCKER/SHELVED, MERGE/RETIRE, GENERAL/HACK; drive `judge-frame` |
 | Owner | purpose, vision, batched decisions | Never asked what an agent can determine or execute |
 
 ### Enforcement Ladder
@@ -150,7 +151,7 @@ A claim without its gate output on the exact commit you name is not made (detail
 - **Not for**: trivial one-off Q&A, throwaway prototypes, or single-line exploratory edits that need no durable records, parallel orchestration, or adversarial verification.
 - **Must Not**:
   - Never wait serially on Track 1 when orthogonal, file-disjoint authorized tracks can launch in parallel (run the Pre-Idle Anti-Serial Check first).
-  - Never run a redundant Judge on a clean independent Critic pass (`VERDICT: PASS` or `CONVERGED`, `ACCEPTANCE: pass`, `DISPUTES: -`, `OPENED: -`, `0` violations).
+  - Never run a redundant Judge on a clean independent Critic pass (`VERDICT: PASS` or `CONVERGED`, `ACCEPTANCE: pass`, `DISPUTES: -`, `OPENED: -`, `0` violations) unless an Actor `APPEAL:` on or below that commit is unsettled.
   - Never spawn `judge-comments` micro-audits on comment-free or deterministically lexed files.
   - Never ship a symptom fix without Dual-Five Technical Zeroing's whole-repo horizontal grep sweep (举一反三).
   - Never hardcode unavailable models or harnesses; always configure via `loop.json`.

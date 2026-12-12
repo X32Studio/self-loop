@@ -1,7 +1,7 @@
 {
   "classification": "INDEPENDENT PRODUCT ACCEPTANCE; archived abstract examples are reference only and were not rerun",
-  "contract": "self-loop-records@bd8a1ad:evidence/0012/admitted-time-budget/contracts.json",
-  "abstractSource": "self-loop-records@9a376ae:evidence/0011/time-budget-cases",
+  "contract": "D-0040",
+  "abstractSource": "P-0008",
   "abstractCount": 24,
   "mapping": [
     {

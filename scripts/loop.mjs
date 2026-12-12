@@ -12,9 +12,9 @@ import { ALARMS, currentStall, parseAlarms } from "./lib/alarms.mjs";
 import { evaluateAntiRotRatchet, formatAntiRotFindings, normalizeRatchetConfig } from "./lib/anti-rot-gate.mjs";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { collectArchFacts } from "./lib/arch-facts.mjs";
-import { blockerState as foldRulings, withStatus } from "./lib/blockers.mjs";
+import { blockerState as foldRulings, CRITIC_TAIL_THRESHOLD, escalatingCriticTail, isMetaJudgeStep, pendingActorAppeals, withStatus } from "./lib/blockers.mjs";
 import { FEATURE_EVENTS, inspectBlueprint } from "./lib/blueprint.mjs";
-import { advancingAction, ARCH_STEP, cadenceLines, cadenceOf, cadenceState, docAlignState, dueReason, JUDGE_FRAME_STEP, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
+import { advancingAction, ARCH_STEP, cadenceLines, cadenceOf, cadenceState, docAlignState, dueReason, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
 import { ciGreen, judgeAccepted, receiptMatches, withVerifiedArchivedHistory } from "./lib/ci.mjs";
 import { gatesOf } from "./lib/ci-receipt.mjs";
 import { command, env, evidencePrefix, gatherCommand, node, shell } from "./lib/commands.mjs";
@@ -90,7 +90,7 @@ function gateCommands(cfg, sha, round, managed) {
     suite: suiteCommand + " --command " + (suite ? shell(suite) : env("FULL_SUITE_COMMAND", "set the full suite command")) };
 }
 
-function convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords, prose, cadence, ssot, win, antiRotRatchet, fullDiag }) {
+function convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, actorAppeals, pending, openAlarms, checkRecords, prose, cadence, ssot, win, antiRotRatchet, fullDiag }) {
   const reasons = [];
   if (!frame) reasons.push(`phase frame (${HANDOFFS})`);
   if (win?.active) reasons.push(`open bounded window ${win.active.id} (${win.mode}) must be closed before phase convergence (${WINDOWS})`);
@@ -108,6 +108,7 @@ function convergence({ words, state, rows, cfg, target, integration, ci, suite, 
   const hasCriticConvergence = Boolean(criticCert);
   if (!hasJudgeConvergence && !hasCriticConvergence)
     reasons.push(`judge convergence or independent no-dispute critic PASS/CONVERGED ruling with a green suite count on ${target ?? "the integration SHA"} (${TRAJECTORY})`);
+  if (actorAppeals?.length) reasons.push(`unsettled actor appeals awaiting a code-ruling judge: ${actorAppeals.map(a => a.id).join(", ")} (${HANDOFFS}, P-0030)`);
   const blockers = blockerState(rows).open;
   if (blockers.length) reasons.push(`open blockers: ${blockers.join(", ")} (${TRAJECTORY})`);
   if (!openAlarms || openAlarms.length) reasons.push(`alarms with no matching diagnosis (${HANDOFFS}, ${TRAJECTORY})`);
@@ -223,7 +224,9 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   const actors = workers.filter(h => h.role === "actor");
   const critics = workers.filter(h => h.role === "critic");
   // D-0032, design/generative-engine-b.md#the-advancing-round
-  const judges = handoffs.filter(h => h.role === "judge" && !JUDGE_FRAME_STEP.test(h.step));
+  const judges = handoffs.filter(h => h.role === "judge" && !isMetaJudgeStep(h.step));
+  const actorAppeals = pendingActorAppeals({ handoffs, read: hist.read, has: path => hist.files.has(path), phase });
+  const criticTail = escalatingCriticTail({ handoffs, read: hist.read, has: path => hist.files.has(path), phase });
   const rulings = rows.filter(knownRuling);
   const integration = integrationOf(cfg, state, handoffs, rows);
   const { branch, branchHead, ancestor } = integration;
@@ -266,9 +269,10 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   const host = measured ?? hostLoad({ store: store ?? resolveOwnerStore({ env: process.env }), cfg });
   const full = !host.admits;
   const waiting = `Waiting on the host load: ${host.over.join("; ")}. No new heavy call (critic, actor, judge or suite) is suggested until the host is back within the bound (maxLoadRatio and minAvailableMemoryGB in the owner store's ${REGISTRY}; D-0025).`;
+  const mergeWait = "Waiting on the merge of the diverged heads: the judge runs on one integration SHA.";
   const callFor = (role, step = role, at = round) => {
     if (HEAVY_ROLES.includes(role) && full) return [waiting];
-    if (role === "judge" && !target) return ["Waiting on the merge of the diverged heads: the judge runs on one integration SHA."];
+    if (role === "judge" && !target) return [mergeWait];
     const task = join(cfg.workDir, "tasks", `${idOf(at, step)}.md`);
     const base = role === "judge" || (role === "reviewer" && ARCH_STEP.test(step) && target) ? ["--base", target] : [];
     const mode = step === role ? [] : ["--step", step];
@@ -299,6 +303,26 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   });
   const win = windowState({ windows: state.windows ?? parseWindows(state.read(WINDOWS), WINDOWS), handoffs, rows, phase, nextRound: round, read: hist.read, files: hist.files });
   const reconciled = state.files.some(path => /^plans\/PL-\d{4}\.md$/.test(path)) ? reconcilePlans(records, state.revision, phase, { host, base: target, now: clock.now }) : null;
+  const judgeFor = brief => {
+    if (full) return [waiting];
+    if (!target) return [mergeWait];
+    const packages = (reconciled?.plans ?? []).flatMap(({ plan, result }) => (result?.packages ?? [])
+      .filter(p => p.role === "judge" && p.status !== "done" && !isMetaJudgeStep(String(p.handoff).replace(/^R-\d{4}-/, "")))
+      .map(p => ({ ...p, plan: plan.id })));
+    const ready = packages.filter(p => p.status === "ready" && p.command);
+    const named = p => `${p.plan}/${p.id} (${p.handoff})`;
+    if (ready.length) return [`${brief} Write that into the task of an admitted judge package (${ready.map(named).join(", ")}) and run its call:`, ...ready.map(p => p.command)];
+    if (packages.length) return [`${brief} The judge package ${packages.map(p => `${named(p)} is ${p.status}${p.holds?.length ? `: ${p.holds.map(h => `${h.kind} ${h.target}; release: ${h.release}`).join(" · ")}` : ""}`).join("; ")}. Release its holds, then run the call plan.mjs ready prints.`,
+      ...[...new Set(packages.map(p => p.plan))].map(id => node("plan.mjs", "ready", "--records", records, "--plan", id))];
+    const unread = reconciled?.problem ? [reconciled.problem] : (reconciled?.plans ?? []).filter(p => !p.result).map(p => `${p.plan.id}: ${p.problem ?? p.errors.join("; ")}`);
+    if (unread.length) return [`${brief} A code judge call needs an admitted judge package (--plan and --package, D-0060), and the plans cannot be read: ${unread.join(" · ")}. Fix them, then run the judge call plan.mjs ready prints.`,
+      ...(reconciled?.problem ? [node("records-check.mjs", "--repo", records)] : reconciled.plans.filter(p => !p.result).map(p => node("plan.mjs", "ready", "--records", records, "--plan", p.plan.id)))];
+    const plan = reconciled?.plans.at(-1)?.plan.id ?? "PL-NNNN";
+    const task = join(cfg.workDir, "tasks", `${idOf(round, "judge-<word>")}.md`);
+    const prepare = isPreparedRunner(cfg.agents.judge?.runner) ? ["--prepare"] : [];
+    return [`${brief} No plan holds an open code judge package, and a code judge call needs --plan and --package (D-0060). Add a package to plans/${plan}.md with role: judge, handoff: ${idOf(round, "judge-<word>")}, files: (empty), write its task ${task}, check it with plan.mjs ready, then run:`,
+      node("call.mjs", config, "judge", "--round", round, "--step", "judge-<word>", "--base", target, "--plan", plan, "--package", "<judge-package>", "--task", task, ...prepare)];
+  };
   let metrics = null, metricsProblem = null;
   try { metrics = phaseMetrics(records, phase, { revision: state.revision, falseAlarms: false }); } catch (error) { metricsProblem = error.message; }
   const subtraction = handoffs.findLast(h => SUBTRACTION.test(h.step)) ?? null;
@@ -578,6 +602,12 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
       "Read the ruling and fill in its exact findings. The append reads the CI of the pushed SHA and saves the receipt; a CONVERGED row needs it green.",
       append + fields);
   }
+  if (actorAppeals.length)
+    action(`actor appeal awaiting neutral judge review: ${actorAppeals.map(a => `${a.id} appeals ${a.appeals.join(", ")}`).join("; ")}`,
+      `${actorAppeals.map(a => a.record).join(", ")}, P-0030`, ...judgeFor(`The judge task names each appeal (${actorAppeals.flatMap(a => a.appeals).join(", ")}) and rules it KEEP, PRODUCT-LUBRICATE, SHELVED or REJECT.`));
+  if (criticTail)
+    action(`critic repeated blocker tail (>= ${CRITIC_TAIL_THRESHOLD} consecutive CONTINUE without judge): ${criticTail.repeated.join(", ")} (${criticTail.critics.join(", ")}) — consider neutral judge review (KEEP/PRODUCT-LUBRICATE/SHELVED/REJECT) before adding defensive code`,
+      `${criticTail.records.join(", ")}, P-0030`, ...judgeFor(`The judge task names the repeated findings (${criticTail.repeated.join(", ")}) and screens them KEEP, PRODUCT-LUBRICATE, SHELVED or REJECT.`));
   if (alarmGateError) action(`the alarm gate cannot be computed: ${alarmGateError.message}`, `${TRAJECTORY}, ${HANDOFFS}`, node("records-check.mjs", "--repo", records));
   if (openAlarms?.length)
     action(`alarms need diagnosis: ${openAlarms.map(a => a.key).join(", ")}`, `${TRAJECTORY}, lib/diagnosis.mjs`,
@@ -615,7 +645,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   if (docAlign.enabled && (docAlign.overdue || docAlign.due))
     action(docAlign.overdue && !docAlign.deferredByWindow ? "doc-align-overdue: unrelated actor calls blocked (exit 7)" : "doc-align-due: periodic documentation & records hygiene due",
       "F-0020, lib/cadence.mjs, lib/call-gates.mjs", node("self-loop.mjs", "doc-align", "--config", config, "--apply"));
-  const reasons = convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win, antiRotRatchet: ratchetCfg.enabled ? antiRotRatchet : null, fullDiag });
+  const reasons = convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, actorAppeals, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win, antiRotRatchet: ratchetCfg.enabled ? antiRotRatchet : null, fullDiag });
   if (stallError) lines.splice(header, 0, "", `- the alarm ledger cannot be read: ${stallError.message} [${ALARMS}]`, `  ${node("records-check.mjs", "--repo", records)}`);
   if (stalled)
     lines.splice(header, 0, "", `- stall alarm raised ${stalled.time}: no recorded phase activity since ${stalled.since} (${stalled.source}) [${ALARMS}]`,

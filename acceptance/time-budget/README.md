@@ -1,6 +1,6 @@
 # Independent time-budget acceptance
 
-Contract: `self-loop-records@bd8a1ad:evidence/0012/admitted-time-budget/contracts.json`, amended by the external design ruling at `b6bd6a4`.
+Contract: `P-0008`, `D-0040`, `RECORDS.md`.
 See `cases.json` for every archived abstract scenario and TB-ADD-02..08, including explicit gaps.
 
 Run from product root with Node 24.21.0, after measuring load1 <= 14 and available memory >= 16 GiB:

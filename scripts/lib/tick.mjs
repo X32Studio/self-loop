@@ -6,10 +6,12 @@ import { idleSteps, integrationTarget, liveStall, nextLines, reconcilePlans, rec
 import { indexOfTree } from "../records-check.mjs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 import { ALARMS, recordAlarm, stallKey } from "./alarms.mjs";
+import { pendingActorAppeals, unsettledAppealFor } from "./blockers.mjs";
 import { addEvent, BLUEPRINT, FEATURE_EVENTS, inspectBlueprint, renderBlueprint } from "./blueprint.mjs";
 import { ownerAlarms } from "./blueprint-alarms.mjs";
 import { docAlignState } from "./cadence.mjs";
 import { criticConvergedAccepted, judgeAccepted, withVerifiedArchivedHistory } from "./ci.mjs";
+import { isAncestorFast } from "./dag.mjs";
 import { blobs, git, gitOk, regularFiles } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
 import { evaluateCertifiedWaveCoverage } from "./provenance.mjs";
@@ -51,7 +53,10 @@ export function reconcileBlueprintDone(recordsDir, { cfg = null, apply = false, 
     if (bp.failures.length) return { bp, events: [], skipped: "blueprint has existing failures" };
     const handoffs = has(HANDOFFS) ? parseHandoffs(read(HANDOFFS)) : [];
     const rows = has(TRAJECTORY) ? parseRows(read(TRAJECTORY)) : [];
-    const events = [];
+    const events = [], appealsByPhase = new Map();
+    const appealsOf = phase => appealsByPhase.get(phase) ?? appealsByPhase.set(phase, pendingActorAppeals({ handoffs, read: readHist, has: hasHist, phase })).get(phase);
+    const product = cfg?.product && existsSync(cfg.product) ? cfg.product : null;
+    const ancestor = product ? (a, b) => isAncestorFast(product, a, b) : null;
     for (const f of bp.features.values()) {
       if (["done", "retired"].includes(bp.latest.get(f.id)?.status)) continue;
       for (let i = handoffs.length - 1; i >= 0; i--) {
@@ -65,10 +70,11 @@ export function reconcileBlueprintDone(recordsDir, { cfg = null, apply = false, 
         } else if (h.role === "critic") {
           if (!criticConvergedAccepted(h, { has: hasHist, read: readHist })) continue;
           const certSha = h.product?.commit || h.product?.base || null;
+          if (unsettledAppealFor({ commit: certSha, isAncestor: ancestor, appeals: appealsOf(h.phase) })) continue;
           row = rows.findLast(r => r.role === "critic" && r.round === h.round && (r.verdict === "PASS" || r.verdict === "CONVERGED") && r.ciReceipt && (!certSha || r.commit === certSha || r.tip === certSha))
             ?? rows.findLast(r => r.role === "critic" && r.round === h.round && (r.verdict === "PASS" || r.verdict === "CONVERGED") && r.ciReceipt);
-          if (row && cfg?.product && existsSync(cfg.product)) {
-            const cov = evaluateCertifiedWaveCoverage({ repo: cfg.product, records: repo, snap: hist, revision: head, cfg, phase: h.phase, targetCommit: row.commit, targetRuling: row, judge: h, allHandoffs: handoffs, allRows: rows, requireActor: false });
+          if (row && product) {
+            const cov = evaluateCertifiedWaveCoverage({ repo: product, records: repo, snap: hist, revision: head, cfg, phase: h.phase, targetCommit: row.commit, targetRuling: row, judge: h, allHandoffs: handoffs, allRows: rows, requireActor: false });
             if (!cov.ok) row = null;
           }
         }

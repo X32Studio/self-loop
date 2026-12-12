@@ -50,6 +50,12 @@ defines each). A failure with no loss from that list is a known limit to list in
   changes add or change any other comment line, the hand-off is refused (exit 7) and nothing reaches the product.
   Deleting a comment always passes.
 
+Attack without self-censoring: the Actor may formally appeal a finding it judges contrived or better absorbed by
+product-side lubrication (`APPEAL:`, `P-0030`), and the neutral Judge rules it `KEEP`, `PRODUCT-LUBRICATE`, `SHELVED`
+or `REJECT`. Keep naming each finding on `OPENED:` with the same `class:id` or ID while it stays open: when the same
+finding (or class) stays open across consecutive `CONTINUE` passes with no code-ruling Judge in between, `loop.mjs next`
+recommends Judge arbitration before more defensive code is built.
+
 Your world states ground truth in the scenario shape; never implement the actor's ports or mirror its code. Model a
 dependency's output from its documented format and measured behaviour, with seeds.
 

@@ -3,7 +3,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { fakeGh, git, repo, scripts } from "./helpers.mjs";
+import { reconcileBlueprintDone } from "../lib/tick.mjs";
+import { commitAll, fakeGh, git, repo, scripts } from "./helpers.mjs";
 
 const feature = (n, fields = "", body = "") => `# F-000${n} 功能 ${n}
 
@@ -216,7 +217,7 @@ test("B5: the event's phase anchors the alarm when the feature header is moved",
   assert.match(run(records, "view").stdout.split("## 待处理")[1], /F-0001.*A1.*later/);
 });
 
-test("D-0064 T10: blueprint set --status done --round accepts independent no-dispute critic convergence and refuses disputed or same-model critics", () => {
+test("D-0064 T10: blueprint set --status done --round accepts independent no-dispute critic convergence and refuses disputed, same-model or appeal-covered critics until a code judge settles the appeal (AP-15)", () => {
   const product = repo({ "src/a.mjs": "export const a = 1;\n" });
   const baseSha = git(product, "rev-parse", "HEAD");
   writeFileSync(join(product, "src/a.mjs"), "export const a = 2;\n");
@@ -264,9 +265,60 @@ test("D-0064 T10: blueprint set --status done --round accepts independent no-dis
   writeFileSync(join(records, "metrics/handoffs.jsonl"), `${JSON.stringify(actorH)}\n${JSON.stringify(criticH("gemini-2.5-pro", 1))}\n`);
   assert.equal(set(records, "done", "--round", "R-0002-critic-a").status, 2);
 
-  writeFileSync(join(records, "metrics/handoffs.jsonl"), `${JSON.stringify(actorH)}\n${JSON.stringify(criticH("gemini-2.5-pro", 0))}\n`);
+  const lines = (...hs) => hs.map(h => `${JSON.stringify(h)}\n`).join("");
+  const judgeH = { ...criticH("gemini-2.5-pro"), id: "R-0002-judge", step: "judge", role: "judge", product: { base: criticSha, commit: criticSha }, record: "rounds/0002-judge.md", files: ["rounds/0002-judge.md"] };
+  writeFileSync(join(records, "rounds/0002-actor-a.md"), "# R-0002-actor-a\n\n## Report (verbatim)\n\nAPPEAL: gate:x\n");
+  writeFileSync(join(records, "metrics/handoffs.jsonl"), lines(actorH, criticH("gemini-2.5-pro", 0)));
+  const held = set(records, "done", "--round", "R-0002-critic-a");
+  assert.deepEqual([held.status, /R-0002-actor-a appeals gate:x/.test(held.stderr), existsSync(join(records, eventFile)), run(records, "status", "--phase", "A1").status], [2, true, false, 2]);
+
+  writeFileSync(join(records, "rounds/0002-judge.md"), "# R-0002-judge\n");
+  writeFileSync(join(records, "metrics/handoffs.jsonl"), lines(actorH, criticH("gemini-2.5-pro", 0), judgeH));
   const ok = set(records, "done", "--round", "R-0002-critic-a");
   assert.equal(ok.status, 0, ok.stderr + ok.stdout);
   assert.deepEqual(JSON.parse(ok.stdout).evidence, { round: "R-0002-critic-a", commit: criticSha, ci: ciPath });
   assert.equal(run(records, "status", "--phase", "A1").status, 0);
+
+  writeFileSync(join(records, "metrics/handoffs.jsonl"), lines({ ...actorH, product: { base: actorSha, commit: criticSha } }, criticH("gemini-2.5-pro", 0)));
+  const replay = run(records, "status", "--phase", "A1");
+  assert.deepEqual([replay.status, /R-0002-actor-a appeals \(gate:x\)/.test(replay.stderr)], [2, true]);
+  writeFileSync(join(records, "rounds/0003-critic-a.md"), "# R-0003-critic-a\n\n## Report (verbatim)\n\nVERDICT: CONTINUE\nOPENED: gate:y\n");
+  writeFileSync(join(records, "rounds/0003-actor-a.md"), "# R-0003-actor-a\n\n## Report (verbatim)\n\nAPPEAL: gate:y\n");
+  const laterActor = { ...actorH, id: "R-0003-actor-a", round: 3, record: "rounds/0003-actor-a.md", files: ["rounds/0003-actor-a.md"], product: { base: criticSha, commit: criticSha } };
+  writeFileSync(join(records, "metrics/handoffs.jsonl"), lines(criticH("gemini-2.5-pro", 0), { ...criticH("gemini-2.5-pro", 0), id: "R-0003-critic-a", round: 3, record: "rounds/0003-critic-a.md", files: ["rounds/0003-critic-a.md"] }, laterActor));
+  assert.deepEqual([run(records, "status", "--phase", "A1").status, set(records, "building", "--round", "R-0003-critic-a").status], [0, 0]);
+});
+
+test("reconcileBlueprintDone holds a critic-only done while an actor appeal covers the certified commit or an ancestor, and reconciles once a code judge settles it (AP-15)", () => {
+  const product = repo({ "src/a.mjs": "1\n" }), base = git(product, "rev-parse", "HEAD");
+  writeFileSync(join(product, "src/a.mjs"), "2\n");
+  const actorSha = commitAll(product, "actor");
+  writeFileSync(join(product, "src/a.test.mjs"), "3\n");
+  const criticSha = commitAll(product, "critic");
+  const hand = (role, step, from, to, model) => ({ id: `R-0002-${step}`, time: "2026-11-27T00:00:00Z", phase: "A1", round: 2, step, role, attempt: 1,
+    agent: { runner: "t3:antigravity", model, observedModel: model, observedModels: [model] }, view: base, product: { base: from, commit: to },
+    audit: { violations: 0 }, record: `rounds/0002-${step}.md`, files: [`rounds/0002-${step}.md`], features: ["F-0001"] });
+  const actor = hand("actor", "actor-a", base, actorSha, "gemini-2.5-flash"), critic = hand("critic", "critic-a", actorSha, criticSha, "gemini-2.5-pro");
+  const judge = hand("judge", "judge", criticSha, criticSha, "gemini-2.5-pro"), ci = "evidence/0002/ci.json";
+  const lines = (...hs) => hs.map(h => `${JSON.stringify(h)}\n`).join("");
+  const records = repo({
+    "blueprint/F-0001.md": feature(1),
+    "purpose/P-0001.md": purpose,
+    "loop.json": JSON.stringify({ product, phase: "A1", judgeIndependence: "model" }),
+    [ci]: JSON.stringify({ repository: "example/product", sha: criticSha, ci: "success", ok: true, missing: [], conclusions: { "github-actions/verify": "success" } }),
+    "rounds/0002-actor-a.md": "# R-0002-actor-a\n\n## Report (verbatim)\n\nAPPEAL: gate:x\n",
+    "rounds/0002-critic-a.md": "# R-0002-critic-a\n\n## Report (verbatim)\n\nVERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -\n",
+    "rounds/0002-judge.md": "# R-0002-judge\n",
+    "metrics/handoffs.jsonl": lines(actor, critic),
+    "metrics/trajectory.jsonl": `${JSON.stringify({ round: 2, phase: "A1", role: "critic", verdict: "PASS", commit: criticSha, suite: "5/0", ci: "success", ciReceipt: ci })}\n`,
+  });
+  const cfg = { product, phase: "A1", judgeIndependence: "model" };
+  const reconciled = withCfg => reconcileBlueprintDone(records, { cfg: withCfg }).events.map(e => [e.feature, e.evidence.round, e.evidence.commit]);
+  const held = reconciled(cfg);
+  writeFileSync(join(records, "metrics/handoffs.jsonl"), lines({ ...actor, product: { base: actorSha, commit: criticSha } }, critic));
+  commitAll(records, "exact appeal");
+  const heldOffline = reconciled(null);
+  writeFileSync(join(records, "metrics/handoffs.jsonl"), lines(actor, critic, judge));
+  commitAll(records, "judge settles");
+  assert.deepEqual([held, heldOffline, reconciled(cfg)], [[], [], [["F-0001", "R-0002-critic-a", criticSha]]]);
 });

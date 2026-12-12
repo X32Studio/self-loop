@@ -1,4 +1,4 @@
-// P-0011, P-0027, F-0023, D-0016, D-0058, D-0062, D-0064, D-0067, design/two-loop-rhythm.md#2, design/paseo-and-judge-policy.md#2
+// P-0011, P-0027, P-0030, F-0023, F-0026, D-0016, D-0058, D-0062, D-0064, D-0067, design/two-loop-rhythm.md#2, design/paseo-and-judge-policy.md#2, design/anti-nitpicking.md#the-window-state-leaf
 export const WINDOWS = "metrics/windows.jsonl";
 export const WINDOW_ID = /^W-\d{4}$/;
 export const MIN_HORIZON = 2;
@@ -7,20 +7,66 @@ export const CLOSE_VERDICTS = Object.freeze(["verified", "reframed", "retired"])
 export const windowAlarmKey = (phase, id) => `window-horizon:${phase}:${id}`;
 
 const SHA = /^[0-9a-f]{40}$/;
-const REPORT_DELIMITER = "\n```\n\n## Report (verbatim)\n\n";
 const CLEAR_FIELD = /^(?:-|none)$/i;
 const PASSING_SUITE = /^[1-9]\d*\/0$/;
 const pad = n => String(n).padStart(4, "0");
 const oneLine = s => typeof s === "string" && s.trim().length > 0 && !/[\r\n\t]/.test(s);
 const isoTime = s => typeof s === "string" && s.length > 0 && Number.isFinite(Date.parse(s));
+const FENCE = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+const REPORT_LINE = /^## Report \(verbatim\)[ \t]*$/;
+const UNCOUNTED_DELIMITER = "\n```\n\n## Report (verbatim)\n\n";
+const TOP_FIELD = /^[*_]{0,2}([A-Z][A-Z-]*)(?:[*_]{0,2}:|:[*_]{0,2})[ \t]*(.*?)\s*$/;
 
-function reportBody(full) {
-  const boundary = full.indexOf(REPORT_DELIMITER);
-  return boundary < 0 ? full : full.slice(boundary + REPORT_DELIMITER.length);
+function fenceAfter(fence, line) {
+  const m = FENCE.exec(line);
+  if (!m) return [fence, false];
+  const ch = m[1][0], len = m[1].length;
+  if (fence) return fence.ch === ch && len >= fence.len && !m[2].trim() ? [null, true] : [fence, false];
+  return ch === "`" && m[2].includes("`") ? [null, false] : [{ ch, len }, true];
 }
 
-function headerFields(report, name) {
-  return [...report.matchAll(new RegExp(`^${name}:[ \t]*(.*)$`, "gm"))].map(m => m[1].trim());
+function taskLines(lines) {
+  const at = lines.findIndex((line, i) => i > 0 && /^## /.test(line));
+  return { at, count: (at === -1 ? lines : lines.slice(0, at)).map(line => /^task-lines:\s*(.*?)\s*$/.exec(line)?.[1]).find(v => v !== undefined) };
+}
+
+function reportBody(text) {
+  const lines = text.split(/\r?\n/);
+  const { at, count } = taskLines(lines);
+  if (/^\d+$/.test(count ?? "") && lines[at] === "## Task (verbatim)" && lines[at + 1] === "") {
+    const [opened] = fenceAfter(null, lines[at + 2] ?? ""), close = at + 3 + Number(count);
+    if (opened && fenceAfter(opened, lines[close] ?? "")[1] && lines[close + 1] === "" && REPORT_LINE.test(lines[close + 2] ?? ""))
+      return lines.slice(lines[close + 3] === "" ? close + 4 : close + 3);
+  }
+  const boundary = text.indexOf(UNCOUNTED_DELIMITER);
+  if (boundary >= 0) return text.slice(boundary + UNCOUNTED_DELIMITER.length).split(/\r?\n/);
+  const heading = lines.findIndex(line => REPORT_LINE.test(line));
+  return heading === -1 ? lines : lines.slice(heading + 1);
+}
+
+function topFields(text, names) {
+  const found = Object.fromEntries(names.map(name => [name, []]));
+  const lines = reportBody(text), fenced = [];
+  let fence = null;
+  for (const line of lines) {
+    const [next, marker] = fenceAfter(fence, line);
+    fenced.push(marker || Boolean(fence)); fence = next;
+  }
+  const live = (from, to) => {
+    for (let i = from; i < to; i++) {
+      const m = !fenced[i] && TOP_FIELD.exec(lines[i]);
+      if (m && names.includes(m[1])) found[m[1]].push(m[2]);
+    }
+  };
+  const heading = lines.findIndex((line, i) => !fenced[i] && /^## /.test(line));
+  live(0, heading === -1 ? lines.length : heading);
+  const counted = taskLines(text.split(/\r?\n/)).count !== undefined;
+  if (heading === -1 || counted || !names.includes("VERDICT") || names.some(name => found[name].length)) return found;
+  let end = lines.length, start;
+  while (end > heading && !lines[end - 1].trim()) end--;
+  for (start = end; start > heading + 1 && !fenced[start - 1] && TOP_FIELD.test(lines[start - 1]);) start--;
+  live(start, end);
+  return found;
 }
 
 export function parseNoDisputeCritic(handoff, { read = null, has = null } = {}) {
@@ -35,9 +81,7 @@ export function parseNoDisputeCritic(handoff, { read = null, has = null } = {}) 
   if (!handoff.files.includes(file) || !checkHas(file)) return null;
   const full = read(file);
   if (typeof full !== "string" || !full) return null;
-  const report = reportBody(full);
-  const verdict = headerFields(report, "VERDICT"), acceptance = headerFields(report, "ACCEPTANCE");
-  const disputes = headerFields(report, "DISPUTES"), opened = headerFields(report, "OPENED");
+  const { VERDICT: verdict, ACCEPTANCE: acceptance, DISPUTES: disputes, OPENED: opened } = topFields(full, ["VERDICT", "ACCEPTANCE", "DISPUTES", "OPENED"]);
   const ok = verdict.length === 1 && (verdict[0] === "CONVERGED" || verdict[0] === "PASS")
     && acceptance.length === 1 && acceptance[0] === "pass"
     && disputes.length <= 1 && disputes.every(v => CLEAR_FIELD.test(v))

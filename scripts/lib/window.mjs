@@ -2,6 +2,7 @@
 import { existsSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, resolve } from "node:path";
 import { UsageError } from "./args.mjs";
+import { pendingActorAppeals } from "./blockers.mjs";
 import { JUDGE_FRAME_STEP } from "./cadence.mjs";
 import { criticContradictedByTrajectory, criticConvergedAccepted, receiptMatches, withVerifiedArchivedHistory } from "./ci.mjs";
 import { gatesOf, recordsLoop, rowReceiptProblem } from "./ci-receipt.mjs";
@@ -167,6 +168,8 @@ function verifyEvidence({ records, head, files, read, open, commit, handoffs, ro
         criticFailure ??= `window ${open.id} cannot close verified: critic ${ch.id} is not an independent no-dispute PASS/CONVERGED hand-off`;
         continue;
       }
+      const appeal = pendingActorAppeals({ handoffs, read: histRead, has: hasFile, phase: open.phase }).find(a => a.commit && (a.commit === commit || isAncestorFast(loop.product, a.commit, commit)));
+      if (appeal) { criticFailure ??= `window ${open.id} cannot close verified: unsettled actor appeal (${appeal.id}: ${appeal.appeals.join(", ")}) awaits judge review`; continue; }
       if (criticContradictedByTrajectory(phaseRows, ch, [commit, certSha, criticRow?.tip])) {
         criticFailure ??= `window ${open.id} cannot close verified: critic ${ch.id} is contradicted by a later trajectory ruling on ${commit}`;
         continue;

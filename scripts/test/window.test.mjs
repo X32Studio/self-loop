@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { EXIT } from "../call.mjs";
 import { UsageError } from "../lib/args.mjs";
+import { verbatimRecord } from "../lib/blockers.mjs";
+import { criticConvergedAccepted } from "../lib/ci.mjs";
 import { CLOSE_VERDICTS, closeWindow, defaultStartRound, openWindow, parseWindows, retireWindow, windowAlarmKey, WindowRefusalError, WINDOWS, windowState } from "../lib/window.mjs";
 import { isNoDisputeCriticHandoff, parseNoDisputeCritic } from "../lib/window-state.mjs";
 import { commitAll, git, makeHandoff, roomyStore, runNode, selfLoop, setup, temp, writeFiles } from "./helpers.mjs";
@@ -252,7 +254,7 @@ test("7. windowState recognizes role=critic verdicts and committed no-dispute cr
   assert.deepEqual([stContra.criticConverged, stContra.alarm?.key], [null, windowAlarmKey(PHASE, "W-0001")]);
 });
 
-test("8. defaultStartRound ignores round-less lead-patch entries; verified close admits independent no-dispute critic and modelVendors config", async () => {
+test("8. defaultStartRound ignores round-less lead-patch entries; verified close admits independent no-dispute critic and modelVendors config, refusing while an actor APPEAL covers an ancestor (AP-13)", async () => {
   const s = await setup({}, { gates: { require: ["github-actions/verify"] }, judgeIndependence: "vendor", modelVendors: { "custom-alpha": "alpha", "custom-beta": "beta" } });
   const { base, commit: actorSha } = commitProduct(s.product, "actor change");
   const { commit: lpSha } = commitProduct(s.product, "lead micro patch");
@@ -299,6 +301,13 @@ test("8. defaultStartRound ignores round-less lead-patch entries; verified close
 
   writeFiles(s.records, { "metrics/handoffs.jsonl": baseHandoffs + JSON.stringify(mkCriticEntry("custom-beta")) + "\n" });
   commitAll(s.records, "restore independent critic");
+  const actorRecord = "rounds/0010-actor.md", actorBody = readFileSync(join(s.records, actorRecord), "utf8");
+  writeFiles(s.records, { [actorRecord]: verbatimRecord(["# R-0010-actor", "", `phase: ${PHASE}`, `product: ${actorSha}`], "t", "APPEAL: bug:R10-1") });
+  commitAll(s.records, "actor appeal on an ancestor");
+  const appealed = winCli(["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", criticSha, "--config", writeConfig(s)]);
+  assert.deepEqual([appealed.status, /unsettled actor appeal \(R-0010-actor: bug:R10-1\)/.test(appealed.stderr)], [2, true], appealed.stderr);
+  writeFiles(s.records, { [actorRecord]: actorBody });
+  commitAll(s.records, "actor without appeal");
   const closed = winCli(["close", "--records", s.records, "--id", "W-0001", "--verdict", "verified", "--commit", criticSha, "--config", writeConfig(s), "--json"]);
   assert.deepEqual([closed.status, JSON.parse(closed.stdout).event.ciReceipt], [0, ciPath]);
 });
@@ -351,4 +360,36 @@ test("9. F-0023: window.mjs retire closes prior-phase windows cleanly, passes re
   assert.throws(() => retireWindow(bare.records, { id: "W-0001", note: "no phase" }), WindowRefusalError);
   assert.throws(() => retireWindow(bare.records, { id: "W-0001", currentPhase: "a1-r56", note: "same" }), WindowRefusalError);
   assert.equal(retireWindow(bare.records, { id: "W-0001", currentPhase: "s4", note: "explicit phase ok" }).event.verdict, "retired");
+});
+
+test("10. window status and protected-push convergence read the same top header of the real report (AP-11, AP-12, AP-14)", () => {
+  const win = [{ type: "open", id: "W-0001", phase: PHASE, startRound: 10, horizon: 3, goal: "g", invariants: ["Green"], openedAt: "2026-11-24T00:00:00Z", openedBy: "lead" }];
+  const sha = "b".repeat(40), PASS = "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -", HOLD = "VERDICT: CONTINUE\nACCEPTANCE: fail\nDISPUTES: x:1\nOPENED: x:1";
+  const rec = (task, report) => verbatimRecord(["# R-0011-critic", "", `phase: ${PHASE}`, `product: ${sha}`], task, report);
+  const fenced = (open, inner, close = open) => `${open}\n\`\`\`text\n${inner}\n\`\`\`\n${close}`;
+  const legacy = report => `# R-0011-critic\n\nphase: ${PHASE}\nproduct: ${sha}\n\n## Task (verbatim)\n\n\`\`\`text\n${HOLD}\n\`\`\`\n\n## Report (verbatim)\n\n${report}`;
+  for (const [label, text, want] of [
+    ["AP-12 task quotes a prior record", rec(`Prior ruling:\n\n${rec("t", HOLD)}`, PASS), true],
+    ["AP-11 four-backtick example in a later section", rec("t", `${PASS}\n\n## Prior\n\n${fenced("````markdown", HOLD, "````")}`), true],
+    ["four-backtick example in the header block", rec("t", `${PASS}\n\n${fenced("````", HOLD)}`), true],
+    ["tilde example in the header block", rec("t", `${PASS}\n\n${fenced("~~~~", HOLD)}`), true],
+    ["legacy record", `# R\n\n## Task (verbatim)\n\n\`\`\`text\n${HOLD}\n\`\`\`\n\n## Report (verbatim)\n\n${PASS}\n`, true],
+    ["task quotes a pass, report holds", rec(rec("t", PASS), HOLD), false],
+    ["second verdict in the header block", rec("t", `${PASS}\nVERDICT: CONTINUE`), false],
+    ["unfenced example in the header block", rec("t", `${PASS}\n\n${HOLD}`), false],
+    ["AP-14 four-space indented marker stays literal inside the fence", rec("t", `${PASS}\n\n\`\`\`\`text\n    \`\`\`\`\n${HOLD}\n\`\`\`\``), true],
+    ["AP-14 tab-indented marker stays literal inside the fence", rec("t", `${PASS}\n\n~~~text\n\t~~~\n${HOLD}\n~~~`), true],
+    ["three-space indented opener and closer bound the fence", rec("t", `${PASS}\n\n   \`\`\`text\n${HOLD}\n   \`\`\``), true],
+    ["three-space indented closer ends the fence before a live duplicate", rec("t", `${PASS}\n\n\`\`\`\`text\n${HOLD}\n   \`\`\`\`\nVERDICT: CONTINUE`), false],
+    ["modern record with an unfenced control pass under a later heading", rec("t", `No product ruling was issued.\n\n## Investigation\n\nControl fixture output:\n\n${PASS}`), false],
+    ["legacy bottom-verdict record", legacy(`Checked.\n\n## Verification\n\n1. tests 6, pass 6\n\n## Limits\n\n- none\n\n${PASS}\n`), true],
+    ["legacy record with a mid-body pass followed by prose", legacy(`Checked.\n\n## Investigation\n\n${PASS}\n\nThe control above is not a ruling.\n`), false],
+    ["legacy record with a trailing pass inside an open fence", legacy(`Checked.\n\n## Investigation\n\n\`\`\`text\n${PASS}\n`), false],
+    ["legacy record with a top hold and a trailing pass", legacy(`${HOLD}\n\n## Notes\n\n${PASS}\n`), false],
+  ]) {
+    const h = makeHandoff({ round: 11, phase: PHASE, step: "critic", role: "critic", product: { base: sha, commit: sha } });
+    const io = { read: p => (p === h.record ? text : ""), has: p => p === h.record };
+    const st = windowState({ windows: win, handoffs: [h], rows: [], phase: PHASE, read: io.read, files: [h.record] });
+    assert.deepEqual([Boolean(parseNoDisputeCritic(h, io)), criticConvergedAccepted(h, io), st.criticConverged?.id ?? null], [want, want, want ? h.id : null], label);
+  }
 });

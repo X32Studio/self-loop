@@ -1,5 +1,7 @@
 // F-0001, D-0009, D-0015, D-0016, D-0064, D-0067
 import { resolve } from "node:path";
+import { pendingActorAppeals, unsettledAppealFor } from "./blockers.mjs";
+import { isAncestorFast } from "./dag.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
 import { git, run } from "./git-plumbing.mjs";
 import { isNoDisputeCriticHandoff } from "./window-state.mjs";
@@ -181,6 +183,12 @@ function decisionNames(text, id) {
   return new RegExp(`(?<![\\w-])${id}(?![\\w-])`).test(text);
 }
 
+const appealsIn = (state, phase) => {
+  state.appeals ??= new Map();
+  if (!state.appeals.has(phase)) state.appeals.set(phase, pendingActorAppeals({ handoffs: state.handoffs ?? [], read: state.read, has: state.has, phase }));
+  return state.appeals.get(phase);
+};
+
 export function addEvent(state, event, { writing = false, line = null } = {}) {
   const { has, read, documents, features, latest, completed, referencedRounds, judgeHandoffs, screening } = state;
   const noteFinding = (rule, detail) => screening.push({ rule: `blueprint-${rule}`, path: FEATURE_EVENTS, detail, ...(line ? { line } : {}) });
@@ -218,6 +226,11 @@ export function addEvent(state, event, { writing = false, line = null } = {}) {
       const ruledCommit = round.role === "critic" ? (handoff.product?.commit ?? handoff.product?.base) : handoff.product?.base;
       if (status === "done" && ruledCommit !== evidence.commit)
         throw new Error(`${evidence.round} ruled on ${ruledCommit ?? "an unrecorded SHA"}, not ${evidence.commit}`);
+      const handoffIdx = (state.handoffs ?? []).indexOf(handoff);
+      const eligibleAppeals = writing || handoffIdx < 0 ? appealsIn(state, handoff.phase) : appealsIn(state, handoff.phase).filter(a => (state.handoffs ?? []).findIndex(h => h.id === a.id) <= handoffIdx);
+      const appeal = round.role === "critic" && status === "done" && unsettledAppealFor({ commit: ruledCommit, isAncestor: state.isAncestor, appeals: eligibleAppeals });
+      if (appeal)
+        throw new Error(`${evidence.round} certified ${ruledCommit}, which ${appeal.id} appeals (${appeal.appeals.join(", ")}) on ${appeal.commit} with no later code-ruling judge of the phase (P-0030); critic-only completion waits for that judge`);
       if (handoff.features && !handoff.features.includes(feature))
         throw new Error(`${evidence.round} did not name ${feature}`);
     }
@@ -253,8 +266,9 @@ export function inspectBlueprint(repo, { files, read, product, has, handoffs }) 
   catch (error) { failures.push({ rule: "handoff", path: HANDOFFS, detail: error.message }); handoffs = []; }
   const judgeHandoffs = new Map(handoffs.filter(h => h.role === "judge").map(h => [h.id, h]));
   const rulingHandoffs = new Map(handoffs.filter(h => h.role === "judge" || h.role === "critic").map(h => [h.id, h]));
+  const isAncestor = product?.product ? (a, b) => isAncestorFast(product.product, a, b) : null;
   const state = { features, purposes, documents, failures, screening, latest: new Map(), completed: new Map(),
-    referencedRounds: new Map(), judgeHandoffs, rulingHandoffs, has, read };
+    referencedRounds: new Map(), judgeHandoffs, rulingHandoffs, handoffs, isAncestor, has, read };
   const fail = (path, detail, line) => failures.push({ rule: path === FEATURE_EVENTS ? "feature-event" : "blueprint-feature", path, detail, ...(line ? { line } : {}) });
   for (const path of files) {
     const feature = FEATURE_FILE.exec(path);

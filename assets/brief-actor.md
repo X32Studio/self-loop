@@ -28,6 +28,26 @@ on a case id, name, size or constant.
 Never lower a model's reasoning or swap to a weaker model to meet a latency target. Prompts give the model facts, never a
 heuristic added after a failure. Real calls only within the bound in your prompt, raw answers saved per call.
 
+## Appeal instead of piling on defensive code (`P-0030`)
+When a Critic finding is nitpicking, contrived, or would need code complexity out of proportion to the loss it prevents,
+you may appeal it to the neutral Judge instead of building that code. Put the appeal in the report's top header (before
+the first `## ` heading, outside code fences), naming each finding by its `class:id` or bare finding ID, comma-separated:
+```
+APPEAL: glob:R76-1, F-0025-reviewer-realtime-read
+```
+`APPEAL: -` (or `none`, `n/a`, or no line) means no appeal. A line inside a fenced block is quoted, not live: a fence
+ends only at a closing run of the same character (backtick or tilde) at least as long as its opener, so quote
+triple-backtick examples inside a four-backtick or tilde fence. `call.mjs` records the task's line count (`task-lines:`),
+so a record quoted in your task never reads as your report. Add an `## Appeals` section: per finding, why it is
+contrived or disproportionate (reachability, the D-0018 loss it would cause, the code it would cost) and the product-side
+lubrication you propose instead (clear actionable error or recovery text, an explicit input contract, a safe default, or
+brief/UX guidance). An appeal is not a licence to skip a realistic loss. Until a later code-ruling Judge hand-off of the
+phase (not a `judge-frame*` or `judge-comments*` meta call) rules, `loop.mjs next` routes the appeal to an admitted
+Judge package (`--plan`/`--package`, D-0060) and withholds convergence, and an independent no-dispute Critic pass cannot
+certify a commit that contains the appealed one (`gated-push.mjs`). A `PRODUCT-LUBRICATE` ruling whose remedy is not yet
+in the product is your to-do for the next round; it is done when the named contract, error text, default or brief
+change is in the commit a later Judge or independent Critic certifies.
+
 ## Report (`out/report.md`)
-Module map; **Horizontal Sweep** table (sibling consumers/state machines/variants grepped, status: fixed / already aligned / out-of-scope); constraint numbers; targeted test counts as you ran them (plus the staged host `suite-receipt.json` counts when present), and for each failure whether the case is unfair
+Optional first line `APPEAL: <finding, ...>` (see above; the Judge also arbitrates `DISPUTES:` from the Critic). Module map; **Horizontal Sweep** table (sibling consumers/state machines/variants grepped, status: fixed / already aligned / out-of-scope); constraint numbers; targeted test counts as you ran them (plus the staged host `suite-receipt.json` counts when present), and for each failure whether the case is unfair
 and why; what you deleted; open questions for the owner, each with your recommendation (the judge or the lead decides whether they reach the owner).

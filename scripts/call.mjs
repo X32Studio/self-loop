@@ -12,8 +12,9 @@ import "./lib/unbind-git.mjs";
 import { auditAccess, canonical, eventsOf, FILE_TOOLS, serializeBoundedAudit } from "./audit-access.mjs";
 import { collectArchFacts, structuralBreaches } from "./lib/arch-facts.mjs";
 import { parseArgs } from "./lib/args.mjs";
+import { isMetaJudgeStep, verbatimRecord } from "./lib/blockers.mjs";
 import { taskFeatures } from "./lib/blueprint.mjs";
-import { ARCH_STEP, docAlignCadenceOf, JUDGE_FRAME_STEP } from "./lib/cadence.mjs";
+import { ARCH_STEP, docAlignCadenceOf } from "./lib/cadence.mjs";
 import { archBaselineFacts, lastOuterBaselineSha, refuseDocAlignOverdue, refuseExhaustedWindow, refuseOuterLoopOverdue, refuseUndiagnosed, refuseUndistilledOwnerWords, viewHandoffs } from "./lib/call-gates.mjs";
 import { node as nodeCommand } from "./lib/commands.mjs";
 import { addedProse, commentResolutions } from "./lib/comments.mjs";
@@ -47,8 +48,7 @@ export { PUBLIC_KINDS } from "./records-check.mjs";
 export { preparedIn } from "./lib/paseo-child.mjs";
 
 const QUOTED = new Set(["Backtests", "Evidence", "Blueprint evidence", "Sealed"]);
-const JUDGE_COMMENTS_STEP = /^judge-comments(?:-[a-z]+)*$/;
-const isMetaJudge = (role, step) => role === "judge" && (JUDGE_FRAME_STEP.test(step) || JUDGE_COMMENTS_STEP.test(step));
+const isMetaJudge = (role, step) => role === "judge" && isMetaJudgeStep(step);
 const requiresPlan = (role, step) => role !== "reviewer" && !isMetaJudge(role, step);
 const digest = text => createHash("sha256").update(text).digest("hex");
 const pad = n => String(n).padStart(4, "0");
@@ -618,7 +618,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
         const header = [`# ${id}`, "", `phase: ${phase}`, `role: ${role}`, `agent: ${agent.runner} ${agent.model ?? ""}`.trim(), `view: records@${view}`,
           `briefs: ${briefs.join(", ")}`, `product: ${product.base}${product.commit !== product.base ? ` -> ${product.commit}` : ""}`,
           `audit: ${summary.violations} violations, ${summary.denied} denied, ${summary.flags} flags (${tag}-audit.json)`, ""];
-        const full = [...header, "## Task (verbatim)", "", "```text", task.trim(), "```", "", "## Report (verbatim)", "", report.trim(), ""].join("\n");
+        const full = verbatimRecord(header, task, report);
         if (role === "judge") {
           const pub = join(ws, "out", "public.md");
           const text = existsSync(pub) ? readFileSync(pub, "utf8").trim() : "";

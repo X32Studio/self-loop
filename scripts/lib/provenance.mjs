@@ -3,7 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
-import { JUDGE_FRAME_STEP } from "./cadence.mjs";
+import { JUDGE_FRAME_STEP, pendingActorAppeals, unsettledAppealFor } from "./blockers.mjs";
 import { criticContradictedByTrajectory, criticConvergedAccepted, judgeAccepted, withVerifiedArchivedHistory } from "./ci.mjs";
 import { hasCommitFast, isAncestorFast, parentsOfFast } from "./dag.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
@@ -228,6 +228,9 @@ export function evaluateCertifiedWaveCoverage({
   const scopedRows = rows ?? (effPhase ? fullRows.filter(r => r.phase === effPhase) : fullRows);
   const accept = j => judgeAccepted(j, { has: p => fileSet.has(p), read: readFile });
   const acceptCritic = c => criticConvergedAccepted(c, { has: p => fileSet.has(p), read: readFile });
+  let appeals = null;
+  const convergedCritic = c => acceptCritic(c) && !unsettledAppealFor({ commit: c.product?.commit ?? c.product?.base, isAncestor: isAnc,
+    appeals: appeals ??= pendingActorAppeals({ handoffs: fullHandoffs, read: readFile, has: p => fileSet.has(p), phase: effPhase }) });
   const stopCommits = new Set([
     ...fullHandoffs.filter(h => (!effPhase || h.phase === effPhase) && (h.role === "actor" || h.role === "critic") && h.product?.commit && h.product.commit !== h.product.base && (!fileSet.size || fileSet.has(h.record))).map(h => h.product.commit),
     ...fullHandoffs.filter(h => (!effPhase || h.phase === effPhase) && isAttestedLeadPatch(h)).map(h => h.product.commit),
@@ -239,7 +242,7 @@ export function evaluateCertifiedWaveCoverage({
   const judgedCommit = effectiveJudgedCommit(repo, targetCommit, baseline, effLeadPaths, stopCommits);
   const resolvePolicies = makeHistoricalPolicyResolver({ records, revision: resolvedSnap?.head ?? revision, files: fileSet, allHandoffs: fullHandoffs, allRows: fullRows, currentPolicy: pol.policy });
   const priorCritics = scopedCritics.filter(ch => {
-    if (!acceptCritic(ch)) return false;
+    if (!convergedCritic(ch)) return false;
     const c = ch.product?.commit ?? ch.product?.base;
     return Boolean(c && c !== judgedCommit && isAnc(c, judgedCommit) && !criticContradictedByTrajectory(scopedRows, ch, [c]));
   });
@@ -253,7 +256,7 @@ export function evaluateCertifiedWaveCoverage({
   })] : scopedRows;
   const priorAccepted = (pj, pr, priors) => {
     if (pr.criticCertId) {
-      if (pj.role !== "critic" || pj.id !== pr.criticCertId || !acceptCritic(pj)) return false;
+      if (pj.role !== "critic" || pj.id !== pr.criticCertId || !convergedCritic(pj)) return false;
       const waveActors = unjudgedCoveringActors({ actors: scopedActors, targetCommit: pr.commit, priorConvergedCommits: priors, isAncestor: isAnc, baseline });
       if (sharedSessionActor(pj, waveActors)) return false;
       if (waveActors.some(a => !pj.product?.base || !isAnc(a.product.commit, pj.product.base))) return false;
@@ -325,12 +328,16 @@ function evaluateWaveGate({ repo, records, snap, handoffs, rows, windows, commit
     tipJudged = true;
     break;
   }
+  let appeals = null;
   if (!tipJudged) {
     const tipCritics = critics.filter(c =>
       c.product?.base === judgedCommit || c.product?.commit === judgedCommit
       || (judgedCommit !== full && (c.product?.base === full || c.product?.commit === full)));
     for (const ch of tipCritics) {
       if (!criticConvergedAccepted(ch, { has: p => snap.files.has(p), read: snap.read })) continue;
+      const appeal = unsettledAppealFor({ commit: ch.product?.commit ?? ch.product?.base, isAncestor: (a, b) => isAncestor(repo, a, b),
+        appeals: appeals ??= pendingActorAppeals({ handoffs, read: snap.read, has: p => snap.files.has(p), phase }) });
+      if (appeal) { judgeErrors.push(`critic ${ch.id} certifies a commit covered by unsettled actor appeal ${appeal.id} (${appeal.appeals.join(", ")}); a code-ruling judge settles it first (P-0030)`); continue; }
       if (criticContradictedByTrajectory(scopedRows, ch, [judgedCommit, full])) {
         judgeErrors.push(`trajectory row contradicts critic ${ch.id} on ${judgedCommit.slice(0, 12)}`);
         continue;

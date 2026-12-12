@@ -1,4 +1,5 @@
 // F-0003, F-0015, D-0064, D-0067, R-0054-reviewer-architecture
+import { pendingActorAppeals, unsettledAppealFor } from "./blockers.mjs";
 import { criticContradictedByTrajectory, criticConvergedAccepted, fullSha, withVerifiedArchivedHistory } from "./ci.mjs";
 import { isAncestorFast } from "./dag.mjs";
 import { git, gitOk, run } from "./git-plumbing.mjs";
@@ -100,6 +101,7 @@ export function certifiedCriticOn({ cfg, state, rows, actors, judges, critics, t
     try { committedBaseline = JSON.parse(rawLoop)?.provenanceBaseline ?? null; } catch { return null; }
   }
   const hasBaseline = SHA.test(cfg?.provenanceBaseline ?? committedBaseline ?? "");
+  let appeals = null;
   for (let i = critics.length - 1; i >= 0; i--) {
     const ch = critics[i];
     if (hasBaseline && !(ch.dispatch?.plan && PLAN_ID.test(ch.dispatch.plan) && files.has(`plans/${ch.dispatch.plan}.md`))) continue;
@@ -108,6 +110,8 @@ export function certifiedCriticOn({ cfg, state, rows, actors, judges, critics, t
     if (ch.product?.base && ch.product?.commit && ch.product.base !== ch.product.commit
       && !integration.ancestor(ch.product.base, ch.product.commit)) continue;
     if (!criticConvergedAccepted(ch, { has: path => files.has(path), read })) continue;
+    appeals ??= pendingActorAppeals({ handoffs: state.handoffs ?? [], read, has: path => files.has(path), phase: cfg?.phase ?? null });
+    if (unsettledAppealFor({ commit: certSha, isAncestor: integration.ancestor, appeals })) continue;
     if (criticContradictedByTrajectory(rows, ch, [certSha, target])) continue;
     const cov = evaluateCertifiedWaveCoverage({
       repo: cfg.product, records: cfg.records, snap: cfg?.records ? hist : null, revision: state.revision, files, read,

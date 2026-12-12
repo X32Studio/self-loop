@@ -1,11 +1,13 @@
-// R-0008-judge-frame, D-0064, D-0067, design/round9-b.md#one-ruling-one-transition
+// R-0008-judge-frame, D-0064, D-0067, P-0030, design/round9-b.md#one-ruling-one-transition
 import assert from "node:assert/strict";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { repo, scripts } from "./helpers.mjs";
-import { admit, blockerState, isRuling, readRuling, transition } from "../lib/blockers.mjs";
+import { commitAll, git, initGitRepo, makeHandoff, makeRecordsRepo, repo, roomyStore, scripts, setup, temp, writeFiles } from "./helpers.mjs";
+import { admit, blockerState, escalatingCriticTail, isMetaJudgeStep, isRuling, pendingActorAppeals, readAppeals, readRuling, reportBody, transition, verbatimRecord } from "../lib/blockers.mjs";
+import { parseHandoffs } from "../lib/handoff.mjs";
+import { hasConvergence } from "../lib/ci.mjs";
 import { blockerState as driver } from "../loop.mjs";
 import { alarms } from "../trajectory.mjs";
 const row = (round, fields = {}) => ({ round, phase: "v1", area: "core", role: "judge", verdict: "CONTINUE", ...fields });
@@ -88,4 +90,202 @@ test("D-0064 T10: isRuling and blockerState track OPENED/CLOSED/SHELVED/CARRIED 
   assert.equal(st2.get("scope:c1")?.status, "closed");
   assert.equal(st2.get("scope:c0")?.status, "shelved");
   assert.deepEqual(driver([criticOpen, criticClose]).open, []);
+});
+
+// P-0030, F-0026, design/anti-nitpicking.md#settlement
+const record = (header, report, task = "APPEAL: task:injected\nVERDICT: CONTINUE\nOPENED: task:injected") =>
+  `# R\n\nphase: v1\nproduct: ${"c".repeat(40)}\n${header}\n## Task (verbatim)\n\n\`\`\`text\n${task}\n\`\`\`\n\n## Report (verbatim)\n\n${report}\n`;
+const hand = (round, role, step, product = { base: "a".repeat(40), commit: "b".repeat(40) }, phase = "v1") =>
+  makeHandoff({ round, role, step, phase, product });
+const view = files => ({ read: p => files[p] ?? "", has: p => Object.hasOwn(files, p) });
+const stepsOf = (out, title) => {
+  const lines = out.split("\n"), at = lines.findIndex(line => line.startsWith(`- ${title}`));
+  assert.ok(at >= 0, out);
+  const end = lines.findIndex((line, i) => i > at && !line.startsWith("  "));
+  return lines.slice(at + 1, end === -1 ? undefined : end).map(line => line.trim());
+};
+const titles = ["actor appeal awaiting", "critic repeated blocker tail"];
+test("readAppeals: report body only, fenced code ignored, none forms, bare and class:id tokens", () => {
+  const parsed = readAppeals("r.md", record("", "# Title\nAPPEAL: bug:deep-glob (contrived), F-0025-reviewer-realtime-read, `gate:x`\n\n```text\nAPPEAL: fenced:1\n```\n## Appeals\nAPPEAL: section:1"));
+  assert.deepEqual([parsed.path, parsed.phase, parsed.sha, parsed.appeals], ["r.md", "v1", "c".repeat(40), ["bug:deep-glob", "F-0025-reviewer-realtime-read", "gate:x"]]);
+  for (const none of ["APPEAL: -", "APPEAL: none", "APPEAL: N/A", "APPEAL:", "# no header", "```\nAPPEAL: bug:1\n```"])
+    assert.deepEqual(readAppeals("r.md", record("", none)).appeals, [], none);
+  assert.deepEqual(readAppeals("out/report.md", "**APPEAL:** bug:1, bug:2\n").appeals, ["bug:1", "bug:2"]);
+  assert.deepEqual(readAppeals("r.md", "## Task (verbatim)\nAPPEAL: task:1\n## Report (verbatim)\nAPPEAL: -\n").appeals, []);
+});
+test("pendingActorAppeals: only a later code-ruling judge of the phase settles; judge-frame and other phases do not", () => {
+  const files = { "rounds/0002-actor.md": record("", "APPEAL: bug:x, F-0026-tail"), "rounds/0003-actor-b.md": record("", "APPEAL: -") };
+  const actor = hand(2, "actor", "actor"), quiet = hand(3, "actor", "actor-b");
+  const pending = hs => pendingActorAppeals({ handoffs: hs, ...view(files), phase: "v1" });
+  assert.deepEqual(pending([actor, quiet]), [{ id: "R-0002-actor", round: 2, record: "rounds/0002-actor.md", commit: "b".repeat(40), appeals: ["bug:x", "F-0026-tail"] }]);
+  assert.equal(pending([actor, hand(4, "judge", "judge-frame", null)]).length, 1);
+  assert.equal(pending([actor, hand(4, "judge", "judge-frame-x")]).length, 1);
+  assert.equal(pending([actor, hand(4, "judge", "judge-comments")]).length, 1);
+  assert.equal(pending([actor, hand(4, "judge", "judge-comments-prepush")]).length, 1);
+  assert.equal(pending([actor, hand(4, "judge", "judge", null)]).length, 1);
+  assert.equal(pending([actor, hand(4, "judge", "judge", undefined, "v2")]).length, 1);
+  assert.equal(pending([hand(1, "judge", "judge"), actor]).length, 1);
+  assert.deepEqual(pending([actor, hand(4, "judge", "judge")]), []);
+  assert.deepEqual(pendingActorAppeals({ handoffs: [actor], ...view(files), phase: "v2" }), []);
+  assert.deepEqual(pendingActorAppeals({ handoffs: [actor], read: () => "", has: () => false, phase: "v1" }), []);
+});
+test("escalatingCriticTail: fires on repeated bare id or shared class across consecutive CONTINUE critics; resets on PASS or code-ruling judge", () => {
+  const critic = (round, report) => [hand(round, "critic", `critic-c${round}`), `rounds/${String(round).padStart(4, "0")}-critic-c${round}.md`, report];
+  const tail = (...steps) => {
+    const files = {}, handoffs = [];
+    for (const s of steps) { if (Array.isArray(s)) { handoffs.push(s[0]); files[s[1]] = record("", s[2]); } else handoffs.push(s); }
+    return escalatingCriticTail({ handoffs, ...view(files), phase: "v1" });
+  };
+  const bare = r => critic(r, "VERDICT: CONTINUE\nOPENED: F-0025-reviewer-realtime-read\n## Blocking");
+  assert.equal(tail(bare(5)), null);
+  assert.deepEqual(tail(bare(5), bare(6)), { repeated: ["F-0025-reviewer-realtime-read"], critics: ["R-0005-critic-c5", "R-0006-critic-c6"], records: ["rounds/0005-critic-c5.md", "rounds/0006-critic-c6.md"], count: 2 });
+  assert.deepEqual(tail(critic(5, "VERDICT: CONTINUE\nOPENED: glob:brace"), critic(6, "VERDICT: CONTINUE\nOPENED: glob:nested, other:1")).repeated, ["glob:nested"]);
+  assert.deepEqual(tail(critic(5, "VERDICT: CONTINUE\nOPENED: x:F-1"), critic(6, "VERDICT: CONTINUE\nOPENED: F-1")).repeated, ["F-1"]);
+  assert.equal(tail(critic(5, "VERDICT: CONTINUE\nOPENED: a:1"), critic(6, "VERDICT: CONTINUE\nOPENED: b:2")), null);
+  assert.equal(tail(bare(5), critic(6, "VERDICT: PASS\nOPENED: -"), bare(7)), null);
+  assert.equal(tail(bare(5), hand(6, "judge", "judge"), bare(7)), null);
+  assert.equal(tail(bare(5), hand(6, "judge", "judge-frame", null), bare(7)).count, 2);
+  assert.equal(tail(bare(5), hand(6, "judge", "judge-comments"), bare(7)).count, 2);
+  assert.equal(tail(bare(5), bare(6), bare(7)).count, 3);
+  assert.equal(tail(critic(5, "```\nVERDICT: CONTINUE\nOPENED: a:1\n```"), critic(6, "VERDICT: CONTINUE\nOPENED: a:1")), null);
+  assert.equal(escalatingCriticTail({ handoffs: [bare(5)[0], bare(6)[0]], read: () => "", has: () => false, phase: "v1" }), null);
+  const sealedFiles = { "sealed/critic/0005/critic-c5-1.md": record("", "VERDICT: CONTINUE\nOPENED: a:1"), "sealed/critic/0006/critic-c6-1.md": record("", "VERDICT: CONTINUE\nOPENED: a:1") };
+  const sealedTail = [5, 6].map(r => ({ ...hand(r, "critic", `critic-c${r}`), files: [`rounds/000${r}-critic-c${r}.md`, `sealed/critic/000${r}/critic-c${r}-1.md`] }));
+  assert.equal(escalatingCriticTail({ handoffs: sealedTail, ...view(sealedFiles), phase: "v1" }).count, 2);
+});
+test("next routes active actor appeals and repeated critic tails to the judge and blocks convergence until a code ruling", async () => {
+  const s = await setup({}, { gates: { require: [], suite: "npm test" } });
+  const head = git(s.product, "rev-parse", "loop/s5"), product = { base: head, commit: head };
+  const base = readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8");
+  const next = (...steps) => {
+    for (const [h, text] of steps) writeFiles(s.records, { [h.record]: text });
+    writeFiles(s.records, { "metrics/handoffs.jsonl": base + steps.map(([h]) => JSON.stringify(h)).join("\n") + "\n" });
+    git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "rounds");
+    const config = join(s.dir, "loop.json");
+    writeFiles(s.dir, { "loop.json": JSON.stringify(s.cfg) });
+    const r = spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", config], { encoding: "utf8",
+      env: { ...process.env, SELF_LOOP_LOAD_DIR: temp("self-loop-load-"), SELF_LOOP_OWNER_STORE: roomyStore() } });
+    assert.equal(r.status, 0, r.stderr);
+    return r.stdout;
+  };
+  const actor = [makeHandoff({ round: 2, phase: "S5", role: "actor", step: "actor", product }), record("", "APPEAL: bug:x\n## Appeals\nproduct-side")];
+  const critic = r => [makeHandoff({ round: r, phase: "S5", role: "critic", step: `critic-${"xyz"[r % 3]}`, product }), record("", "VERDICT: CONTINUE\nOPENED: glob:R1")];
+  const frame = [makeHandoff({ round: 4, phase: "S5", role: "judge", step: "judge-frame", product: null }), record("", "VERDICT: CONTINUE")];
+  const ruled = [makeHandoff({ round: 5, phase: "S5", role: "judge", step: "judge", product }), record("", "VERDICT: CONTINUE")];
+  const open = next(actor, critic(3), frame, critic(6));
+  const appealLine = open.split("\n").find(line => line.includes("R-0002-actor appeals bug:x")) ?? "";
+  assert.ok(appealLine.startsWith("- actor appeal") && appealLine.endsWith("[rounds/0002-actor.md, P-0030]"), open);
+  assert.ok(open.includes("unsettled actor appeals"), open);
+  assert.ok(open.includes("glob:R1 (R-0003-critic-x, R-0006-critic-x)"), open);
+  assert.ok(open.includes("PRODUCT-LUBRICATE"), open);
+  for (const title of titles) assert.ok(!stepsOf(open, title).some(step => /call\.mjs.* judge --round/.test(step) && !/--plan PL-\S+ --package/.test(step)), title);
+  const settled = next(actor, critic(3), frame, ruled, critic(6));
+  for (const marker of ["actor appeal", "unsettled actor", "critic repeated"]) assert.ok(!settled.includes(marker), marker);
+});
+test("hasConvergence: an unsettled actor appeal on or below the certified commit blocks no-dispute critic convergence until a code-ruling judge", () => {
+  const product = initGitRepo({ "a.txt": "1\n" }), init = git(product, "rev-parse", "HEAD");
+  writeFiles(product, { "a.txt": "2\n" });
+  const sha = commitAll(product, "actor");
+  const ag = model => ({ runner: "paseo:codex", model, observedModel: model, observedModels: [model], session: model });
+  const actor = makeHandoff({ round: 1, phase: "S5", role: "actor", step: "actor", product: { base: init, commit: sha }, agent: { ...ag("gemini-2.5-flash"), runner: "paseo:better-paseo-antigravity" } });
+  const critic = makeHandoff({ round: 2, phase: "S5", role: "critic", step: "critic", product: { base: sha, commit: sha }, agent: ag("gpt-5.4") });
+  const judge = (step, p) => makeHandoff({ round: 3, phase: "S5", role: "judge", step, product: p });
+  const converged = (appeal, ...extra) => {
+    const { records } = makeRecordsRepo({
+      "rounds/0001-actor.md": record("", `APPEAL: ${appeal}`), "rounds/0002-critic.md": record("", "VERDICT: PASS\nACCEPTANCE: pass\nDISPUTES: -\nOPENED: -"),
+      ...Object.fromEntries(extra.map(h => [h.record, record("", "VERDICT: CONTINUE")])),
+      "metrics/handoffs.jsonl": [actor, critic, ...extra].map(h => JSON.stringify(h)).join("\n") + "\n", "metrics/trajectory.jsonl": "",
+    }, { loop: { product, records: ".", workDir: temp("work-"), phase: "S5", briefs: {}, agents: {}, protected: ["main"], gates: { require: [] } }, storeName: "product" });
+    return hasConvergence(product, records, sha);
+  };
+  assert.equal(converged("-"), true);
+  assert.equal(converged("bug:x"), false);
+  assert.equal(converged("bug:x", judge("judge-frame", null)), false);
+  assert.equal(converged("bug:x", judge("judge-comments", { base: sha, commit: sha })), false);
+  assert.equal(converged("bug:x", judge("judge", { base: sha, commit: sha })), true);
+});
+// R-0079-critic-cert-appeal, D-0060
+test("isMetaJudgeStep: judge-frame and judge-comments steps are meta calls; any other judge step is a code ruling", () => {
+  for (const step of ["judge-frame", "judge-frame-x", "judge-comments", "judge-comments-prepush"]) assert.equal(isMetaJudgeStep(step), true, step);
+  for (const step of ["judge", "judge-cov", "judge-framework", "judge-commentsx", undefined]) assert.equal(isMetaJudgeStep(step), false, String(step));
+});
+test("flow: a report quotes header examples inside a longer backtick or a tilde fence; loss: false-verdict; only a closer of the same character and at least the opener's length ends a fence (AP-06, AP-07)", () => {
+  const inner = "```text\nAPPEAL: bug:quoted\nVERDICT: CONTINUE\nOPENED: a:1\n```";
+  for (const [open, close] of [["````markdown", "````"], ["~~~markdown", "~~~"], ["~~~~", "~~~~~"], ["````", "`````"]]) {
+    const quoted = `${open}\n${inner}\n${close}`;
+    assert.deepEqual(readAppeals("r.md", record("", `APPEAL: -\n\n${quoted}\n`)).appeals, [], open);
+    assert.deepEqual(readAppeals("r.md", record("", `${quoted}\nAPPEAL: bug:real\n`)).appeals, ["bug:real"], open);
+    const critic = r => [hand(r, "critic", `critic-c${r}`), `rounds/000${r}-critic-c${r}.md`];
+    const [c5, c6] = [critic(5), critic(6)];
+    const files = { [c5[1]]: record("", "VERDICT: CONTINUE\nOPENED: a:1"), [c6[1]]: record("", `${quoted}\nVERDICT: PASS\nOPENED: -`) };
+    assert.equal(escalatingCriticTail({ handoffs: [c5[0], c6[0]], ...view(files), phase: "v1" }), null, open);
+    const ruled = readRuling("r.md", `# Judge\nphase: v1\n\n## Public report\n${quoted}\nOPENED: real:1\nCLOSED: -\n`);
+    assert.deepEqual(ruled.fields.opened, ["real:1"], open);
+  }
+  assert.deepEqual(readAppeals("r.md", record("", "````\n```\n```\nAPPEAL: bug:still-fenced\n````\nAPPEAL: -")).appeals, []);
+  assert.deepEqual(readAppeals("r.md", record("", "``` not `a` fence\nAPPEAL: bug:open")).appeals, ["bug:open"]);
+});
+test("flow: the task quotes a prior record with its own report heading; loss: false-verdict; task-lines bounds the task and legacy records keep their reading (AP-08)", () => {
+  const prior = "# R-0001-actor\n\n## Task (verbatim)\n\n```text\nold\n```\n\n## Report (verbatim)\n\nAPPEAL: old:1\nVERDICT: CONTINUE\nOPENED: old:1\n";
+  const head = ["# R-0002-actor", "", "phase: v1", `product: ${"c".repeat(40)}`, ""];
+  const quiet = verbatimRecord(head, `features: F-0026\nContext:\n\n${prior}`, "APPEAL: -\nVERDICT: PASS\nOPENED: -");
+  assert.deepEqual(readAppeals("r.md", quiet).appeals, []);
+  assert.deepEqual(readRuling("r.md", quiet).fields.opened, []);
+  assert.match(reportBody(quiet), /^APPEAL: -\nVERDICT: PASS/);
+  assert.deepEqual(readAppeals("r.md", verbatimRecord(head, `APPEAL: -\n${prior}`, "APPEAL: bug:new")).appeals, ["bug:new"]);
+  const tampered = quiet.replace(/^task-lines: \d+$/m, "task-lines: 2");
+  assert.equal(reportBody(tampered), reportBody(quiet.replace(/^task-lines: \d+\n/m, "")));
+  assert.deepEqual(readAppeals("r.md", record("", "APPEAL: legacy:1")).appeals, ["legacy:1"]);
+});
+test("flow: real call.mjs hand-offs record a quoted prior record and a judge-comments review; loss: false-verdict; neither reaches or settles an appeal (AP-08, AP-09)", async () => {
+  const prior = "# R-0001-actor\n\n## Task (verbatim)\n\n```text\nold\n```\n\n## Report (verbatim)\n\nAPPEAL: old:1\n";
+  const s = await setup({ actor: [{ report: "APPEAL: -\n\nNo appeal." }, { report: "APPEAL: bug:x" }], judge: [{ report: "VERDICT: CONTINUE" }] });
+  const handoffs = () => parseHandoffs(readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8"));
+  const files = { read: p => readFileSync(join(s.records, p), "utf8"), has: () => true };
+  assert.equal(s.run("actor", { round: 2, task: `features: F-0001\nContext:\n\n${prior}\n` }).code, 0);
+  const quoted = handoffs().at(-1);
+  assert.deepEqual(readAppeals(quoted.record, files.read(quoted.record)).appeals, []);
+  assert.equal(s.run("actor", { round: 3 }).code, 0);
+  assert.equal(s.run("judge", { round: 4, step: "judge-comments" }).code, 0);
+  assert.ok(handoffs().at(-1).product?.base);
+  assert.deepEqual(pendingActorAppeals({ handoffs: handoffs(), ...files, phase: "S5" }).map(a => [a.id, a.appeals]), [["R-0003-actor", ["bug:x"]]]);
+});
+test("flow: the lead follows the appeal and tail judge actions; loss: wrong-result; next names an admissible --plan/--package judge call (AP-10)", async () => {
+  const env = { ...process.env, SELF_LOOP_LOAD_DIR: temp("self-loop-load-"), SELF_LOOP_OWNER_STORE: roomyStore() };
+  const start = async overrides => {
+    const s = await setup({}, { gates: { require: [], suite: "npm test" }, ...overrides });
+    const head = git(s.product, "rev-parse", "loop/s5"), product = { base: head, commit: head };
+    const rows = [[makeHandoff({ round: 2, phase: "S5", role: "actor", step: "actor", product }), "APPEAL: bug:x"],
+      ...[3, 4].map(r => [makeHandoff({ round: r, phase: "S5", role: "critic", step: `critic-${"xyz"[r % 3]}`, product }), "VERDICT: CONTINUE\nOPENED: glob:R1"])];
+    writeFiles(s.records, { ...Object.fromEntries(rows.map(([h, text]) => [h.record, record("", text)])), "loop.json": JSON.stringify({ ...s.cfg, records: "." }),
+      "metrics/handoffs.jsonl": readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8") + rows.map(([h]) => JSON.stringify(h)).join("\n") + "\n" });
+    git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "rounds");
+    return { s, next: () => spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", join(s.records, "loop.json")], { encoding: "utf8", env }).stdout };
+  };
+  const { s, next } = await start({});
+  for (const title of titles) assert.ok(stepsOf(next(), title).some(step => /R-0001-judge\) is waiting: task /.test(step)), title);
+  writeFiles(s.cfg.workDir, { "tasks/R-0001-judge.md": "features: F-0001\nRule the appeal.\n" });
+  const ready = next();
+  for (const title of titles) {
+    const command = stepsOf(ready, title).find(step => step.includes("call.mjs"));
+    assert.match(command, / judge --round 1 --step judge --base [0-9a-f]{40} --plan PL-0002 --package judge --task /);
+    const dry = cmd => spawnSync("bash", ["-c", `${cmd} --dry-run`], { encoding: "utf8", env: { ...env, HOME: temp("self-loop-home-") } });
+    assert.equal(dry(command).status, 0, dry(command).stderr);
+    assert.equal(dry(command.replace(/ --plan \S+ --package \S+/, "")).status, 7);
+  }
+  const bare = await start({ plans: false });
+  for (const title of titles) assert.match(stepsOf(bare.next(), title).at(-1), / judge --round \d+ --step 'judge-<word>' --base [0-9a-f]{40} --plan PL-NNNN --package '<judge-package>' --task /);
+});
+test("flow: an actor documents an unfenced APPEAL example under a later heading of a modern or legacy record; loss: false-verdict; APPEAL is read from the first section only and never routes", () => {
+  const head = ["# R-0002-actor", "", "phase: v1", `product: ${"b".repeat(40)}`];
+  const example = "Changed the fixture.\n\n## Verification\n\nNo appeal was filed. Expected fixture output:\n\nAPPEAL: bug:fixture-example\n\nDone.";
+  const modern = verbatimRecord(head, "features: F-0026\nFix the fixture.", example);
+  const legacy = record("", example);
+  const filed = verbatimRecord(head, "t", "APPEAL: bug:real\n\n## Appeals\n\nAPPEAL: bug:fixture-example");
+  const fenced = verbatimRecord(head, "t", "Changed.\n\n## Verification\n\n~~~text\nAPPEAL: bug:fixture-example\n~~~");
+  for (const [label, text, want] of [["modern", modern, []], ["legacy", legacy, []], ["trailing legacy", `${legacy}\nAPPEAL: bug:tail\n`, []], ["fenced", fenced, []], ["filed", filed, ["bug:real"]]]) {
+    assert.deepEqual(readAppeals("rounds/0002-actor.md", text).appeals, want, label);
+    const pending = pendingActorAppeals({ handoffs: [hand(2, "actor", "actor")], ...view({ "rounds/0002-actor.md": text }), phase: "v1" });
+    assert.deepEqual(pending.flatMap(a => a.appeals), want, label);
+  }
 });

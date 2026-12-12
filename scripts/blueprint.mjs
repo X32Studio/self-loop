@@ -6,6 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { addEvent, FEATURE_EVENTS, FEATURE_ID, inspectBlueprint, parseRoundRef, renderBlueprint, STATUSES } from "./lib/blueprint.mjs";
 import { ownerAlarms, phaseMoveAlarms } from "./lib/blueprint-alarms.mjs";
+import { unsettledAppealFor } from "./lib/blockers.mjs";
 import { criticConvergedAccepted } from "./lib/ci.mjs";
 import { notGreen, readCi, recordsLoop } from "./lib/ci-receipt.mjs";
 import { isAncestorFast } from "./lib/dag.mjs";
@@ -57,6 +58,11 @@ function roundEvidence(repo, round) {
   let rawLoop = null, loop = null;
   try { if (has("loop.json")) rawLoop = JSON.parse(read("loop.json")); } catch {}
   try { loop = recordsLoop(repo); } catch {}
+  const certified = certSha ?? row.commit;
+  const appeal = unsettledAppealFor({ handoffs, read, has, phase: handoff.phase, commit: certified,
+    isAncestor: loop?.product ? (a, b) => isAncestorFast(loop.product, a, b) : null });
+  if (appeal)
+    return { problem: `done --round ${round} waits for neutral review: ${appeal.id} appeals ${appeal.appeals.join(", ")} on ${appeal.commit.slice(0, 12)}, which ${round}'s certified ${certified.slice(0, 12)} contains, and no later code-ruling judge of the phase has settled it (P-0030); record the judge call (call.mjs ... judge --step judge-<word>) first` };
   if (loop?.product) {
     if (handoff.product?.base && handoff.product?.commit && handoff.product.base !== handoff.product.commit
       && !isAncestorFast(loop.product, handoff.product.base, handoff.product.commit))
