@@ -12,7 +12,7 @@ import { revokeForceLease } from "./lib/force-lease.mjs";
 import { claudeAgentSession, claudeHookSession, pendingKey, pendingOwnerPrompts, projectRoots, syncPromptSession } from "./lib/owner-words.mjs";
 import { loadHookStore, matchHookProduct } from "./lib/registry.mjs";
 import { recordsWorkDirs, settleDeferredTurn } from "./owner-words.mjs";
-import { openWords } from "./records-check.mjs";
+import { ownerTree } from "./records-check.mjs";
 
 const ownerWordsPath = fileURLToPath(new URL("./owner-words.mjs", import.meta.url));
 const ownerWordsCommand = "node '" + ownerWordsPath.replaceAll("'", "'\"'\"'") + "'";
@@ -42,7 +42,7 @@ export function sessionOpenWords(input, { records, projects, harness = null, wor
   if (isAg) try { settleDeferredTurn(records, sessionId, input.transcriptPath, { holdTimedGrant: true }); }
   catch (error) { warn(`word-gate: could not settle a deferred wakeup: ${error.message}`); }
   let open = [], pending = [];
-  try { open = openWords(records).filter(w => w.session === sessionId); }
+  try { open = ownerTree(records).unacknowledged.filter(w => w.session === sessionId); }
   catch (error) { warn(`word-gate: could not read committed words: ${error.message}`); }
   try { pending = pendingOwnerPrompts(records, sessionId); }
   catch (error) { warn(`word-gate: could not read pending captures: ${error.message}`); }
@@ -53,7 +53,7 @@ export function reason(open, pending = []) {
   const waiting = pending.length ? `word-gate: pending transcript confirmation for ${pending.map(p => `${pendingKey(p)} ${JSON.stringify(p.text.slice(0, 80))}`).join(", ")}. Run ${ownerWordsCommand} sync --records <records> --project <projects> once the transcript is available, or use ${ownerWordsCommand} pending --discard <key> --records <records> --note "<why>" to archive an unresolved capture.` : "";
   if (!open.length) return waiting;
   const list = open.map(w => `${w.id} 「${w.text.replace(/\s+/g, " ").slice(0, 80)}${w.text.length > 80 ? "…" : ""}」`).join("; ");
-  return `${waiting ? waiting + " " : ""}word-gate: the owner's words of this session are not settled: ${list}. Before ending the turn: reflect on them against the records (purpose, blueprint, decisions, design); derive what they change (extend, prune, integrate into one whole); write the distillation into a record that cites each ID (a purpose record's words: line, a decision, a blueprint feature, an intervention, a lesson or an extra record kind with settlesOwnerWords enabled); and bring any value judgement to the owner with a recommendation. A plain go-ahead or a status question is settled with: ${ownerWordsCommand} mark --records <records> --id <W-id> --as routine --note "<why>".`;
+  return `${waiting ? waiting + " " : ""}word-gate: the owner's words of this session are not settled: ${list}. Record receipt with ${ownerWordsCommand} intake --records <records> --ids ${open.map(w => w.id).join(",")}. For a routine check-in use ${ownerWordsCommand} mark --records <records> --id <W-id> --as routine --note "<why>".`;
 }
 
 function gateStateFile(sessionId) {

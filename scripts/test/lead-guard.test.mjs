@@ -10,7 +10,7 @@ import { hasNoisyWatchCommand, productCode, refusal } from "../lead-guard.mjs";
 import { extractStructuredToolPaths, extractToolPaths } from "../lib/antigravity.mjs";
 import { antigravitySessionState } from "../lib/antigravity-words.mjs";
 import { commonGitDir } from "../lib/path-canonical.mjs";
-import { git, repo, scripts, temp } from "./helpers.mjs";
+import { git, loopProduct, ownerStore, repo, scripts, temp } from "./helpers.mjs";
 
 function setup() {
   const product = repo({ "src/a.js": "x\n", "docs/PRODUCT.md": "p\n", "AGENTS.md": "a\n" });
@@ -366,4 +366,22 @@ test("P-0024/TB-15: Lead blocks gh run watch and gh workflow run --watch/-w with
   assert.equal(bash("gh workflow run ci.yml -w", { cwd: s.wt }), null);
   assert.equal(bash("gh run watch 12345", { agent_id: "subagent-1" }), null);
   assert.equal(agRun("gh run watch 12345", { parentConversationId: "lead-parent" }), null);
+});
+
+test("roleBoundaries scopes strict Lead writes to each configured workDir, including relative roots", () => {
+  const a = loopProduct({ loop: { workDir: "../work", roleBoundaries: "enforced" } });
+  const b = loopProduct();
+  const store = ownerStore([{ name: "strict", records: a.records }, { name: "default", records: b.records }]);
+  const write = (root, options = {}) => refusal({
+    tool_name: "Edit", cwd: root, tool_input: { file_path: "work/tasks/input.md" },
+  }, { ownerStore: store, ...options });
+  assert.match(write(a.dir), /--render-task/);
+  assert.match(write(a.dir, { ownerStore: null, records: a.records }), /--render-task/);
+  assert.match(write(b.dir, { ownerStore: null, records: b.records, strictTasks: true }), /--render-task/);
+  assert.equal(write(b.dir), null);
+  assert.match(write(b.dir, { strictTasks: true }), /--render-task/);
+  const s = setup(), h = makeAgHarness(s);
+  const actor = h.prep("actor-strict", { role: "actor", nonce: "abcdabcdabcdabcd" });
+  h.agOpts.strictTasks = true;
+  assert.equal(h.agWrite(actor.tx, join(actor.ws, "out/report.md")), null);
 });

@@ -37,14 +37,15 @@ export function packageOrder(plan) {
 export const isCodeJudge = pkg => pkg?.role === 'judge' && !/^R-\d{4}-judge-(?:frame|comments)(?:-|$)/.test(pkg.handoff ?? '');
 const descends = (repo, anc, tip) => Boolean(anc && tip && (anc === tip || isAncestorFast(repo, anc, tip)));
 
-export function planCallCommand(cfg, planId, pkg, { base = null } = {}) {
+export function planCallCommand(cfg, plan, pkg, { base = null } = {}) {
   const [, round, role, suffix] = HANDOFF_ID.exec(pkg.handoff);
   const prepare = isPreparedRunner(cfg.agents?.[pkg.role]?.runner) ? ['--prepare'] : [];
   const baseArgs = base ? ['--base', base] : [];
-  const task = resolve(cfg.workDir, pkg.task ?? `tasks/${pkg.handoff}.md`);
+  const taskArgs = Object.hasOwn(plan, 'source-handoff') ? ['--render-task']
+    : ['--task', resolve(cfg.workDir, pkg.task ?? `tasks/${pkg.handoff}.md`)];
   return nodeCommand(
     'call.mjs', cfg.configFile, role, '--round', String(Number(round)), '--step', role + suffix,
-    ...baseArgs, '--plan', planId, '--package', pkg.id, '--task', task, ...prepare,
+    ...baseArgs, '--plan', plan.id ?? plan, '--package', pkg.id, ...taskArgs, ...prepare,
   );
 }
 

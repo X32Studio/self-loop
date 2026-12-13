@@ -1,4 +1,5 @@
 // D-0016, D-0064, D-0067
+import { JUDGE_FRAME_STEP } from "./blockers.mjs";
 import { FEATURE_ID } from "./blueprint.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
 
@@ -6,6 +7,7 @@ export const HANDOFFS = "metrics/handoffs.jsonl";
 export const ROLES = ["reviewer", "critic", "actor", "judge"];
 export const LEAD_PATCH_ROLE = "lead-patch";
 const SHA = /^[0-9a-f]{40}$/;
+const digest = value => typeof value === "string" && /^[0-9a-f]{64}$/i.test(value);
 const LP_ID = /^LP-\d{4,}$/;
 const STEP = /^(reviewer|critic|actor|judge)(-[a-z]+)*$/;
 const pad = n => String(n).padStart(4, "0");
@@ -42,6 +44,14 @@ export function validateLeadPatchHandoff(h) {
   return h;
 }
 
+function validArtifact(artifact) {
+  if (!artifact || typeof artifact !== "object" || Array.isArray(artifact)) return false;
+  const { path, sha256, schema } = artifact;
+  return relPath(path) && path.trim().length > 0 && !/^[A-Za-z]:|[\\\x00-\x1f]/.test(path)
+    && path.split("/").every(part => part && part !== ".")
+    && digest(sha256) && typeof schema === "string" && schema.trim().length > 0;
+}
+
 export function validateHandoff(h) {
   if (h && typeof h === "object" && !Array.isArray(h) && h.role === LEAD_PATCH_ROLE) return validateLeadPatchHandoff(h);
   const fail = m => { throw new Error(m); };
@@ -55,9 +65,13 @@ export function validateHandoff(h) {
   if (!Number.isInteger(h.attempt) || h.attempt < 1) fail("attempt must be a whole number from 1");
   if (!h.agent || typeof h.agent.runner !== "string") fail("agent.runner is missing");
   if (h.product !== null && !(h.product && SHA.test(h.product.base ?? "") && SHA.test(h.product.commit ?? ""))) fail("product must be null or { base, commit } full SHAs");
-  if ("features" in h && (!Array.isArray(h.features) || (!h.features.length && h.role !== "reviewer")
+  if ("features" in h && (!Array.isArray(h.features) || (!h.features.length && h.role !== "reviewer" && !JUDGE_FRAME_STEP.test(h.step))
       || !h.features.every(id => typeof id === "string" && FEATURE_ID.test(id))))
-    fail("features must be a list of F-NNNN IDs (empty only for a reviewer)");
+    fail("features must be a list of F-NNNN IDs (empty only for a reviewer or judge-frame step)");
+  if ("artifacts" in h && (!Array.isArray(h.artifacts) || !h.artifacts.every(validArtifact)))
+    fail("artifacts must be a list of { path, sha256, schema } with relative records paths and 64-hex digests");
+  if ("projectedWordsDigest" in h && !digest(h.projectedWordsDigest))
+    fail("projectedWordsDigest must be a 64-hex SHA-256");
   if (!h.audit || h.audit.violations !== 0) fail("a hand-off exists only for a call whose audit found no violation");
   if (!Array.isArray(h.files) || !h.files.every(relPath) || !h.files.includes(h.record)) fail("files must be relative paths and include the record");
   if ("designConflicts" in h && (h.role !== "actor" || !Array.isArray(h.designConflicts) || h.designConflicts.some(c =>

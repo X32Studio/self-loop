@@ -4,13 +4,16 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { compareArchFacts, structuralBreaches } from "./arch-facts.mjs";
 import { UsageError } from "./args.mjs";
+import { dispositions, isRuling, JUDGE_FRAME_STEP } from "./blockers.mjs";
 import { globMatch } from "./plan-globs.mjs";
 
 export const CADENCE_DEFAULTS = Object.freeze({ adversarial: 3, deliveries: 4, outerGrace: 2, docAlign: 6, docAlignGrace: 2 });
 const DOC_ALIGN_STEP = /doc-align|mono-ssot|doc-system/i;
 const FRAME_STEP = /^reviewer-frame(?:-[a-z]+)*$/;
 export const ARCH_STEP = /^reviewer-architecture(?:-[a-z]+)*$/;
-export const JUDGE_FRAME_STEP = /^judge-frame(?:-[a-z]+)*$/;
+export { JUDGE_FRAME_STEP };
+export const PLAN_STEP = /^reviewer-plan(?:-[a-z]+)*$/;
+export const isReadOnlyTreeStep = step => ARCH_STEP.test(step) || PLAN_STEP.test(step);
 const PHASE_FRAME_STEP = "reviewer-frame";
 // design/generative-engine-b.md#the-advancing-round
 const ADVANCING_CALLS = Object.freeze([
@@ -19,9 +22,7 @@ const ADVANCING_CALLS = Object.freeze([
   { name: "judge-frame", role: "judge", step: "judge-frame", kind: JUDGE_FRAME_STEP },
 ]);
 
-const isRuling = row => row.role === "judge" && row.verdict !== "-";
-const keys = value => [...new Set((Array.isArray(value) ? value : typeof value === "string" && value !== "-" ? value.split(",") : [])
-  .map(s => String(s).trim()).filter(Boolean))];
+const roundKey = row => JSON.stringify([row.phase, row.round]);
 const numeric = (a, b) => a - b;
 const isFrameStep = step => FRAME_STEP.test(step) || JUDGE_FRAME_STEP.test(step);
 
@@ -102,7 +103,7 @@ export function cadenceState({ handoffs, rows, adversarial = CADENCE_DEFAULTS.ad
   const skip = new Set(advancing);
   const inWindow = row => !skip.has(row.round) && (baseline.kind === "advancing" ? row.round > baseline.round : row.round >= baseline.round);
   const window = rows.filter(row => isRuling(row) && inWindow(row));
-  const rounds = [...new Set(window.map(row => row.round))].sort(numeric);
+  const rounds = [...new Map(window.map(row => [roundKey(row), row.round])).values()].sort(numeric);
   const due = rounds.length >= adversarial;
   return { ...empty, rounds, count: rounds.length, due, returns: returnsOf(window),
     next: due ? advancingRound({ recorded, prepared, after: rounds.at(-1), nextRound }) : null };
@@ -133,13 +134,13 @@ function returnsOf(window) {
   for (const row of [...window].sort((a, b) => a.round - b.round)) {
     const area = row.area && row.area !== "-" ? row.area : "-";
     if (!areas.has(area)) areas.set(area, new Map());
-    const perRound = areas.get(area);
-    if (!perRound.has(row.round)) perRound.set(row.round, { opened: new Set(), closed: new Set(), shelved: new Set() });
-    const tally = perRound.get(row.round);
-    for (const field of ["opened", "closed", "shelved"]) for (const key of keys(row[field])) tally[field].add(key);
+    const perRound = areas.get(area), id = roundKey(row);
+    if (!perRound.has(id)) perRound.set(id, { round: row.round, opened: new Set(), closed: new Set(), shelved: new Set() });
+    const tally = perRound.get(id), changes = dispositions(row);
+    for (const field of ["opened", "closed", "shelved"]) for (const key of changes[field]) tally[field].add(key);
   }
-  return [...areas].map(([area, perRound]) => ({ area, rounds: [...perRound].map(([round, t]) => ({
-    round, opened: [...t.opened], closed: [...t.closed], shelved: [...t.shelved] })) }));
+  return [...areas].map(([area, perRound]) => ({ area, rounds: [...perRound.values()].map(t => ({
+    round: t.round, opened: [...t.opened], closed: [...t.closed], shelved: [...t.shelved] })) }));
 }
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;

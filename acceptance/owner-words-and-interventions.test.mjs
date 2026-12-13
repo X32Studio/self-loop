@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { json, jsonl, output, put, status, world } from "./fixture.mjs";
+import { json, jsonl, options, output, put, skill, status, world } from "./fixture.mjs";
 import { phase } from "./loop-world-fixture.mjs";
 import { at, interventionText, itemsOf, marksPath, mechanisms, ownerWord, pad, pkg, shuffled, wordId, wordsPath } from "./plan-world-fixture.mjs";
 import { seed, seeded } from "./scenario.mjs";
@@ -342,3 +344,130 @@ test("R8-A1-03 fresh · flow: lead backfills a long intervention log in which ab
   const text = f.next({ when: at(400) });
   assert.deepEqual(listedInterventions(text), undisposed.sort(), text);
 });
+
+const sha256Hex = text => createHash("sha256").update(text).digest("hex");
+const intakePath = "owner/intake.jsonl";
+
+function hookRun(w, entry, args, payload) {
+  return spawnSync(process.execPath, [join(skill, "scripts", entry), ...args], {
+    ...options,
+    input: JSON.stringify(payload),
+    env: {
+      PATH: process.env.PATH,
+      HOME: w.home,
+      TMPDIR: join(w.dir, "tmp"),
+      GIT_CONFIG_NOSYSTEM: "1",
+      GIT_CONFIG_GLOBAL: "/dev/null",
+      LC_ALL: "C",
+    },
+  });
+}
+
+function committedWord(id, time, text, session = "lead-s1") {
+  return { id, time, source: "claude", session, text, sha256: sha256Hex(text), ordinal: 1 };
+}
+
+function appendRulingHandoff(w, records, { round, step, ruling, tamperSha = false }) {
+  const num = pad(round), id = `R-${num}-${step}`, record = `rounds/${num}-${step}.md`;
+  const artPath = `sealed/judge/${num}/${step}-1/out/ruling.json`, artBytes = json(ruling);
+  const sha = tamperSha ? "0".repeat(64) : sha256Hex(artBytes);
+  put(records, artPath, artBytes);
+  put(records, record, `# ${id}\n\nphase: v1\nrole: judge\n`);
+  const prev = w.git(records, "ls-tree", "--name-only", "HEAD", "--", handoffsPath)
+    ? w.git(records, "show", `HEAD:${handoffsPath}`) + "\n" : "";
+  put(records, handoffsPath, prev + jsonl({
+    id, round, phase: "v1", role: "judge", step, time: clock, attempt: 1,
+    agent: { runner: "paseo:codex", model: "gpt-5.4", session: `sess-${id}` },
+    view: w.git(records, "rev-parse", "HEAD"), briefs: ["engines/judge.md"], task: sha256Hex(id),
+    product: { base: "0".repeat(40), commit: "0".repeat(40) }, exit: 0,
+    audit: { violations: 0, denied: 0, flags: 0, unrecognized: 0 }, record,
+    files: [record, artPath], artifacts: [{ path: artPath, sha256: sha, schema: "self-loop-ruling/v1" }],
+  }));
+  publish(w, records, `Record ${id}`);
+}
+
+roundCase("R90-C1-01", "ordered",
+  "Lead intakes a committed owner word, repeats identically, rejects free-form flags and unknown IDs, then checks word-gate Stop vs open decision debt", "false-verdict", t => {
+    const w = world(t, { clock });
+    const p = w.makeProduct({ name: "intake-stop", project: "intake-stop", phase: "v1", activityAt: priorCapture });
+    const word = committedWord("W-d2fb3623a1", "2026-11-21T10:00:00Z", "Stop lead from inventing direction and authoring plans.");
+    put(p.records, wordsPath, jsonl(word));
+    publish(w, p.records, "Record substantive owner word");
+    const wordsCLI = (...args) => recordsCLI(w, p.records, "owner-words.mjs", ...args);
+    const stopCheck = session => hookRun(w, "word-gate.mjs", ["--records", p.records, "--project", p.path], { session_id: session, cwd: p.path });
+    assert.equal(JSON.parse(status(stopCheck("lead-s1"), 0)).decision, "block");
+    assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 2)).map(x => x.id), [word.id]);
+    for (const bad of [
+      ["--id", word.id, "--summary", "lead rewrite"],
+      ["--id", word.id, "--proposal", "do X"],
+      ["--id", word.id, "--priority", "high"],
+      ["--id", "W-deadbeef00"],
+    ]) status(wordsCLI("intake", ...bad), 64);
+    assert.equal(w.git(p.records, "ls-tree", "--name-only", "HEAD", "--", intakePath), "");
+    status(wordsCLI("intake", "--id", word.id, "--facts", "P-0001", "--status", "received", "--json"), 0);
+    const rows = w.git(p.records, "show", `HEAD:${intakePath}`).trim().split("\n").map(l => JSON.parse(l));
+    assert.equal(rows.length, 1);
+    assert.equal(rows[0].id, word.id);
+    assert.equal(rows[0].wordSha256, word.sha256);
+    assert.match(rows[0].sourceCommit, /^[0-9a-f]{40}$/);
+    assert.equal(rows[0].status, "received");
+    status(wordsCLI("intake", "--id", word.id, "--facts", "P-0001", "--status", "received", "--json"), 0);
+    assert.equal(w.git(p.records, "show", `HEAD:${intakePath}`).trim().split("\n").length, 1);
+    status(check(w, p.records), 0);
+    assert.equal(status(stopCheck("lead-s1"), 0), "");
+    assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 2)).map(x => x.id), [word.id]);
+    const hinted = JSON.parse(status(wordsCLI("open", "--json", "--hints"), 2));
+    assert.deepEqual(hinted.unacknowledged, []);
+    assert.deepEqual(hinted.undecided.map(x => x.id), [word.id]);
+    status(hookRun(w, "owner-words.mjs", ["capture", "--records", p.records, "--project", p.path],
+      { session_id: "lead-s2", cwd: p.path, prompt: "Unconfirmed follow-up directive." }), 0);
+    status(wordsCLI("intake", "--id", word.id, "--facts", "P-0001", "--status", "received", "--json"), 0);
+    assert.equal(JSON.parse(status(stopCheck("lead-s2"), 0)).decision, "block");
+  });
+
+roundCase("R90-C1-02", "fresh",
+  "Lead attempts citation-only, missed-ruling, and tampered-sha256 settlement of an intake-tracked word before a verified captured ruling settles it", "false-verdict", t => {
+    const w = world(t, { clock });
+    const p = w.makeProduct({ name: "intake-settle", project: "intake-settle", phase: "v1", activityAt: priorCapture });
+    const tracked = committedWord("W-111111111a", "2026-11-21T10:00:00Z", "Require independent claim admission before planning.");
+    const legacy = committedWord("W-222222222b", "2026-11-21T10:01:00Z", "Keep prior records replay compatible.");
+    put(p.records, wordsPath, jsonl(tracked, legacy));
+    publish(w, p.records, "Record tracked and legacy words");
+    const wordsCLI = (...args) => recordsCLI(w, p.records, "owner-words.mjs", ...args);
+    status(wordsCLI("intake", "--id", tracked.id, "--status", "received", "--json"), 0);
+    put(p.records, "purpose/P-0009.md", `# P-0009 Cite both words\n\nstatus: active\nwords: ${tracked.id}, ${legacy.id}\n`);
+    publish(w, p.records, "Cite both words in purpose");
+    assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 2)).map(x => x.id), [tracked.id]);
+    const baseRuling = (assessment) => ({
+      schema: "self-loop-ruling/v1", proposalHandoff: "R-0002-reviewer-frame", proposalDigest: sha256Hex("p"),
+      wordAssessments: [{ id: tracked.id, assessment, basis: "checked" }],
+      claimRulings: [{ claimId: "C1", inference: "SOUND", disposition: "KEEP", basis: "ok" }],
+      admittedClaimIds: ["C1"],
+    });
+    appendRulingHandoff(w, p.records, { round: 2, step: "judge-frame-miss", ruling: baseRuling("missed") });
+    assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 2)).map(x => x.id), [tracked.id]);
+    appendRulingHandoff(w, p.records, { round: 3, step: "judge-frame-bad", ruling: baseRuling("captured"), tamperSha: true });
+    assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 2)).map(x => x.id), [tracked.id]);
+    appendRulingHandoff(w, p.records, { round: 4, step: "judge-frame-ok", ruling: baseRuling("captured") });
+    assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 0)), []);
+    status(check(w, p.records), 0);
+  });
+
+roundCase("R90-C1-03", "fresh",
+  "Lead checks loop next before and after owner-words intake and settles an intake-tracked word via mark", "stuck", t => {
+    const w = world(t, { clock });
+    const p = newPhase(w, "intake-next");
+    const word = committedWord("W-333333333c", "2026-11-21T10:05:00Z", "Separate intake debt from decision debt in loop next.");
+    put(p.records, wordsPath, jsonl(word));
+    publish(w, p.records, "Record open word");
+    const wordsCLI = (...args) => recordsCLI(w, p.records, "owner-words.mjs", ...args);
+    const nextText = () => status(w.run(["next", "--config", p.config]), 0);
+    const before = nextText();
+    assert.ok(before.includes(word.id) && /owner-words\.mjs\s+intake/.test(before), before);
+    status(wordsCLI("intake", "--id", word.id, "--status", "received", "--json"), 0);
+    const after = nextText();
+    assert.ok(after.includes(word.id), after);
+    assert.doesNotMatch(after, new RegExp(`owner-words\\.mjs\\s+intake[^\\n]*${word.id}`));
+    status(wordsCLI("mark", "--id", word.id, "--as", "routine", "--note", "status check"), 0);
+    assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 0)), []);
+  });

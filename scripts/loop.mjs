@@ -14,11 +14,12 @@ import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { collectArchFacts } from "./lib/arch-facts.mjs";
 import { blockerState as foldRulings, CRITIC_TAIL_THRESHOLD, escalatingCriticTail, isMetaJudgeStep, pendingActorAppeals, withStatus } from "./lib/blockers.mjs";
 import { FEATURE_EVENTS, inspectBlueprint } from "./lib/blueprint.mjs";
-import { advancingAction, ARCH_STEP, cadenceLines, cadenceOf, cadenceState, docAlignState, dueReason, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
+import { advancingAction, ARCH_STEP, JUDGE_FRAME_STEP, cadenceLines, cadenceOf, cadenceState, docAlignState, dueReason, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
 import { ciGreen, judgeAccepted, receiptMatches, withVerifiedArchivedHistory } from "./lib/ci.mjs";
 import { gatesOf } from "./lib/ci-receipt.mjs";
 import { command, env, evidencePrefix, gatherCommand, node, shell } from "./lib/commands.mjs";
 import { proseInTree } from "./lib/comments.mjs";
+import { packageClaimIds, verifyDerivationChain } from "./lib/derivation.mjs";
 import { firings, undiagnosedAlarms } from "./lib/diagnosis.mjs";
 import { computeDispatchPlan, renderDispatchLines } from "./lib/dispatch.mjs";
 import { git, gitOk } from "./lib/git-plumbing.mjs";
@@ -26,9 +27,11 @@ import { HANDOFFS, hasPhaseFrame, idOf, parseHandoffs } from "./lib/handoff.mjs"
 import { hostLine } from "./lib/host.mjs";
 import { certifiedCriticOn, checkouts, integrationOf, recordedAfter } from "./lib/integration.mjs";
 import { phaseMetrics } from "./lib/owner-metrics.mjs";
-import { isSubstantiveOwnerWord, MARKS, WORDS } from "./lib/owner-words.mjs";
+import { INTAKE } from "./lib/owner-intake.mjs";
+import { MARKS, WORDS } from "./lib/owner-words.mjs";
 import { isPreparedRunner } from "./lib/paseo.mjs";
-import { isIdle, LEAD_STEPS, reconcilePlans } from "./lib/plan.mjs";
+import { compiledPlanProblems } from "./lib/plan-compile.mjs";
+import { isIdle, LEAD_STEPS, plansFrom, reconcilePlans } from "./lib/plan.mjs";
 import { citedPredicates, cliClock, createPredicates, firstParentHistory, measuresLines, predicateContext as makePredicateContext, predicateReplay as replayPredicates, queryClock, timeLines } from "./lib/predicate-replay.mjs";
 import { evaluateCertifiedWaveCoverage } from "./lib/provenance.mjs";
 import { recordsSnapshot } from "./lib/records-commit.mjs";
@@ -39,7 +42,7 @@ import { MAX_FAST_PROSE_FILES, MAX_FAST_PROSE_MS, MAX_LIVE_EVIDENCE_BYTES, MAX_L
 import { tipCovers } from "./lib/tip.mjs";
 import { hasWindowDiagnosis, parseWindows, WINDOWS, windowState } from "./lib/window.mjs";
 import { cleanWorkDir } from "./lib/work-hygiene.mjs";
-import { check, openWords, RUNGS } from "./records-check.mjs";
+import { check, ownerTree, RUNGS } from "./records-check.mjs";
 import { parseRows, TRAJECTORY } from "./trajectory.mjs";
 import { reconcileReleases } from "./version-gate.mjs";
 
@@ -155,6 +158,35 @@ function wordedAction(reconciled) {
       "Each stays a wait; nothing is refused. Revise the plan with a computable release once the condition can be named, or start the package if the condition already holds."] };
 }
 
+// F-0027, D-0070
+function showAdmissions(action, snap, handoffs, reconciled) {
+  const judges = handoffs.filter(h => h.role === "judge" && JUDGE_FRAME_STEP.test(h.step) && h.artifacts?.length);
+  if (!judges.length || reconciled?.problem) return;
+  snap.preload(handoffs.flatMap(h => (h.artifacts ?? []).map(a => a.path)));
+  const carried = new Map();
+  for (const plan of plansFrom(snap)) {
+    if (!plan["source-handoff"] || compiledPlanProblems(plan, snap).length) continue;
+    const ruling = plan["ruling-handoff"];
+    if (!carried.has(ruling)) carried.set(ruling, new Set());
+    for (const id of plan.claims.split(", ")) carried.get(ruling).add(id);
+  }
+  for (const { id: ruling } of judges) {
+    let chain;
+    try { chain = verifyDerivationChain(snap, { ruling }); }
+    catch (err) {
+      action(`Cannot verify ${ruling}: ${err.message}`, HANDOFFS, node("records-check.mjs", "--repo", snap.records));
+      continue;
+    }
+    const pending = chain.ruling.admittedClaimIds.filter(id => !carried.get(ruling)?.has(id));
+    if (!pending.length) continue;
+    const packaged = new Set(chain.proposal.packages?.flatMap(pkg => packageClaimIds(pkg, chain.proposal)));
+    const missing = pending.filter(id => !packaged.has(id));
+    action(`Admitted claims awaiting compilation: ${pending.join(", ")}`, ruling,
+      ...(missing.length ? [`Request reviewer-plan and a new ruling for claims without packages: ${missing.join(", ")}.`] : []),
+      node("plan.mjs", "compile", "--records", snap.records, "--from", chain.proposalHandoff, "--ruling", ruling, "--dry-run"));
+  }
+}
+
 function planActions(records, reconciled) {
   if (reconciled.problem) return [{ title: reconciled.problem, steps: [node("records-check.mjs", "--repo", records)] }];
   return reconciled.plans.flatMap(({ plan, errors, result, problem }) => {
@@ -168,6 +200,8 @@ function planActions(records, reconciled) {
       title: `plan ${plan.id} (${plan.scope}): ${by("ready").length} ready, ${by("waiting").length} waiting, ${by("running").length} running, ${by("done").length} done`,
       steps: [...(result.idle.length ? [`Ready by the plan and not started: ${result.idle.join(", ")} (the A3 item above).`] : []),
         ...waiting.map(p => `${p.id} (${p.handoff}) waits: ${p.holds.map(h => `${h.kind} ${h.target}; release: ${h.release}${h.computed === false ? " (in words, not checked)" : ""}`).join(" · ")}`),
+        ...(plan["source-handoff"] ? [...by("ready"), ...by("waiting")].map(p =>
+          node("plan.mjs", "render-task", "--records", records, "--plan", plan.id, "--package", p.id)) : []),
         "This reading reserves no capacity and records no launch.", query],
     }];
   });
@@ -218,7 +252,6 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   const prepared = preparedIn(cfg);
   const pending = prepared.filter(p => (!p.phase || p.phase === phase) && !hist.files.has(p.record) && p.liveWorkspace);
   const abandoned = prepared.filter(p => (!p.phase || p.phase === phase) && !hist.files.has(p.record) && !p.liveWorkspace);
-  const words = openWords(records, state.revision);
   const frame = hasPhaseFrame(handoffs, phase, path => hist.files.has(path));
   const workers = handoffs.filter(h => ["critic", "actor"].includes(h.role) && h.product);
   const actors = workers.filter(h => h.role === "actor");
@@ -249,7 +282,6 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   const ciGather = ciSha ? gatherCommand({ repo: product, remote: gates.remote, sha: ciSha, require: gates.require,
     out: evidencePrefix(records, round, "ci", ciSha, managed) }) : null;
   const status = node("blueprint.mjs", "status", "--records", records, "--phase", phase);
-  const owner = node("owner-words.mjs", "open", "--records", records);
   const trajectory = join(records, TRAJECTORY);
   const stateCheck = check(records, { config: JSON.parse(state.read("records.json") || "{}"), fast: !fullDiag });
   const suite = target && state.files.filter(evidenceJson).find(path => {
@@ -277,6 +309,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     const base = role === "judge" || (role === "reviewer" && ARCH_STEP.test(step) && target) ? ["--base", target] : [];
     const mode = step === role ? [] : ["--step", step];
     const prepare = isPreparedRunner(cfg.agents[role]?.runner) ? ["--prepare"] : [];
+    if (step === "reviewer-distill") return [node("call.mjs", config, role, "--round", at, ...mode, "--render-task", ...prepare)];
     return [`Write task ${task} before calling. Include features: (IDs or none for the reviewer).`,
       node("call.mjs", config, role, "--round", at, ...mode, ...base, "--task", task, ...prepare)];
   };
@@ -303,6 +336,8 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   });
   const win = windowState({ windows: state.windows ?? parseWindows(state.read(WINDOWS), WINDOWS), handoffs, rows, phase, nextRound: round, read: hist.read, files: hist.files });
   const reconciled = state.files.some(path => /^plans\/PL-\d{4}\.md$/.test(path)) ? reconcilePlans(records, state.revision, phase, { host, base: target, now: clock.now }) : null;
+  const snap = reconciled?.state ?? recordsSnapshot(records, state.revision, { commit: true });
+  const { open, unacknowledged, undecided } = ownerTree(snap);
   const judgeFor = brief => {
     if (full) return [waiting];
     if (!target) return [mergeWait];
@@ -480,15 +515,14 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     const { title, steps } = dispositionAction(metrics);
     action(title, "interventions/, RECORDS.md", ...steps);
   }
-  const substantiveWords = words.filter(w => isSubstantiveOwnerWord(w.text));
-  if (words.length)
-    action(`${words.length} open owner words`, `${WORDS}, ${MARKS}`,
-      owner, "Cite each distilled word in a record or mark it with a reason.",
-      node("owner-words.mjs", "mark", "--records", records, "--id", words[0].id) + " --as " + env("MARK_AS", "set routine or not-owner") + " --note " + env("MARK_REASON", "set the reason"),
-      ...(substantiveWords.length ? [
-        `${substantiveWords.length} substantive open owner word(s) (${substantiveWords.map(w => w.id).join(", ")}): run reviewer-distill to distill verbatim words into purpose/decisions/design with first-principles derivation and generalization (blocks critic/actor calls immediately, 0-turn grace; D-0060):`,
-        ...callFor("reviewer", "reviewer-distill", round),
-      ] : []));
+  if (open.length) action(`${open.length} open owner words`, `${WORDS}, ${MARKS}, ${INTAKE}`,
+    node("owner-words.mjs", "open", "--records", records, "--hints"));
+  if (unacknowledged.length) action(`Intake debt: ${unacknowledged.length} unacknowledged`, INTAKE,
+    node("owner-words.mjs", "intake", "--records", records, "--ids", unacknowledged.map(w => w.id).join(",")));
+  if (undecided.length) action(`Decision debt: ${undecided.length} substantive open owner word(s) (${undecided.map(w => w.id).join(", ")})`, `${MARKS}, ${HANDOFFS}, D-0060`,
+    "Critic and actor calls are blocked pending independent derivation and review or a valid mark.",
+    ...callFor("reviewer", "reviewer-distill", round));
+  showAdmissions(action, snap, handoffs, reconciled);
   if (!frame) action("no phase frame", HANDOFFS, ...callFor("reviewer", "reviewer-frame"));
 
   const unclassified = state.features.filter(f => !f.event);
@@ -645,7 +679,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   if (docAlign.enabled && (docAlign.overdue || docAlign.due))
     action(docAlign.overdue && !docAlign.deferredByWindow ? "doc-align-overdue: unrelated actor calls blocked (exit 7)" : "doc-align-due: periodic documentation & records hygiene due",
       "F-0020, lib/cadence.mjs, lib/call-gates.mjs", node("self-loop.mjs", "doc-align", "--config", config, "--apply"));
-  const reasons = convergence({ words, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, actorAppeals, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win, antiRotRatchet: ratchetCfg.enabled ? antiRotRatchet : null, fullDiag });
+  const reasons = convergence({ words: undecided, state, rows, cfg, target, integration, ci, suite, frame, ruling, judges, critics, criticCert, actors, actorAppeals, pending, openAlarms, checkRecords: stateCheck, prose, cadence, ssot, win, antiRotRatchet: ratchetCfg.enabled ? antiRotRatchet : null, fullDiag });
   if (stallError) lines.splice(header, 0, "", `- the alarm ledger cannot be read: ${stallError.message} [${ALARMS}]`, `  ${node("records-check.mjs", "--repo", records)}`);
   if (stalled)
     lines.splice(header, 0, "", `- stall alarm raised ${stalled.time}: no recorded phase activity since ${stalled.since} (${stalled.source}) [${ALARMS}]`,

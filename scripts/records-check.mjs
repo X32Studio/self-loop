@@ -14,7 +14,8 @@ import { blueprintAlarms, ownerAlarms } from "./lib/blueprint-alarms.mjs";
 import { rowReceiptProblem } from "./lib/ci-receipt.mjs";
 import { run } from "./lib/git-plumbing.mjs";
 import { BAR, judgeBarFindings } from "./lib/judge-bar.mjs";
-import { MARKS, parseWords, wordClasses, WORDS } from "./lib/owner-words.mjs";
+import { INTAKE, ownerWordAccounting } from "./lib/owner-intake.mjs";
+import { MARKS, WORDS } from "./lib/owner-words.mjs";
 import { parsePruneManifests, resolvePrunedEntry, verifyPruneTombstones } from "./lib/prune-tombstones.mjs";
 import { recordsSnapshot } from "./lib/records-commit.mjs";
 import { isPrunableDesignPath, isPrunableHistoryPath, isPrunablePath, pruneAndCompactRecords } from "./lib/records-prune.mjs";
@@ -119,32 +120,25 @@ const wordIds = text => text.matchAll(wordCitation);
 const DISTILLATIONS = new Set(["Purpose", "Decisions", "Blueprint", "Interventions", "Lessons"]);
 const ownerCitation = (path, record) => TEXT.test(path) && (DISTILLATIONS.has(record?.kind) || record?.settlesOwnerWords === true);
 
-function ownerWordState(read, citations, hasRecord) {
-  const words = parseWords(read(WORDS));
-  const marks = wordClasses(parseWords(read(MARKS)));
+function ownerWordState(snap, citations, hasRecord) {
   const cited = new Set();
   for (const text of citations) for (const match of wordIds(text)) cited.add(match[0]);
-  const states = words.map(word => {
-    const mark = marks.get(word.id) ?? null;
-    if (mark) return { word, mark, class: mark.as, settled: mark.as !== "direction" || hasRecord(mark.intervention) };
-    return { word, mark, class: cited.has(word.id) ? "unclassified" : null, settled: cited.has(word.id) };
-  });
-  return { words, states, open: states.filter(s => !s.settled).map(s => s.word) };
+  return ownerWordAccounting(snap, { cited, hasRecord });
 }
 
 const idRegexOf = layout => new RegExp(`(?<![\\w-])(?:${layout.filter(k => k.idPattern).map(k => k.idPattern).join("|")})(?![\\w-])`, "g");
 const OWNER_EXTRA = path => path === HANDOFFS || path === ANSWERS || path === "loop.json" || /^owner\/B-\d{4}\.md$/.test(path);
 
-function ownerTree(repo, rev, { extra = () => false } = {}) {
-  const snap = recordsSnapshot(repo, rev, { commit: true });
+export function ownerTree(repo, rev = "HEAD", { extra = () => false } = {}) {
+  const snap = typeof repo === "string" ? recordsSnapshot(repo, rev, { commit: true }) : repo;
   const layout = parseLayout(readFileSync(DEFAULT_LAYOUT, "utf8"), snap.files.has("records.json") ? JSON.parse(snap.read("records.json")).extraKinds : []);
   const classified = snap.entries.map(f => ({ ...f, record: classify(layout, f.path) }));
   const ids = new Map(classified.filter(f => f.record?.id).map(f => [f.record.id, f.path]));
   const interventions = classified.filter(f => f.record?.kind === "Interventions" && TEXT.test(f.path));
-  const selected = classified.filter(f => f.path === WORDS || f.path === MARKS || ownerCitation(f.path, f.record) || f.record?.kind === "Interventions" || extra(f.path));
+  const selected = classified.filter(f => f.path === WORDS || f.path === MARKS || f.path === INTAKE || ownerCitation(f.path, f.record) || f.record?.kind === "Interventions" || extra(f.path));
   snap.preload(selected.map(f => f.path));
   const citations = selected.filter(f => f.path !== WORDS && f.path !== MARKS && ownerCitation(f.path, f.record)).map(f => snap.read(f.path));
-  const state = ownerWordState(snap.read, citations, id => ids.has(id));
+  const state = ownerWordState(snap, citations, id => ids.has(id));
   return { ...state, rev: snap.head, layout, ids, read: snap.read, interventions: interventions.map(f => ({ path: f.path, id: f.record.id, text: snap.read(f.path) })) };
 }
 
@@ -248,19 +242,23 @@ export function raisedFirstFindings({ interventions, states, ids, idRegex, first
   return { failures, screening, claims };
 }
 
-function checkOwnerWords(records, texts, read, has, ids, failures, screening) {
+function checkOwnerWords(repo, records, texts, read, has, ids, failures, screening) {
   let state;
-  try { state = ownerWordState(path => has.has(path) ? read(path) : "",
-    records.filter(r => ownerCitation(r.path, r)).map(r => texts.get(r.path)), id => ids.has(id)); }
+  try {
+    state = has.has(INTAKE) && existsSync(join(repo, ".git")) ? ownerTree(repo)
+      : ownerWordState({ read: path => has.has(path) ? read(path) : "" },
+        records.filter(r => ownerCitation(r.path, r)).map(r => texts.get(r.path)), id => ids.has(id));
+  }
   catch (e) {
     screening.push({ rule: "owner-word-log", path: WORDS, detail: `could not check the owner ledgers: ${e.message}` });
     return null;
   }
   const known = new Set(state.words.map(w => w.id));
-  for (const { word, mark, settled } of state.states) {
+  for (const { word, mark, settled, intake } of state.states) {
     if (settled) continue;
     screening.push({ rule: "open-owner-word", path: WORDS, detail: mark?.as === "direction"
-      ? `${word.id} is a direction word; its intervention ${mark.intervention} is not recorded` : `${word.id} has no record citation or mark` });
+      ? `${word.id} is a direction word; its intervention ${mark.intervention} is not recorded`
+      : intake ? `${word.id} intake recorded, awaiting a captured ruling or mark` : `${word.id} has no record citation or mark` });
   }
   for (const { path, kind } of records) {
     if (kind !== "Purpose") continue;
@@ -289,6 +287,7 @@ function sealedScreenText(record, text) {
       try {
         const handoff = JSON.parse(line);
         delete handoff.files;
+        delete handoff.artifacts;
         if (handoff.audit && typeof handoff.audit === "object") delete handoff.audit.file;
         return JSON.stringify(handoff);
       } catch { return line; }
@@ -442,7 +441,7 @@ export function inspect(repo, { layoutText, config = {}, files, own, screenOnly,
   }
   let blueprint;
   if (includeBlueprint) {
-    const owner = checkOwnerWords(records, texts, read, has, ids, failures, screening);
+    const owner = checkOwnerWords(repo, records, texts, read, has, ids, failures, screening);
     if (owner) {
       const raised = raisedFirstFindings({ states: owner.states, ids, idRegex,
         interventions: records.filter(r => r.kind === "Interventions" && texts.has(r.path)).map(r => ({ path: r.path, id: r.id, text: texts.get(r.path) })),

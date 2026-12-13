@@ -1,6 +1,7 @@
 // F-0001, D-0009, D-0015, D-0016, D-0064, D-0067
 import { resolve } from "node:path";
 import { pendingActorAppeals, unsettledAppealFor } from "./blockers.mjs";
+import { JUDGE_FRAME_STEP } from "./cadence.mjs";
 import { isAncestorFast } from "./dag.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
 import { git, run } from "./git-plumbing.mjs";
@@ -19,7 +20,7 @@ const JUDGE_ROUND = /^R-(\d{4})-(judge(?:-[a-z0-9-]+)*)$/;
 const CRITIC_ROUND = /^R-(\d{4})-(critic(?:-[a-z0-9-]+)*)$/;
 const TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
 const SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const HEADER_FIELDS = new Set(["id", "phase", "requirements", "depends", "decisions"]);
+const HEADER_FIELDS = new Set(["id", "phase", "requirements", "depends", "decisions", "derivation"]);
 const nonempty = value => typeof value === "string" && value.trim().length > 0;
 const object = value => value && typeof value === "object" && !Array.isArray(value);
 const relativePath = value => nonempty(value) && !/^[A-Za-z]:|[\\\x00-\x1f]/.test(value)
@@ -64,7 +65,8 @@ export function parseFeature(path, text) {
   const requirements = splitList(fields.get("requirements"));
   if (fields.get("id") !== id) throw new Error(`id must be ${id}`);
   if (!phase || !requirements.length) throw new Error("phase and one or more requirements are required");
-  return { id, path, title: title[2], phase, requirements, depends: splitList(fields.get("depends")), decisions: splitList(fields.get("decisions")), unknownFields: [...unknownFields], text };
+  return { id, path, title: title[2], phase, requirements, depends: splitList(fields.get("depends")), decisions: splitList(fields.get("decisions")),
+    ...(fields.has("derivation") ? { derivation: fields.get("derivation") } : {}), unknownFields: [...unknownFields], text };
 }
 
 function* outsideFences(lines) {
@@ -80,13 +82,13 @@ function* outsideFences(lines) {
   }
 }
 
-export function taskFeatures(text, role) {
+export function taskFeatures(text, role, step) {
   const declarations = [...outsideFences(linesOf(text))].map(([, line]) => /^features:[ \t]*(.*)$/.exec(line)).filter(Boolean);
-  if (declarations.length !== 1) throw new Error("task needs one line: features: F-NNNN[, ...] (reviewer may use features: none)");
+  if (declarations.length !== 1) throw new Error("task needs one line: features: F-NNNN[, ...] (reviewer and judge-frame may use features: none)");
   const value = declarations[0][1].trim();
-  if (value === "none" && role === "reviewer") return [];
+  if (value === "none" && (role === "reviewer" || role === "judge" && JUDGE_FRAME_STEP.test(step))) return [];
   const ids = value.split(",").map(id => id.trim());
-  if (!ids.every(id => FEATURE_ID.test(id))) throw new Error("expected features: F-NNNN[, ...] (reviewer may use features: none)");
+  if (!ids.every(id => FEATURE_ID.test(id))) throw new Error("expected features: F-NNNN[, ...] (reviewer and judge-frame may use features: none)");
   return [...new Set(ids)];
 }
 

@@ -410,3 +410,24 @@ test("D-0068: recordWave honors explicit agent.adapter when provider name does n
     if (prevCodex === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = prevCodex;
   }
 });
+
+test("prepareWave preserves a supplied task byte for byte and materializes only missing prior tasks", async () => {
+  const s = await makeWorkspace({}, { agents: { critic: paseo("codex") } });
+  addPlan(s, "PL-0001", [crPkg("left", []), crPkg("right", [])]);
+  commitAll(s.records, "prior plan");
+  const supplied = "features: F-0001\r\nUse  literal spacing.\r\n";
+  put(s.cfg.workDir, "tasks/R-0002-critic-left.md", supplied);
+  const state = snapshot(s.records), plan = loadPlan(state, "PL-0001");
+  const ready = readyPlan(state, plan, { host: HOST_OK });
+  assert.deepEqual(ready.packages.map(p => p.holds.map(h => h.kind)), [[], ["task"]]);
+  assert.match(ready.packages[0].command, /--task /);
+  const result = prepareWave({ cfg: s.cfg, state, plan, host: HOST_OK });
+  assert.deepEqual(result.errors, []);
+  assert.equal(result.prepared.length, 2);
+  for (const p of result.prepared) {
+    const text = readFileSync(p.taskFile, "utf8");
+    assert.equal(readFileSync(join(p.ws, "task.md"), "utf8"), text);
+    if (p.id === "left") assert.equal(text, supplied);
+    else assert.match(text, /goal: Deliver right/);
+  }
+});

@@ -1,18 +1,25 @@
 // F-0008, F-0015, F-0020, D-0015, D-0016, D-0017, D-0058, D-0060, P-0011, R-0055-judge-frame-hygiene, R-0060-judge-frame-doc-system
+import { lstatSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { UsageError } from "./args.mjs";
+import { taskFeatures } from "./blueprint.mjs";
+import { extractHandoffArtifacts, projectTargetWords, readProposal } from "./derivation.mjs";
+import { recordsSnapshot } from "./records-commit.mjs";
+import { renderMetaTask, resolvePackageTask, verifyRenderedTask } from "./task-render.mjs";
 import { collectArchFacts } from "./arch-facts.mjs";
-import { ARCH_STEP, docAlignState, outerCadenceOf, outerLoopState } from "./cadence.mjs";
+import { ARCH_STEP, JUDGE_FRAME_STEP, docAlignState, outerCadenceOf, outerLoopState } from "./cadence.mjs";
 import { withVerifiedArchivedHistory } from "./ci.mjs";
 import { node as nodeCommand } from "./commands.mjs";
 import { undiagnosedAlarms } from "./diagnosis.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs, recordOf } from "./handoff.mjs";
-import { isSubstantiveOwnerWord } from "./owner-words.mjs";
+import { sha } from "./owner-words.mjs";
 import { isPreparedRunner } from "./paseo.mjs";
 import { globMatch } from "./plan-globs.mjs";
 import { DISPLAY_SHA_LEN } from "./ssot.mjs";
 import { preparedIn as defaultPreparedIn } from "./paseo-child.mjs";
 import { parseWindows, windowAlarmKey, WINDOWS, windowState } from "./window.mjs";
-import { openWords } from "../records-check.mjs";
+import { ownerTree } from "../records-check.mjs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 
 const DEFAULT_EXIT = { done: 0, failure: 1, gate: 2, violation: 6, records: 7, usage: 64 };
@@ -133,14 +140,14 @@ export function refuseOuterLoopOverdue(cfg, view, viewPaths, base, round, win, p
 
 export function refuseUndistilledOwnerWords(cfg, view, round, deps = {}) {
   const exit = deps.EXIT ?? DEFAULT_EXIT;
-  const pending = openWords(cfg.records, view).filter(w => isSubstantiveOwnerWord(w.text));
+  const pending = ownerTree(cfg.records, view).undecided;
   if (!pending.length) return;
   const prepareFlag = isPreparedRunner(cfg.agents.reviewer?.runner) ? ["--prepare"] : [];
   throw stopError(deps, exit.records, [
     `phase ${cfg.phase} has ${pending.length} un-distilled substantive owner word(s) (0-turn grace; no model was called):`,
     ...pending.map(w => `  ${w.id} (${w.time}): ${w.text.replace(/\s+/g, " ").slice(0, 120)}`),
-    "Distill into purpose/decisions/design (citing each ID), mark via owner-words.mjs mark, or run:",
-    `  ${nodeCommand("call.mjs", cfg.configFile ?? "<config.json>", "reviewer", "--round", round, "--step", "reviewer-distill", "--task", "<distill task file>", ...prepareFlag)}`,
+    "Settle by a valid owner-words.mjs mark or a captured judge-frame assessment. Start with:",
+    `  ${nodeCommand("call.mjs", cfg.configFile ?? "<config.json>", "reviewer", "--round", round, "--step", "reviewer-distill", "--render-task", ...prepareFlag)}`,
   ].join("\n"));
 }
 
@@ -174,4 +181,91 @@ export function refuseDocAlignOverdue(cfg, view, {
     `doc-align is overdue in phase ${cfg?.phase ?? "current"}${viewText}: ${state.completedProposals}/${state.threshold} completed proposals (grace +${state.grace} exceeded); unrelated actor calls are refused until ${targetText} is aligned (no model was called).`,
     `Run deterministic alignment/pruning (${cmd}) or dispatch an actor package touching ${targetText}.`,
   ].join("\n"));
+}
+
+// F-0027, D-0070
+export function taskOptions(args) {
+  const list = key => key in args ? args[key].split(",").map(v => v.trim()) : [];
+  const renderTask = "render-task" in args;
+  if (args["render-task"]) throw stopError(null, DEFAULT_EXIT.usage, "--render-task takes no text");
+  return { renderTask, proposal: args.proposal, intakeIds: list("intake"), alarmKeys: list("alarms"), features: args.features === "none" ? "none" : list("features") };
+}
+
+function callProjection(cfg, role, step, view, entries, proposal, intakeIds) {
+  const judgeFrame = role === "judge" && JUDGE_FRAME_STEP.test(step);
+  if (proposal !== undefined && (!judgeFrame || !proposal)) throw new UsageError("--proposal needs a judge-frame step and a reviewer hand-off");
+  if (role !== "reviewer" && !judgeFrame) return {};
+  const snap = recordsSnapshot(cfg.records, view, { entries });
+  const source = proposal ? readProposal(snap, proposal) : null;
+  const ids = [...new Set([...intakeIds, ...(source?.proposal.sourceWords ?? [])])];
+  const { states, open } = ownerTree(snap);
+  const words = states.map(({ word, intake }) => intake ? word : { ...word, sha256: sha(word.text) });
+  const projection = projectTargetWords({ role, step, words, open, ids, intakes: states.map(s => s.intake).filter(Boolean) });
+  return { projection, source };
+}
+
+export function callInputs(cfg, { role, step, task, view, viewFiles, viewPaths, base, state, dispatch, options }) {
+  const { renderTask, proposal, intakeIds = [], alarmKeys = [], features = [] } = options;
+  try {
+    const { projection, source } = callProjection(cfg, role, step, view, viewFiles, proposal, intakeIds);
+    const binding = source ? { proposalHandoff: source.proposalHandoff, proposalDigest: source.proposalDigest } : {};
+    if (dispatch) {
+      const { plan, pkg } = dispatch;
+      if (renderTask || Object.hasOwn(plan, "source-handoff")) {
+        const expected = resolvePackageTask({ cfg, state, plan, pkg }).task;
+        if (task !== undefined && Object.hasOwn(plan, "source-handoff")) {
+          const result = verifyRenderedTask(expected, task, { records: cfg.records, plan: plan.id, pkg: pkg.id });
+          if (!result.ok) throw new Error(result.message);
+        }
+        task = expected;
+      }
+    } else if (renderTask) {
+      task = renderMetaTask({ step, intakeIds, alarmKeys, features, base, ...binding });
+    }
+    if (Buffer.isBuffer(task)) task = task.toString("utf8");
+    if (typeof task !== "string" || !task.trim()) throw new UsageError("--task must name a non-empty file");
+    const declared = taskFeatures(task, role, step);
+    const missing = declared.find(fid => !viewPaths.has(`blueprint/${fid}.md`));
+    if (missing) throw new Error(`features: ${missing} is not a regular blueprint record at view ${view.slice(0, DISPLAY_SHA_LEN)}`);
+    if (projection) {
+      binding.projectedWordsDigest = projection.projectedWordsDigest;
+      binding.projectedMarkdownDigest = sha(projection.md);
+    }
+    return { task, features: declared, binding, projection, source };
+  } catch (e) {
+    throw stopError(null, e instanceof UsageError ? DEFAULT_EXIT.usage : DEFAULT_EXIT.records, e.message);
+  }
+}
+
+export function writeCallInputs(ws, { projection, source }) {
+  const put = (path, data) => writeFileSync(join(ws, path), data, { flag: "wx", mode: 0o444 });
+  if (projection) {
+    put("projected-words.json", projection.json);
+    put("projected-words.md", projection.md);
+  }
+  if (source) put("proposal.json", source.bytes);
+}
+
+export function verifyCallOutputs(cfg, ctx, outputs, agent) {
+  const { role, step, ws, view, proposalHandoff, proposalDigest, projectedWordsDigest } = ctx;
+  const read = name => {
+    const file = join(ws, name);
+    if (!lstatSync(file).isFile()) throw new Error(`expected regular ${name}`);
+    return readFileSync(file);
+  };
+  if (projectedWordsDigest && (sha(read("projected-words.json")) !== projectedWordsDigest
+    || sha(read("projected-words.md")) !== ctx.projectedMarkdownDigest))
+    throw new Error("projected words changed since preparation");
+  const source = proposalHandoff ? readProposal(recordsSnapshot(cfg.records, view, { commit: true }), proposalHandoff) : null;
+  if (source && (source.proposalDigest !== proposalDigest || !read("proposal.json").equals(source.bytes)))
+    throw new Error("proposal.json differs from the bound proposal");
+  for (const name of ["proposal.json", "ruling.json"]) {
+    if (!outputs.some(([path]) => path === name) && lstatSync(join(ws, "out", name), { throwIfNoEntry: false }))
+      throw new Error(`out/${name} must be a regular file within the output limits`);
+  }
+  const artifacts = extractHandoffArtifacts({ role, step, source, agent, modelVendors: cfg.modelVendors, outputs, tag: "" });
+  return tag => ({
+    ...(projectedWordsDigest ? { projectedWordsDigest } : {}),
+    ...(artifacts.length ? { artifacts: artifacts.map(a => ({ ...a, path: tag + a.path })) } : {}),
+  });
 }

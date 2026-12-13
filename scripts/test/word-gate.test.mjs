@@ -301,3 +301,21 @@ test("antigravitySessionState and Stop separate confirmed-child, unresolved, and
   assert.equal(JSON.parse(ownerStop.stdout).decision, "continue");
   assert.ok(committedWords(prod.records).some(w => w.text === "Verified owner prompt"));
 });
+
+test("F-0027 intake releases Stop independently of decision debt and leaves pending prompts alone", () => {
+  const r = setup(), input = { session_id: "s1", cwd: project };
+  const reason = JSON.parse(gate(r, input).stdout).reason;
+  assert.match(reason, /intake --records/);
+  assert.match(reason, /mark --records/);
+  const intake = id => ownerWords(r, "intake", "--id", id);
+  assert.equal(intake("W-000000000a").status, 0);
+  const path = queueOwnerPrompt(r, { session: input.session_id, event: "p", text: "pending message" });
+  assert.equal(intake("W-000000000b").status, 0);
+  const pending = JSON.parse(gate(r, input).stdout).reason;
+  assert.match(pending, /pending message/);
+  assert.doesNotMatch(pending, /W-000000000[ab]/);
+  assert.ok(existsSync(path));
+  assert.equal(ownerWords(r, "pending", "--discard", basename(path, ".json"), "--note", "duplicate").status, 0);
+  assert.equal(gate(r, input).stdout, "");
+  assert.ok(JSON.parse(ownerWords(r, "open", "--json", "--hints").stdout).undecided.some(w => w.id === "W-000000000a"));
+});

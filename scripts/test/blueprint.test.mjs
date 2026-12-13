@@ -3,6 +3,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { parseFeature, taskFeatures } from "../lib/blueprint.mjs";
 import { reconcileBlueprintDone } from "../lib/tick.mjs";
 import { commitAll, fakeGh, git, repo, scripts } from "./helpers.mjs";
 
@@ -321,4 +322,22 @@ test("reconcileBlueprintDone holds a critic-only done while an actor appeal cove
   writeFileSync(join(records, "metrics/handoffs.jsonl"), lines(actor, critic, judge));
   commitAll(records, "judge settles");
   assert.deepEqual([held, heldOffline, reconciled(cfg)], [[], [], [["F-0001", "R-0002-critic-a", criticSha]]]);
+});
+
+test("derivation is optional and parsed only in a feature header", () => {
+  const path = "blueprint/F-0001.md";
+  assert.equal(parseFeature(path, feature(1)).derivation, undefined);
+  const value = "R-0001-judge-frame " + "a".repeat(64);
+  const parsed = parseFeature(path, feature(1, "derivation: " + value));
+  assert.deepEqual(parsed.unknownFields, []);
+  assert.equal(parsed.derivation, value);
+  assert.throws(() => parseFeature(path, feature(1, "derivation: x\nderivation: y")), /duplicate/);
+});
+
+test("only reviewer and frame judge tasks may declare no feature", () => {
+  const text = "features: none\n```\nfeatures: F-0001\n```";
+  for (const [role, step] of [["reviewer"], ["reviewer", "reviewer-plan"], ["judge", "judge-frame"], ["judge", "judge-frame-x"]])
+    assert.deepEqual(taskFeatures(text, role, step), []);
+  for (const [role, step] of [["actor", "judge-frame"], ["critic"], ["judge"], ["judge", "judge-code"], ["judge", "judge-frames"]])
+    assert.throws(() => taskFeatures(text, role, step), /features/);
 });

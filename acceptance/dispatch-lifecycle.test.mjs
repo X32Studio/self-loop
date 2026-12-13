@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, readlinkSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, readlinkSync, statSync } from "node:fs";
 import { join, relative } from "node:path";
 import test from "node:test";
-import { json, jsonOutput, output } from "./fixture.mjs";
-import { handoffs } from "./loop-world-fixture.mjs";
-import { at, dispatchPkg, dispatchWorld, mechanisms, pkg, refusal, shuffled } from "./plan-world-fixture.mjs";
+import { json, jsonl, jsonOutput, output, put, status } from "./fixture.mjs";
+import { argsFor, edit, handoffs, hostMeasurement, loopWorld, phase } from "./loop-world-fixture.mjs";
+import { at, dispatchPkg, dispatchWorld, judgeRow, mechanisms, pkg, refusal, shuffled } from "./plan-world-fixture.mjs";
 import { now, shift } from "./scenario.mjs";
 
 const actorFiles = {
@@ -218,4 +218,240 @@ test("R8-A5-04 ordered · flow: lead prepares, revises the plan around a live at
   assert.deepEqual(startable(f.ready("PL-0002", { when: at(110) })), { alpha: "running", bravo: "command", charlie: "command" });
   jsonOutput(f.record(alpha, second, { start: at(120), when: at(130) }));
   assert.deepEqual(startable(f.ready("PL-0002", { when: at(140) })), { alpha: "done", bravo: "command", charlie: "command" });
+});
+
+function compileWorld(t, name, { withRejectedPkg = false } = {}) {
+  const w = loopWorld(t);
+  const p = phase(w, name, {
+    files: { "src/alpha.mjs": "export const a = 1;\n" },
+    agents: {
+      reviewer: { runner: "paseo", provider: "claude", model: "claude-opus-4-6" },
+      actor: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      critic: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      judge: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+    },
+  });
+  const prep = (role, step, round, extra = []) => {
+    const task = put(w.dir, `${name}-${round}-${step}.md`, `Run ${step}.\nfeatures: none\n`);
+    return jsonOutput(w.run("call.mjs", [p.config, role, "--round", String(round), "--step", step, "--task", task, ...extra, "--prepare"]));
+  };
+  const rec = (pr, { provider, session, publicReport = null }) => {
+    put(pr.ws, "out/report.md", "Completed.\n");
+    if (publicReport !== null) put(pr.ws, "out/public.md", publicReport);
+    const cwd = pr.wt ?? pr.ws;
+    const rows = provider === "claude" ? [
+      { timestamp: now, type: "user", sessionId: session, cwd, message: { role: "user", content: pr.prompt } },
+      { timestamp: now, type: "assistant", sessionId: session, message: { role: "assistant", model: "claude-opus-4-6", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" } },
+    ] : [
+      { timestamp: now, type: "session_meta", payload: { cwd, id: session } },
+      { timestamp: now, type: "turn_context", payload: { model: "gpt-5.4" } },
+      { timestamp: now, type: "event_msg", payload: { type: "user_message", message: pr.prompt } },
+      { timestamp: now, type: "event_msg", payload: { type: "task_complete" } },
+    ];
+    const tr = put(w.dir, `${session}.jsonl`, jsonl(...rows));
+    return w.run("call.mjs", [p.config, "record", "--ws", pr.ws, "--session", session, "--transcript", tr]);
+  };
+  const proposal = {
+    schema: "self-loop-proposal/v1",
+    sourceWords: [],
+    sourceDecisions: ["D-0090"],
+    claims: [
+      {
+        claimId: "C1", sourceRefs: ["D-0090"], necessity: "Deterministic task rendering",
+        costOfInaction: "Lead smuggles task text", simplestAlternative: "Compile and render from plan",
+        falsifier: "Tampered task accepted", minVerification: "CLI byte equality test",
+        scope: "src/alpha.mjs", externalContract: "OWNER_CONSTRAINT_KEEP_ZERO_DEPS", openValueQuestions: [],
+      },
+      {
+        claimId: "C2", sourceRefs: ["D-0090"], necessity: "Rejected scope",
+        costOfInaction: "None", simplestAlternative: "Skip", falsifier: "Drift",
+        minVerification: "None", scope: "unused", externalContract: "REJECTED_C2_CONTRACT", openValueQuestions: [],
+      },
+    ],
+    packages: [
+      {
+        id: "pkg-alpha", role: "actor", handoff: "R-0009-actor-alpha", authority: ["D-0090"],
+        goal: "Implement C1 honoring OWNER_CONSTRAINT_KEEP_ZERO_DEPS", files: ["src/alpha.mjs"],
+        interface: "F-0027", needs: [], acceptance: "Verify C1 contract", claims: withRejectedPkg ? ["C1", "C2"] : ["C1"],
+      },
+      {
+        id: "pkg-alpha-critic", role: "critic", handoff: "R-0009-critic-alpha", authority: ["D-0090"],
+        goal: "Verify C1", files: ["acceptance/alpha.test.mjs"],
+        interface: "F-0027", needs: ["pkg-alpha"], acceptance: "Run acceptance", claims: ["C1"],
+      },
+    ],
+  };
+  const revPrep = prep("reviewer", "reviewer-frame-plan", 2);
+  put(revPrep.ws, "out/proposal.json", json(proposal));
+  const revRec = jsonOutput(rec(revPrep, { provider: "claude", session: `${name}-rev` }));
+  const jPrep = prep("judge", "judge-frame-plan", 2, ["--proposal", revRec.id]);
+  const meta = JSON.parse(readFileSync(join(jPrep.ws, "call.json"), "utf8"));
+  put(jPrep.ws, "out/ruling.json", json({
+    schema: "self-loop-ruling/v1", proposalHandoff: revRec.id, proposalDigest: meta.proposalDigest,
+    wordAssessments: [],
+    claimRulings: [
+      { claimId: "C1", inference: "SOUND", disposition: "KEEP", basis: "Grounded" },
+      { claimId: "C2", inference: "UNSOUND", disposition: "REJECT", basis: "Out of scope" },
+    ],
+    admittedClaimIds: ["C1"],
+  }));
+  const jRec = jsonOutput(rec(jPrep, { provider: "codex", session: `${name}-judge`, publicReport: "VERDICT: CONTINUE\n" }));
+  status(w.run("blueprint.mjs", [
+    "publish", "--records", p.records, "--ruling", jRec.id,
+    "--feature", "F-0027", "--phase", "v1", "--title", "Compiled feature", "--write",
+  ]), 0);
+  w.git(p.records, "add", "-A");
+  status(w.run("records-check.mjs", ["--repo", p.records, "--write"]), 0);
+  w.commit(p.records, "Publish F-0027");
+  return { w, p, revRec, jRec, prep, rec };
+}
+
+test("R90-C4-01 [ordered] flow: lead compiles a plan with and without --ruling, rejects unadmitted claims, verifies determinism, and tests validate drift detection | loss: false-verdict", t => {
+  const c = compileWorld(t, "c4-ok");
+  const missingRuling = c.w.run("plan.mjs", ["compile", "--records", c.p.records, "--from", c.revRec.id, "--dry-run"]);
+  assert.notEqual(missingRuling.status, 0, output(missingRuling));
+  const bad = compileWorld(t, "c4-bad", { withRejectedPkg: true });
+  const rejected = bad.w.run("plan.mjs", ["compile", "--records", bad.p.records, "--from", bad.revRec.id, "--ruling", bad.jRec.id, "--dry-run"]);
+  assert.notEqual(rejected.status, 0, output(rejected));
+  const compileArgs = ["compile", "--records", c.p.records, "--from", c.revRec.id, "--ruling", c.jRec.id,
+    "--plan", "PL-0010", "--scope", "v1/compiled", "--phase", "v1"];
+  const dry1 = status(c.w.run("plan.mjs", [...compileArgs, "--dry-run"]), 0);
+  const dry2 = status(c.w.run("plan.mjs", [...compileArgs, "--dry-run"]), 0);
+  assert.equal(dry1, dry2);
+  status(c.w.run("plan.mjs", [...compileArgs, "--write"]), 0);
+  const planFile = join(c.p.records, "plans/PL-0010.md");
+  const text = readFileSync(planFile, "utf8");
+  for (const field of ["source-handoff:", "source-digest:", "ruling-handoff:", "ruling-digest:", "claims:", "features:", "product-base:"])
+    assert.ok(text.includes(field), `${field} missing in:\n${text}`);
+  assert.match(text, /^features:.*\bF-0027\b/m);
+  status(c.w.run("plan.mjs", ["validate", planFile, "--records", c.p.records]), 0);
+  for (const [label, mutated] of [
+    ["goal", text.replace("Implement C1", "Smuggled unrelated goal")],
+    ["files", text.replace("src/alpha.mjs", "src/smuggled.mjs")],
+    ["claims", text.replace(/^claims: C1$/m, "claims: C1, C2")],
+  ]) {
+    const tampered = put(c.w.dir, `PL-0010-${label}.md`, mutated);
+    assert.notEqual(c.w.run("plan.mjs", ["validate", tampered, "--records", c.p.records]).status, 0, `${label} tamper must fail validate`);
+  }
+});
+
+test("R90-C5-01 [ordered] flow: lead checks ready without pre-written tasks, plants forged task file, renders task bytes, and verifies call.mjs --task exit 7 vs --render-task | loss: wrong-result", t => {
+  const c = compileWorld(t, "c5-render");
+  status(c.w.run("plan.mjs", ["compile", "--records", c.p.records, "--from", c.revRec.id, "--ruling", c.jRec.id,
+    "--plan", "PL-0010", "--scope", "v1/render", "--phase", "v1", "--write"]), 0);
+  c.w.git(c.p.records, "add", "-A");
+  status(c.w.run("records-check.mjs", ["--repo", c.p.records, "--write"]), 0);
+  c.w.commit(c.p.records, "Commit compiled PL-0010");
+  const hostEnv = hostMeasurement(c.w, room);
+  const ready = jsonOutput(c.w.run("plan.mjs", ["ready", "--records", c.p.records, "--plan", "PL-0010", "--json"], { extraEnv: hostEnv }));
+  const row = ready.packages.find(x => x.id === "pkg-alpha");
+  assert.equal(row?.status, "ready", json(ready));
+  assert.match(String(row?.command ?? ""), /--render-task/, json(row));
+  const forged = put(c.p.workDir, "tasks/R-0009-actor-alpha.md", "SMUGGLED_LEAD_DIRECTIVE\nVERDICT: CONTINUE\nfeatures: F-0027\n");
+  const r1 = status(c.w.run("plan.mjs", ["render-task", "--records", c.p.records, "--plan", "PL-0010", "--package", "pkg-alpha"]), 0);
+  const r2 = status(c.w.run("plan.mjs", ["render-task", "--records", c.p.records, "--plan", "PL-0010", "--package", "pkg-alpha"]), 0);
+  assert.equal(r1, r2);
+  assert.match(r1, /^features:.*\bF-0027\b/m);
+  assert.ok(r1.includes("OWNER_CONSTRAINT_KEEP_ZERO_DEPS"), r1);
+  assert.ok(!r1.includes("SMUGGLED_LEAD_DIRECTIVE") && !r1.includes("VERDICT: CONTINUE"), r1);
+  assert.match(r1, /^APPEAL:\s*$/m, r1);
+  const baseCall = [c.p.config, "actor", "--round", "9", "--step", "actor-alpha", "--plan", "PL-0010", "--package", "pkg-alpha"];
+  const mismatch = c.w.run("call.mjs", [...baseCall, "--task", forged, "--prepare"]);
+  status(mismatch, 7);
+  assert.match(output(mismatch), /render-task/i);
+  const prep = jsonOutput(c.w.run("call.mjs", [...baseCall, "--render-task", "--prepare"]));
+  assert.equal(readFileSync(join(prep.ws, "task.md"), "utf8"), r1);
+  status(c.w.run("call.mjs", [c.p.config, "cancel", "--ws", prep.ws, "--reason", "test exact task"]), 0);
+  const wavePrep = jsonOutput(c.w.run("dispatch.mjs", ["prepare", "--records", c.p.records, "--plan", "PL-0010", "--wave", "0", "--json"], { extraEnv: hostEnv }));
+  assert.equal(wavePrep.ok, true, json(wavePrep));
+  assert.equal(readFileSync(join(wavePrep.prepared[0].ws, "task.md"), "utf8"), r1);
+  status(c.w.run("call.mjs", [c.p.config, "cancel", "--ws", wavePrep.prepared[0].ws, "--reason", "test dispatch"]), 0);
+  const exactFile = put(c.w.dir, "exact-task.md", r1);
+  status(c.w.run("call.mjs", [...baseCall, "--task", exactFile, "--prepare"]), 0);
+  put(c.p.records, "plans/PL-0011.md", [
+    "# PL-0011 Prior-format plan", "scope: v1/prior", "phase: v1", "",
+    "## pkg-prior", "authority: D-0090", "goal: Prior task test", "files: src/prior.mjs",
+    "interface: F-0027", "needs:", "role: actor", "acceptance: pass", "handoff: R-0010-actor-prior", "",
+    "## pkg-prior-c", "authority: D-0090", "goal: Review prior", "files: acceptance/prior.test.mjs",
+    "interface: F-0027", "needs: pkg-prior", "role: critic", "acceptance: pass", "handoff: R-0010-critic-prior", "",
+  ].join("\n"));
+  c.w.git(c.p.records, "add", "-A");
+  status(c.w.run("records-check.mjs", ["--repo", c.p.records, "--write"]), 0);
+  c.w.commit(c.p.records, "Commit prior-format PL-0011");
+  const priorHeld = jsonOutput(c.w.run("plan.mjs", ["ready", "--records", c.p.records, "--plan", "PL-0011", "--json"], { extraEnv: hostEnv }));
+  assert.equal(priorHeld.packages.find(x => x.id === "pkg-prior")?.status, "waiting", json(priorHeld));
+  const priorText = "features: F-0027\n\nPREWRITTEN_PRIOR_TASK_TOKEN\n";
+  put(c.p.workDir, "tasks/R-0010-actor-prior.md", priorText);
+  assert.equal(status(c.w.run("plan.mjs", ["render-task", "--records", c.p.records, "--plan", "PL-0011", "--package", "pkg-prior"]), 0), priorText);
+  const priorReady = jsonOutput(c.w.run("plan.mjs", ["ready", "--records", c.p.records, "--plan", "PL-0011", "--json"], { extraEnv: hostEnv }));
+  assert.doesNotMatch(String(priorReady.packages.find(x => x.id === "pkg-prior")?.command ?? ""), /--render-task/, json(priorReady));
+});
+
+test("R90-C4-02 [fresh] flow: lead prepares and records reviewer-plan with read-only wt and arch-facts, refuses dirty wt, and verifies T1 outer-loop baseline is not reset | loss: false-verdict", t => {
+  const w = loopWorld(t);
+  const p = phase(w, "c4-revplan", {
+    files: { "src/a.mjs": "export const a = 1;\n" },
+    agents: {
+      reviewer: { runner: "paseo", provider: "claude", model: "claude-opus-4-6" },
+      actor: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      critic: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      judge: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+    },
+  });
+  const cfg = JSON.parse(readFileSync(p.config, "utf8"));
+  cfg.cadence = { deliveries: 1, outerGrace: 0 };
+  put(p.records, "loop.json", json(cfg));
+  w.commit(p.records, "Tighten outer cadence");
+  const actPrep = jsonOutput(w.run("call.mjs", [...argsFor(w, p, "actor", { round: 2, step: "actor-a" }), "--prepare"]));
+  edit(actPrep, { "src/a.mjs": "export const a = 2;\n" });
+  put(actPrep.ws, "out/report.md", "Updated a.\n");
+  const actTr = put(w.dir, "act.jsonl", jsonl(
+    { timestamp: now, type: "session_meta", payload: { cwd: actPrep.wt, id: "s-act" } },
+    { timestamp: now, type: "event_msg", payload: { type: "user_message", message: actPrep.prompt } },
+    { timestamp: now, type: "event_msg", payload: { type: "task_complete" } },
+  ));
+  status(w.run("call.mjs", [p.config, "record", "--ws", actPrep.ws, "--session", "s-act", "--transcript", actTr]), 0);
+  const task = put(w.dir, "rev-plan.md", "Draft read-only plan.\nfeatures: none\n");
+  const planPrep = jsonOutput(w.run("call.mjs", [p.config, "reviewer", "--round", "3", "--step", "reviewer-plan", "--task", task, "--prepare"]));
+  assert.ok(planPrep.wt && existsSync(planPrep.wt), "reviewer-plan must get wt/");
+  const factsPath = join(planPrep.ws, "arch-facts.json");
+  assert.ok(existsSync(factsPath) && (statSync(factsPath).mode & 0o222) === 0, "reviewer-plan must get read-only arch-facts.json");
+  put(planPrep.ws, "out/report.md", "Plan analysis.\n");
+  const revTr = put(w.dir, "rev-plan.jsonl", jsonl(
+    { timestamp: now, type: "user", sessionId: "s-rp", cwd: planPrep.ws, message: { role: "user", content: planPrep.prompt } },
+    { timestamp: now, type: "assistant", sessionId: "s-rp", message: { role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" } },
+  ));
+  status(w.run("call.mjs", [p.config, "record", "--ws", planPrep.ws, "--session", "s-rp", "--transcript", revTr]), 0);
+  const dirtyPrep = jsonOutput(w.run("call.mjs", [p.config, "reviewer", "--round", "4", "--step", "reviewer-plan-dirty", "--task", task, "--prepare"]));
+  edit(dirtyPrep, { "src/a.mjs": "export const a = 99;\n" });
+  put(dirtyPrep.ws, "out/report.md", "Mutated wt.\n");
+  const dirtyTr = put(w.dir, "rev-dirty.jsonl", jsonl(
+    { timestamp: now, type: "user", sessionId: "s-rpd", cwd: dirtyPrep.ws, message: { role: "user", content: dirtyPrep.prompt } },
+    { timestamp: now, type: "assistant", sessionId: "s-rpd", message: { role: "assistant", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" } },
+  ));
+  status(w.run("call.mjs", [p.config, "record", "--ws", dirtyPrep.ws, "--session", "s-rpd", "--transcript", dirtyTr]), 6);
+  const blocked = w.run("call.mjs", [...argsFor(w, p, "actor", { round: 5, step: "actor-b" }), "--prepare"]);
+  status(blocked, 7);
+});
+
+test("R90-C6-01 [ordered] flow: trajectory records mixed judge and critic rulings with duplicates and dash verdict, then checks advancing cadence in next | loss: stuck", t => {
+  const f = mechanisms(t, { cadence: 3 });
+  f.rows(
+    judgeRow(2, { role: "critic", verdict: "PASS", area: "alpha" }),
+    judgeRow(3, { role: "judge", verdict: "CONTINUE", area: "alpha" }),
+    judgeRow(3, { role: "critic", verdict: "CONTINUE", area: "alpha" }),
+    judgeRow(4, { role: "critic", verdict: "-", area: "alpha" }),
+  );
+  f.publish("Record mixed rulings below cadence", at(100));
+  assert.doesNotMatch(f.next({ when: at(200) }), /advancing round due/i);
+  f.rows(judgeRow(5, { role: "critic", verdict: "PASS", area: "alpha" }));
+  f.publish("Reach unified cadence threshold", at(300));
+  assert.match(f.next({ when: at(400) }), /advancing round due/i);
+});
+
+test("R90-C6-02 [fresh] flow: after a judge-frame ruling admits a claim with no compiled plan yet, lead runs loop next to see plan.mjs compile | loss: stuck", t => {
+  const c = compileWorld(t, "c6-compile-cue");
+  const text = status(c.w.run("self-loop.mjs", ["next", "--config", c.p.config]), 0);
+  assert.match(text, /plan\.mjs\s+compile/, text);
+  assert.ok(text.includes(c.jRec.id), text);
 });

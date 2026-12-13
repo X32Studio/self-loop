@@ -15,7 +15,8 @@ import { appendWords, captureOwnerText, claudeHookSession, CLASSES, committedWor
   wordClasses, WORDS } from "./lib/owner-words.mjs";
 import { isHumanOrigin, screenedMail } from "./lib/owner-words-core.mjs";
 import { loadHookStore, matchHookProduct, productState } from "./lib/registry.mjs";
-import { openWords } from "./records-check.mjs";
+import { appendIntake } from "./lib/owner-intake.mjs";
+import { indexOfTree, openWords, ownerTree } from "./records-check.mjs";
 
 export { findVerbatimQuoteMatches, isRoutineCheckInCandidate };
 
@@ -25,7 +26,12 @@ const joinNotes = (...notes) => notes.filter(Boolean).join("\n") || null;
 const agNotices = (...notes) => joinNotes(...notes) ? agInject(joinNotes(...notes)) : "{}";
 export const recordsWorkDirs = records => [productState({ name: null, records: resolve(records) }).cfg?.workDir].filter(Boolean);
 
-function parseMarkIds(argv) {
+function refreshIndex({ records, tree, read, add }) {
+  const index = indexOfTree(records, tree());
+  if (index !== read("INDEX.md")) add("INDEX.md", index);
+}
+
+function parseWordIds(argv) {
   const raw = [];
   let hasIdsFlag = false;
   for (let i = 0; i < argv.length; i++) {
@@ -276,24 +282,39 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       }
       return 0;
     }
+    if (command === "intake") {
+      const allowed = new Set(["--records", "--id", "--ids", "--facts", "--open-questions", "--status", "--json"]);
+      for (const flag of rest) if (flag.startsWith("--") && !allowed.has(flag) && !/^--ids?=/.test(flag))
+        throw new UsageError(`unsupported intake flag ${flag}`);
+      if (args._.length || args.json) throw new UsageError("unexpected intake arguments");
+      const list = value => value?.split(",").map(item => item.trim());
+      const { ids } = parseWordIds(rest);
+      const result = appendIntake(args.records, ids, {
+        refreshIndex, facts: list(args.facts), openQuestions: list(args["open-questions"]), status: args.status,
+      });
+      console.log(JSON.stringify(result));
+      return 0;
+    }
     if (command === "open") {
-      const open = openWords(args.records);
-      const snap = recordsSnapshot(args.records);
-      const marks = wordClasses(parseWords(snap.read(MARKS)));
+      const snap = recordsSnapshot(args.records, "HEAD", { commit: true });
+      const { open, states, unacknowledged, undecided } = ownerTree(snap);
+      const marks = new Map(states.filter(s => s.mark).map(s => [s.word.id, s.mark]));
       const waiting = w => marks.get(w.id)?.as === "direction" ? `  (direction: ${marks.get(w.id).intervention} not recorded)` : "";
-      const quoteMatches = findVerbatimQuoteMatches(snap, open);
+      const quoteMatches = findVerbatimQuoteMatches(snap, unacknowledged);
       const routineCandidates = open.filter(w => !marks.has(w.id) && isRoutineCheckInCandidate(w.text)).map(w => w.id);
       const routineHint = routineCandidates.length
         ? `Hint (routine check-ins): node scripts/owner-words.mjs mark --records ${args.records} --ids ${routineCandidates.join(",")} --as routine --note "status check-in"`
         : null;
       if (args.json !== undefined) {
-        console.log(JSON.stringify(args.hints !== undefined ? { open, quoteMatches, routineCandidates, routineHint } : open, null, 1));
+        console.log(JSON.stringify(args.hints !== undefined ? { open, quoteMatches, routineCandidates, routineHint, unacknowledged, undecided } : open, null, 1));
       } else {
-        for (const w of open) console.log(`${w.id}  ${w.time}  ${w.text.replace(/\s+/g, " ").slice(0, 160)}${waiting(w)}`);
+        const intake = new Set(unacknowledged), decision = new Set(undecided);
+        const debt = w => [intake.has(w) && "intake", decision.has(w) && "decision"].filter(Boolean).join(" + ");
+        for (const w of open) console.log(`${w.id}  [${debt(w)} debt]  ${w.time}  ${w.text.replace(/\s+/g, " ").slice(0, 160)}${waiting(w)}`);
         for (const m of quoteMatches) console.log(`[quote-match] ${m.wordId} quoted in ${m.recordId} (${m.path}) without citation -> add "words: ${m.wordId}"`);
         if (routineHint) console.log(routineHint);
       }
-      console.error(`${open.length} word(s) not yet distilled into a record or marked`);
+      console.error(`${open.length} open word(s), ${unacknowledged.length} unacknowledged, ${undecided.length} undecided`);
       return open.length ? 2 : 0;
     }
     if (command === "pending") {
@@ -304,7 +325,7 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       return 0;
     }
     if (command === "mark") {
-      const { ids, batch } = parseMarkIds(rest);
+      const { ids, batch } = parseWordIds(rest);
       if (!ids.length) throw new UsageError("missing --id");
       need(args, "as");
       const link = LINKS[args.as];
@@ -319,7 +340,8 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       });
       const problem = markProblem(makeMark(ids[0]));
       if (problem) throw new UsageError(problem);
-      const { value: result } = commitRecords(args.records, ({ read, add, files }) => {
+      const { value: result } = commitRecords(args.records, tx => {
+        const { read, add, files } = tx;
         const known = new Set(parseWords(read(WORDS)).map(w => w.id));
         const missing = ids.filter(id => !known.has(id));
         if (missing.length) throw new UsageError(batch ? `unknown word ID(s): ${missing.join(", ")}` : `${missing[0]} is not a recorded word`);
@@ -333,7 +355,10 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
             skipped.push(id);
           } else marked.push(mark);
         }
-        if (marked.length) add(MARKS, appendJsonLines(old, marked));
+        if (marked.length) {
+          add(MARKS, appendJsonLines(old, marked));
+          if (!files.has(MARKS) && files.has("INDEX.md")) refreshIndex(tx);
+        }
         const message = marked.length === 1 ? `owner: mark a word (${MARKS})` : `owner: mark ${marked.length} word(s) (${MARKS})`;
         return { message, value: { marked, skipped } };
       });
@@ -351,6 +376,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       else for (const line of metricsLines(metrics)) console.log(line);
       return 0;
     }
-    throw new UsageError("command must be capture, sync, open, pending, mark or metrics");
+    throw new UsageError("command must be capture, sync, intake, open, pending, mark or metrics");
   });
 }

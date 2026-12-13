@@ -13,7 +13,7 @@ import {
 import { hookWord } from "../owner-words.mjs";
 import { sessionOpenWords } from "../word-gate.mjs";
 import { openWords } from "../records-check.mjs";
-import { cleanEnv, commitAll, git, loopProduct, ownerStore, repo, runNode, scripts, selfLoop, skill, temp, writeFiles, writeJsonl } from "./helpers.mjs";
+import { cleanEnv, commitAll, git, loopProduct, ownerStore, repo, runNode, scripts, selfLoop, sha256, skill, temp, writeFiles, writeJsonl } from "./helpers.mjs";
 
 const project = "/work/example-app";
 const claudeRow = (text, extra = {}) => ({ type: "user", cwd: project, sessionId: "s1", timestamp: "2026-11-21T01:00:00Z", promptSource: "sdk", message: { role: "user", content: text }, ...extra });
@@ -346,4 +346,34 @@ test("F-0015: atomic multi-ID mark, verbatim-quote hints, and routine check-in t
   assert.match(human.stdout, /\[quote-match\] W-1111111111 .*P-0001.*words: W-1111111111/);
   assert.match(human.stdout, /\[quote-match\] W-2222222222 .*D-0001.*words: W-2222222222/);
   assert.match(human.stdout, /--ids W-4444444444,W-5555555555 --as routine --note "status check-in"/);
+});
+
+test("F-0027 intake validates the entire batch against HEAD and preserves open JSON and hint fields", () => {
+  const r = records(), cli = (...args) => owCli([...args, "--records", r]);
+  const a = makeWord("W-000000000a", "  先保留原话。\nThen confirm the scope.  ");
+  const b = makeWord("W-000000000b", "ok"), c = makeWord("W-000000000c", "staged");
+  const { commit } = appendWords(r, [a, b]);
+  writeJsonl(join(r, WORDS), [{ ...a, text: "edited" }, b, c]);
+  git(r, "add", WORDS);
+  for (const args of [["--summary", "x"], ["--proposal", "x"], ["--priority=1"], ["--status", "done"], ["--id", c.id]]) {
+    assert.equal(cli("intake", "--id", a.id, ...args).status, 64);
+    assert.equal(git(r, "rev-parse", "HEAD"), commit);
+  }
+  const intake = () => cli("intake", "--id", a.id, "--ids", [a.id, b.id].join(","), "--json",
+    "--facts", "D-0001, P-0001", "--open-questions", "When?, Who?", "--status", "needs-facts");
+  const result = intake();
+  assert.equal(result.status, 0, result.stderr);
+  const head = git(r, "rev-parse", "HEAD");
+  assert.deepEqual([intake().status, git(r, "rev-parse", "HEAD")], [0, head]);
+  const rows = git(r, "show", "HEAD:owner/intake.jsonl").split("\n").map(line => JSON.parse(line));
+  assert.deepEqual(rows.map(row => row.id), [a.id, b.id]);
+  assert.ok(Number.isFinite(Date.parse(rows[0].recordedAt)));
+  assert.deepEqual(rows[0], { id: a.id, capturedAt: a.time, wordSha256: sha256(a.text), recordedAt: rows[0].recordedAt,
+    sourceCommit: commit, status: "needs-facts", facts: ["D-0001", "P-0001"], openQuestions: ["When?", "Who?"] });
+  assert.deepEqual(JSON.parse(cli("open", "--json").stdout), [a]);
+  const report = cli("open", "--json", "--hints");
+  const { open, unacknowledged, undecided } = JSON.parse(report.stdout);
+  assert.deepEqual([report.status, open, unacknowledged, undecided], [2, [a], [], [a]]);
+  assert.equal(cli("mark", "--id", a.id, "--as", "routine", "--note", "no change").status, 0);
+  assert.equal(cli("open").status, 0);
 });

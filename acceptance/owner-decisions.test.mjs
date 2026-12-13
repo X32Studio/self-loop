@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
-import { readFileSync, readdirSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { json, jsonl, output, put, status, world } from "./fixture.mjs";
+import { json, jsonl, jsonOutput, output, put, status, world } from "./fixture.mjs";
+import { argsFor, handoffs as handoffsPath, loopWorld, phase } from "./loop-world-fixture.mjs";
+import { now } from "./scenario.mjs";
 
 const clock = "2026-11-22T00:00:00.000Z";
 const priorCapture = "2026-11-20T12:00:00.000Z";
@@ -167,4 +170,234 @@ roundCase("R8-G3-08", "fresh",
     assert.deepEqual(readFileSync(path), before);
     status(s.run("answer", "--batch", second, "--words", words, "--outcome", "as-recommended"), 0);
     assert.match(status(s.run("status"), 0), /^B-0002 answered[^\n]*\bas-recommended\b/m);
+  });
+
+const sha256 = data => createHash("sha256").update(data).digest("hex");
+const isReadOnly = file => (statSync(file).mode & 0o222) === 0;
+
+function derivationWorld(t, name) {
+  const w = loopWorld(t);
+  const p = phase(w, name, {
+    agents: {
+      reviewer: { runner: "paseo", provider: "claude", model: "claude-opus-4-6" },
+      actor: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      critic: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+      judge: { runner: "paseo", provider: "codex", model: "gpt-5.4" },
+    },
+  });
+  const commitRec = (msg) => {
+    w.git(p.records, "add", "-A");
+    status(w.run("records-check.mjs", ["--repo", p.records, "--write"]), 0);
+    return w.commit(p.records, msg, now);
+  };
+  const wText = "Move claim admission and task rendering onto verifiable provenance chains.";
+  const word = { id: "W-a1b2c3d4e5", time: now, source: "claude", session: "lead-s1", text: wText, sha256: sha256(wText), ordinal: 1 };
+  put(p.records, "owner/words.jsonl", jsonl(word));
+  commitRec("Record owner word");
+  const prepRole = (role, step, round, extra = [], features = "none") => {
+    const task = put(w.dir, `${name}-${round}-${step}-task.md`, `Execute ${step}.\nfeatures: ${features}\n`);
+    return w.run("call.mjs", [p.config, role, "--round", String(round), "--step", step, "--task", task, ...extra, "--prepare"]);
+  };
+  const recRole = (prep, { provider, session, report = "Completed.\n", publicReport = null }) => {
+    put(prep.ws, "out/report.md", report);
+    if (publicReport !== null) put(prep.ws, "out/public.md", publicReport);
+    const cwd = prep.wt ?? prep.ws;
+    const rows = provider === "claude" ? [
+      { timestamp: now, type: "user", sessionId: session, cwd, message: { role: "user", content: prep.prompt } },
+      { timestamp: now, type: "assistant", sessionId: session, message: { role: "assistant", model: "claude-opus-4-6", content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" } },
+    ] : [
+      { timestamp: now, type: "session_meta", payload: { cwd, id: session } },
+      { timestamp: now, type: "turn_context", payload: { model: "gpt-5.4" } },
+      { timestamp: now, type: "event_msg", payload: { type: "user_message", message: prep.prompt } },
+      { timestamp: now, type: "event_msg", payload: { type: "task_complete" } },
+    ];
+    const transcript = put(w.dir, `${session}.jsonl`, jsonl(...rows));
+    return w.run("call.mjs", [p.config, "record", "--ws", prep.ws, "--session", session, "--transcript", transcript]);
+  };
+  const sampleProposal = (wordId = word.id) => ({
+    schema: "self-loop-proposal/v1",
+    sourceWords: [wordId],
+    sourceDecisions: ["D-0090"],
+    claims: [
+      {
+        claimId: "C1", sourceRefs: [wordId, "D-0090"], necessity: "Separate intake from admission",
+        costOfInaction: "Lead authors direction unchecked", simplestAlternative: "Two-state intake ledger",
+        falsifier: "Citation alone settles tracked word", minVerification: "CLI intake and open check",
+        scope: "owner intake", externalContract: "EXACT_ADMITTED_CONTRACT_C1_TOKEN", openValueQuestions: [],
+      },
+      {
+        claimId: "C2", sourceRefs: [wordId], necessity: "Optional unverified rewrite",
+        costOfInaction: "None", simplestAlternative: "Keep current behavior",
+        falsifier: "Breaks replay", minVerification: "Replay check",
+        scope: "rejected scope", externalContract: "EXACT_REJECTED_CONTRACT_C2_TOKEN", openValueQuestions: [],
+      },
+    ],
+  });
+  const sampleRuling = (proposalHandoff, proposalDigest, wordId = word.id) => ({
+    schema: "self-loop-ruling/v1",
+    proposalHandoff,
+    proposalDigest,
+    wordAssessments: [{ id: wordId, assessment: "captured", basis: "Verbatim intent captured in C1" }],
+    claimRulings: [
+      { claimId: "C1", inference: "SOUND", disposition: "KEEP", basis: "Directly grounded" },
+      { claimId: "C2", inference: "UNSOUND", disposition: "REJECT", basis: "Unnecessary rewrite" },
+    ],
+    admittedClaimIds: ["C1"],
+  });
+  return { w, p, word, commitRec, prepRole, recRole, sampleProposal, sampleRuling };
+}
+
+roundCase("R90-C2-01", "ordered",
+  "Lead prepares frame, distill, and judge-frame alongside architecture, plan, actor, critic, and code judge to verify targeted projected-words isolation", "disclosure", t => {
+    const d = derivationWorld(t, "c2-proj");
+    const allowed = [
+      ["reviewer", "reviewer-distill", 2],
+      ["reviewer", "reviewer-frame-proj", 2],
+      ["judge", "judge-frame-proj", 2],
+    ];
+    let framePrep = null;
+    for (const [role, step, round] of allowed) {
+      const prep = jsonOutput(d.prepRole(role, step, round));
+      if (step === "reviewer-frame-proj") framePrep = prep;
+      const projJson = join(prep.ws, "projected-words.json");
+      assert.ok(existsSync(projJson), `${step} missing projected-words.json`);
+      assert.ok(existsSync(join(prep.ws, "projected-words.md")), `${step} missing projected-words.md`);
+      assert.ok(isReadOnly(projJson), `${step} projected-words.json must be read-only`);
+      const parsed = JSON.parse(readFileSync(projJson, "utf8"));
+      const entries = Array.isArray(parsed) ? parsed : (parsed.words ?? []);
+      assert.ok(entries.some(e => e.id === d.word.id && e.text === d.word.text), json(parsed));
+      assert.ok(!existsSync(join(prep.ws, "records", "owner", "words.jsonl")), `${step} leaked owner/words.jsonl`);
+      assert.ok(!existsSync(join(prep.ws, "records", "owner", "intake.jsonl")), `${step} leaked owner/intake.jsonl`);
+    }
+    const rec = jsonOutput(d.recRole(framePrep, { provider: "claude", session: "s-c2-frame" }));
+    assert.match(String(rec.projectedWordsDigest ?? ""), /^[0-9a-f]{64}$/, json(rec));
+    for (const [role, step, round] of [["reviewer", "reviewer-architecture", 3], ["reviewer", "reviewer-plan", 3]]) {
+      const prep = jsonOutput(d.prepRole(role, step, round));
+      assert.ok(!existsSync(join(prep.ws, "projected-words.json")), `${step} must not get projected-words.json`);
+      assert.ok(!existsSync(join(prep.ws, "projected-words.md")), `${step} must not get projected-words.md`);
+      assert.ok(!existsSync(join(prep.ws, "records", "owner", "words.jsonl")), `${step} leaked owner/words.jsonl`);
+      assert.ok(!existsSync(join(prep.ws, "records", "owner", "intake.jsonl")), `${step} leaked owner/intake.jsonl`);
+    }
+    status(d.w.run("owner-words.mjs", ["mark", "--records", d.p.records, "--id", d.word.id, "--as", "routine", "--note", "settled"]), 0);
+    const codeJudge = jsonOutput(d.w.run("call.mjs", [...argsFor(d.w, d.p, "judge", { round: 4, step: "judge-code" }), "--prepare"]));
+    assert.ok(!existsSync(join(codeJudge.ws, "projected-words.json")), "code judge must not get projected-words.json");
+    assert.ok(!existsSync(join(codeJudge.ws, "records", "owner", "words.jsonl")), "code judge leaked owner/words.jsonl");
+    for (const role of ["actor", "critic"]) {
+      const prep = jsonOutput(d.w.run("call.mjs", [...argsFor(d.w, d.p, role, { round: 4, step: `${role}-iso` }), "--prepare"]));
+      assert.ok(!existsSync(join(prep.ws, "projected-words.json")), `${role} must not get projected-words.json`);
+      assert.ok(!existsSync(join(prep.ws, "records", "owner", "words.jsonl")), `${role} leaked owner/words.jsonl`);
+    }
+  });
+
+roundCase("R90-C3-01", "ordered",
+  "Reviewer emits self-loop-proposal/v1, cross-vendor judge-frame rules via --proposal, and blueprint.mjs publish projects admitted claims verbatim", "wrong-result", t => {
+    const d = derivationWorld(t, "c3-chain");
+    const revPrep = jsonOutput(d.prepRole("reviewer", "reviewer-frame-prop", 2));
+    put(revPrep.ws, "out/proposal.json", json(d.sampleProposal()));
+    const revRec = jsonOutput(d.recRole(revPrep, { provider: "claude", session: "s-c3-rev" }));
+    const propArt = (revRec.artifacts ?? []).find(a => a.schema === "self-loop-proposal/v1");
+    assert.ok(propArt && /^evidence\/0002\/reviewer-frame-prop-\d+\/out\/proposal\.json$/.test(propArt.path), json(revRec));
+    assert.equal(propArt.sha256, sha256(readFileSync(join(d.p.records, propArt.path))));
+    const jPrep = jsonOutput(d.prepRole("judge", "judge-frame-prop", 2, ["--proposal", revRec.id]));
+    const wsProp = join(jPrep.ws, "proposal.json");
+    assert.ok(existsSync(wsProp) && isReadOnly(wsProp), "judge-frame must get read-only proposal.json");
+    const callMeta = JSON.parse(readFileSync(join(jPrep.ws, "call.json"), "utf8"));
+    assert.equal(callMeta.proposalHandoff, revRec.id);
+    assert.match(String(callMeta.proposalDigest ?? ""), /^[0-9a-f]{64}$/);
+    put(jPrep.ws, "out/ruling.json", json(d.sampleRuling(revRec.id, callMeta.proposalDigest)));
+    const jRec = jsonOutput(d.recRole(jPrep, { provider: "codex", session: "s-c3-judge", publicReport: "VERDICT: CONTINUE\n" }));
+    assert.deepEqual(jRec.features, [], json(jRec));
+    const rulArt = (jRec.artifacts ?? []).find(a => a.schema === "self-loop-ruling/v1");
+    assert.ok(rulArt && /^sealed\/judge\/0002\/judge-frame-prop-\d+\/out\/ruling\.json$/.test(rulArt.path), json(jRec));
+    status(d.w.run("blueprint.mjs", [
+      "publish", "--records", d.p.records, "--ruling", jRec.id,
+      "--feature", "F-0027", "--phase", "v1", "--title", "Role boundaries", "--write",
+    ]), 0);
+    const featureDoc = readFileSync(join(d.p.records, "blueprint/F-0027.md"), "utf8");
+    assert.match(featureDoc, new RegExp(`^derivation:.*${jRec.id}`, "m"));
+    assert.ok(featureDoc.includes("EXACT_ADMITTED_CONTRACT_C1_TOKEN"), featureDoc);
+    assert.ok(!featureDoc.includes("EXACT_REJECTED_CONTRACT_C2_TOKEN"), featureDoc);
+    d.commitRec("Commit published F-0027");
+    status(d.w.run("records-check.mjs", ["--repo", d.p.records]), 0);
+    const noChangePrep = jsonOutput(d.prepRole("reviewer", "reviewer-frame-nc", 3));
+    put(noChangePrep.ws, "out/proposal.json", json({ schema: "self-loop-proposal/v1", sourceWords: [], sourceDecisions: [], claims: [], noChangeReason: "All open invariants already satisfied." }));
+    const ncRec = jsonOutput(d.recRole(noChangePrep, { provider: "claude", session: "s-c3-nc" }));
+    assert.ok((ncRec.artifacts ?? []).some(a => a.schema === "self-loop-proposal/v1"), json(ncRec));
+    status(d.prepRole("judge", "judge-code", 3, [], "none"), 7);
+  });
+
+roundCase("R90-C3-02", "fresh",
+  "Record-time validation refuses malformed proposals, AMEND/REJECT/unruled IDs in admittedClaimIds, and mismatched --proposal bindings", "false-verdict", t => {
+    const d = derivationWorld(t, "c3-bad");
+    const badRev = jsonOutput(d.prepRole("reviewer", "reviewer-frame-bad", 2));
+    put(badRev.ws, "out/proposal.json", json({ schema: "self-loop-proposal/v1", claims: [{ claimId: "C1" }] }));
+    assert.notEqual(d.recRole(badRev, { provider: "claude", session: "s-bad-rev" }).status, 0);
+    const okRev = jsonOutput(d.prepRole("reviewer", "reviewer-frame-ok", 2));
+    put(okRev.ws, "out/proposal.json", json(d.sampleProposal()));
+    const revRec = jsonOutput(d.recRole(okRev, { provider: "claude", session: "s-ok-rev" }));
+    const cases = [
+      ["amend-admitted", (r) => { r.claimRulings[0].disposition = "AMEND"; r.admittedClaimIds = ["C1"]; }],
+      ["reject-admitted", (r) => { r.admittedClaimIds = ["C1", "C2"]; }],
+      ["unruled-admitted", (r) => { r.admittedClaimIds = ["C1", "C99"]; }],
+      ["wrong-handoff", (r) => { r.proposalHandoff = "R-0001-reviewer-frame"; }],
+      ["wrong-digest", (r) => { r.proposalDigest = "f".repeat(64); }],
+    ];
+    for (const [idx, [label, mutate]] of cases.entries()) {
+      const jp = jsonOutput(d.prepRole("judge", `judge-frame-${String.fromCharCode(97 + idx)}`, 3, ["--proposal", revRec.id]));
+      const meta = JSON.parse(readFileSync(join(jp.ws, "call.json"), "utf8"));
+      const ruling = d.sampleRuling(revRec.id, meta.proposalDigest);
+      mutate(ruling);
+      put(jp.ws, "out/ruling.json", json(ruling));
+      const res = d.recRole(jp, { provider: "codex", session: `s-bad-${idx}`, publicReport: "VERDICT: CONTINUE\n" });
+      assert.notEqual(res.status, 0, `${label}: invalid ruling must be refused`);
+    }
+  });
+
+roundCase("R90-C3-03", "fresh",
+  "Lead runs blueprint.mjs publish against same-vendor, same-session, and sha256-tampered derivation chains before verifying clean control", "false-verdict", t => {
+    const d = derivationWorld(t, "c3-indep");
+    const revPrep = jsonOutput(d.prepRole("reviewer", "reviewer-frame-v", 2));
+    put(revPrep.ws, "out/proposal.json", json(d.sampleProposal()));
+    const revRec = jsonOutput(d.recRole(revPrep, { provider: "claude", session: "s-ind-rev" }));
+    const jPrep = jsonOutput(d.prepRole("judge", "judge-frame-v", 2, ["--proposal", revRec.id]));
+    const meta = JSON.parse(readFileSync(join(jPrep.ws, "call.json"), "utf8"));
+    put(jPrep.ws, "out/ruling.json", json(d.sampleRuling(revRec.id, meta.proposalDigest)));
+    const jRec = jsonOutput(d.recRole(jPrep, { provider: "codex", session: "s-ind-judge", publicReport: "VERDICT: CONTINUE\n" }));
+    const origHandoffs = readFileSync(join(d.p.records, handoffsPath), "utf8");
+    const rulPath = jRec.artifacts.find(a => a.schema === "self-loop-ruling/v1").path;
+    const origRuling = readFileSync(join(d.p.records, rulPath), "utf8");
+    const tryPublish = () => d.w.run("blueprint.mjs", [
+      "publish", "--records", d.p.records, "--ruling", jRec.id,
+      "--feature", "F-0028", "--phase", "v1", "--title", "Independence check", "--write",
+    ]);
+    const rewriteJudge = (mutate) => {
+      const rows = origHandoffs.trimEnd().split("\n").map(l => JSON.parse(l));
+      const idx = rows.findIndex(r => r.id === jRec.id);
+      mutate(rows[idx]);
+      put(d.p.records, handoffsPath, jsonl(...rows));
+      d.w.commit(d.p.records, "Mutate judge handoff");
+    };
+    rewriteJudge(r => { r.agent = { ...r.agent, runner: "paseo:claude", model: "claude-opus-4-6", observedModel: "claude-opus-4-6", observedModels: ["claude-opus-4-6"] }; });
+    assert.notEqual(tryPublish().status, 0, "same-vendor derivation must be refused");
+    rewriteJudge(r => { r.agent = { ...r.agent, session: "s-ind-rev" }; });
+    assert.notEqual(tryPublish().status, 0, "same-session derivation must be refused");
+    put(d.p.records, handoffsPath, origHandoffs);
+    put(d.p.records, rulPath, origRuling + " ");
+    d.w.commit(d.p.records, "Tamper ruling blob");
+    assert.notEqual(tryPublish().status, 0, "sha256-tampered ruling blob must be refused");
+    put(d.p.records, rulPath, origRuling);
+    d.w.commit(d.p.records, "Restore clean ruling");
+    status(tryPublish(), 0);
+    const sameSessPrep = jsonOutput(d.prepRole("judge", "judge-frame-ss", 3, ["--proposal", revRec.id]));
+    const ssMeta = JSON.parse(readFileSync(join(sameSessPrep.ws, "call.json"), "utf8"));
+    put(sameSessPrep.ws, "out/ruling.json", json(d.sampleRuling(revRec.id, ssMeta.proposalDigest)));
+    status(d.recRole(sameSessPrep, { provider: "codex", session: "s-ind-rev", publicReport: "VERDICT: CONTINUE\n" }), 7);
+    const cfg = JSON.parse(readFileSync(d.p.config, "utf8"));
+    cfg.agents.judge = { runner: "paseo", provider: "claude", model: "claude-opus-4-6" };
+    put(d.p.records, "loop.json", json(cfg));
+    d.w.commit(d.p.records, "Configure same-vendor judge");
+    const sameVendPrep = jsonOutput(d.prepRole("judge", "judge-frame-sv", 4, ["--proposal", revRec.id]));
+    const svMeta = JSON.parse(readFileSync(join(sameVendPrep.ws, "call.json"), "utf8"));
+    put(sameVendPrep.ws, "out/ruling.json", json(d.sampleRuling(revRec.id, svMeta.proposalDigest)));
+    status(d.recRole(sameVendPrep, { provider: "claude", session: "s-ind-sv", publicReport: "VERDICT: CONTINUE\n" }), 7);
   });

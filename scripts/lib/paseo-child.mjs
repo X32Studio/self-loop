@@ -4,12 +4,13 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { antigravityAppDirs, antigravityFirstPrompt, antigravityStatus, appDirFromTranscriptPath, conversationIdFromPath, readConversationSummaries, resolveAuthoritativeTranscript } from "./antigravity.mjs";
-import { ARCH_STEP } from "./cadence.mjs";
+import { isReadOnlyTreeStep } from "./cadence.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, recordOf, ROLES } from "./handoff.mjs";
 import { orcaAgySessionDirs } from "./orca.mjs";
-import { resolveAdapter, unwrapPaseoAgentMessage } from "./paseo.mjs";
+import { isPreparedRunner, resolveAdapter, unwrapPaseoAgentMessage } from "./paseo.mjs";
 import { canonical } from "./path-canonical.mjs";
 import { boundSession, persistHistoricalIdentity, promptDigest, reclaimWorkspacePayloads } from "./work-hygiene.mjs";
 
@@ -154,35 +155,60 @@ function codexStatus(rows) {
   return complete ? "complete" : "pending";
 }
 
-function codexTools(rows) {
+// F-0027, D-0071
+export const shellReviewer = (role, agent) => role === "reviewer" && agent?.confinement === "shell-read-audit"
+  && (agent.runner === "codex" || isPreparedRunner(agent.runner) && resolveAdapter(agent) === "codex");
+
+function eventDirectory(value) {
+  if (!value) return undefined;
+  try { return value.startsWith("file:") ? fileURLToPath(value) : value; } catch { return ""; }
+}
+
+function codexTools(rows, strict) {
   const calls = new Map(), outputs = new Map(), completed = [], fileEvents = [], unknown = [];
   for (const r of rows) {
     const p = r.payload;
+    if (strict && r.type === "event_msg" && ["item_started", "item_completed"].includes(p?.type) &&
+        !["CommandExecution", "FileChange", "AgentMessage", "Reasoning", "UserMessage", "Plan"].includes(p.item?.type))
+      unknown.push(p.item?.type ?? p.type);
+    if (strict && r.type === "response_item" && p && !["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output", "message", "reasoning", "compaction"].includes(p.type)) unknown.push(p.type);
+    if (strict && !["event_msg", "response_item", "session_meta", "turn_context", "compacted"].includes(r.type)) fileEvents.push(r);
+    if (strict && r.type === "event_msg" && p?.type !== "item_completed" && /(?:tool|exec_command|patch_apply|web_search|file_change|command_execution)/i.test(p?.type)) unknown.push(p.type);
     if (r.type === "event_msg" && p?.type === "item_completed" && p.item?.type === "FileChange")
-      fileEvents.push({ type: "item.completed", item: { ...p.item, type: "file_change" } });
+      fileEvents.push({ type: "item.completed", item: { ...p.item, type: "file_change", ...(strict ? { cwd: eventDirectory(p.item.cwd) } : {}) } });
     if (r.type === "event_msg" && p?.type === "item_completed" && p.item?.type === "CommandExecution") {
-      const a = p.item.command, cmd = Array.isArray(a) ? (a.length >= 3 && /^-l?c$/.test(a.at(-2)) ? a.at(-1) : a.join(" ")) : a;
-      if (typeof cmd === "string" && cmd.trim()) completed.push({ command: cmd, exit: p.item.exit_code, call: p.item.call_id ?? p.item.id });
+      const a = p.item.command;
+      let cmd = a;
+      if (Array.isArray(a)) {
+        if (!strict) cmd = a.length >= 3 && /^-l?c$/.test(a.at(-2)) ? a.at(-1) : a.join(" ");
+        else if (!a.every(v => typeof v === "string")) cmd = null;
+        else if (a.length === 3 && /^(?:\/(?:usr\/)?bin\/)?(?:sh|bash|zsh|dash)$/.test(a[0]) && /^-l?c$/.test(a[1])) cmd = a[2];
+        else cmd = a.map(v => "'" + v.replaceAll("'", "'\\''") + "'").join(" ");
+      }
+      if (typeof cmd === "string" && cmd.trim()) completed.push({ command: cmd, cwd: p.item.cwd, exit: p.item.exit_code, call: p.item.call_id ?? p.item.id });
       else unknown.push(p.item.id);
     }
     if (r.type !== "response_item" || !p) continue;
     if (p.type === "function_call" || p.type === "custom_tool_call") (!p.call_id || calls.has(p.call_id)) ? unknown.push(p.call_id) : calls.set(p.call_id, p);
     if (p.type === "function_call_output" || p.type === "custom_tool_call_output") (!p.call_id || outputs.has(p.call_id)) ? unknown.push(p.call_id) : outputs.set(p.call_id, p.output);
   }
-  const execEv = ({ command, call, exit }) => ({ type: "item.completed", item: { type: "command_execution", command, id: call, exit_code: exit ?? null } });
+  const execEv = ({ command, call, exit, cwd }) => ({ type: "item.completed", item: { type: "command_execution", command, ...(strict ? { cwd: eventDirectory(cwd) } : {}), id: call, exit_code: exit ?? null } });
   const events = [...completed.map(execEv), ...fileEvents], counted = new Set(completed.map(item => item.call));
   for (const [id, call] of calls) {
-    if (counted.has(id) || (outputs.has(id) && (call.name === "wait" || (call.name === "exec" && call.type === "custom_tool_call" && typeof call.input === "string")))) continue;
+    const shell = ["exec_command", "shell_command", "shell"].includes(call.name);
+    const envelope = call.name === "exec" && call.type === "custom_tool_call" && typeof call.input === "string";
+    if (counted.has(id) && (!strict || shell || envelope)) continue;
+    if (!strict && outputs.has(id) && (call.name === "wait" || envelope)) continue;
     let args;
     if (call.type === "function_call") try { args = JSON.parse(call.arguments); } catch {}
     const command = args?.cmd ?? args?.command;
-    if (["exec_command", "shell_command", "shell"].includes(call.name) && typeof command === "string" && command.trim()) {
-      events.push(execEv({ command, call: id, exit: outputs.get(id)?.exit_code }));
+    if (shell && typeof command === "string" && command.trim()) {
+      events.push(execEv({ command, cwd: args.workdir ?? args.cwd, call: id, exit: outputs.get(id)?.exit_code }));
       if (!outputs.has(id)) unknown.push(id);
-    } else unknown.push(id);
+    } else unknown.push(strict ? call.name ?? id : id);
   }
   for (const id of outputs.keys()) if (!calls.has(id) && !counted.has(id)) unknown.push(id);
-  return events.concat(unknown.map(call_id => ({ type: "unparsed_tool_call", call_id: call_id ?? null })));
+  return events.concat(unknown.map(call_id => ({ type: "unparsed_tool_call", ...(strict ? { tool: call_id } : {}), call_id: call_id ?? null })));
 }
 
 function genericFirstPrompt(rows, text) {
@@ -207,7 +233,7 @@ function genericStatus(rows, text) {
   return complete || !sawPending ? "complete" : "pending";
 }
 
-export function transcriptEvents(id, { runner, file, adapter = null, session: explicitSession = null }) {
+export function transcriptEvents(id, { runner, file, adapter = null, session: explicitSession = null, shellReadAudit = false }) {
   const kind = adapter ? resolveAdapter({ adapter }) : resolveAdapter(runner);
   const actualFile = kind === "antigravity" ? resolveAuthoritativeTranscript(file) : file;
   const text = readFileSync(actualFile, "utf8"), rows = lines(actualFile);
@@ -233,9 +259,11 @@ export function transcriptEvents(id, { runner, file, adapter = null, session: ex
   }
   if (kind === "codex") {
     const meta = codexMeta(rows), observedModels = distinctModels(rows.map(r => (r?.type === "turn_context" ? r.payload?.model : null)));
-    return { events: codexTools(rows).map(event => ({ id, event })), session: codexSession(rows), forked: Boolean(meta.forked_from_id),
+    const tools = codexTools(rows, shellReadAudit);
+    if (shellReadAudit && rows.length !== text.split("\n").filter(Boolean).length) tools.push({ type: "unparsed_tool_call" });
+    return { events: tools.map(event => ({ id, event })), session: codexSession(rows), forked: Boolean(meta.forked_from_id),
       status: codexStatus(rows), firstPrompt: codexFirstPrompt(rows), observedModel: observedModels[0] ?? null,
-      ...(observedModels.length ? { observedModels } : {}), seconds, cwd: meta.cwd ?? null, text };
+      ...(observedModels.length ? { observedModels } : {}), seconds, cwd: (shellReadAudit ? eventDirectory(meta.cwd) : meta.cwd) ?? null, text };
   }
   const genSession = rows.flatMap(r => [r?.sessionId, r?.session_id, r?.session, r?.conversationId, r?.threadId, r?.payload?.id, r?.payload?.session_id]).find(c => typeof c === "string" && c.trim())?.trim() ?? null;
   const session = genSession ?? (typeof explicitSession === "string" && explicitSession.trim() ? explicitSession.trim() : null);
@@ -248,7 +276,7 @@ export function transcriptEvents(id, { runner, file, adapter = null, session: ex
 
 const RUNNER_SURFACE = Object.freeze({ paseo: "a Paseo child agent", orca: "an Orca child agent" });
 
-export function childPrompt({ id, nonce, wt, ws, text, runner = "paseo", role = null }) {
+export function childPrompt({ id, nonce, wt, ws, text, runner = "paseo", role = null, shellReadAudit = false }) {
   if (!Object.hasOwn(RUNNER_SURFACE, runner)) throw stop(EXIT.usage, `no child prompt phrasing for runner ${JSON.stringify(runner)}`);
   const confined = role === null ? !wt : role === "reviewer", area = confined && wt ? `${ws} and the read-only product worktree ${wt}` : ws;
   const scope = runner === "orca"
@@ -257,7 +285,7 @@ export function childPrompt({ id, nonce, wt, ws, text, runner = "paseo", role = 
   return [`self-loop call ${id} · nonce ${nonce}`, "",
     `You run as ${RUNNER_SURFACE[runner]} whose session starts in another directory. Work only in the folders below, by absolute path.`,
     `- Your working folder: ${ws} (brief-shared.md, brief.md, task.md, records/${confined ? ", purpose/" : ""}; write under ${ws}/out).`,
-    confined ? scope : `- The product worktree: ${wt}. Run every shell command as \`cd ${wt} && ...\`.`,
+    shellReadAudit ? null : confined ? scope : `- The product worktree: ${wt}. Run every shell command as \`cd ${wt} && ...\`.`,
     "- Do not commit, push, stash or switch branches: when you finish, the lead records your work from this folder and your transcript.", "", text].filter(l => l !== null).join("\n");
 }
 
@@ -375,15 +403,15 @@ export function readPreparation(cfg, ws) {
     throw stop(EXIT.records, "the call has no matching preparation snapshot");
   }
   if (!samePath(ctx.ws, ws)) throw stop(EXIT.records, "the prepared workspace or worktree does not match call.json");
-  const isRev = ctx.role === "reviewer", isArch = isRev && ARCH_STEP.test(ctx.step ?? "");
-  if (isRev && resolveAdapter(ctx.agent) === "codex") throw stop(EXIT.records, `the frame reviewer cannot run on ${ctx.agent?.runner ?? "paseo"}:codex`);
-  if (isRev && !isArch) {
+  const isRev = ctx.role === "reviewer", treeReviewer = isRev && isReadOnlyTreeStep(ctx.step ?? "");
+  if (isRev && resolveAdapter(ctx.agent) === "codex" && !shellReviewer(ctx.role, ctx.agent)) throw stop(EXIT.records, `the frame reviewer cannot run on ${ctx.agent?.runner ?? "paseo"}:codex`);
+  if (isRev && !treeReviewer) {
     if (ctx.wt !== null) throw stop(EXIT.records, "the prepared workspace or worktree does not match call.json");
     if (!hasReviewerWorkspace(ws)) throw stop(EXIT.failure, `the prepared workspace ${ws} is gone; prepare the call again`);
   } else {
     if (!samePath(ctx.wt, join(ws, "wt"))) throw stop(EXIT.records, "the prepared workspace or worktree does not match call.json");
-    if (!existsSync(ctx.wt) || (isArch && !hasReviewerWorkspace(ws)))
-      throw stop(EXIT.failure, `the ${isArch ? `prepared workspace ${ws}` : `worktree ${ctx.wt}`} is gone; prepare the call again`);
+    if (!existsSync(ctx.wt) || (treeReviewer && !hasReviewerWorkspace(ws)))
+      throw stop(EXIT.failure, `the ${treeReviewer ? `prepared workspace ${ws}` : `worktree ${ctx.wt}`} is gone; prepare the call again`);
     if (commonDir(ctx.wt) !== commonDir(cfg.product)) throw stop(EXIT.records, "the prepared worktree belongs to a different product repository");
   }
   ctx.phase = preparedPhase(ctx, ws);
@@ -408,7 +436,7 @@ export function preparedIn(cfg, { currentMaxRound = null, includeStale = false }
       throw new Error(`${file} is not a supported prepared call`);
     const wtOk = samePath(ctx.wt, join(ws, "wt")) && existsSync(join(ws, "wt"));
     const liveWorkspace = ctx.role === "reviewer"
-      ? (ARCH_STEP.test(ctx.step) ? wtOk && hasReviewerWorkspace(ws) : ctx.wt === null && hasReviewerWorkspace(ws)) : wtOk;
+      ? (isReadOnlyTreeStep(ctx.step) ? wtOk && hasReviewerWorkspace(ws) : ctx.wt === null && hasReviewerWorkspace(ws)) : wtOk;
     found.push({ ...ctx, phase, ws, liveWorkspace });
   }
   return found.sort((a, b) => a.round - b.round || a.step.localeCompare(b.step) || a.ws.localeCompare(b.ws));

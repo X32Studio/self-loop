@@ -1,5 +1,5 @@
 // P-0006, F-0012, D-0060, D-0063, D-0064, D-0069, design/dispatch.md#file-ownership, design/dispatch.md#ready-state, design/mandatory-control-plane.md#4
-import { existsSync, readFileSync } from 'node:fs';
+import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { gunzipSync } from 'node:zlib';
 import { withVerifiedArchivedHistory } from './ci.mjs';
@@ -8,12 +8,13 @@ import { canonical } from './path-canonical.mjs';
 import { HEAVY_ROLES, normalize, preparedIn } from '../call.mjs';
 import { HANDOFFS, parseHandoffs, ROLES } from './handoff.mjs';
 import { batchesFrom } from '../decisions.mjs';
-import { isSubstantiveOwnerWord, MARKS, parseWords, wordClasses, WORDS } from './owner-words.mjs';
+import { WORDS } from './owner-words.mjs';
 import { hostLoad, resolveOwnerStore } from './registry.mjs';
 import { fileOverlap, globOverlap } from './plan-globs.mjs';
 import { criticCausalBase, HANDOFF_ID, isCodeJudge, judgeCoverageProblems, judgeJoinProblems, judgeLineageProblems, packageOrder, planCallCommand, planPackageMap, reviewCoverage } from './plan-lineage.mjs';
 import { parseWindows, WINDOWS, windowState } from './window-state.mjs';
-import { classify, DEFAULT_LAYOUT, parseLayout } from '../records-check.mjs';
+import { compiledPlanProblems } from './plan-compile.mjs';
+import { ownerTree } from '../records-check.mjs';
 import { parseRows, TRAJECTORY } from '../trajectory.mjs';
 
 export { criticCausalBase, HANDOFF_ID, isCodeJudge, judgeCoverageProblems, judgeJoinProblems, judgeLineageProblems, packageOrder, planCallCommand, planPackageMap, reviewCoverage };
@@ -87,26 +88,14 @@ const contract = p => JSON.stringify([p.authority?.toSorted(), p.goal, p.files?.
   ...(Array.isArray(p.reviews) && p.reviews.length ? [p.reviews.toSorted()] : [])]);
 
 const AUTHORITY_ID = /^D-\d{4}$|^R-\d{4}-(?:reviewer|judge)(?:-[a-z]+)*$/;
-const WORD_CITE = /(?<![\w-])W-[0-9a-f]{10}(?![\w-])/g, BATCH_CITE = /(?<![\w-])B-\d{4}(?![\w-])/g;
+const BATCH_CITE = /(?<![\w-])B-\d{4}(?![\w-])/g;
 const REVIEW_OR_JUDGE_CITE = /(?<![\w-])R-\d{4}-(?:reviewer|judge)(?:-[a-z]+)*(?![\w-])/g;
-const TEXT_RECORD = /\.(md|tsv|json|txt|mjs|js|ts|ya?ml)$/i;
-const DISTILL_KINDS = new Set(['Purpose', 'Decisions', 'Blueprint', 'Interventions', 'Lessons']);
 
-// D-0060, design/mandatory-control-plane.md#4
-function openSubstantiveWords(state) {
+// F-0027, D-0060
+function undecidedWords(state) {
   if (!state.files.has(WORDS)) return [];
-  const words = parseWords(state.read(WORDS));
-  if (!words.length) return [];
-  const marks = state.files.has(MARKS) ? wordClasses(parseWords(state.read(MARKS))) : new Map();
-  const extra = state.files.has('records.json') ? (JSON.parse(state.read('records.json')).extraKinds ?? []) : [];
-  const layout = parseLayout(readFileSync(DEFAULT_LAYOUT, 'utf8'), extra), ids = new Set(), cited = new Set();
-  for (const path of state.files) {
-    const rec = classify(layout, path);
-    if (rec?.id) ids.add(rec.id);
-    if (path !== WORDS && path !== MARKS && TEXT_RECORD.test(path) && (DISTILL_KINDS.has(rec?.kind) || rec?.settlesOwnerWords === true))
-      for (const m of state.read(path).matchAll(WORD_CITE)) cited.add(m[0]);
-  }
-  return words.filter(w => isSubstantiveOwnerWord(w.text) && !(marks.has(w.id) ? (marks.get(w.id).as !== 'direction' || ids.has(marks.get(w.id).intervention)) : cited.has(w.id)));
+  const snap = state.entries ? state : { ...state, entries: Array.from(state.files, path => ({ path })), preload() {} };
+  return ownerTree(snap).undecided;
 }
 
 // D-0060, design/mandatory-control-plane.md#4
@@ -143,11 +132,11 @@ function checkActorCoverage(plan, state, handoffs, fail) {
 }
 
 export function validatePlan(plan, state) {
-  const errors = [], fail = message => errors.push(message);
+  const errors = compiledPlanProblems(plan, state), fail = message => errors.push(message);
   if (!PLAN_ID.test(plan.id)) fail('plan id must be PL-NNNN');
   for (const key of ['scope', 'phase']) if (!text(plan[key])) fail(`plan needs ${key}`);
   if (!Array.isArray(plan.packages)) return [...errors, 'plan needs a packages list'];
-  for (const w of openSubstantiveWords(state)) fail(`open substantive owner word ${w.id} must be distilled or marked before planning (0-turn grace)`);
+  for (const w of undecidedWords(state)) fail(`open substantive owner word ${w.id} must be distilled or marked before planning (0-turn grace)`);
   const hist = historyOf(state), hasHandoffs = state.files.has(HANDOFFS), handoffs = hasHandoffs ? parseHandoffs(state.read(HANDOFFS)) : [];
   const handoffIds = new Set(handoffs.map(h => h.id)), batches = batchesFrom([...state.files], state.read), packages = new Map(), handoffsSeen = new Set();
   const hasRecord = id => recordPath(id) && hist.files.has(recordPath(id));
@@ -234,7 +223,9 @@ export function validatePlan(plan, state) {
 
 export function loadPlan(state, id) {
   if (!PLAN_ID.test(id) || !state.files.has(`plans/${id}.md`)) throw new Error(`missing committed plan ${id}`);
-  const plan = parsePlan(state.read(`plans/${id}.md`)), errors = validatePlan(plan, state);
+  const plan = parsePlan(state.read(`plans/${id}.md`));
+  if (plan.id !== id) throw new Error(`${id}: plan ID differs from its path`);
+  const errors = validatePlan(plan, state);
   if (errors.length) throw new Error(errors.join('\n'));
   return plan;
 }
@@ -413,9 +404,11 @@ export function readyPlan(state, plan, { context = planContext(state, plan), hos
       if (base === null) hold(row, 'merge', 'integration SHA', 'merge the diverged hand-off heads that loop.mjs next names; the judge rules on one integration SHA');
       if (isCodeJudge(p)) for (const jp of judgeJoinProblems(plan, { repo: cfg.product, handoffs: phaseHandoffs, base, window: win })) hold(row, jp.kind, jp.target, jp.release);
     }
-    const task = resolve(cfg.workDir, p.task ?? `tasks/${p.handoff}.md`);
-    if (!existsSync(task)) hold(row, 'task', task, 'write the package task with features, goal, interface and acceptance');
-    if (row.status === 'ready') row.command = planCallCommand(cfg, plan.id, p, { base: p.role === 'judge' && base ? base : pinnedBase });
+    if (!Object.hasOwn(plan, 'source-handoff')) {
+      const task = resolve(cfg.workDir, p.task ?? `tasks/${p.handoff}.md`);
+      if (!existsSync(task)) hold(row, 'task', task, 'write the package task with features, goal, interface and acceptance');
+    }
+    if (row.status === 'ready') row.command = planCallCommand(cfg, plan, p, { base: p.role === 'judge' && base ? base : pinnedBase });
   }
   return summarize({ plan: plan.id, scope: plan.scope, revision: state.revision, packages: rows, host,
     trajectory: (context.trajectory ?? []).filter(r => r.phase === plan.phase).map(r => ({ round: r.round, time: r.time, verdict: r.verdict, area: r.area })),

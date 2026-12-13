@@ -2,7 +2,7 @@
 // F-0008, F-0015, F-0024, P-0014, P-0015, D-0015, D-0016, D-0058, D-0060, D-0061, D-0066, D-0068, D-0069, R-0055-judge-frame-hygiene, R-0067-judge-frame-orca
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -13,9 +13,13 @@ import { auditAccess, canonical, eventsOf, FILE_TOOLS, serializeBoundedAudit } f
 import { collectArchFacts, structuralBreaches } from "./lib/arch-facts.mjs";
 import { parseArgs } from "./lib/args.mjs";
 import { isMetaJudgeStep, verbatimRecord } from "./lib/blockers.mjs";
-import { taskFeatures } from "./lib/blueprint.mjs";
-import { ARCH_STEP, docAlignCadenceOf } from "./lib/cadence.mjs";
-import { archBaselineFacts, lastOuterBaselineSha, refuseDocAlignOverdue, refuseExhaustedWindow, refuseOuterLoopOverdue, refuseUndiagnosed, refuseUndistilledOwnerWords, viewHandoffs } from "./lib/call-gates.mjs";
+import { INTAKE } from "./lib/owner-intake.mjs";
+import { WORDS } from "./lib/owner-words.mjs";
+import { isReadOnlyTreeStep, docAlignCadenceOf } from "./lib/cadence.mjs";
+import {
+  archBaselineFacts, callInputs, lastOuterBaselineSha, refuseDocAlignOverdue, refuseExhaustedWindow, refuseOuterLoopOverdue,
+  refuseUndiagnosed, refuseUndistilledOwnerWords, taskOptions, verifyCallOutputs, viewHandoffs, writeCallInputs,
+} from "./lib/call-gates.mjs";
 import { node as nodeCommand } from "./lib/commands.mjs";
 import { addedProse, commentResolutions } from "./lib/comments.mjs";
 import { isAncestorFast } from "./lib/dag.mjs";
@@ -31,7 +35,7 @@ import { verifyProvenance } from "./lib/provenance.mjs";
 import { appendJsonLines, commitRecords, RecordsConflict } from "./lib/records-commit.mjs";
 import { parsePruneManifests } from "./lib/records-prune.mjs";
 import { DISPLAY_SHA_LEN, parseSyncRows, renderSsotStatusMarkdown, SSOT_SYNC } from "./lib/ssot.mjs";
-import { cancelPreparedCall, childPrompt, preparationFile, preparationScope, preparedIn, readPreparation, resolveChildSession, settlePreparedManifest, transcriptEvents } from "./lib/paseo-child.mjs";
+import { cancelPreparedCall, childPrompt, preparationFile, preparationScope, preparedIn, readPreparation, resolveChildSession, settlePreparedManifest, shellReviewer, transcriptEvents } from "./lib/paseo-child.mjs";
 import { validateJudgeIndependence, validateModelVendors } from "./lib/vendor.mjs";
 import { collectCleanOutFiles, reclaimWorkspacePayloads } from "./lib/work-hygiene.mjs";
 import { classify, DEFAULT_LAYOUT, inspect, isPublicKind, parseLayout, renderIndex } from "./records-check.mjs";
@@ -96,6 +100,7 @@ export function publicPaths(cfg, commit, layout, role = null, files = regularFil
     for (const p of imports) if (classify(layout, p)?.kind !== "Sealed") publicRounds.add(p);
   }
   return files.filter(f => {
+    if (f.path === WORDS || f.path === INTAKE) return false;
     if (publicRounds.has(f.path)) return true;
     if (role === "judge" && f.path.startsWith("sealed/judge/")) return true;
     const c = classify(layout, f.path);
@@ -118,16 +123,19 @@ function recordsConfig(cfg, commit) {
 
 export const argv = (agent, options) => runnerArgv(agent, { ...options, fileTools: FILE_TOOLS });
 
-function prompt({ role, step = role, round, phase, ws, view, base, owns, sealed, wt = null, ssotHint = null, suiteHint = null }) {
-  const isArchReviewer = role === "reviewer" && ARCH_STEP.test(step);
+function prompt({ binding, shellReadAudit, role, step = role, round, phase, ws, view, base, owns, sealed, wt = null, ssotHint = null, suiteHint = null }) {
+  const treeReviewer = role === "reviewer" && isReadOnlyTreeStep(step);
   return [
     `You are the ${role} of a self-loop, round ${round}, phase ${phase}. Your working folder is ${ws}.`,
     `Read brief-shared.md, brief.md and task.md there first and follow them. records/ is a read-only view of the loop's records at commit ${view}; read records/INDEX.md before anything else in it. Write only under out/.`,
-    isArchReviewer
-      ? `Read-only product worktree is ${wt ?? join(ws, "wt")}, detached at ${base}. Deterministic whole-repo metrics are in arch-facts.json. purpose/ holds the product's purpose documents. File tools only; never modify the product worktree.`
+    binding.projectedWordsDigest ? "Read the targeted Owner words in projected-words.json or projected-words.md." : "",
+    binding.proposalHandoff ? `The read-only proposal.json is from ${binding.proposalHandoff}. Use proposalDigest ${binding.proposalDigest} for its ruling.` : "",
+    treeReviewer
+      ? `Read-only product worktree is ${wt ?? join(ws, "wt")}, detached at ${base}. Deterministic whole-repo metrics are in arch-facts.json. purpose/ holds the product's purpose documents. ${shellReadAudit ? "Never" : "File tools only; never"} modify the product worktree.`
       : role === "reviewer"
         ? "Only the files in your working folder exist for this task; purpose/ holds the product's purpose documents."
         : `The product worktree is ${wt ?? "your current directory"}, detached at ${base}. Write only: ${owns.join(", ") || "(nothing in the product)"}. Do not commit; your owned paths are committed for you.`,
+    shellReadAudit ? `Shell-read-audit reviewer. Begin every shell command with absolute cd ${ws} && ... or cd to its wt/ when present. Stay inside ${ws}. Use cat, head, tail, wc, nl -ba, ls, pwd, rg, grep, sed -n '1,80p', find with -name/-type/-print, and git -C ${ws}/wt show, log, diff or ls-files only in a provided worktree. Use literal paths and simple flags. Join reads with &&, ||, ; or |. No scripts, expansion, substitution, background jobs, web, MCP or delegation. Write only under ${ws}/out/ using file changes or cat > ${ws}/out/report.md <<'EOF' with a final EOF line. Other redirects only to /dev/null. Run any Orca completion alone. Violations discard your output.` : "",
     "Write your report to out/report.md. Questions only the owner can decide go to out/decisions.json (see your brief).",
     role === "judge" ? "out/report.md is your full ruling and stays private to you and the lead. out/public.md is the only part the other roles read: properties broken, blockers by class and id, to-do lists; never held-out content, names or paths." : "",
     role === "judge" && sealed.length ? `Held-out cases (yours alone): ${sealed.join(", ")}.` : "",
@@ -185,18 +193,19 @@ export function call(cfg, role, opts, { log = () => {}, now = () => new Date() }
   return guarded(() => callInner(cfg, role, opts, { log, now }));
 }
 
-function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD", base: baseRev, dry = false, prepare = false, plan: planId = null, package: pkgOpt = null, pkg: pkgArg = null }, { log, now }) {
+function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD", base: baseRev, dry = false, prepare = false, plan: planId = null, package: pkgOpt = null, pkg: pkgArg = null, ...options }, { log, now }) {
   const packageId = pkgArg ?? pkgOpt ?? null;
   if (Boolean(planId) !== Boolean(packageId)) throw new Stop(EXIT.usage, "--plan and --package must be passed together");
   if (!ROLES.includes(role)) throw new Stop(EXIT.usage, `role must be one of ${ROLES.join(", ")}`);
   if (!Number.isInteger(round) || round < 1) throw new Stop(EXIT.usage, "--round must be a whole number from 1");
   if (step !== role && !new RegExp(`^${role}(-[a-z]+)+$`).test(step)) throw new Stop(EXIT.usage, `--step must be ${role} or ${role}-<word>`);
-  if (typeof task !== "string" || !task.trim()) throw new Stop(EXIT.usage, "--task must name a non-empty file: the lead's instructions for this call");
+  if (task === undefined && !options.renderTask) throw new Stop(EXIT.usage, "provide --task <file> or --render-task");
   const agent = cfg.agents[role];
   if (!agent) throw new Stop(EXIT.usage, `config needs agents.${role}`);
   argv(agent, { confined: true, cwd: ".", addDirs: [] });
-  if (role === "reviewer" && agent.runner === "codex") throw new Stop(EXIT.usage, "the frame reviewer cannot run on codex: its sandbox does not confine reads (DEBT.md)");
-  if (role === "reviewer" && isPreparedRunner(agent.runner) && resolveAdapter(agent) === "codex")
+  const shellReadAudit = shellReviewer(role, agent);
+  if (role === "reviewer" && !shellReadAudit && agent.runner === "codex") throw new Stop(EXIT.usage, "the frame reviewer cannot run on codex: its sandbox does not confine reads (DEBT.md)");
+  if (role === "reviewer" && !shellReadAudit && isPreparedRunner(agent.runner) && resolveAdapter(agent) === "codex")
     throw new Stop(EXIT.usage, `the frame reviewer cannot run on ${agent.runner}:codex: Codex transcripts use shell command_execution rather than structured file-only tools and cannot be strictly file-confined`);
   if (isPreparedRunner(agent.runner) !== Boolean(prepare) && !dry) throw new Stop(EXIT.usage, isPreparedRunner(agent.runner)
     ? `agents.${role} runs as ${agent.runner === "orca" ? "an Orca child agent: prepare it with --prepare, start it with `launch --ws`" : "a Paseo child agent: prepare it with --prepare, start the child with the printed prompt"}, then \`record --ws\``
@@ -216,12 +225,8 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
   }
   let view;
   try { view = git(cfg.records, "rev-parse", "--verify", "--quiet", `${viewRev}^{commit}`); } catch { throw new Stop(EXIT.usage, `--view ${viewRev} is not a records commit`); }
-  let features;
-  try { features = taskFeatures(task, role); } catch (e) { throw new Stop(EXIT.records, e.message); }
   const viewFiles = regularFiles(cfg.records, view);
   const viewPaths = new Set(viewFiles.map(f => f.path));
-  const missing = features.find(fid => !viewPaths.has(`blueprint/${fid}.md`));
-  if (missing) throw new Stop(EXIT.records, `features: ${missing} is not a regular blueprint record at view ${view.slice(0, DISPLAY_SHA_LEN)}`);
   const briefs = [cfg.briefs.shared, cfg.briefs[role]].filter(Boolean);
   if (!cfg.briefs[role]) throw new Stop(EXIT.usage, `config needs briefs.${role}`);
   for (const b of briefs) if (!gitOk(cfg.records, "cat-file", "-e", `${view}:${b}`)) throw new Stop(EXIT.usage, `brief ${b} is not committed in the records at ${view.slice(0, DISPLAY_SHA_LEN)}`);
@@ -240,16 +245,19 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
   if (requiresPlan(role, step) && !planId)
     throw new Stop(EXIT.records, `${role} (${step}) requires --plan PL-NNNN --package <id> (D-0060; only reviewer, judge-frame*, and judge-comments* are exempt)`);
   const win = role === "actor" ? refuseExhaustedWindow(cfg, view, viewPaths, round, { Stop, EXIT }) : null;
-  let dispatchMeta = null, headSnap = null;
+  let dispatchMeta = null, headSnap = null, check = null;
   if (planId && packageId) {
     headSnap = planSnapshot(cfg.records, "HEAD");
-    const check = validateDispatchCall({
+    check = validateDispatchCall({
       cfg, state: headSnap, planId, packageId, role, step, round, base,
       prepared: preparedIn(cfg), window: win,
     });
     if (!check.ok) throw new Stop(EXIT.records, check.errors.join("\n"));
     dispatchMeta = { plan: planId, package: packageId, files: check.scopeFiles, peerFiles: check.peerFiles };
   }
+  const inputs = callInputs(cfg, { role, step, task, view, viewFiles, viewPaths, base, state: headSnap, dispatch: check, options });
+  task = inputs.task;
+  const { features, binding } = inputs;
   if (role === "actor") refuseOuterLoopOverdue(cfg, view, viewPaths, base, round, win, dispatchMeta?.files ?? null, { Stop, EXIT, preparedIn });
   if (role === "actor" && docAlignCadenceOf(cfg).configured) {
     const docSnap = headSnap && headSnap.revision === view ? headSnap : planSnapshot(cfg.records, view);
@@ -276,7 +284,8 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
   writeFileSync(join(ws, "brief-shared.md"), cfg.briefs.shared ? git(cfg.records, "show", `${view}:${cfg.briefs.shared}`) : "");
   writeFileSync(join(ws, "brief.md"), git(cfg.records, "show", `${view}:${cfg.briefs[role]}`));
   writeFileSync(join(ws, "task.md"), task);
-  const isArchReviewer = role === "reviewer" && ARCH_STEP.test(step);
+  writeCallInputs(ws, inputs);
+  const treeReviewer = role === "reviewer" && isReadOnlyTreeStep(step);
   let wt = null, keep = false;
   const cleanup = () => { if (!keep) removeWorktree(cfg, wt); };
   try {
@@ -284,7 +293,7 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       const purpose = regularFiles(cfg.product, base).filter(f => cfg.purpose.some(p => f.path === p || f.path.startsWith(`${p.replace(/\/$/, "")}/`)));
       mkdirSync(join(ws, "purpose"), { recursive: true });
       writeFiles(join(ws, "purpose"), purpose, blobs(cfg.product, purpose.map(f => f.sha)));
-      if (isArchReviewer) {
+      if (treeReviewer) {
         wt = join(ws, "wt");
         git(cfg.product, "worktree", "add", "-q", "--detach", wt, base);
         const baselineSha = lastOuterBaselineSha(cfg, view, viewPaths);
@@ -332,23 +341,23 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
         ssotHint = `SSOT status at ${base.slice(0, DISPLAY_SHA_LEN)}: read ssot-status.md before ${verb} (${status.summary}).`;
       }
     }
-    const text = prompt({ role, step, round, phase: cfg.phase, ws, view, base, owns, sealed: cfg.sealed, wt: isPreparedRunner(agent.runner) || isArchReviewer ? wt : null, ssotHint, suiteHint });
+    const text = prompt({ binding, shellReadAudit, role, step, round, phase: cfg.phase, ws, view, base, owns, sealed: cfg.sealed, wt: isPreparedRunner(agent.runner) || treeReviewer ? wt : null, ssotHint, suiteHint });
     writeFileSync(join(ws, "prompt.md"), text);
     if (dry) return { code: EXIT.done, message: `dry run: ${ws} (view ${view.slice(0, DISPLAY_SHA_LEN)}, ${holds.length} records); nothing called or recorded`, ws };
 
-    const ctx = { role, round, step, phase: cfg.phase, task, features, id, record, view, briefs, base, branch, commits, extraKinds, ws, wt, owns, agent,
+    const ctx = { role, round, step, phase: cfg.phase, task, features, ...binding, id, record, view, briefs, base, branch, commits, extraKinds, ws, wt, owns, agent,
       ...(dispatchMeta ? { dispatch: dispatchMeta } : {}),
       ...(suiteReceipt ? { suiteReceipt } : {}) };
     if (prepare) {
       const nonce = createHash("sha256").update(`${ws}\n${now().toISOString()}\n${Math.random()}`).digest("hex").slice(0, 16);
-      const renderedPrompt = childPrompt({ id, nonce, wt, ws, text, runner: agent.runner, role });
+      const renderedPrompt = childPrompt({ shellReadAudit, id, nonce, wt, ws, text, runner: agent.runner, role });
       const manifest = `${JSON.stringify({ version: 2, ...ctx, nonce, preparedAt: now().getTime() }, null, 1)}\n`;
       const snapshot = preparationFile(cfg, ws);
       mkdirSync(dirname(snapshot), { recursive: true, mode: 0o700 });
-      writeFileSync(snapshot, JSON.stringify({ manifest: digest(manifest), prompt: digest(renderedPrompt), task: digest(task), scope: preparationScope(cfg) }),
-        { mode: 0o600, flag: "wx" });
       writeFileSync(join(ws, "child-prompt.md"), renderedPrompt);
       writeFileSync(join(ws, "call.json"), manifest);
+      writeFileSync(snapshot, JSON.stringify({ manifest: digest(manifest), prompt: digest(renderedPrompt), task: digest(task), scope: preparationScope(cfg),
+        ...(shellReadAudit ? { workspace: workspaceManifest(ws) } : {}) }), { mode: 0o600, flag: "wx" });
       keep = true;
       const launch = agent.runner === "orca" ? { ...orcaLaunchArgv(ctx, { worktree: "current" }), cwd: process.cwd() } : null;
       return { code: EXIT.done, message: launch ? `${id} prepared for an Orca child in ${ws}; from your registered Orca workspace run: call.mjs <config> launch --ws ${ws}, then: call.mjs <config> record --ws ${ws}`
@@ -357,8 +366,9 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
     }
     const confined = role === "reviewer";
     const cwd = confined ? ws : wt;
-    const addDirs = confined ? (isArchReviewer && wt ? [wt] : []) : [ws, ...(role === "judge" ? cfg.sealed : [])];
-    const [command, args] = argv(agent, { confined, cwd, addDirs });
+    const addDirs = confined ? (treeReviewer && wt ? [wt] : []) : [ws, ...(role === "judge" ? cfg.sealed : [])];
+    const [command, args] = argv(shellReadAudit ? { ...agent, sandbox: "workspace-write" } : agent, { confined, cwd, addDirs });
+    if (shellReadAudit) ctx.workspace = workspaceManifest(ws);
     log(`${id}: ${role} (${agent.runner}${agent.model ? ` ${agent.model}` : ""})`);
     const started = Date.now();
     const release = HEAVY_ROLES.includes(role) ? holdLease({ role, id, records: cfg.records }, log) : () => {};
@@ -367,13 +377,14 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       r = spawnSync(command, args, { cwd, input: text, encoding: "utf8", maxBuffer: 1 << 30, timeout: (cfg.timeoutMin ?? 120) * 60_000,
         env: { ...process.env, SELF_LOOP_WORKSPACE: ws } });
     } finally { release(); }
-    const events = eventsOf(role, r.stdout ?? "");
+    const events = eventsOf(role, r.stdout ?? "", shellReadAudit);
     const cliModels = [...new Set(events.map(({ event: e }) =>
       e?.type === "system" && e.subtype === "init" ? e.model
         : e?.type === "assistant" ? e.message?.model : e?.type === "turn_context" ? e.payload?.model : null)
       .filter(m => typeof m === "string" && m.trim()).map(m => m.trim()))];
+    const session = events.map(({ event: e }) => e.type === "thread.started" ? e.thread_id : e.type === "system" && e.subtype === "init" ? e.session_id : null).find(Boolean);
     const run = { status: r.status, error: r.error ?? null, log: `${r.stdout ?? ""}\n${r.stderr ?? ""}`, events, cwd,
-      facts: { runner: agent.runner, model: agent.model ?? null, effort: agent.effort ?? null,
+      facts: { runner: agent.runner, ...(session ? { session } : {}), model: agent.model ?? null, effort: agent.effort ?? null,
         ...(agent.vendor ? { vendor: agent.vendor } : {}),
         observedModel: cliModels[0] ?? null, ...(cliModels.length ? { observedModels: cliModels } : {}),
         costUsd: events.find(e => e.event.type === "result")?.event.total_cost_usd ?? null, seconds: Math.round((Date.now() - started) / 100) / 10 } };
@@ -422,6 +433,48 @@ function moveBranch(cfg, name, from, to) {
   return gitOk(cfg.product, "update-ref", `refs/heads/${name}`, to, from);
 }
 
+// F-0027, D-0071
+function workspaceManifest(ws, attestedManifest) {
+  const entries = [];
+  function walk(dir) {
+    for (const name of readdirSync(join(ws, dir)).sort()) {
+      const path = join(dir, name);
+      if (path === "out") continue;
+      const file = join(ws, path), st = lstatSync(file);
+      if (st.isDirectory()) { entries.push([path, st.mode]); walk(path); }
+      else if (st.isFile()) entries.push([path, st.mode, path === "call.json" && attestedManifest || digest(readFileSync(file))]);
+      else if (st.isSymbolicLink()) entries.push([path, st.mode, digest(readlinkSync(file, "buffer"))]);
+      else throw new Error(`unsupported workspace entry ${path}`);
+    }
+  }
+  walk("");
+  return entries;
+}
+
+function refuseReviewer(detail) {
+  throw new Stop(EXIT.violation, `Codex reviewer access violation: ${detail}. Output discarded. Prepare again or configure a non-Codex reviewer.`);
+}
+
+function checkWorkspace(ws, expected, wt, base, attestedManifest) {
+  try {
+    if (!Array.isArray(expected)) refuseReviewer("missing workspace manifest");
+    const actual = workspaceManifest(ws, attestedManifest);
+    if (!isDeepStrictEqual(actual, expected)) {
+      const changed = actual.findIndex((row, i) => !isDeepStrictEqual(row, expected[i]));
+      const index = changed === -1 ? actual.length : changed;
+      refuseReviewer(`changed workspace or read-only worktree at ${[actual[index]?.[0], expected[index]?.[0]].filter(Boolean).join(" / ")}`);
+    }
+    if (!lstatSync(join(ws, "out")).isDirectory()) refuseReviewer("invalid out directory");
+    const report = lstatSync(join(ws, "out/report.md"), { throwIfNoEntry: false });
+    if (report && (!report.isFile() || report.nlink !== 1)) refuseReviewer("invalid out/report.md");
+    if (wt && (git(wt, "rev-parse", "HEAD") !== base || git(wt, "status", "--porcelain", "--untracked-files=all")))
+      refuseReviewer(`read-only worktree ${wt} moved or dirty`);
+  } catch (error) {
+    if (error instanceof Stop) throw error;
+    refuseReviewer(`cannot verify workspace integrity: ${error.message}`);
+  }
+}
+
 // F-0024, D-0060, R-0067-judge-frame-orca, design/orca-launch.md#attested-preparation
 export function readPrepared(cfg, ws) {
   const raw = readFileSync(join(ws, "call.json"), "utf8"), { launch, ...rest } = JSON.parse(raw);
@@ -467,12 +520,31 @@ export function cancelCall(cfg, wsDir, { reason, now = () => new Date() } = {}) 
 export function recordCall(cfg, wsDir, { transcript = null, session = null, log = () => {}, now = () => new Date() } = {}) {
   return guarded(() => {
     const ws = resolve(wsDir);
-    const manifest = join(ws, "call.json");
+    const manifest = join(ws, "call.json"), snapshot = preparationFile(cfg, ws);
+    const saved = existsSync(snapshot) ? JSON.parse(readFileSync(snapshot, "utf8")) : null;
+    if (saved?.workspace && !lstatSync(manifest, { throwIfNoEntry: false })?.isFile()) refuseReviewer("changed call.json");
     if (existsSync(manifest)) {
-      const { record } = JSON.parse(readFileSync(manifest, "utf8"));
+      let record;
+      try { ({ record } = JSON.parse(readFileSync(manifest, "utf8"))); }
+      catch (error) {
+        if (saved?.workspace) refuseReviewer("invalid call.json");
+        throw error;
+      }
       if (gitOk(cfg.records, "cat-file", "-e", `HEAD:${record}`)) throw new Stop(EXIT.records, `${record} already exists: this call was recorded`);
     }
-    const { ctx, expected, binding, attested } = readPrepared(cfg, ws);
+    let prep;
+    try { prep = readPrepared(cfg, ws); }
+    catch (error) {
+      if (saved?.workspace) checkWorkspace(ws, saved.workspace, null, null);
+      throw error;
+    }
+    const { ctx, expected, binding, attested } = prep;
+    const shellReadAudit = shellReviewer(ctx.role, ctx.agent);
+    if (shellReadAudit) {
+      if (!shellReviewer("reviewer", cfg.agents.reviewer)) throw new Stop(EXIT.records, "Codex reviewer confinement is no longer enabled");
+      ctx.workspace = saved?.workspace;
+      if (attested) ctx.attestedManifest = saved.manifest;
+    }
     if (!isPreparedRunner(ctx.agent?.runner))
       throw new Stop(EXIT.usage, `unknown runner ${ctx.agent?.runner} (claude, codex, paseo or cmd)`);
     const runner = ctx.agent.provider;
@@ -482,7 +554,7 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
     session ??= bound;
     const orca = ctx.agent.runner === "orca" ? orcaRecordable(cfg, ctx, attested, { session, transcript }) : null;
     const match = orca?.match ?? resolveChildSession(ctx.agent, ctx.nonce, ctx.preparedAt, session, transcript);
-    const t = transcriptEvents(ctx.id, { ...match, adapter, session });
+    const t = transcriptEvents(ctx.id, { ...match, adapter, session, shellReadAudit });
     if (t.nonAuthoritative || t.truncated)
       throw new Stop(EXIT.records, t.refusalReason ?? `the transcript is not authoritative (${match.file})`);
     if (!t.firstPrompt.includes(expected)) throw new Stop(EXIT.records, `the child's first prompt does not hold child-prompt.md verbatim: start the child with exactly that text (${match.file})`);
@@ -495,7 +567,7 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
       catch (error) { if (error.code !== "EEXIST" || readFileSync(binding, "utf8") !== resolvedSession) throw error; }
     }
     if (t.status === "pending") throw new Stop(EXIT.failure, `the child's transcript has no terminal event yet; its ${ctx.wt ? "worktree" : "workspace"} is still available`);
-    const run = { status: t.status === "failed" ? 1 : 0, error: null, log: t.text, events: t.events, cwd: t.cwd ?? ctx.wt ?? null, orca: orca?.evidence ?? null,
+    const run = { status: t.status === "failed" ? 1 : 0, error: null, log: t.text, events: t.events, cwd: shellReadAudit ? t.cwd : t.cwd ?? ctx.wt ?? null, orca: orca?.evidence ?? null,
       facts: { runner: `${ctx.agent.runner}:${runner}`, session: resolvedSession, model: ctx.agent.model ?? null, effort: ctx.agent.effort ?? null,
         ...(ctx.agent.vendor ? { vendor: ctx.agent.vendor } : {}),
         ...(ctx.agent.adapter ? { adapter: ctx.agent.adapter } : {}),
@@ -509,18 +581,23 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
 function finish(cfg, ctx, run, { log, now, reclaim = false }) {
   const { role, round, step, phase = cfg.phase, task, features, id, record, view, briefs, base, branch, commits, extraKinds, ws, wt, owns, agent, dispatch = null, suiteReceipt = null } = ctx;
   const confined = role === "reviewer";
-  const isArchReviewer = confined && ARCH_STEP.test(step);
+  const treeReviewer = confined && isReadOnlyTreeStep(step);
   const layoutText = readFileSync(DEFAULT_LAYOUT, "utf8");
-  const visible = confined ? (isArchReviewer && wt ? [ws, wt] : [ws]) : [ws, wt, ...(role === "judge" ? cfg.sealed : [])];
+  const visible = confined ? (treeReviewer && wt ? [ws, wt] : [ws]) : [ws, wt, ...(role === "judge" ? cfg.sealed : [])];
+  const shellReadAudit = shellReviewer(role, agent);
   const audit = auditAccess(visible, run.events, confined
-    ? { cwd: run.cwd, allowOrcaCompleteOnly: agent.runner === "orca" }
+    ? { cwd: run.cwd, shellReadAudit, allowOrcaCompleteOnly: agent.runner === "orca" }
     : { tools: null, cwd: run.cwd, forbidden: role === "judge" ? [cfg.records] : [cfg.records, ...cfg.sealed], stagedSuiteCommand: suiteReceipt?.command ?? null });
+  if (shellReadAudit) {
+    if (audit.violations.length) refuseReviewer(audit.violations.slice(0, 3).map(v => `${v.tool} ${v.command || v.path}`).join("; "));
+    checkWorkspace(ws, ctx.workspace, wt, base, ctx.attestedManifest);
+  }
   const summary = { violations: audit.violations.length, denied: audit.denied.length, flags: audit.flags.length, unrecognized: audit.unrecognized };
   const reportFile = join(ws, "out", "report.md");
   const report = existsSync(reportFile) ? readFileSync(reportFile, "utf8") : "";
-  const archWtMutated = Boolean(isArchReviewer && wt && (git(wt, "rev-parse", "HEAD") !== base || changedPaths(wt).length > 0));
+  const reviewerMutation = Boolean(!shellReadAudit && treeReviewer && wt && (git(wt, "rev-parse", "HEAD") !== base || changedPaths(wt).length > 0));
   let failure = audit.violations.length ? [EXIT.violation, `${role} accessed what it may not see: ${audit.violations.slice(0, 3).map(v => `${v.tool} ${v.path}`).join("; ")}`]
-    : archWtMutated ? [EXIT.violation, `${step} modified the read-only product worktree`]
+    : reviewerMutation ? [EXIT.violation, `${step} modified the read-only product worktree`]
     : confined && isPreparedRunner(agent.runner) && (audit.unparsedCalls > 0 || (audit.unrecognized > 0 && audit.toolEvents === 0))
       ? [EXIT.violation, `${role} confinement could not be verified from structured transcript events (${audit.unparsedCalls} unparsed tool calls, ${audit.unrecognized} unrecognized events, ${audit.toolEvents} tool events)`]
     : run.error ? [EXIT.failure, `${role} could not run: ${run.error.message}`]
@@ -530,6 +607,11 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
   const outCollected = collectCleanOutFiles(join(ws, "out"), { role });
   const outputs = outCollected.included.filter(([path]) => role === "judge" || path !== "report.md");
   const agentFacts = run.facts;
+  let evidence;
+  if (!failure) {
+    try { evidence = verifyCallOutputs(cfg, ctx, outputs, agentFacts); }
+    catch (e) { failure = [EXIT.records, e.message]; }
+  }
   const product = { base, commit: base };
   const retry = isPreparedRunner(agent.runner);
   let prose = [];
@@ -593,7 +675,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
         ...(outCollected.excludedCount ? { excludedOutPaths: outCollected.excludedPaths, excludedOutCount: outCollected.excludedCount, ...(outCollected.truncated ? { outIngestionTruncated: true } : {}) } : {}),
       };
       put(`${tag}-audit.json`, serializeBoundedAudit(auditPayload, 1048576));
-      if (isArchReviewer && existsSync(join(ws, "arch-facts.json"))) put(`${tag}-arch-facts.json`, readFileSync(join(ws, "arch-facts.json")));
+      if (treeReviewer && existsSync(join(ws, "arch-facts.json"))) put(`${tag}-arch-facts.json`, readFileSync(join(ws, "arch-facts.json")));
       for (const [path, bytes] of outputs) put(`${tag}/out/${path}`, bytes);
       let handoff;
       const designConflicts = [];
@@ -626,7 +708,7 @@ function finish(cfg, ctx, run, { log, now, reclaim = false }) {
           put(`${tag}.md`, full);
         } else put(record, full);
         handoff = validateHandoff({ id, time: now().toISOString().slice(0, 19) + "Z", phase, round, step, role, attempt, agent: agentFacts, view,
-          ...(features === undefined ? {} : { features }), briefs, task: digest(task), product, exit: run.status,
+          ...evidence(tag), ...(features === undefined ? {} : { features }), briefs, task: digest(task), product, exit: run.status,
           audit: { ...summary, file: `${tag}-audit.json` }, record, files: [...own],
           ...(designConflicts.length ? { designConflicts } : {}),
           ...(dispatch ? { dispatch: { plan: dispatch.plan, package: dispatch.package, files: dispatch.files } } : {}) });
@@ -692,9 +774,9 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
       if (!configPath || !args.ws || !args.reason) throw new Stop(EXIT.usage, "node call.mjs <config.json> cancel --ws <prepared workspace> --reason <text>");
       result = cancelCall(load(configPath), args.ws, { reason: args.reason });
     } else {
-      if (!configPath || !role || !args.round || !args.task) throw new Stop(EXIT.usage, "node call.mjs <config.json> <role> --round N --task <file> [--step s] [--view rev] [--base rev] [--plan PL-NNNN --package id] [--dry-run | --prepare]");
-      if (!existsSync(args.task)) throw new Stop(EXIT.usage, `--task ${args.task} does not exist`);
-      result = call(load(configPath), role, { round: Number(args.round), step: args.step || role, task: readFileSync(args.task, "utf8"),
+      if (!configPath || !role || !args.round || (!args.task && !("render-task" in args))) throw new Stop(EXIT.usage, "node call.mjs <config.json> <role> --round N (--task <file> | --render-task) [--proposal R-NNNN-reviewer-*] [--step s] [--view rev] [--base rev] [--plan PL-NNNN --package id] [--dry-run | --prepare]");
+      if ("task" in args && !existsSync(args.task)) throw new Stop(EXIT.usage, `--task ${args.task} does not exist`);
+      result = call(load(configPath), role, { round: Number(args.round), step: args.step || role, task: args.task ? readFileSync(args.task) : undefined, ...taskOptions(args),
         view: args.view || "HEAD", base: args.base || undefined, dry: "dry-run" in args, prepare: "prepare" in args,
         plan: "plan" in args ? args.plan : null, package: "package" in args ? args.package : null }, { log: m => console.error(m) });
     }

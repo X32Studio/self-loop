@@ -333,7 +333,18 @@ function orcaShellRefusal(cmd, child, { env, launch, liveReviewer }) {
   return null;
 }
 
-export function refusal(input, { product = null, workspaces = [], allow = null, records = null, ownerStore = null, format = null, gitTimeoutMs = GIT_TIMEOUT_MS, env = process.env } = {}) {
+function enforcedRoots(records, strictTasks) {
+  const roots = [];
+  for (const dir of records) {
+    try {
+      const cfg = JSON.parse(readFileSync(join(dir, LOOP), "utf8"));
+      if ((strictTasks || cfg.roleBoundaries === "enforced") && cfg.workDir) roots.push(resolve(dir, cfg.workDir));
+    } catch {}
+  }
+  return roots;
+}
+
+export function refusal(input, { product = null, workspaces = [], strictTasks = false, allow = null, records = null, ownerStore = null, format = null, gitTimeoutMs = GIT_TIMEOUT_MS, env = process.env } = {}) {
   const { format: hookFormat, tool, args, cwd, argError } = normalizeHookInput(input, format);
   if (argError) return argError;
   const sessionId = hookFormat === "antigravity" ? input?.conversationId : input?.session_id;
@@ -350,7 +361,9 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
     const prodRepo = commonGitDir(product);
     allProducts.push({ name: null, product, repoCommon: prodRepo ? real(prodRepo.common) : null, allow: explicitAllow ?? [...DEFAULT_HOOK_ALLOW] });
   }
-  const allWorkspaces = dedupePaths(rawWorkspaces), allRecords = dedupePaths(rawRecords);
+  const allRecords = dedupePaths(rawRecords);
+  const configured = WRITE_TOOLS.has(tool) ? enforcedRoots(allRecords, strictTasks) : [];
+  const allWorkspaces = dedupePaths([...rawWorkspaces, ...configured]);
   let identity = null;
   const child = () => (identity ??= sessionChild(input, hookFormat, allWorkspaces));
   let liveReviewer = null;
@@ -370,6 +383,7 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
   }
   if (WRITE_TOOLS.has(tool)) {
     const files = extractStructuredToolPaths(args);
+    const strict = strictTasks ? allWorkspaces : configured;
     if (!files.length) return `${tool} requires a structured destination path`;
     const childScope = allWorkspaces.length ? child().scope : null;
     for (const file of files) {
@@ -382,6 +396,8 @@ export function refusal(input, { product = null, workspaces = [], allow = null, 
         if (allowedByChildScope(path, childScope)) continue;
         return childScopeRefusal(path, childScope);
       }
+      const enforced = strict.find(w => within(path, w));
+      if (enforced) return `Lead writes inside ${enforced} are disabled, including tasks/. Use call.mjs --render-task.`;
       const containingWs = allWorkspaces.filter(w => within(path, w));
       if (containingWs.length > 0) {
         if (containingWs.every(w => withinStrict(path, join(w, "tasks")))) continue;
@@ -458,12 +474,14 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
     }
     if (input !== null) {
       const hasOwnerStore = "owner-store" in args;
+      if (!hasOwnerStore && !args.product && !args.records && !args.workspaces) throw new Error("missing product, records, workspaces or owner store");
       const opts = {
         ownerStore: hasOwnerStore ? args["owner-store"] : null,
-        product: hasOwnerStore ? (args.product ? resolve(args.product) : null) : resolve(args.product),
+        product: args.product ? resolve(args.product) : null,
         workspaces: String(args.workspaces ?? "").split(",").filter(Boolean).map(w => resolve(w)),
         allow: args.allow ? String(args.allow).split(",").map(s => s.trim()).filter(Boolean) : null,
         records: args.records ? resolve(args.records) : null,
+        strictTasks: "strict-tasks" in args,
         format: formatFlag,
       };
       isAg = isAntigravityHook(input, formatFlag);

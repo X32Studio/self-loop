@@ -18,6 +18,8 @@ import {
 import { isPureOrcaCompleteCommand, orcaShellScreen } from "./lib/git-push-command.mjs";
 import { canonical } from "./lib/path-canonical.mjs";
 
+import { isReadOnlyCommand, reviewerOutput } from "./lib/shell-read-audit.mjs";
+
 export { canonical };
 export const MAX_COMMAND_PREVIEW_CHARS = 240;
 export const MAX_PATHS_PER_COMMAND = 16;
@@ -105,7 +107,51 @@ export function serializeBoundedAudit(audit, maxBytes = MAX_AUDIT_JSON_BYTES) {
   return render(copy, 0);
 }
 
-export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = null, cwd = undefined, stagedSuiteCommand = null, allowOrcaCompleteOnly = false, env = process.env } = {}) {
+// F-0027, D-0071
+function reviewerAudit(ws, events, cwd, env) {
+  const violations = [];
+  let unparsedCalls = 0, toolEvents = 0;
+  const metadata = new Set(["thread.started", "turn.started", "turn.completed", "turn.failed", "turn_context", "error"]);
+  const messages = new Set(["agent_message", "reasoning", "todo_list"]);
+  for (const { id, event } of events) {
+    const item = event?.item, type = item?.type;
+    if (metadata.has(event?.type)) continue;
+    if (["item.started", "item.updated", "item.completed"].includes(event?.type)) {
+      if (messages.has(type)) continue;
+      const base = item?.cwd ?? cwd;
+      if (type === "command_execution") {
+        toolEvents++;
+        const command = item.command;
+        if (!isPureOrcaCompleteCommand(command, { env }) && !isReadOnlyCommand(command, { ws, cwd: base }))
+          violations.push({ id, tool: type, path: "(command outside reviewer policy)", command: truncateCommandPreview(command) });
+        continue;
+      }
+      if (type === "file_change") {
+        const { changes, status } = item;
+        const entries = Array.isArray(changes) ? changes.map(change => [change?.path, change])
+          : changes && typeof changes === "object" ? Object.entries(changes) : [];
+        if (entries.length && ["completed", "failed", "in_progress"].includes(status)) {
+          toolEvents++;
+          for (const [path, change] of entries) {
+            for (const target of [path, ...[change?.move_path, change?.movePath].filter(p => p != null)]) {
+              if (!reviewerOutput(ws, base, target)) violations.push({ id, tool: type, path: target || "(missing path)" });
+            }
+          }
+          continue;
+        }
+      }
+    }
+    unparsedCalls++;
+    violations.push({ id, tool: type ?? event?.tool ?? event?.type ?? "unknown", path: "(unmappable reviewer tool event)" });
+  }
+  return { violations, denied: [], flags: [], duplicateSuiteRuns: [], unrecognized: unparsedCalls, unparsedCalls, toolEvents };
+}
+
+export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = null, cwd = undefined, stagedSuiteCommand = null, allowOrcaCompleteOnly = false, shellReadAudit = false, env = process.env } = {}) {
+  if (shellReadAudit) {
+    const ws = canonical([visible].flat()[0]);
+    return reviewerAudit(ws, events, cwd === undefined ? ws : cwd, env);
+  }
   const completionOnly = Boolean(tools && allowOrcaCompleteOnly);
   const pureCompletion = cmd => completionOnly && typeof cmd === "string" && isPureOrcaCompleteCommand(cmd, { env });
   const roots = [visible].flat().map(canonical);
@@ -291,11 +337,12 @@ export function auditAccess(visible, events, { tools = FILE_TOOLS, forbidden = n
   return { violations, denied, flags, duplicateSuiteRuns, unrecognized, unparsedCalls, toolEvents, ...(omittedFlags ? { omittedFlags } : {}) };
 }
 
-export function eventsOf(id, text) {
+export function eventsOf(id, text, strict = false) {
   const events = [];
   for (const line of text.split("\n")) {
-    if (!line.startsWith("{")) continue;
-    try { events.push({ id, event: JSON.parse(line) }); } catch {}
+    if (!line.trim() || !strict && !line.startsWith("{")) continue;
+    try { events.push({ id, event: JSON.parse(line) ?? {} }); }
+    catch { if (strict) events.push({ id, event: { type: "unparsed_tool_call" } }); }
   }
   return events;
 }

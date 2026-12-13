@@ -8,7 +8,7 @@ Complete technical reference for `self-loop` CLI flags, JSON envelopes, dispatch
 
 ```bash
 # Role calls, preparation, recording & cancellation
-node scripts/call.mjs <config.json> <role> --round N --task <file> [--step <role>-<mode>] [--view <records rev>] [--base <product rev>] [--plan PL-NNNN --package <id>] [--dry-run | --prepare]
+node scripts/call.mjs <config.json> <role> --round N (--task <file> | --render-task) [--proposal R-NNNN-reviewer-<mode>] [--step <role>-<mode>] [--view <records rev>] [--base <product rev>] [--plan PL-NNNN --package <id>] [--dry-run | --prepare]
 node scripts/call.mjs <config.json> launch --ws <prepared workspace> [--worktree <Orca worktree selector>]
 node scripts/call.mjs <config.json> record --ws <prepared workspace> [--session <provider session ID>] [--transcript <file>]
 node scripts/call.mjs <config.json> cancel --ws <prepared workspace> --reason "<text>"
@@ -16,6 +16,9 @@ node scripts/call.mjs <config.json> cancel --ws <prepared workspace> --reason "<
 # Dispatch & integration engine
 node scripts/dispatch.mjs analyze|waves|integrate|prepare|record --records <dir> --plan PL-NNNN [--wave N] [--base <rev>] [--dry-run | --apply | --integrate] [--json]
 node scripts/plan.mjs validate <plan file> [--records R] | ready --records R --plan PL-NNNN [--json] | measure --records R --plan PL-NNNN [--json]
+node scripts/blueprint.mjs publish --records R --ruling <judge-frame ID> --feature F-NNNN --phase <phase> --title "<title>" [--depends <IDs>] [--decisions <IDs>] [--write]
+node scripts/plan.mjs compile --records R --from <reviewer ID> --ruling <judge-frame ID> [--plan PL-NNNN] [--scope <scope>] [--phase <phase>] [--supersedes PL-MMMM] [--base <sha>] [--write | --dry-run] [--json]
+node scripts/plan.mjs render-task --records R --plan PL-NNNN --package <id>
 
 # Suite, benchmark, CI, version & push gates
 node scripts/ci-green.mjs --repo <product> --sha <commit> --require app/name,... [--remote origin] [--out <records>/evidence/NNNN/ci-<k>]
@@ -59,7 +62,7 @@ node scripts/window.mjs status --records <dir> [--phase <phase>] [--json]
 node scripts/window.mjs close --records <dir> --id <W-NNNN> --verdict verified|reframed [--commit <sha>] [--config <loop.json>] [--by <who>] [--note "<text>"] [--json]
 node scripts/facts.mjs shipped|area|sizes ...
 node scripts/decisions.mjs validate <decisions.json> | send --records R --file F --phase P --from R-NNNN-role | answer --records R --batch B-NNNN --words "<owner's words>" [--outcome as-recommended|amended|other] | replace --records R --batch B-NNNN --by B-MMMM [--note "<why>"] | status --records R [--phase P]
-node scripts/owner-words.mjs capture|sync|open|pending|mark|metrics --records <records> ...
+node scripts/owner-words.mjs capture|sync|intake|open|pending|mark|metrics --records <records> ...
 ```
 
 ---
@@ -85,7 +88,7 @@ node scripts/owner-words.mjs capture|sync|open|pending|mark|metrics --records <r
 - **Heavy-call leases**: while a CLI `critic`, `actor`, or `judge` runs, `call.mjs` holds `call-<pid>-<n>.json` (`{ "kind": "call", "pid", "role", "id", "records" }`) in `SELF_LOOP_LOAD_DIR` (default `~/.self-loop/load`); dead PIDs count for nothing. A live lease naming a planned package's hand-off counts as that package's start. Reviewers hold none.
 - **Frame prerequisite**: before any `critic`, `actor`, or `judge` call, `--prepare`, or `--dry-run`, records HEAD must contain a `reviewer-frame` hand-off and record for the configured phase.
 - **No adversarial call on an undiagnosed alarm**: `critic`, `actor`, `judge` calls, `--prepare`, and `--dry-run` refuse (exit `7`) while the view's trajectory has an alarm (`trajectory.mjs alarms`) on a row of the configured phase with no later `reviewer-diagnosis` (`reviewer-diagnosis` or `reviewer-diagnosis-<word>`) hand-off naming its key on an `alarms:` line of its task (D-0017). Only the task's `alarms:` line counts. Refusals list keys and print the diagnosis command.
-- **Feature IDs**: every new task names the features it advances on one line (`features: F-0001, F-0002`, or `features: none` for `reviewer-frame`).
+- **Feature IDs**: every new task names the features it advances on one line (`features: F-0001, F-0002`, or `features: none` for `reviewer` and `judge-frame*`).
 
 ### `trajectory.mjs append` & CI Receipts
 
@@ -123,7 +126,7 @@ node scripts/owner-words.mjs capture|sync|open|pending|mark|metrics --records <r
 
 Prior converged waves are authenticated against the historical `judgeIndependence` policy committed in `records/loop.json` when that wave's certifying hand-off, trajectory row, and view commit were recorded. Current wave certification requires every certifying Judge or independent Critic and every unjudged covering Actor above `provenanceBaseline` to satisfy `loop.json` `judgeIndependence`:
 - `"vendor"` (default): distinct vendors and distinct models, with single-model runtime observed telemetry (`observedModels` / `observedModel`; fails closed on missing/`null`, unknown, or multi-model observations).
-- `"model"`: distinct case-insensitive normalized models with known vendor (via built-in model families, router prefix stripping such as `openrouter/gemini-2.5-pro` -> `gemini-2.5-pro`, `loop.json` `modelVendors`, or explicit `agent.vendor`) and single-model observed telemetry across all runners.
+- `"model"`: distinct case-insensitive normalized models with known vendor (via built-in model families, router prefix stripping, `loop.json` `modelVendors`, or explicit `agent.vendor`) and single-model observed telemetry across all runners.
 - `"session"`: distinct non-empty sessions across Judge/Critic and covering Actors (permitting same-model/same-vendor certification across genuinely separate sessions when rate limits leave one model available, while failing closed on missing or shared session).
 - Any unrecognized value fails closed.
 
@@ -137,7 +140,9 @@ Each role in `loop.json` configures:
 `{ "runner": "paseo" | "orca" | "claude" | "codex", "provider": "<any non-empty string>", "adapter": "antigravity" | "claude" | "codex" | "generic" (optional), "model": "<id>", "effort": "<level>", "vendor": "<optional>" }`.
 
 - `resolveAdapter` infers `"antigravity"` (`*antigravity*`, including `better-paseo-antigravity`), `"claude"` (`*claude*`), or `"codex"` (`*codex*`), or falls back to `"generic"` for any other provider (`pi`, `cursor`, `opencode`, `gemini-cli`, custom Paseo plugins). Explicit `agent.adapter` overrides inference.
-- **Frame reviewer confinement**: runs on Claude CLI (`--restricted`, file tools only) or on `paseo`/`orca` with non-`codex` adapters (`antigravity`, `claude`, or explicit `adapter`) with fail-closed confined transcript auditing (`auditAccess([ws])`, file tools only). An `orca` Reviewer may additionally run one pure Orca coordination command (`orca orchestration send --type worker_done|escalation`, `ask`, `reply`, `task-update`, `check`; one segment, no chaining, `&`, redirection, heredoc, substitution, assignment or `env`/`command`/`exec` prefix, trusted `orca` path only), admitted by `isPureOrcaCompleteCommand` in both `auditAccess` (`allowOrcaCompleteOnly`) and `lead-guard.mjs`; any other shell call, including Codex `command_execution`, is a violation. Codex CLI and any `codex`-adapter prepared role are refused for the frame reviewer.
+- **Default Reviewer confinement**. The Reviewer runs on Claude CLI (`--restricted`, file tools only) or on `paseo`/`orca` with non-`codex` adapters (`antigravity`, `claude`, or explicit `adapter`) with fail-closed confined transcript auditing (`auditAccess([ws])`, file tools only). An `orca` Reviewer may additionally run one pure Orca coordination command (`orca orchestration send --type worker_done|escalation`, `ask`, `reply`, `task-update`, `check`; one segment, no chaining, `&`, redirection, heredoc, substitution, assignment or `env`/`command`/`exec` prefix, trusted `orca` path only), admitted by `isPureOrcaCompleteCommand` in both `auditAccess` (`allowOrcaCompleteOnly`) and `lead-guard.mjs`; any other shell call, including Codex `command_execution`, is a violation. Codex Reviewers require the following opt-in.
+- **Reviewer opt-in** (`F-0027` C11). Set `agents.reviewer.confinement` to `"shell-read-audit"` in `loop.json` for `codex`, `paseo:codex` or `orca:codex`. Start commands with `cd <absolute-ws> &&`. Use only allowed read-only viewers, searches and Git queries inside the visible roots, with output redirected only to `/dev/null` or a literal path under `<ws>/out/`. Keep Orca completion separate. Direct Codex uses `-C <ws>` and `workspace-write`.
+  - Recording checks every command, working directory and resolved operand, all file changes, the preparation manifest outside `out/`, and a clean `wt/` at the original base when present. Unknown events or violations refuse the output (exit `6`). Review the offending commands and prepare a fresh call or use another supported adapter. This audit happens after execution, so a refused read may already have reached the session.
 - **Prepared child workflow (`runner: "paseo"`)**:
   1. `call.mjs ... --prepare` enforces every gate, builds workspace/worktree, writes `child-prompt.md` (with nonce) and `call.json`, and prints `{ id, ws, wt, nonce, prompt, target }`.
   2. Launch one Paseo child via `create_agent` (`mcp_paseo_create_agent` / `mcp__paseo__create_agent`) passing `provider` and verbatim `child-prompt.md` as `initialPrompt`.
@@ -163,7 +168,8 @@ Each role in `loop.json` configures:
   - Extracts write targets strictly from tool-defined path fields (`extractStructuredToolPaths`, decoding `file://` URIs without scanning content/body text; fails closed when no structured destination is present or stdin is malformed).
   - Refuses any structured delegation tool (`Agent`, `spawn_agent`, `invoke_subagent`, `run_workflow`, `swarm`, `create_agent`, `mcp_paseo_create_agent`, `mcp__paseo__create_agent`) whose prompt (`initialPrompt` included) lacks a live unrecorded `call.json` nonce (Lead cross-product `mcp_paseo_send_agent_prompt` remains allowed, while `audit-access.mjs` refuses bare `create_agent` and all Paseo MCP tools in non-lead role transcripts).
   - Confines confirmed delegated children (including Paseo-wrapped children) to `<ws>/out/**` (plus `<ws>/wt/**` excluding `.git` for `critic`/`actor`).
-  - Narrows Lead workspace writes strictly to `<workDir>/tasks/**`, blocks product edits outside `--allow`, and blocks `git push` hook-bypass flags (`--no-verify`).
+  - By default, limits Lead workspace writes to `<workDir>/tasks/**`, blocks product edits outside `--allow`, and blocks `git push` hook-bypass flags (`--no-verify`).
+  - `lead-guard.mjs --strict-tasks` or top-level `"roleBoundaries": "enforced"` in `loop.json` denies Lead `Write` and `Edit` across workspace roots, including `tasks/`. Enable after checking that each required meta step supports `--render-task`. Handwritten meta tasks will also be blocked.
 - **Claude Code `.claude/settings.local.json` hooks**:
   ```json
   {
@@ -194,12 +200,13 @@ Each role in `loop.json` configures:
 
 ## 5. Phase State, Host Load, Advancing Cadence & Measures (`loop.mjs`)
 
+- `next` shows intake and decision debt separately, groups admitted claims awaiting compilation by ruling for `plan.mjs compile --dry-run`, and prints `plan.mjs render-task` for ready and waiting compiled packages. These suggestions leave records unchanged.
 - **Integration SHA**: derived from records (D-0015 item 5) as the latest judge/critic trajectory row's `commit`, advanced along a single linear chain to the newest phase hand-off commit recorded after that row. Diverged heads print merge commands; `next` reads and never moves a ref. CI is read on the trajectory row's `VERSION` tip, else `loop/<phase>` tip, else the integration SHA.
 - **Host load bound (`lib/host.mjs`, `lib/thresholds.mjs`, D-0025, D-0029)**:
   - `next` prints `Load N` listing unrecorded prepared workspaces with live worktrees across the owner store + loop, live `call-*` leases, and live `suite-*` leases (shown, never the cap; `heavyBudget` is ignored).
   - Suggests heavy calls (`critic`, `actor`, `judge`, `suite`) only while 1-minute load average `<= maxLoadRatio * cores` (default `0.7`) AND available memory (`os.freemem()`, Linux `MemAvailable`) `>= minAvailableMemoryGB` GiB (default `min(16, totalmem/4)`). Both are overridable in `products.json`. Over the bound, prints `Host over the bound` and waits while reviewer calls, `record`, and CI reads stay available.
 - **Advancing-round cadence (`lib/cadence.mjs`, D-0032)**:
-  - An advancing round holds `reviewer-frame` (or `reviewer-frame-<word>`) and `judge-frame`. Adversarial rounds count phase judge rows with a verdict once per round (never an advancing round's own row).
+  - An advancing round holds `reviewer-frame` (or `reviewer-frame-<word>`) and `judge-frame`. Adversarial rounds count Judge and independent Critic trajectory verdicts once per phase and round, excluding `verdict: -` and the advancing round itself.
   - Reaching `cadence.adversarial` (default `3`, positive integer; invalid exits `64`) prints `advancing round due` with its three calls (`reviewer-frame-blind`, `reviewer-frame`, `judge-frame`) and withholds convergence (screening, refuses no call). `Returns per area` lists blockers opened/closed/shelved per judged round; areas whose returns fall steeply are left for new features while their blockers stay open until closed or shelved.
 - **Measures header (A4)**: printed at the top of `next` and `start` from `phaseMetrics` and `measurePlan` (`owner directions`, `raised first`, `precision of batch answers`, `owner waiting`, per-plan `critical path · idle dispatchable · owner waiting`). Unknowns print `unknown` with reason, never `0`; no target, alarm, or gate rests on them. Quote verbatim in phase-close reports.
 - **`loop.mjs stall`**: exits `2` when unfinished features (or none) have elapsed `>= N` hours since the last phase blueprint event, hand-off, judge ruling, or owner batch answer.
@@ -235,6 +242,7 @@ Each role in `loop.json` configures:
 ```bash
 node scripts/owner-words.mjs capture|sync --records <records> --project <dir>[,<dir>...]
 node scripts/owner-words.mjs sync --owner-store <dir>
+node scripts/owner-words.mjs intake --records <records> (--id <W-id> | --ids <W-ids>) [--facts <refs>] [--open-questions <questions>] [--status received|needs-facts] [--json]
 node scripts/owner-words.mjs open --records <records> [--hints] [--json]
 node scripts/owner-words.mjs pending --records <records> --discard <key> --note "<why>"
 node scripts/owner-words.mjs mark --records <records> --id <W-id[,W-id2]> | --ids <W-id,W-id2> --as direction --intervention I-NNNN [--note "<why>"]
@@ -244,6 +252,8 @@ node scripts/owner-words.mjs metrics --records <records> [--phase <phase>] [--js
 ```
 
 - **Envelope filtering**: deterministically skips harness relays (`<CONTEXT_SUMMARY>`, `<SYSTEM_MESSAGE>`, leading `<chat-history-summary>...</chat-history-summary>` blocks, whole-message single/batched `<paseo-system ...>` `agent-notification`/`agent-message` envelopes while keeping Lead sessions open and preserving human prose mentioning them). Antigravity `PreInvocation` deduplicates strictly against active unresolved pending entries at the current transcript user step.
+- `intake` acknowledges committed IDs. Supply comma-separated facts and open questions. Identical repeats are idempotent. Unknown IDs and free-form `--summary`, `--proposal` or `--priority` exit `64`. Stop still checks pending transcript captures and this session’s unacknowledged words.
+- `open --hints --json` separates `unacknowledged` (intake debt) and `undecided` (decision debt). The sets can overlap. After intake, only a valid mark or a committed, digest-verified `captured` assessment settles a substantive word. A citation alone can settle an unmarked word only before intake. See `RECORDS.md` for the ledger rules.
 - **Classes (`owner/word-marks.jsonl`)**: `direction` (settled only once `interventions/I-NNNN.md` is committed), `answer` (`--batch B-NNNN`), `routine`, `not-owner`. Supports atomic multi-ID batch marking (`--id a,b`, `--ids a,b`, repeated `--id`) while preserving `UsageError` (`exit 64`) on unknown/conflicting marks; `open` prints read-only verbatim-quote `W-id -> record` hints and routine check-in batch commands without auto-discarding words. Substantive open owner words (`isSubstantiveOwnerWord`) trigger `reviewer-distill` and refuse `plan.mjs validate` and `call.mjs critic|actor` immediately (exit `7`, 0-turn grace per `D-0060`).
 - **Interventions (`interventions/I-NNNN.md`)**: carry `words:`, frame/reframe/general question, `raised-first: <record ID | no>` (checked by `records-check.mjs` against first-adding commit timestamp strictly predating every cited word's capture time), `rung: <construction | hard gate | screening predicate | question bank | owner-only>`, and `carried-by: <mechanism | PREDICATES id | none: why>` (`PREDICATES` in `scripts/loop.mjs`: `stall`, `advancing-round-due`, `idle-packages`, `open-words`, `area-rounds`, `blocker-recurring`, `partly-closed`, `ci-not-green`, `ci-absent`).
 - **`metrics` (`phaseMetrics` in `scripts/lib/owner-metrics.mjs`)**: computes settled counts, `ownerDirections`, `raisedFirst`/`raisedFirstShare`, replay `wouldHaveFired` + false alarms (A2), `batchesSent`/`batchesAnswered`, `ownerWaiting`, `answersByOutcome`/`precision`, and `unclassified`.
@@ -252,7 +262,16 @@ node scripts/owner-words.mjs metrics --records <records> [--phase <phase>] [--js
 
 ## 9. Planning, Dispatch & Integration Engine (`G1–G7`, `P-0012`, `D-0059`, `D-0063`)
 
-- **Plans (`plans/PL-NNNN.md`)**: one revision-linked plan per phase and scope. Each package declares authority (committed decision or judge ruling; never bare `by:lead` or staged records), goal, `files:` (whole-file paths, trailing-slash dirs, or globs; empty `files:` is read-only), `interface:`, `needs:`, role/settings, acceptance, and hand-off ID.
+### From owner input to a compiled package (`F-0027`)
+
+1. Run `call.mjs <config> reviewer --round N --step reviewer-distill --render-task`. Only `reviewer-distill*`, `reviewer-frame*` and `judge-frame*` receive read-only `projected-words.json` and `projected-words.md` from the pinned view. A `reviewer-plan*` call can inspect the read-only `wt/` and `arch-facts.json` to propose packages. It never resets the outer review baseline.
+2. Record the Reviewer’s `out/proposal.json`. Run `call.mjs <config> judge --round N --step judge-frame --proposal <reviewer ID> --render-task` in an independent session with a different vendor. The Judge receives the committed bytes in `proposal.json`. Recording `out/ruling.json` checks the proposal ID and digest. Use `--prepare` and the runner’s launch and record commands for prepared calls.
+3. Run `blueprint.mjs publish` with the ruling, inspect the preview, then use `--write` and commit the feature. Run `plan.mjs compile --from <reviewer ID> --ruling <judge-frame ID> --records R --dry-run`. The proposal must supply packages covering only admitted claims. For missing packages request a planning review and a fresh ruling. Use `--write` and commit the validated plan. G1 replays the provenance headers in `RECORDS.md`.
+4. Inspect `plan.mjs render-task` output and use the `call.mjs --render-task` command from `plan.mjs ready`. Compiled packages ignore task files and use the plan’s explicit feature IDs. An explicit `--task` must match byte for byte or the call exits `7` with a diff and regeneration command. Prior-format plans retain task file lookup and feature inference.
+
+### Package admission
+
+- **Plans (`plans/PL-NNNN.md`)**: one revision-linked plan per phase and scope. Each package declares authority (committed decision, Reviewer hand-off or Judge ruling; never bare `by:lead` or staged records), goal, `files:` (whole-file paths, trailing-slash dirs, or globs; empty `files:` is read-only), `interface:`, `needs:`, role/settings, acceptance, and hand-off ID.
 - **Ownership & sequential sharing (`D-0063`)**: concurrent/unordered packages (`!reaches(A, B) && !reaches(B, A)` over in-plan `needs:`) must never overlap `files:`, including independent branches at different depths. Transitively `needs:`-ordered packages (e.g. `critic-initial -> actor -> critic-post-actor`) may edit the same living domain file in place, serialized by `writer` holds and `G2`/`G3`.
 - **Cross-plan single writer (`admitAcrossPlans`)**: `plan.mjs ready` and `loop.mjs next` reconcile all current plans of the phase together in plan ID and package order so no single reading offers two overlapping writers.
 - **Recorded holds & idle screening (A3)**: `hold: <why>` + `release: <record IDs | capacity | ISO time>` holds silently while unmet; releases in prose wait as `unchecked-release` on every `next`/`tick`/`start` reading. Unstarted ready packages with no hold are surfaced as `idle`.
@@ -278,7 +297,7 @@ node scripts/owner-words.mjs metrics --records <records> [--phase <phase>] [--js
 - **Async Outer Loop (`arch-facts.mjs`, `anti-rot.mjs`, `reviewer-architecture`, `T1–T4`, P-0011, D-0058)**:
   - Computes `largestFiles`, `growthFiles`, `churnHotspots`, `importHubs`, `parallelSiblings`, and `antiRot` (`compatRemnants`, `deadExports`, `hardcodedLiterals`, `testRot`, `commentBloat`).
   - `T1`: periodic delivery cadence (`cadence.deliveries`, default `4` actor rounds); `T2`: phase/milestone boundary; `T3`: structural/anti-rot breach (`> 800`L, `>= 35%` growth from `>= 100`L, churn accompanied by structural degradation — healthy shrinking refactors never hard-block per D-0064 T8 — plus anti-rot breaches); `T4`: window-horizon / trajectory alarm stop.
-  - Emits async read-only `reviewer-architecture` (`FILE_TOOLS` on `[ws, wt]`, zero Bash except one pure Orca coordination command for an `orca` Reviewer, zero writes to `wt`, Codex refused). After `cadence.outerGrace` (default `2`) deliveries outside a window (or delta-scoped `T3`), `call.mjs actor` refuses exit `7` (narrowed to hotspot-intersecting packages while an async `reviewer-architecture` is active).
+  - Emits async read-only `reviewer-architecture` (Reviewer confinement per §3, zero writes to `wt`). After `cadence.outerGrace` (default `2`) deliveries outside a window (or delta-scoped `T3`), `call.mjs actor` refuses exit `7` (narrowed to hotspot-intersecting packages while an async `reviewer-architecture` is active).
 - **SSOT checks (`ssot-check.mjs`, F-0014, D-0057)**: Rung-2 (`missing-doc`, `anchors`, `check` in clean detached worktrees) gates every branch push; Rung-3 `ssot-drift` warns on working branches and blocks protected pushes and `CONVERGED`/`PASS` trajectory appends under `--strict`. Attest entries via `ssot-check.mjs attest`.
 - **Phase close**: (1) `reviewer-subtraction` pass + subtraction rounds until zero prose comments and every requirement retains mechanism + test; (2) protected promotion via `gated-push.mjs`; (3) rule -> code -> test traceability check; (4) converged rules into authoritative docs; (5) `lessons/L-NNNN.md` (`applies-to: skill|product|both`); (6) Owner report quoting `next`'s `Measures` header verbatim.
 
@@ -301,7 +320,7 @@ Every rule sits on the highest rung it can reach. Hard-gate admission requires b
 - **Rung 1 — Construction**: OS-scheduled `tick` from plain `X.Y.Z` release worktree; append-only owner-word capture/sync; fresh isolated workspace per call; allow-listed public views & sealed Judge records; confined frame reviewer (`claude --restricted`, or audited `paseo`/`orca` non-`codex` with real-time `lead-guard.mjs` read, write and tool confinement); atomic single-tree hand-off commits; owned product paths only; single-source `loop.json` push config (`protected`, `gates.require`, `gates.remote`, redacted URLs); `version-gate.mjs tip` `VERSION`-only CAS commits; `codeTree` + runtime suite caching and leases; records-derived integration SHA & CAS branch fast-forward; `lib/blockers.mjs` disjoint blocker state lists (`opened`/`closed`/`shelved`/`carried`).
 - **Rung 2 — Hard gates**: exact-SHA green suite & `codeTree` verification (`--no-replace-objects`); `bench-gate.mjs` paired median bound; live forge-pinned CI (`github.com`, CodeCommit/CodeBuild) with single-destination remote enforcement; protected-branch convergence (Judge `CONVERGED` or independent no-dispute Critic `PASS`/`CONVERGED` under `judgeIndependence`) and strict SSOT; `call.mjs` access audit, frame prerequisite, alarm-diagnosis gate, 0-turn open substantive owner-word gate, `G1–G7` dispatch/lineage gates, and deterministic `lib/comments.mjs` admission; `records-check.mjs` index/blueprint/blocker-bar (`D-0018` `flow:`/`loss:`)/`raised-first:` checks; `decisions.mjs` intent-batch & outcome validation; `plan.mjs validate`; `lead-guard.mjs` `PreToolUse` confinement & nonce gate.
 - **Rung 3 — Screening**: trajectory alarms (`area-rounds`, `blocker-recurring`, `partly-closed`, `ci-not-green`, `ci-absent`, module growth); `loop.mjs` / `self-loop.mjs` host load bounds (`maxLoadRatio`, `minAvailableMemoryGB`), advancing cadence & returns per area, `Measures` header, idle-package & unchecked-release holds, missing intervention dispositions, `arch-facts` anti-rot & shrinking-safe churn, `owner-words.mjs metrics` replay & false-alarm counts, multi-product `tick` stalls & unregistered-repo discovery, `audit-access.mjs` shell-path & `duplicateSuiteRuns` screening.
-- **Rung 4 — Model judgment**: Lead task authoring, parallel track scheduling, and escalation decisions; Frame Reviewer diagnoses & proposals; Judge dispute arbitration & derivation rulings.
+- **Rung 4 — Model judgment**: Prior-format task authoring, parallel track scheduling, and escalation decisions; Frame Reviewer diagnoses & proposals; Judge dispute arbitration & derivation rulings.
 - **Rung 5 — Prose**: tracked in `DEBT.md` and shrunk each phase.
 
 **Elsewhere**: the procedure is plain text; point another tool's rules file (`AGENTS.md`, Cursor rules) at `SKILL.md`. Without `call.mjs`, spawn each role from its brief with a fresh agent and allow-listed view, and run the same gates. Full unit suite: `node --test scripts/test`.

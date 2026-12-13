@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // F-0001, D-0015, D-0016, D-0064, D-0067
 import "./lib/unbind-git.mjs";
-import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync } from "node:fs";
+import { appendFileSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { addEvent, FEATURE_EVENTS, FEATURE_ID, inspectBlueprint, parseRoundRef, renderBlueprint, STATUSES } from "./lib/blueprint.mjs";
@@ -10,6 +10,8 @@ import { unsettledAppealFor } from "./lib/blockers.mjs";
 import { criticConvergedAccepted } from "./lib/ci.mjs";
 import { notGreen, readCi, recordsLoop } from "./lib/ci-receipt.mjs";
 import { isAncestorFast } from "./lib/dag.mjs";
+import { projectBlueprintFeature, verifyDerivationChain } from "./lib/derivation.mjs";
+import { recordsSnapshot } from "./lib/records-commit.mjs";
 import { HANDOFFS, parseHandoffs } from "./lib/handoff.mjs";
 import { evaluateCertifiedWaveCoverage } from "./lib/provenance.mjs";
 import { listFiles } from "./records-check.mjs";
@@ -134,17 +136,45 @@ function set(repo, args) {
   } finally { rmdirSync(lock); }
 }
 
+function publish(repo, args) {
+  need(args, "ruling", "feature", "phase", "title");
+  if ("write" in args && args.write) throw new UsageError("--write takes no value");
+  const state = recordsSnapshot(repo, "HEAD", { commit: true });
+  const chain = verifyDerivationChain(state, args);
+  const list = value => value?.split(",").map(v => v.trim()).filter(Boolean);
+  const content = projectBlueprintFeature(chain, { ...args, depends: list(args.depends), decisions: list(args.decisions) });
+  const path = "blueprint/" + args.feature + ".md";
+  const files = new Set(state.files).add(path);
+  const checked = inspectBlueprint(repo, { files, read: p => p === path ? content : state.read(p) });
+  const errors = checked.failures.filter(f => f.path === path || f.detail.includes("dependency cycle"));
+  if (errors.length) { show(errors); return 2; }
+  if ("write" in args) {
+    const dir = join(repo, "blueprint");
+    mkdirSync(dir, { recursive: true });
+    if (!lstatSync(dir).isDirectory()) throw new Error("blueprint must be a directory");
+    const dest = join(repo, path);
+    if (state.files.has(path) && state.read(path) !== content) throw new Error("refusing to replace committed " + path);
+    if (lstatSync(dest, { throwIfNoEntry: false })) {
+      if (!lstatSync(dest).isFile() || readFileSync(dest, "utf8") !== content) throw new Error("refusing to replace modified " + path);
+    } else writeFileSync(dest, content, { flag: "wx" });
+  }
+  process.stdout.write(content);
+  return 0;
+}
+
 cli(() => {
   const args = parseArgs(process.argv.slice(2));
   const [command] = args._;
-  const options = { set: ["feature", "status", "round", "acceptance", "commit", "ci", "decision", "by", "note"], status: ["phase"], view: [] };
+  const options = { publish: ["ruling", "feature", "phase", "title", "depends", "decisions", "write"],
+    set: ["feature", "status", "round", "acceptance", "commit", "ci", "decision", "by", "note"], status: ["phase"], view: [] };
   if (!Object.hasOwn(options, command) || args._.length !== 1
       || Object.keys(args).some(key => !["_", "records", ...options[command]].includes(key)))
-    throw new UsageError("blueprint.mjs set|status|view --records <dir>");
+    throw new UsageError("blueprint.mjs set|status|view|publish --records <dir>");
   need(args, "records");
   if ("phase" in args) need(args, "phase");
   if (!lstatSync(resolve(args.records), { throwIfNoEntry: false })?.isDirectory()) throw new UsageError("--records must name a directory");
   const repo = realpathSync.native(resolve(args.records));
+  if (command === "publish") return publish(repo, args);
   if (command === "set") return set(repo, args);
   const state = load(repo);
   show(state.failures);

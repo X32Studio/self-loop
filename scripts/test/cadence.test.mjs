@@ -5,7 +5,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { UsageError } from "../lib/args.mjs";
-import { advancingAction, cadenceLines, cadenceOf, cadenceState, CADENCE_DEFAULTS, dueReason } from "../lib/cadence.mjs";
+import { advancingAction, cadenceLines, cadenceOf, cadenceState, CADENCE_DEFAULTS, dueReason, isReadOnlyTreeStep, outerLoopState, PLAN_STEP } from "../lib/cadence.mjs";
 import { git, roomyStore, scripts, setup, temp } from "./helpers.mjs";
 
 const handoff = (round, step, extra = {}) => ({ id: `R-${String(round).padStart(4, "0")}-${step}`, round, step, role: step.split("-")[0],
@@ -43,6 +43,43 @@ test("flow: rows that are not judged adversarial rulings of the window; loss: fa
   const none = state([], [ruling(1), ruling(2), ruling(3)]);
   assert.equal(none.baseline, null);
   assert.equal(none.due, false);
+});
+
+test("mixed rulings advance once per phase and round while retaining each area's evidence", () => {
+  const critic = (round, extra) => ruling(round, { role: "critic", verdict: "PASS", ...extra });
+  const rows = [
+    critic(2), critic(2), ruling(3, { closed: "a:fixed" }), critic(3, { opened: "a:new", verdict: "CONTINUE" }),
+    critic(3, { area: "other" }), critic(4, { verdict: "-" }), ruling(5, { verdict: "-" }),
+  ];
+  const mixed = state([frame], rows);
+  assert.deepEqual(mixed.rounds, [2, 3]);
+  assert.equal(mixed.due, false);
+  assert.deepEqual(mixed.returns[0].rounds[1], { round: 3, opened: ["a:new"], closed: ["a:fixed"], shelved: [] });
+  assert.equal(mixed.returns[1].area, "other");
+  for (const extra of [critic(6), ruling(2, { phase: "v2" })]) {
+    const due = state([frame], [...rows, extra, extra]);
+    assert.equal(due.count, 3);
+    assert.equal(due.due, true);
+    assert.equal(due.returns[0].rounds.length, 3);
+  }
+  const advanced = [frame, handoff(6, "reviewer-frame"), handoff(6, "judge-frame")];
+  assert.deepEqual(state(advanced, [...rows, critic(6), critic(7)]).rounds, [7]);
+});
+
+test("a planning reviewer gets the read-only tree without resetting deliveries or acknowledging hotspots", () => {
+  for (const step of ["reviewer-plan", "reviewer-plan-next-wave", "reviewer-architecture", "reviewer-architecture-a"])
+    assert.ok(isReadOnlyTreeStep(step), step);
+  for (const step of ["reviewer-frame", "judge-frame", "reviewer-planning", "reviewer-plan-1", "critic-plan"])
+    assert.equal(isReadOnlyTreeStep(step), false, step);
+  const arch = handoff(2, "reviewer-architecture"), plan = handoff(4, "reviewer-plan-next", { product: { base: "abc" } });
+  assert.ok(PLAN_STEP.test(plan.step));
+  const result = outerLoopState({ handoffs: [arch, handoff(3, "actor"), plan], deliveries: 1, targetSha: "abc",
+    archBreaches: [{ path: "src/core.js" }], prepared: [handoff(5, "reviewer-plan")] });
+  assert.equal(result.baseline, arch);
+  assert.equal(result.archReviewActive, false);
+  assert.equal(result.t1Due, true);
+  assert.equal(result.t3Due, true);
+  assert.equal(outerLoopState({ handoffs: [plan] }).baseline, null);
 });
 
 test("flow: an advancing round holds a frame and a judge-frame hand-off; loss: false-verdict when the count does not restart after it", () => {

@@ -1,7 +1,7 @@
 // P-0012, D-0059, D-0060, D-0063, D-0064, D-0066, F-0024, design/parallel-dispatch.md#1, design/mandatory-control-plane.md#4, design/dispatch.md#file-ownership
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { resolvePackageTask } from "./task-render.mjs";
 import { call, EXIT, preparedIn, recordCall, Stop } from "../call.mjs";
 import { batchesFrom } from "../decisions.mjs";
 import { buildImportGraph } from "./arch-facts.mjs";
@@ -162,7 +162,7 @@ export function computeDispatchPlan({ state, plan, context, ready = null, produc
       continue;
     }
     const pkg = pkgById.get(row.id);
-    batchActors.push({ id: row.id, handoff: row.handoff, role: "actor", wave: waveMap.get(row.id), files: pkg.files ?? [], command: planCallCommand(ctx.cfg, plan.id, pkg) });
+    batchActors.push({ id: row.id, handoff: row.handoff, role: "actor", wave: waveMap.get(row.id), files: pkg.files ?? [], command: planCallCommand(ctx.cfg, plan, pkg) });
   }
 
   for (const row of sortedReady("critic")) {
@@ -171,7 +171,7 @@ export function computeDispatchPlan({ state, plan, context, ready = null, produc
     if (!cb.ok) continue;
     const peers = [...liveCritics, ...batchCritics.map(c => c.id)];
     if (peers.some(peerId => fileOverlap(pkg.files ?? [], pkgById.get(peerId)?.files ?? []) !== null)) continue;
-    batchCritics.push({ id: row.id, handoff: row.handoff, role: "critic", wave: waveMap.get(row.id), targets, files: pkg.files ?? [], command: planCallCommand(ctx.cfg, plan.id, pkg, { base: cb.pinned ? cb.base : null }) });
+    batchCritics.push({ id: row.id, handoff: row.handoff, role: "critic", wave: waveMap.get(row.id), targets, files: pkg.files ?? [], command: planCallCommand(ctx.cfg, plan, pkg, { base: cb.pinned ? cb.base : null }) });
   }
 
   const judgeBlockedReasons = [];
@@ -189,7 +189,7 @@ export function computeDispatchPlan({ state, plan, context, ready = null, produc
     const wave = waveMap.get(row.id), pkg = pkgById.get(row.id);
     const cb = row.status === "ready" && row.role === "critic" ? criticCausalBase(plan, pkg, { repo, handoffs: phaseHandoffs, base }) : null;
     const rowBase = row.role === "judge" ? base : cb?.ok && cb.pinned ? cb.base : null;
-    const entry = { ...row, wave, files: pkg.files ?? [], ...(row.status === "ready" ? { dispatchCommand: planCallCommand(ctx.cfg, plan.id, pkg, { base: rowBase }) } : {}) };
+    const entry = { ...row, wave, files: pkg.files ?? [], ...(row.status === "ready" ? { dispatchCommand: planCallCommand(ctx.cfg, plan, pkg, { base: rowBase }) } : {}) };
     if (!waveBuckets.has(wave)) waveBuckets.set(wave, []);
     waveBuckets.get(wave).push(entry);
     return entry;
@@ -375,25 +375,6 @@ export function renderDispatchLines(dp) {
 }
 
 // D-0060, design/mandatory-control-plane.md#4
-function materializeTask(cfg, state, plan, pkg) {
-  const taskFile = resolve(cfg.workDir, pkg.task ?? `tasks/${pkg.handoff}.md`);
-  if (existsSync(taskFile)) return taskFile;
-  const raw = [pkg.features, plan.features, pkg.goal, pkg.interface, pkg.acceptance].filter(Boolean).join(" ");
-  const cited = [...new Set([...raw.matchAll(/(?<![\w-])F-\d{4}(?![\w-])/g)].map(m => m[0]))].filter(id => state.files.has(`blueprint/${id}.md`));
-  const bp = cited.length ? [] : [...state.files].filter(f => /^blueprint\/F-\d{4}\.md$/.test(f)).sort();
-  const phaseRe = new RegExp(`^phase:\\s*${plan.phase.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\s*$`, "m");
-  const samePhase = bp.filter(f => phaseRe.test(state.read(f)));
-  const inferred = (samePhase.length ? samePhase : bp).map(f => f.slice(10, 16));
-  const features = cited.length ? cited : inferred.length ? inferred : (pkg.role === "reviewer" ? ["none"] : []);
-  mkdirSync(dirname(taskFile), { recursive: true });
-  writeFileSync(taskFile, [
-    `features: ${features.join(", ")}`, "", `# ${pkg.handoff} (${plan.id} :: ${pkg.id})`, "",
-    `goal: ${pkg.goal}`, `files: ${(pkg.files ?? []).join(", ")}`, `interface: ${pkg.interface}`, `acceptance: ${pkg.acceptance}`, "",
-  ].join("\n"));
-  return taskFile;
-}
-
-// D-0060, design/mandatory-control-plane.md#4
 export function prepareWave({ cfg, state, plan, context = null, wave = null, base = null, readyBase = undefined, host = null, window = null, now = Date.now(), log = () => {} }) {
   const ctx = context ?? { ...planContext(state, plan), cfg };
   const resolvedBase = readyBase !== undefined ? readyBase : base;
@@ -414,9 +395,9 @@ export function prepareWave({ cfg, state, plan, context = null, wave = null, bas
       if (!base && !cb.ok) { errors.push({ id: pkg.id, handoff: pkg.handoff, role, code: 1, message: cb.detail }); continue; }
       callBase = base ?? (cb.pinned ? cb.base : null) ?? undefined;
     }
-    const taskFile = materializeTask(cfg, state, plan, pkg);
+    const { task, taskFile } = resolvePackageTask({ cfg, state, plan, pkg, materialize: true });
     const res = call(cfg, role, {
-      round: Number(round), step: role + suffix, task: readFileSync(taskFile, "utf8"),
+      round: Number(round), step: role + suffix, task,
       base: callBase, prepare: isPreparedRunner(cfg.agents[role]?.runner), plan: plan.id, package: pkg.id,
     }, { log });
     if (res.code !== 0) errors.push({ id: pkg.id, handoff: pkg.handoff, role, code: res.code, message: res.message });
