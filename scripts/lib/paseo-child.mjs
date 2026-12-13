@@ -4,9 +4,9 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import { antigravityAppDirs, antigravityFirstPrompt, antigravityStatus, appDirFromTranscriptPath, conversationIdFromPath, readConversationSummaries, resolveAuthoritativeTranscript } from "./antigravity.mjs";
 import { isReadOnlyTreeStep } from "./cadence.mjs";
+import { eventDirectory, inertMetadata, verifyEnvelopes } from "./codex-envelope.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, recordOf, ROLES } from "./handoff.mjs";
 import { orcaAgySessionDirs } from "./orca.mjs";
@@ -159,23 +159,29 @@ function codexStatus(rows) {
 export const shellReviewer = (role, agent) => role === "reviewer" && agent?.confinement === "shell-read-audit"
   && (agent.runner === "codex" || isPreparedRunner(agent.runner) && resolveAdapter(agent) === "codex");
 
-function eventDirectory(value) {
-  if (!value) return undefined;
-  try { return value.startsWith("file:") ? fileURLToPath(value) : value; } catch { return ""; }
-}
-
 function codexTools(rows, strict) {
-  const calls = new Map(), outputs = new Map(), completed = [], fileEvents = [], unknown = [];
+  const calls = new Map(), outputs = new Map(), completed = [], fileEvents = [], unknown = [], items = new Map();
+  const execEv = ({ command, call, exit, cwd }) => ({ type: "item.completed", item: { type: "command_execution", command, ...(strict ? { cwd: eventDirectory(cwd) } : {}), id: call, exit_code: exit ?? null } });
   for (const r of rows) {
     const p = r.payload;
-    if (strict && r.type === "event_msg" && ["item_started", "item_completed"].includes(p?.type) &&
-        !["CommandExecution", "FileChange", "AgentMessage", "Reasoning", "UserMessage", "Plan"].includes(p.item?.type))
-      unknown.push(p.item?.type ?? p.type);
-    if (strict && r.type === "response_item" && p && !["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output", "message", "reasoning", "compaction"].includes(p.type)) unknown.push(p.type);
+    if (strict && (["world_state", "token_usage_record"].includes(r.type) ||
+        r.type === "response_item" && ["additional_tools", "compaction"].includes(p?.type))) {
+      if (!inertMetadata(r)) unknown.push(p?.type ?? r.type);
+      continue;
+    }
+    if (strict && r.type === "event_msg") {
+      if (["item_started", "item_completed"].includes(p?.type)) {
+        const kind = p.item?.type;
+        const message = ["AgentMessage", "Reasoning", "UserMessage", "Plan", "ContextCompaction"].includes(kind);
+        if (!["CommandExecution", "FileChange"].includes(kind) && !(message && inertMetadata(r))) unknown.push(kind ?? p.type);
+      } else if (!inertMetadata(r) || /tool/i.test(p?.type)) unknown.push(p?.type);
+    }
+    if (strict && r.type === "response_item" && p && !["function_call", "custom_tool_call", "function_call_output", "custom_tool_call_output", "message", "reasoning"].includes(p.type)) unknown.push(p.type);
     if (strict && !["event_msg", "response_item", "session_meta", "turn_context", "compacted"].includes(r.type)) fileEvents.push(r);
-    if (strict && r.type === "event_msg" && p?.type !== "item_completed" && /(?:tool|exec_command|patch_apply|web_search|file_change|command_execution)/i.test(p?.type)) unknown.push(p.type);
-    if (r.type === "event_msg" && p?.type === "item_completed" && p.item?.type === "FileChange")
+    if (r.type === "event_msg" && p?.type === "item_completed" && p.item?.type === "FileChange") {
       fileEvents.push({ type: "item.completed", item: { ...p.item, type: "file_change", ...(strict ? { cwd: eventDirectory(p.item.cwd) } : {}) } });
+      if (strict) items.set(r, fileEvents.at(-1).item);
+    }
     if (r.type === "event_msg" && p?.type === "item_completed" && p.item?.type === "CommandExecution") {
       const a = p.item.command;
       let cmd = a;
@@ -185,22 +191,32 @@ function codexTools(rows, strict) {
         else if (a.length === 3 && /^(?:\/(?:usr\/)?bin\/)?(?:sh|bash|zsh|dash)$/.test(a[0]) && /^-l?c$/.test(a[1])) cmd = a[2];
         else cmd = a.map(v => "'" + v.replaceAll("'", "'\\''") + "'").join(" ");
       }
-      if (typeof cmd === "string" && cmd.trim()) completed.push({ command: cmd, cwd: p.item.cwd, exit: p.item.exit_code, call: p.item.call_id ?? p.item.id });
-      else unknown.push(p.item.id);
+      if (typeof cmd === "string" && cmd.trim()) {
+        const event = execEv({ command: cmd, cwd: p.item.cwd, exit: p.item.exit_code, call: p.item.call_id ?? p.item.id });
+        completed.push(event);
+        if (strict) items.set(r, event.item);
+      } else unknown.push(p.item.id);
     }
     if (r.type !== "response_item" || !p) continue;
     if (p.type === "function_call" || p.type === "custom_tool_call") (!p.call_id || calls.has(p.call_id)) ? unknown.push(p.call_id) : calls.set(p.call_id, p);
-    if (p.type === "function_call_output" || p.type === "custom_tool_call_output") (!p.call_id || outputs.has(p.call_id)) ? unknown.push(p.call_id) : outputs.set(p.call_id, p.output);
+    if (p.type === "function_call_output" || p.type === "custom_tool_call_output") {
+      const call = calls.get(p.call_id);
+      if (!p.call_id || outputs.has(p.call_id) || strict && call && p.type !== call.type + "_output") unknown.push(p.call_id);
+      else outputs.set(p.call_id, p.output);
+    }
   }
-  const execEv = ({ command, call, exit, cwd }) => ({ type: "item.completed", item: { type: "command_execution", command, ...(strict ? { cwd: eventDirectory(cwd) } : {}), id: call, exit_code: exit ?? null } });
-  const events = [...completed.map(execEv), ...fileEvents], counted = new Set(completed.map(item => item.call));
+  const events = [...completed, ...fileEvents], counted = new Set(completed.map(e => e.item.id));
+  if (strict) unknown.push(...verifyEnvelopes(rows, items, calls, codexMeta(rows).cwd));
   for (const [id, call] of calls) {
     const shell = ["exec_command", "shell_command", "shell"].includes(call.name);
     const envelope = call.name === "exec" && call.type === "custom_tool_call" && typeof call.input === "string";
-    if (counted.has(id) && (!strict || shell || envelope)) continue;
-    if (!strict && outputs.has(id) && (call.name === "wait" || envelope)) continue;
+    if (strict && envelope) continue;
     let args;
     if (call.type === "function_call") try { args = JSON.parse(call.arguments); } catch {}
+    if (strict && shell && (args?.cmd != null && args.command != null && args.cmd !== args.command ||
+        args?.cwd != null && args.workdir != null && eventDirectory(args.cwd) !== eventDirectory(args.workdir))) unknown.push(call.name);
+    if (counted.has(id) && (!strict || shell)) continue;
+    if (!strict && outputs.has(id) && (call.name === "wait" || envelope)) continue;
     const command = args?.cmd ?? args?.command;
     if (shell && typeof command === "string" && command.trim()) {
       events.push(execEv({ command, cwd: args.workdir ?? args.cwd, call: id, exit: outputs.get(id)?.exit_code }));

@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, readdirSync, statSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { json, jsonl, jsonOutput, output, put, status, world } from "./fixture.mjs";
 import { argsFor, handoffs as handoffsPath, loopWorld, phase } from "./loop-world-fixture.mjs";
+import { installCertifiedEngines } from "./plan-world-fixture.mjs";
 import { now } from "./scenario.mjs";
 
 const clock = "2026-11-22T00:00:00.000Z";
@@ -400,4 +401,52 @@ roundCase("R90-C3-03", "fresh",
     const svMeta = JSON.parse(readFileSync(join(sameVendPrep.ws, "call.json"), "utf8"));
     put(sameVendPrep.ws, "out/ruling.json", json(d.sampleRuling(revRec.id, svMeta.proposalDigest)));
     status(d.recRole(sameVendPrep, { provider: "claude", session: "s-ind-sv", publicReport: "VERDICT: CONTINUE\n" }), 7);
+  });
+
+roundCase("R93-C9-03", "ordered",
+  "After authority activation, custom engines are refused with bytes intact, records-check --staged rejects unsourced P/D and loop.json widening while --publish-authority --ruling lands admitted authorityRecords verbatim", "false-verdict", t => {
+    const d = derivationWorld(t, "c9-auth");
+    const customLoop = readFileSync(d.p.config, "utf8"), customHead = d.w.git(d.p.records, "rev-parse", "HEAD");
+    status(d.w.run("records-check.mjs", ["--repo", d.p.records, "--activate-authority", "--write"]), 2);
+    assert.equal(readFileSync(d.p.config, "utf8"), customLoop);
+    assert.equal(d.w.git(d.p.records, "rev-parse", "HEAD"), customHead);
+    installCertifiedEngines(d.p.records, d.p.config);
+    d.commitRec("Install certified engines");
+    status(d.w.run("records-check.mjs", ["--repo", d.p.records, "--activate-authority", "--write"]), 0);
+    const stagedCheck = () => d.w.run("records-check.mjs", ["--repo", d.p.records, "--staged"]);
+
+    put(d.p.records, "decisions/D-0091.md", "# D-0091 Unsourced lead claim\n\nid: D-0091\nby: owner\nstatus: active\n");
+    d.w.git(d.p.records, "add", "decisions/D-0091.md");
+    status(stagedCheck(), 2);
+    d.w.git(d.p.records, "reset", "-q", "HEAD", "--", "decisions/D-0091.md");
+    rmSync(join(d.p.records, "decisions/D-0091.md"), { force: true });
+
+    const origLoop = readFileSync(d.p.config, "utf8");
+    const widened = { ...JSON.parse(origLoop), leadPaths: ["VERSION", "scripts/"] };
+    put(d.p.records, "loop.json", json(widened));
+    d.w.git(d.p.records, "add", "loop.json");
+    status(stagedCheck(), 2);
+    put(d.p.records, "loop.json", origLoop);
+    d.w.git(d.p.records, "reset", "-q", "HEAD", "--", "loop.json");
+
+    const prop = d.sampleProposal();
+    prop.authorityRecords = [
+      { path: "decisions/D-0092.md", claimId: "C1", text: "# D-0092 Admitted decision\n\nid: D-0092\nby: owner\nstatus: active\n" },
+      { path: "decisions/D-0093.md", claimId: "C2", text: "# D-0093 Unadmitted decision\n\nid: D-0093\nby: owner\nstatus: active\n" },
+    ];
+    const revPrep = jsonOutput(d.w.run("call.mjs", [d.p.config, "reviewer", "--round", "2", "--step", "reviewer-frame-auth", "--render-task", "--prepare"]));
+    put(revPrep.ws, "out/proposal.json", json(prop));
+    const revRec = jsonOutput(d.recRole(revPrep, { provider: "claude", session: "s-c9-rev" }));
+    const jPrep = jsonOutput(d.w.run("call.mjs", [d.p.config, "judge", "--round", "2", "--step", "judge-frame-auth", "--proposal", revRec.id, "--render-task", "--prepare"]));
+    const meta = JSON.parse(readFileSync(join(jPrep.ws, "call.json"), "utf8"));
+    put(jPrep.ws, "out/ruling.json", json(d.sampleRuling(revRec.id, meta.proposalDigest)));
+    const jRec = jsonOutput(d.recRole(jPrep, { provider: "codex", session: "s-c9-judge", publicReport: "VERDICT: CONTINUE\n" }));
+
+    status(d.w.run("records-check.mjs", ["--repo", d.p.records, "--publish-authority", "--ruling", jRec.id, "--write"]), 0);
+    assert.equal(readFileSync(join(d.p.records, "decisions/D-0092.md"), "utf8"), prop.authorityRecords[0].text);
+    assert.equal(existsSync(join(d.p.records, "decisions/D-0093.md")), false, "unadmitted C2 authority record must not be published");
+    const headPub = d.w.git(d.p.records, "rev-parse", "HEAD");
+    status(d.w.run("records-check.mjs", ["--repo", d.p.records, "--publish-authority", "--ruling", jRec.id, "--write"]), 0);
+    assert.equal(d.w.git(d.p.records, "rev-parse", "HEAD"), headPub);
+    status(d.w.run("records-check.mjs", ["--repo", d.p.records]), 0);
   });

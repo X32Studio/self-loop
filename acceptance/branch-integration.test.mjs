@@ -72,10 +72,22 @@ os.loadavg = () => [0.25, 0.02, 0.01];
 os.freemem = () => 32 * 2 ** 30;
 syncBuiltinESMExports();
 `);
-  const text = status(w.run("self-loop.mjs", ["next", "--config", p.config], {
+  const runNext = () => status(w.run("self-loop.mjs", ["next", "--config", p.config], {
     extraEnv: { NODE_OPTIONS: `--import=${pathToFileURL(join(w.dir, "clock.mjs")).href} --import=${pathToFileURL(preload).href}` },
   }), 0);
-  assert.deepEqual(readQueries(w).slice(before), [implementation], text);
+  const heldText = runNext();
+  assert.deepEqual(readQueries(w).slice(before), [implementation], heldText);
+  has(heldText.split("\n").find(line => line.includes("suite-green.mjs") && line.includes("--command")) ?? "", `--sha ${implementation}`);
+  assert.equal(/\bcall\.mjs\b[^\n]*\bjudge\b/.test(heldText), false, heldText);
+  assert.match(heldText, /lag|behind/i);
+  assert.match(heldText, /merge --ff-only/);
+  const covCritic = prepare(w, p, "critic", { round: 2, step: "critic-actorcov", base: implementation });
+  assert.equal(jsonOutput(record(w, p, covCritic)).product.commit, implementation);
+  put(p.workDir, "tasks/R-0002-judge-actorcov.md", "Judge the covered implementation.\nfeatures: F-0003\n");
+  point(w, p, p.initial);
+  const beforeReady = readQueries(w).length;
+  const text = runNext();
+  assert.deepEqual(readQueries(w).slice(beforeReady), [implementation], text);
   const commands = text.split("\n");
   has(commands.find(line => line.includes("suite-green.mjs") && line.includes("--command")) ?? "", `--sha ${implementation}`);
   has(commands.find(line => line.includes("call.mjs") && line.includes(" judge ")) ?? "", `--base ${implementation}`);

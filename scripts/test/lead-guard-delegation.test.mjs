@@ -98,7 +98,7 @@ test("refusal enforces whole-token live nonce matching across delegation tools",
   assert.equal(refusal({ tool_name: "mcp_paseo_create_agent", tool_input: { initialPrompt: `a ${live.nonce}` } }, f.opts), null);
 });
 
-test("refusal narrows --workspaces writes strictly to <w>/tasks/ and defeats traversal, symlinks, and file URLs", () => {
+test("refusal covers every --workspaces destination and defeats traversal, symlinks, and file URLs", () => {
   const f = makeFixture();
   const actor = f.prepare("0020-actor-a", { nonce: "1122334455667788", wt: "make" });
   mkdirSync(join(f.workspaces, "tasks"), { recursive: true });
@@ -106,8 +106,8 @@ test("refusal narrows --workspaces writes strictly to <w>/tasks/ and defeats tra
   symlinkSync(join(actor.ws, "call.json"), escapeLink);
 
   const write = (file, tool = "Write") => refusal({ tool_name: tool, cwd: f.product, tool_input: { file_path: file } }, f.opts);
-  assert.equal(write(join(f.workspaces, "tasks", "R-0020-actor-a.md")), null);
-  assert.equal(write(join(f.workspaces, "tasks", "nested", "R-0020-actor-a.md")), null);
+  assert.match(write(join(f.workspaces, "tasks", "R-0020-actor-a.md")), /--render-task/);
+  assert.match(write(join(f.workspaces, "tasks", "nested", "R-0020-actor-a.md")), /--render-task/);
   assert.match(write(join(f.workspaces, "tasks")), /tasks\//);
   assert.match(write(escapeLink), /tasks\//);
   assert.match(write(join(actor.ws, "call.json")), /tasks\//);

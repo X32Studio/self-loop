@@ -1,12 +1,16 @@
 // P-0011, P-0027, D-0016, D-0058, D-0064, D-0067, F-0021, F-0023
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { chmodSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { EXIT } from "../call.mjs";
 import { UsageError } from "../lib/args.mjs";
+import { node } from "../lib/commands.mjs";
 import { verbatimRecord } from "../lib/blockers.mjs";
 import { criticConvergedAccepted } from "../lib/ci.mjs";
+import { alarmKeys, taskOfRecord } from "../lib/diagnosis.mjs";
+import { idOf } from "../lib/handoff.mjs";
 import { CLOSE_VERDICTS, closeWindow, defaultStartRound, openWindow, parseWindows, retireWindow, windowAlarmKey, WindowRefusalError, WINDOWS, windowState } from "../lib/window.mjs";
 import { isNoDisputeCriticHandoff, parseNoDisputeCritic } from "../lib/window-state.mjs";
 import { commitAll, git, makeHandoff, roomyStore, runNode, selfLoop, setup, temp, writeFiles } from "./helpers.mjs";
@@ -62,53 +66,85 @@ test("1. open validation rejects invalid horizon, missing fields, and overlappin
 });
 
 test("2. horizon=4 progresses slack -> converging -> gate-due, blocking actor with exit 7 while allowing critic/judge", async () => {
-  const s = await setup({}, { gates: { require: ["github-actions/verify"], suite: "npm test" } });
-  writeFiles(s.records, { "metrics/blueprint.jsonl": jsonl({ feature: "F-0001", status: "building", time: "2026-11-24T00:00:00Z", by: "lead", note: "start", evidence: {} }) });
+  const rounds = [10, 11, 12, 13];
+  const actor = rounds.map(n => ({ write: { "src/a.js": "export const a = " + n + ";\n" } }));
+  const s = await setup({ actor }, { plans: false, gates: { require: ["github-actions/verify"], suite: "test -f src/a.js" } });
+  const config = join(s.records, "loop.json");
+  const task = (round, role) => "tasks/" + idOf(round, role) + ".md";
+  const pkg = (id, round, role, files, needs) => {
+    writeFiles(s.cfg.workDir, { [task(round, role)]: "features: F-0001\n" + id + "\n" });
+    return ["## " + id, "role: " + role, "handoff: " + idOf(round, role), "authority: D-0001", "goal: " + id,
+      "files: " + files, "needs: " + needs, "interface: F-0001", "acceptance: API stable", ""];
+  };
+  const plan = ["# PL-0001 Rewrite core", "scope: core", "phase: S5", "",
+    ...rounds.flatMap((n, i) => pkg("edit-" + n, n, "actor", "src/a.js", i ? "edit-" + (n - 1) : "")),
+    ...pkg("check", 14, "critic", "test/**", "edit-13"), ...pkg("rule", 14, "judge", "", "check")];
+  writeFiles(s.records, { "loop.json": s.cfg, "plans/PL-0001.md": plan.join("\n"),
+    "metrics/blueprint.jsonl": jsonl({ feature: "F-0001", status: "building", time: "2026-11-24T00:00:00Z", by: "lead", note: "start", evidence: {} }) });
   commitAll(s.records, "start building");
   writeFiles(s.dir, { gh: "#!/bin/sh\nprintf '%s\\n' '{\"app\":\"github-actions\",\"name\":\"verify\",\"status\":\"in_progress\"}'\n" });
   chmodSync(join(s.dir, "gh"), 0o755);
-  const config = writeConfig(s);
   openWindow(s.records, { phase: PHASE, startRound: 10, horizon: 4, goal: "Rewrite core", invariants: ["Full suite green", "API stable"] });
 
-  for (let i = 0; i < 3; i++) {
-    const round = 10 + i, nextOut = runNext(s, config);
+  const head = () => git(s.product, "rev-parse", s.cfg.branch);
+  const execute = command => {
+    const r = spawnSync("bash", ["-c", command], { encoding: "utf8", env: { ...process.env, ...s.host } });
+    assert.equal(r.status, EXIT.done, command + "\n" + r.stderr);
+    return JSON.parse(r.stdout);
+  };
+  const launch = (output, round, role, id) => {
+    const base = head(), flags = role === "actor" ? [] : ["--base", base];
+    const expected = node("call.mjs", config, role, "--round", round, "--step", role, ...flags, "--plan", "PL-0001",
+      "--package", id, "--task", join(s.cfg.workDir, task(round, role)));
+    const commands = output.split("\n").map(line => line.trim()).filter(line => line.includes("call.mjs") && line.includes(" " + role + " --round"));
+    assert.deepEqual([...new Set(commands)], [expected], output);
+    if (role === "actor") {
+      const action = output.split("\n\n").find(group => group.startsWith("- bounded window W-0001"));
+      assert.ok(action?.includes(expected), output);
+      if (round === rounds[0]) {
+        const unbound = expected.replace(" --plan PL-0001 --package " + id, "");
+        assert.equal(spawnSync("bash", ["-c", unbound + " --dry-run"], { env: { ...process.env, ...s.host } }).status, EXIT.records);
+      }
+    }
+    const h = execute(commands[0]);
+    assert.deepEqual([h.round, h.role, h.dispatch.plan, h.dispatch.package, h.product.base], [round, role, "PL-0001", id, base]);
+    assert.equal(h.product.commit, head());
+    return h;
+  };
+  for (const [i, round] of rounds.entries()) {
+    const nextOut = runNext(s, config), mode = round === 13 ? "converging" : "slack";
     assert.equal(nextOut.status, 0, nextOut.stderr);
-    assert.match(nextOut.stdout, new RegExp(`Window: W-0001 \\(slack · ${i}/4 actor rounds · end round 13\\)`));
-    assert.doesNotMatch(nextOut.stdout, /building features.*running call|no suite-green receipt|CI not green|no judge ruling/);
-    assert.match(nextOut.stdout, /call\.mjs .* actor --round/);
-    assert.equal(s.run("actor", { round, dry: true }).code, EXIT.done);
-    const { base, commit } = commitProduct(s.product, `refactor step ${i + 1}`);
-    appendHandoff(s.records, actorH(round, base, commit));
-    commitAll(s.records, `actor round ${round}`);
+    assert.ok(nextOut.stdout.includes("Window: W-0001 (" + mode + " · " + i + "/4 actor rounds · end round 13)"));
+    if (mode === "slack") assert.doesNotMatch(nextOut.stdout, /building features.*running call|no suite-green receipt|CI not green|no judge ruling/);
+    else assert.match(nextOut.stdout, /final actor round 13/);
+    assert.doesNotMatch(nextOut.stdout, /call\.mjs .* (critic|judge) --round/);
+    const h = launch(nextOut.stdout, round, "actor", "edit-" + round);
+    assert.notEqual(h.product.commit, h.product.base);
   }
-
-  const convNext = runNext(s, config);
-  assert.equal(convNext.status, 0, convNext.stderr);
-  assert.match(convNext.stdout, /Window: W-0001 \(converging · 3\/4 actor rounds · end round 13\)/);
-  assert.match(convNext.stdout, /final actor round 13/);
-  assert.equal(s.run("actor", { round: 13, dry: true }).code, EXIT.done);
-  const { base: b13, commit: c13 } = commitProduct(s.product, "convergence step 4");
-  appendHandoff(s.records, actorH(13, b13, c13));
-  commitAll(s.records, "actor round 13");
-
+  const c13 = head();
   const gateNext = runNext(s, config);
   assert.equal(gateNext.status, 0, gateNext.stderr);
   for (const re of [/Window: W-0001 \(gate-due · 4\/4 actor rounds · end round 13\)/, /building features.*running call/, /no suite-green receipt/, /CI not green/, /no judge ruling/, /window\.mjs close .* --id W-0001 --verdict verified/, /actor calls.*refused/]) {
     assert.match(gateNext.stdout, re);
   }
+  assert.doesNotMatch(gateNext.stdout, /call\.mjs .* (actor|judge) --round/);
   const actorRefused = s.run("actor", { round: 14, dry: true });
   assert.equal(actorRefused.code, EXIT.records);
   assert.match(actorRefused.message, /W-0001.*4\/4/);
-  for (const role of ["critic", "judge", "reviewer"]) assert.equal(s.run(role, { round: 14, dry: true }).code, EXIT.done);
+  assert.equal(s.run("reviewer", { round: 14, dry: true }).code, EXIT.done);
+  launch(gateNext.stdout, 14, "critic", "check");
+  launch(runNext(s, config).stdout, 14, "judge", "rule");
+  assert.equal(head(), c13);
 
-  appendHandoff(s.records, judgeH(14, c13).entry);
   writeFiles(s.records, { "metrics/trajectory.jsonl": trajRow(14, "CONTINUE", c13, { suite: "10/1" }) });
   commitAll(s.records, "continue ruling in window");
   const key = windowAlarmKey(PHASE, "W-0001");
   assert.equal(JSON.parse(winCli(["status", "--records", s.records, "--phase", PHASE, "--json"]).stdout).alarm?.key, key);
   const nextAlarm = runNext(s, config).stdout;
-  assert.ok(nextAlarm.includes(key));
-  assert.match(nextAlarm, /diagnosis/);
+  const command = node("call.mjs", config, "reviewer", "--round", 15, "--step", "reviewer-diagnosis", "--render-task", "--alarms", key, "--base", c13);
+  assert.deepEqual(nextAlarm.match(/node .*call\.mjs .* --step reviewer-diagnosis .*/g), [command]);
+  const review = execute(command);
+  assert.deepEqual(alarmKeys(taskOfRecord(git(s.records, "show", "HEAD:" + review.record))), [key]);
 });
 
 test("3. verified close refuses missing/failing/same-vendor evidence and succeeds only with full committed proof", async () => {

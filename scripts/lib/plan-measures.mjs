@@ -3,9 +3,8 @@ import { realpathSync } from 'node:fs';
 import { gunzipSync } from 'node:zlib';
 import { git } from './git-plumbing.mjs';
 import { parseHandoffs } from './handoff.mjs';
-import { planPackageMap } from './plan.mjs';
+import { planBatches, planPackageMap } from './plan.mjs';
 import { projectPlanTime } from './plan-time.mjs';
-import { batchesFrom } from '../decisions.mjs';
 
 const stamp = value => typeof value === 'string' && Number.isFinite(Date.parse(value)) ? Date.parse(value) : null;
 const iso = value => value === null ? null : new Date(value).toISOString();
@@ -28,7 +27,7 @@ function firstPublicationIndex(records, revision) {
   const cached = FIRST_PUB_CACHE.get(key);
   if (cached) return touchLru(FIRST_PUB_CACHE, key, cached, FIRST_PUB_MAX);
   const byPath = new Map();
-  const raw = git(records, 'log', '--reverse', '--no-renames', '--format=%x00%cI', '--name-only', '--diff-filter=A', rev);
+  const raw = git(records, '--no-replace-objects', 'log', '--reverse', '--no-renames', '--format=%x00%cI', '--name-only', '--diff-filter=A', rev);
   for (const block of raw.split('\0')) {
     if (!block) continue;
     const lines = block.split(/\r?\n/).filter(Boolean);
@@ -74,7 +73,7 @@ function settlement(batches, batch) {
   const seen = new Set();
   for (let b = batch; b && !seen.has(b.id); b = batches.find(other => other.id === b.replacedBy)) {
     seen.add(b.id);
-    if (b.answers.length) return { answer: b.answers[0] };
+    if (b.answered && b.answers.length) return { answer: b.settledAt ? { time: b.settledAt } : b.answers[0] };
     if (!b.replacedBy) return { open: true };
   }
   return {};
@@ -83,7 +82,7 @@ function settlement(batches, batch) {
 export function measurePlan(state, plan, { published = path => firstPublication(state, path), now = Date.now(), clockMode = 'live', canonicalPackagesAtQ, forecastHistory, historicalSnapshots } = {}) {
   if (typeof now === 'string') now = Date.parse(now);
   const handoffs = parseHandoffs(state.read('metrics/handoffs.jsonl'));
-  const batches = batchesFrom([...state.files], state.read);
+  const batches = planBatches(state);
   const byRef = planPackageMap(plan);
   const measurements = new Map(plan.packages.map(p => {
     const h = handoffs.find(h => h.id === p.handoff && h.phase === plan.phase && state.files.has(h.record));

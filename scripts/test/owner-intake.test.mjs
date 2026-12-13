@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { HANDOFFS } from "../lib/handoff.mjs";
+import { refreshIndex } from "../lib/owner-capture.mjs";
 import { appendIntake, INTAKE, parseIntake } from "../lib/owner-intake.mjs";
 import { MARKS, WORDS } from "../lib/owner-words.mjs";
-import { recordsSnapshot } from "../lib/records-commit.mjs";
+import { commitRecords, RecordsConflict, recordsSnapshot } from "../lib/records-commit.mjs";
 import { check, indexOfTree, inspect, isPublicKind, openWords, ownerTree } from "../records-check.mjs";
-import { commitAll, git, makeHandoff, makeRecordsRepo, runNode, sha256, writeFiles } from "./helpers.mjs";
+import { BRIEFS, commitAll, git, makeHandoff, makeRecordsRepo, runNode, sha256, writeFiles } from "./helpers.mjs";
 
 const word = (id, text) => ({ id, text, time: "2026-06-24T00:01:00Z", sha256: sha256(text) });
 const a = word("W-0000000001", "Keep the new direction on record.");
@@ -118,4 +119,61 @@ test("missed, distorted, other schemas, and code judgments never clear intake-tr
     appendIntake(r, [a.id]);
     assert.deepEqual(debts(ownerTree(r)), [[], [a], [a]], JSON.stringify(options));
   }
+});
+
+function activated(t) {
+  const product = makeRecordsRepo({}, { t });
+  const records = makeRecordsRepo({ "loop.json": { product, branch: "main" }, [WORDS]: lines([a, b, c]), [MARKS]: lines([{ id: a.id, as: "routine" }]) }, { t });
+  const before = recordsSnapshot(records);
+  const authorityCut = { schema: "self-loop-authority/v1", records: before.head, product: git(product, "rev-parse", "HEAD") };
+  const result = runNode("records-check.mjs", ["--repo", records, "--activate-authority", "--write"]);
+  assert.equal(result.status, 0, result.stderr);
+  const cfg = JSON.parse(recordsSnapshot(records).read("loop.json"));
+  assert.deepEqual(cfg.authorityCut, authorityCut);
+  assert.deepEqual(cfg.briefs, BRIEFS);
+  return { records, before };
+}
+
+test("a missing or changed certified engine blocks both staged publication and private intake", t => {
+  for (const [path, missing] of [[BRIEFS.shared, true], [BRIEFS.reviewer, false]]) {
+    const { records } = activated(t);
+    const revision = "unverified revision";
+    const original = recordsSnapshot(records).head;
+    assert.throws(() => commitRecords(records, tx => {
+      if (missing) tx.remove(path);
+      else tx.add(path, revision);
+      return { message: "replace engine" };
+    }), e => e instanceof RecordsConflict && e.message.includes(path));
+    if (missing) git(records, "rm", "-q", path);
+    else {
+      writeFiles(records, { [path]: revision });
+      git(records, "add", path);
+    }
+    const checkStage = () => {
+      const staged = runNode("records-check.mjs", ["--repo", records, "--staged", "--json"]);
+      assert.equal(staged.status, 2, staged.stderr);
+      assert.ok(JSON.parse(staged.stdout).failures.some(f => f.rule === "authority" && f.detail.includes(path)));
+    };
+    checkStage();
+    assert.equal(git(records, "rev-parse", "HEAD"), original);
+    const head = commitAll(records);
+    const intake = () => appendIntake(records, [c.id], { refreshIndex });
+    assert.throws(intake, e => e instanceof RecordsConflict && e.message.includes(path));
+    assert.equal(recordsSnapshot(records).files.has(INTAKE), false);
+    writeFiles(records, { "README.md": "# Updated records\n" });
+    git(records, "add", "README.md");
+    checkStage();
+    assert.equal(git(records, "rev-parse", "HEAD"), head);
+    assert.equal(git(records, "diff", "--cached", "--name-only"), "README.md");
+  }
+});
+
+test("an activation preserves old classifications but new marks, citations and an unattested assessment cannot settle substantive debt", t => {
+  const { records, before } = activated(t);
+  commit(records, { [MARKS]: before.read(MARKS) + lines([{ id: c.id, as: "routine" }]), "purpose/P-0001.md": "words: " + c.id });
+  assert.deepEqual(debts(ownerTree(records)), [[b], [c], [b, c]]);
+  appendIntake(records, [b.id, c.id], { refreshIndex });
+  commit(records, ruling(c).files);
+  assert.deepEqual(debts(ownerTree(records)), [[], [c], [c]]);
+  assert.deepEqual(debts(ownerTree(before)), [[b, c], [c], [b, c]]);
 });

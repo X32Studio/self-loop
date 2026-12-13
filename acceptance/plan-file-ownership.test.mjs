@@ -1,6 +1,6 @@
 // D-0060, D-0063, design/dispatch.md#file-ownership, design/parallel-dispatch.md#4
 import assert from "node:assert/strict";
-import { execFileSync, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -239,6 +239,11 @@ test("PLB-09 fresh · flow: in-plan handoff-ID needs references validate before 
 test("PLB-10 fresh · flow: Gate G5 enforces path-level isolation across ordered superset and partial-overlap globs while allowing shared intersection writes · loss: false-verdict / wrong-result", t => {
   const runScenario = ({ criticInitFiles, criticPostFiles, initEditPath, postEdits, expectRefused = null, expectCommitted = null, expectOutside = [], label }) => {
     const sb = makeSandbox(t), w = makeWorld(sb);
+    if (expectOutside.length) {
+      const cfg = JSON.parse(readFileSync(w.configPath, "utf8"));
+      cfg.gates = { remote: "origin", require: [], suite: "node --test acceptance/domain.test.mjs", format: "node-test" };
+      sb.put(w.records, "loop.json", JSON.stringify(cfg, null, 2) + "\n");
+    }
     commitPlan(sb, w, "PL-0001", [
       pkg("critic-initial", "critic", "R-0002-critic-initial", criticInitFiles, [], ["actor-fix"]), pkg("actor-fix", "actor", "R-0002-actor-fix", ["src/a.js"], ["critic-initial"]),
       pkg("critic-post-actor", "critic", "R-0002-critic-post", criticPostFiles, ["actor-fix"], ["actor-fix"]),
@@ -246,7 +251,9 @@ test("PLB-10 fresh · flow: Gate G5 enforces path-level isolation across ordered
     ], `commit ${label}`);
     doneSpec(sb, prepDispatch(sb, w)[0], { role: "critic", edits: { [initEditPath]: stubTest("init") }, configPath: w.configPath });
     doneSpec(sb, prepDispatch(sb, w)[0], { role: "actor", edits: { "src/a.js": "export const a = 42;\n" }, configPath: w.configPath });
-    const rec2 = completeSpec(sb, prepDispatch(sb, w)[0], { role: "critic", edits: postEdits, useDispatch: !expectRefused, configPath: w.configPath });
+    const postSpec = prepDispatch(sb, w)[0];
+    if (expectOutside.length) sb.put(postSpec.ws, "out/outside.json", JSON.stringify({ discarded: expectOutside, required: [] }) + "\n");
+    const rec2 = completeSpec(sb, postSpec, { role: "critic", edits: postEdits, useDispatch: !expectRefused, configPath: w.configPath });
     if (expectRefused) { assert.equal(rec2.status, 7, `${label}:\n${rec2.stdout}\n${rec2.stderr}`); return assertRefused(rec2, expectRefused, label); }
     assert.equal(rec2.status, 0, `${label}: ${rec2.stderr}\n${rec2.stdout}`);
     const postH = handoffsIn(sb, w).find(h => h.id === "R-0002-critic-post");
@@ -445,4 +452,48 @@ test("PLB-15 fresh · flow: plan.mjs measure --json preserves verified scope rel
   const mPkg = runScoped("package"), mHandoff = runScoped("handoff");
   assert.deepEqual([mPkg.time.forecast.releaseEta.evidenceStatus, mHandoff.time.forecast.releaseEta.evidenceStatus], ["verified", "verified"], JSON.stringify([mPkg.time.findings, mHandoff.time.findings]));
   assert.deepEqual([mHandoff.time.forecast.releaseEta, mHandoff.time.findings], [mPkg.time.forecast.releaseEta, []]);
+});
+
+test("R93-C8-02 ordered · flow: concurrent direct call.mjs --prepare and dispatch.mjs prepare race on same package admits at most one live writer while disjoint packages proceed · loss: data", async t => {
+  const sb = makeSandbox(t), w = makeWorld(sb);
+  commitPlan(sb, w, "PL-0001", [
+    pkg("actor-a", "actor", "R-0002-actor-a", ["src/a.js"], []),
+    pkg("actor-b", "actor", "R-0002-actor-b", ["src/b.js"], []),
+    pkg("critic-all", "critic", "R-0002-critic-all", ["test/a.test.js"], ["actor-a", "actor-b"], ["actor-a", "actor-b"]),
+  ], "commit concurrent race plan");
+  const runAsync = (script, args) => new Promise((res, rej) => {
+    const ch = spawn(process.execPath, [join(scriptsDir, script), ...args], { cwd: sb.root, env: sb.env, stdio: ["ignore", "pipe", "pipe"] });
+    let stdout = "", stderr = "";
+    ch.stdout.on("data", d => { stdout += d; }); ch.stderr.on("data", d => { stderr += d; });
+    ch.on("error", rej); ch.on("close", status => res({ status, stdout, stderr }));
+  });
+  const directArgs = [w.configPath, "actor", "--round", "2", "--step", "actor-a", "--plan", "PL-0001", "--package", "actor-a", "--task", join(w.workDir, "tasks/R-0002-actor-a.md"), "--prepare"];
+  const [rDirect, rWave] = await Promise.all([
+    runAsync("call.mjs", directArgs),
+    runAsync("dispatch.mjs", ["prepare", "--config", w.configPath, "--plan", "PL-0001", "--json"]),
+  ]);
+  const wavePrep = rWave.status === 0 ? (JSON.parse(rWave.stdout).prepared ?? []) : [];
+  const winnersA = (rDirect.status === 0 ? 1 : 0) + wavePrep.filter(p => p.id === "actor-a").length;
+  assert.equal(winnersA, 1, `expected exactly 1 live owner for actor-a, got direct=${rDirect.status} wave=${rWave.stdout}`);
+  assert.ok(wavePrep.some(p => p.id === "actor-b") || rWave.status !== 0, "disjoint actor-b should not be blocked by actor-a");
+});
+
+test("R93-C8-03 ordered · flow: non-peer outside edit without out/outside.json fails as unresolved while explicit discarded classification lands only after post-crop candidate verification · loss: false-verdict", t => {
+  const sb = makeSandbox(t), w = makeWorld(sb);
+  const cfg = JSON.parse(readFileSync(w.configPath, "utf8"));
+  cfg.gates = { remote: "origin", require: [], suite: "node --test acceptance/domain.test.mjs", format: "node-test" };
+  sb.put(w.records, "loop.json", JSON.stringify(cfg, null, 2) + "\n");
+  commitPlan(sb, w, "PL-0001", [
+    pkg("actor-a", "actor", "R-0002-actor-a", ["src/a.js"], []),
+    pkg("critic-a", "critic", "R-0002-critic-a", ["test/a.test.js"], ["actor-a"], ["actor-a"]),
+  ], "commit crop plan");
+  const spec1 = prepDispatch(sb, w)[0];
+  const unclass = completeSpec(sb, spec1, { role: "actor", edits: { "src/a.js": "export const a = 5;\n", "docs/PURPOSE.md": "# Unclassified outside edit\n" }, useDispatch: false, configPath: w.configPath });
+  assertRefused(unclass, /outside|unresolved|classification/i, "missing out/outside.json must fail");
+  sb.put(spec1.ws, "out/outside.json", JSON.stringify({ discarded: ["docs/PURPOSE.md"], required: [] }) + "\n");
+  const classified = sb.runScript("call.mjs", [w.configPath, "record", "--ws", spec1.ws]);
+  assert.equal(classified.status, 0, classified.stderr + classified.stdout);
+  const h = JSON.parse(classified.stdout);
+  assert.equal(h.product?.verification?.sha, h.product?.commit, JSON.stringify(h.product));
+  assert.ok(h.product?.verification?.tree && h.product?.verification?.receiptDigest, JSON.stringify(h.product));
 });

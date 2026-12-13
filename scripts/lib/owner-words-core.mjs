@@ -141,11 +141,11 @@ export function numberWords(session, items, source) {
     const normalized = text.trim();
     const ordinal = (trimmed.get(normalized) ?? 0) + 1;
     trimmed.set(normalized, ordinal);
-    const legacyId = wordId(session, text, n);
+    const occurrenceId = wordId(session, text, n);
     const id = event && (source === "claude" || source === "antigravity")
-      ? wordId(session, `${source}-event:${event}`, 1) : legacyId;
+      ? wordId(session, `${source}-event:${event}`, 1) : occurrenceId;
     const word = { id, time, source, session, text, sha256: sha(text), ...(event ? { event } : {}) };
-    return Object.defineProperties(word, { legacyId: { value: legacyId }, trimmedId: { value: wordId(session, normalized, ordinal) },
+    return Object.defineProperties(word, { occurrenceId: { value: occurrenceId }, trimmedId: { value: wordId(session, normalized, ordinal) },
       command: { value: command } });
   });
 }

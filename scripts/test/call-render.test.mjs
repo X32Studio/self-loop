@@ -4,8 +4,11 @@ import { chmodSync, existsSync, readFileSync, statSync, writeFileSync } from "no
 import { join } from "node:path";
 import test from "node:test";
 import { call, EXIT, preparedIn, recordCall } from "../call.mjs";
+import { canonical } from "../lib/plan-time-evidence.mjs";
+import { numberWords } from "../lib/owner-words-core.mjs";
 import { outerLoopState } from "../lib/cadence.mjs";
 import { HANDOFFS, parseHandoffs } from "../lib/handoff.mjs";
+import { renderMetaTask } from "../lib/task-render.mjs";
 import { ownerTree } from "../records-check.mjs";
 import { cleanEnv, commitAll, git, roomyStore, runNode, setup, sha256, writeFiles, writeJsonl } from "./helpers.mjs";
 
@@ -186,4 +189,118 @@ test("decision debt freezes G1 until settlement and no code role gets the words 
     for (const path of ["records/owner/words.jsonl", "records/owner/intake.jsonl", "projected-words.json", "projected-words.md"])
       assert.equal(existsSync(join(result.prepared.ws, path)), false);
   }
+});
+
+test("active calls prove the prepared task, configured briefs, audit, projection and original landing", async () => {
+  const s = await setup({}, { plans: false, agents: { reviewer, judge } });
+  const files = { "loop.json": json(s.cfg) };
+  for (const path of Object.values(s.cfg.briefs)) {
+    const name = path.split("/")[1];
+    files[path] = readFileSync(new URL("../../assets/brief-" + name, import.meta.url));
+  }
+  writeFiles(s.records, files);
+  commitAll(s.records);
+  const prior = git(s.records, "rev-parse", "HEAD");
+  cli("records-check", ["--repo", s.records, "--activate-authority", "--write"]);
+  const opts = { step: "reviewer-distill", round: 2, prepare: true, renderTask: true };
+  const tryCall = extra => call(s.cfg, "reviewer", { ...opts, ...extra });
+  assert.equal(tryCall({ view: prior }).code, EXIT.records);
+  const task = renderMetaTask({ step: opts.step, base: git(s.product, "rev-parse", s.cfg.branch) });
+  const head = git(s.records, "rev-parse", "HEAD");
+  const changed = tryCall({ task: task + "!" });
+  assert.equal(changed.code, EXIT.records);
+  assert.equal(changed.prepared, undefined);
+  assert.deepEqual(preparedIn(s.cfg), []);
+  assert.equal(git(s.records, "rev-parse", "HEAD"), head);
+  const retry = tryCall({ task });
+  assert.equal(retry.code, EXIT.done, retry.message);
+  const prep = retry.prepared;
+  assert.equal(read(prep.ws, "task.md"), task);
+  assert.equal(statSync(join(prep.ws, "scope-inputs.json")).mode & 0o222, 0);
+  const bytes = read(prep.ws, "brief.md");
+  writeFiles(prep.ws, { "brief.md": "Different\n" });
+  const refused = record(s, prep);
+  assert.equal(refused.code, EXIT.records, refused.message);
+  assert.ok(!parseHandoffs(read(s.records, HANDOFFS)).some(h => h.id === prep.id));
+  writeFiles(prep.ws, { "brief.md": bytes });
+  const accepted = record(s, prep);
+  assert.equal(accepted.code, EXIT.done, accepted.message);
+  assert.equal(accepted.handoff.attempt, 2);
+  assert.equal(accepted.handoff.task, sha256(task));
+});
+
+async function activePackage() {
+  const s = await setup({}, { plans: false, agents: { reviewer, judge, actor: judge, critic: judge } });
+  const files = { "loop.json": json(s.cfg), "purpose/P-0001.md": "# P-0001\nKeep literal text.\n" };
+  for (const path of Object.values(s.cfg.briefs))
+    files[path] = readFileSync(new URL("../../assets/brief-" + path.split("/")[1], import.meta.url));
+  writeFiles(s.records, files);
+  commitAll(s.records);
+  cli("records-check", ["--repo", s.records, "--write"]);
+  if (git(s.records, "status", "--porcelain")) commitAll(s.records);
+  cli("records-check", ["--repo", s.records, "--activate-authority", "--write"]);
+  const frame = prepare(s, "reviewer", "reviewer-frame-text");
+  const spec = { ...proposal, title: "Literal text", scope: "api", sourceWords: [], sourceDecisions: [],
+    claims: [{ ...proposal.claims[0], sourceRefs: ["P-0001"] }],
+    packages: proposal.packages.map((p, i) => ({ ...p, claimId: "C1",
+      ...(i ? { files: ["test/a.js"], reviews: ["apply"] } : {}), handoff: "R-0003-" + p.role + "-" + p.id })) };
+  const source = record(s, frame, { "out/proposal.json": json(spec) });
+  assert.equal(source.code, EXIT.done, source.message);
+  const ruling = prepare(s, "judge", "judge-frame-text", { proposal: frame.id });
+  const output = JSON.parse(judgeOutput(ruling, frame)["out/ruling.json"]);
+  const verdict = record(s, ruling, { "out/ruling.json": json({ ...output, wordAssessments: [] }) });
+  assert.equal(verdict.code, EXIT.done, verdict.message);
+  const records = ["--records", s.records];
+  cli("blueprint", ["publish", ...records, "--ruling", ruling.id, "--feature", "F-0002", "--phase", s.cfg.phase, "--title", spec.title, "--write"]);
+  commitAll(s.records);
+  cli("plan", ["compile", ...records, "--from", frame.id, "--ruling", ruling.id, "--write"]);
+  cli("records-check", ["--repo", s.records, "--write"]);
+  commitAll(s.records);
+  return s;
+}
+
+test("active writer publication and integration replay the admitted package and its chain", async () => {
+  const s = await activePackage(), records = ["--records", s.records];
+  const actor = prepare(s, "actor", "actor-apply", { round: 3, plan: "PL-0001", package: "apply" });
+  writeFiles(actor.wt, { "src/a.js": "export const a = 'a  b';\n" });
+  const result = record(s, actor);
+  assert.equal(result.code, EXIT.done, result.message);
+  const args = ["integrate", ...records, "--plan", "PL-0001", "--apply", "--json"];
+  assert.equal(JSON.parse(cli("dispatch", args)).commit, result.handoff.product.commit);
+  const path = "plans/PL-0001.md";
+  writeFiles(s.records, { [path]: read(s.records, path).replace("src/a.js", "src/**") });
+  commitAll(s.records);
+  assert.equal(runNode("dispatch.mjs", args).status, 1);
+});
+
+test("C7 an active local scope ruling permits an independent actor while the affected review remains frozen", async () => {
+  const s = await activePackage();
+  const [word] = numberWords("human", [{ text: "Change the verification steps for comparing bytes.", time: "2026-12-12T10:00:00Z" }], "claude");
+  writeJsonl(join(s.records, "owner/words.jsonl"), [word]);
+  commitAll(s.records);
+  const records = ["--records", s.records];
+  cli("owner-words", ["intake", ...records, "--id", word.id]);
+  const opts = { round: 3, plan: "PL-0001", package: "apply", step: "actor-apply", prepare: true, renderTask: true };
+  assert.equal(call(s.cfg, "actor", opts).code, 7);
+  const review = prepare(s, "reviewer", "reviewer-distill-scope", { intakeIds: [word.id] });
+  const inputs = JSON.parse(read(review.ws, "scope-inputs.json"));
+  const row = { ...inputs.words[0], graphDigest: inputs.graphDigest, impact: "local", packages: ["PL-0001/verify"],
+    files: [], features: [], basis: "Only the verification steps change." };
+  const source = record(s, review, { "out/proposal.json": json({ schema: proposal.schema, claims: [], packages: [],
+    sourceDecisions: [], sourceWords: [word.id], wordScopes: [row], noChangeReason: "Awaiting a review decision." }) });
+  assert.equal(source.code, 0, source.message);
+  const judgePrep = prepare(s, "judge", "judge-frame-scope", { proposal: review.id, intakeIds: [word.id] });
+  assert.deepEqual(JSON.parse(read(judgePrep.ws, "scope-inputs.json")), inputs);
+  const ruling = JSON.parse(judgeOutput(judgePrep, review)["out/ruling.json"]);
+  const vote = { id: word.id, scopeDigest: sha256(canonical(row)), disposition: "KEEP", basis: "The edit is confined to the test." };
+  const decision = record(s, judgePrep, { "out/ruling.json": json({ ...ruling,
+    wordAssessments: [], admittedClaimIds: [], claimRulings: [], scopeRulings: [vote] }) });
+  assert.equal(decision.code, 0, decision.message);
+  const actor = prepare(s, "actor", opts.step, opts);
+  const result = record(s, actor);
+  assert.equal(result.code, 0, result.message);
+  const held = call(s.cfg, "critic", { ...opts, package: "verify", step: "critic-verify" });
+  assert.equal(held.code, 7, held.message);
+  assert.ok(held.message.includes(word.id), held.message);
+  assert.deepEqual(ownerTree(s.records).undecided.map(w => w.id), [word.id]);
 });

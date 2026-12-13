@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { gzipSync } from "node:zlib";
+import { fileOverlap, globMatch } from "../lib/plan-globs.mjs";
 import { cadenceState } from "../lib/cadence.mjs";
 import { admitAcrossPlans, isIdle, LEAD_STEPS, readyPlan, validatePlan } from "../lib/plan.mjs";
 import { appendJsonLines, commitRecords } from "../lib/records-commit.mjs";
@@ -21,7 +22,7 @@ function memory(files = {}) {
     goal: "bounded model", invariants: ["disjoint"], openedAt: "2026-11-24T00:00:00Z", openedBy: "lead",
   }) + "\n";
   const contents = { "decisions/D-0001.md": "# D-0001\n\nby: owner\n", "metrics/windows.jsonl": win, ...files };
-  return { records: RECORDS, revision: "a".repeat(40), files: new Set(Object.keys(contents)),
+  return { records: RECORDS, files: new Set(Object.keys(contents)),
     read: path => typeof contents[path] === "string" ? contents[path] : contents[path]?.toString("utf8") ?? "",
     bytes: path => contents[path] === undefined ? null : Buffer.from(contents[path]) };
 }
@@ -389,4 +390,69 @@ test("A5 record transactions, bound: up to 3 writers of one ledger, each nested 
   assert.deepEqual(found, []);
   assert.equal(states, 5);
   assert.ok(transactionCounterexamples({ stale: true }).found.length, "seeded defect: a writer that reads the ledger outside its transaction");
+});
+
+// F-0027, D-0072
+test("C8 exhausts direct, wave and LP reservation, publication, crash, revision and stale release schedules", t => {
+  let explored = 0;
+  for (const [kind, a, b, duplicate, intersects] of [
+    ["wave", "src/a/**", "src/b.js", false, false],
+    ["wave", "src/**", "src/{b,c}.js", false, true],
+    ["wave", "src/a.js", "src/b.js", true, false],
+    ["other-plan", "src/[ab].js", "src/*.js", false, true],
+    ["lead-patch", "src/**", "src/b.js", false, true],
+    ["lead-patch", "test/**", "src/b.js", false, false],
+  ]) {
+    const conflicts = duplicate || (kind === "lead-patch" ? globMatch(a, b) : Boolean(fileOverlap([a], [b])));
+    const states = new Set(), terminal = new Set();
+    function visit(epoch, attempts) {
+      const key = JSON.stringify([epoch, attempts]);
+      if (states.has(key)) return;
+      states.add(key);
+      const live = r => r.claim !== null;
+      assert.ok(!((duplicate || intersects) && attempts.every(live)), key);
+      if (!epoch) visit(1, attempts);
+      for (const i of [0, 1]) {
+        const x = attempts[i], y = attempts[1 - i];
+        const advance = patch => visit(epoch, attempts.map((r, j) => j === i ? { ...r, ...patch } : r));
+        const release = token => x.claim === token ? null : x.claim;
+        if (x.n && live(x)) assert.equal(release(x.n - 1), x.claim);
+        switch (x.step) {
+          case "read": advance({ step: "check", view: epoch }); break;
+          case "check": advance({ step: "reserve" }); break;
+          case "reserve":
+            if (x.view !== epoch || conflicts && live(y)) advance({ step: "read" });
+            else advance({ step: "publish", claim: x.n });
+            break;
+          case "publish":
+            advance({ step: "cancel" });
+            if (x.view === epoch) advance({ step: "running" });
+            break;
+          case "running":
+            advance({ step: "cancel" });
+            if (x.view === epoch) advance({ step: "finish" });
+            break;
+          case "cancel":
+          case "finish":
+            advance({ step: "done", claim: release(x.n) });
+            if (!x.n) advance({ step: "read", claim: release(x.n), n: 1 });
+            break;
+        }
+      }
+      if (attempts.every(r => r.step === "done")) terminal.add(attempts.map(r => r.n).join());
+    }
+    visit(0, [0, 1].map(() => ({ step: "read", claim: null, n: 0 })));
+    assert.equal(terminal.size, 4);
+    for (const key of states) {
+      const [epoch, attempts] = JSON.parse(key);
+      for (const [i, x] of attempts.entries()) {
+        if (x.step !== "reserve" || x.view !== epoch || (duplicate || intersects) && attempts[1 - i].claim !== null) continue;
+        attempts[i] = { ...x, claim: x.n, step: "publish" };
+        assert.ok(states.has(JSON.stringify([epoch, attempts])), key);
+        attempts[i] = x;
+      }
+    }
+    explored += states.size;
+  }
+  t.diagnostic("Reachable schedules after state deduplication " + explored);
 });

@@ -227,7 +227,10 @@ test("open blockers are the opened and carried keys minus the closed and shelved
 });
 
 test("next suggests a heavy call only while the measured host is within the bound, and shows the heavy-call count without bounding by it", async () => {
-  const s = await setup({}, { frame: false, gates: { require: ["github-actions/verify"], suite: "npm test" } });
+  const s = await setup({}, { gates: { require: ["github-actions/verify"], suite: "npm test" } });
+  s.cfg.cadence = { adversarial: 1 };
+  put(s.records, "metrics/trajectory.jsonl", jsonl({ round: 2, phase, role: "judge", verdict: "CONTINUE", commit: git(s.product, "rev-parse", "HEAD"), time: "2026-11-20T12:00:00Z" }));
+  git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "advancing review due");
   const load = temp("self-loop-load-");
   for (let n = 0; n < 5; n++) writeFileSync(join(load, `suite-${process.pid}-${n}.json`), JSON.stringify({ kind: "suite", pid: process.pid, repo: s.product }));
   const heavy = text => text.split("\n").filter(line => /call\.mjs.* (?:critic|actor|judge) --round |suite-green\.mjs.* --command /.test(line));

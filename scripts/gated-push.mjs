@@ -7,6 +7,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { fullSha, pushCommit, shownUrl } from "./lib/ci.mjs";
+import { recordsSnapshot } from "./lib/records-commit.mjs";
+import { recordsCut } from "./lib/records-stage.mjs";
 import { verifyProvenance } from "./lib/provenance.mjs";
 import { discoverLocalLoop, LOOP, loadRegistry, productState, REGISTRY, resolveOwnerStore } from "./lib/registry.mjs";
 import { validateJudgeIndependence, validateModelVendors } from "./lib/vendor.mjs";
@@ -22,12 +24,16 @@ const commonDir = dir => {
   try { return realpathSync(r.stdout.trim()); } catch { return null; }
 };
 
+function loopPolicy(records, file) {
+  const snap = recordsSnapshot(records);
+  return JSON.parse(recordsCut(snap) ? snap.read("loop.json") : readFileSync(file, "utf8"));
+}
+
 function claimedProduct(state) {
-  if (state.cfg) return state.cfg.product;
   try {
-    const product = JSON.parse(readFileSync(state.loop, "utf8"))?.product;
+    const product = loopPolicy(state.records, state.loop)?.product;
     return typeof product === "string" && product.trim() ? resolve(state.records, product) : null;
-  } catch { return null; }
+  } catch { return state.cfg?.product ?? null; }
 }
 
 const isProductOf = (state, common) => {
@@ -60,7 +66,8 @@ function loopOf(repo, store) {
     return { refused: `${repo} (Git common directory ${common}) is the product of ${matches.length} registered loops: ${named(matches)}. Register it once` };
   const [state] = matches;
   if (state.error) return { refused: `${state.name} (${state.records}): ${state.error}` };
-  const raw = JSON.parse(readFileSync(state.loop, "utf8"));
+  let raw;
+  try { raw = loopPolicy(state.records, state.loop); } catch (e) { return { refused: e.message }; }
   const policy = policyOf(raw);
   if (policy.refused) return { refused: `${state.name} (${state.loop}): ${policy.refused}` };
   return { loop: { name: state.name, records: state.records, configFile: resolve(state.loop), ...(Object.hasOwn(raw, "ssot") ? { ssot: raw.ssot } : {}), ...provenanceFields(raw), ...policy } };
@@ -72,7 +79,7 @@ function loopForVerify(repo, store) {
   const local = discoverLocalLoop(repo);
   if (!local) return { notRegistered: true };
   try {
-    const raw = JSON.parse(readFileSync(local, "utf8"));
+    const raw = loopPolicy(dirname(local), local);
     const pol = validateJudgeIndependence(raw?.judgeIndependence);
     if (!pol.ok) return { refused: `${local}: ${pol.error}` };
     const mv = validateModelVendors(raw?.modelVendors);

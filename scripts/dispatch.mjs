@@ -65,6 +65,7 @@ export function main(argv = process.argv.slice(2)) {
     const res = prepareWave({ cfg, state, plan, context, wave, base, readyBase, host, log: m => console.error(m) });
     if (json) console.log(JSON.stringify(res, null, 2));
     else {
+      for (const d of res.deferred) console.log("deferred " + d.id + " " + d.command);
       for (const p of res.prepared) console.log(`prepared ${p.id} (${p.handoff}) -> ${p.ws} [nonce ${p.nonce}]${p.launch ? `; launch: ${nodeCommand("call.mjs", cfg.configFile ?? "<config.json>", "launch", "--ws", p.ws)}` : ""}`);
       for (const e of res.errors) console.error(`failed ${e.id} (${e.handoff}): ${e.message}`);
     }
@@ -78,6 +79,7 @@ export function main(argv = process.argv.slice(2)) {
     else {
       for (const r of res.recorded) console.log(`recorded ${r.id} (${r.handoff}) [session ${r.session}]`);
       for (const p of res.pending) console.log(`pending ${p.id} (${p.handoff}): ${p.reason}`);
+      for (const d of res.deferred) console.log("deferred " + d.id + " " + d.command);
       if (res.integration?.ok) console.log(`integrated ${plan.id} -> ${res.integration.commit}`);
       for (const e of res.errors) console.error(`failed ${e.id}: ${e.message}`);
     }

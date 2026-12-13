@@ -57,6 +57,7 @@ test("AG-GUARD-01 & 02 (R4, R5, D-0060): Antigravity tool spellings, passthrough
   });
 
   for (const [name, args] of [
+    ["write_file", { Path: "docs/GUIDE.md" }], ["write_file", { Path: join(workspaces, "tasks/R-0001-actor.md") }],
     ["write_file", { Path: "src/a.js" }], ["edit_file", { Path: "src/a.js" }], ["write_to_file", { TargetFile: "src/new.js" }],
     ["replace_file_content", { AbsolutePath: join(product, "src/a.js") }], ["write_file", { Path: join(wt, "src/a.js") }],
     ["run_command", { CommandLine: "git push origin loop/v1" }], ["shell_exec", { command: "git push origin main" }],
@@ -67,8 +68,8 @@ test("AG-GUARD-01 & 02 (R4, R5, D-0060): Antigravity tool spellings, passthrough
 
   assert.equal(PRE_TOOL_USE_PASSTHROUGH, "");
   for (const payload of [
-    { hookEventName: "PreToolUse", conversationId: "c1", workspacePaths: [product], toolCall: { name: "write_file", args: { Path: "docs/GUIDE.md" } } },
-    preTool("edit_file", { Path: ".agents/hooks.json" }), preTool("write_file", { Path: join(workspaces, "tasks/R-0001-actor.md") }),
+    { hookEventName: "PreToolUse", conversationId: "c1", workspacePaths: [product], toolCall: { name: "write_file", args: { Path: "VERSION" } } },
+    preTool("edit_file", { Path: ".agents/hooks.json" }), preTool("write_file", { Path: join(temp("ag-diff-"), "patch.diff") }),
     preTool("run_command", { CommandLine: "node scripts/gated-push.mjs --repo ." }), preTool("read_file", { Path: "src/a.js" }),
     preTool("mcp_paseo_list_agents", {}),
   ]) {

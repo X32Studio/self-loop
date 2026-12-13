@@ -4,7 +4,7 @@ import { criticContradictedByTrajectory, criticConvergedAccepted, fullSha, withV
 import { isAncestorFast } from "./dag.mjs";
 import { git, gitOk, run } from "./git-plumbing.mjs";
 import { HANDOFFS } from "./handoff.mjs";
-import { evaluateCertifiedWaveCoverage } from "./provenance.mjs";
+import { evaluateCertifiedWaveCoverage, verifyProvenance } from "./provenance.mjs";
 import { tipCovers } from "./tip.mjs";
 import { TRAJECTORY } from "../trajectory.mjs";
 
@@ -33,6 +33,8 @@ export function checkouts(product) {
 
 export function integrationOf(cfg, state, handoffs, rows) {
   const { product } = cfg;
+  const patches = (state.handoffs ?? handoffs).filter(h => h.role === "lead-patch" && h.phase === cfg.phase);
+  handoffs = [...new Map([...handoffs, ...patches].map(h => [h.id, h])).values()];
   const known = new Map();
   const ancestor = (a, b) => {
     if (a === b) return true;
@@ -61,12 +63,22 @@ export function integrationOf(cfg, state, handoffs, rows) {
       problems.push(`the hand-offs recorded after the ruling of round ${row.round} cannot be read: ${error.message}`);
     }
   }
-  const recorded = handoffs.filter(h => HEAVY_ROLES.includes(h.role) && h.product && (!after || after.has(h.id)) && exists(h.product.commit));
+  const recorded = handoffs.filter(h => (HEAVY_ROLES.includes(h.role) || h.role === "lead-patch") && h.product && (!after || after.has(h.id)) && exists(h.product.commit));
   const line = recorded.filter(h => !judged || ancestor(judged, h.product.commit));
   const points = [...new Set([...(judged ? [judged] : []), ...line.map(h => h.product.commit)])];
   const independent = new Set(points.length > 1 ? git(product, "merge-base", "--independent", ...points).split("\n").filter(Boolean) : points);
   const heads = points.filter(sha => independent.has(sha));
-  const by = sha => sha === judged ? `the last judged commit, round ${row.round}` : line.findLast(h => h.product.commit === sha)?.id;
+  if (cfg.records) {
+    for (const sha of new Set([...heads, branchHead].filter(Boolean))) {
+      const proof = verifyProvenance({ repo: product, records: cfg.records, sha, cfg, mode: "base" });
+      if (!proof.ok) problems.push(...proof.reasons);
+    }
+  }
+  const by = sha => {
+    if (sha === judged) return `the last judged commit, round ${row.round}`;
+    const h = line.findLast(h => h.product.commit === sha);
+    return h?.role === "lead-patch" ? h.id + " (" + h.files.join(", ") + ")" : h?.id;
+  };
   const refs = [...new Set([branch, ...cfg.protected].filter(Boolean))]
     .filter(name => gitOk(product, "show-ref", "--verify", "--quiet", `refs/heads/${name}`))
     .map(name => ({ name, sha: fullSha(product, `refs/heads/${name}`) }));
@@ -89,10 +101,9 @@ export function integrationOf(cfg, state, handoffs, rows) {
 
 // D-0064, D-0067, F-0021
 export function certifiedCriticOn({ cfg, state, rows, actors, judges, critics, target, integration, covers }) {
-  if (!target) return null;
-  const fallbackFiles = state.files instanceof Set || state.files instanceof Map ? state.files : new Set(state.files);
-  const hist = cfg?.records ? withVerifiedArchivedHistory(cfg.records, state) : { files: fallbackFiles, read: state.read, revision: state.revision };
-  const files = hist.files, read = hist.read;
+  if (!target || integration.problems?.length) return null;
+  const hist = cfg?.records ? withVerifiedArchivedHistory(cfg.records, state) : state;
+  const files = hist.files instanceof Set || hist.files instanceof Map ? hist.files : new Set(hist.files), read = hist.read;
   const SHA = /^[0-9a-f]{40}$/;
   const PLAN_ID = /^PL-\d{4}$/;
   let committedBaseline = null;
@@ -115,7 +126,7 @@ export function certifiedCriticOn({ cfg, state, rows, actors, judges, critics, t
     if (criticContradictedByTrajectory(rows, ch, [certSha, target])) continue;
     const cov = evaluateCertifiedWaveCoverage({
       repo: cfg.product, records: cfg.records, snap: cfg?.records ? hist : null, revision: state.revision, files, read,
-      cfg, phase: cfg.phase, targetCommit: certSha, judge: ch, judges, critics, actors, rows,
+      cfg, phase: cfg.phase, targetCommit: target, judge: ch, judges, critics, actors, rows,
       allHandoffs: state.handoffs, allRows: state.rows, isAncestor: integration.ancestor, requireActor: false,
     });
     if (!cov.ok) continue;

@@ -1,11 +1,14 @@
 # B-NNNN Owner batch
 
 phase: <phase>
-from: <R-NNNN-role>
+from: <R-NNNN-reviewer-or-judge-step>
 kind: intent
 requirement: <P-NNNN>
+source-commit: <original handoff commit>
+source-digest: <decisions.json SHA-256>
+question-digest: <canonical question digest>
 
-Each question carries the loop's recommendation; answering "as recommended" is enough. The answer is recorded verbatim with `node scripts/decisions.mjs answer --records <records> --batch B-NNNN --words "<the owner's words>"`.
+Reply "B-NNNN: 1. <exact option>" or "B-NNNN: all as recommended". Each question carries a recommendation. The host records the captured reply with `decisions.mjs answer --records <records> --batch B-NNNN --word W-xxxxxxxxxx`. Only resolved selections authorize work. The host generates this batch from the originating Reviewer or Judge’s committed `out/decisions.json`.
 
 Intent batch 1 of at most 2 for <P-NNNN> in this phase. Question numbers and dependsOn are one-based (1 is the first question). The questions come in dependency order; where an earlier answer changes a recommendation, the question says which recommendation follows.
 

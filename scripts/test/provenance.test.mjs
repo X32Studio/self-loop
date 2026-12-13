@@ -76,7 +76,7 @@ function makeFixture({ extraFiles = {}, withHooks = false, policy } = {}) {
 }
 
 test("DEFAULT_LEAD_PATHS, readProvenanceBaseline, and isLeadOnlyCommit handle lead paths, merges, and git replace spoofs", () => {
-  assert.deepEqual([...DEFAULT_LEAD_PATHS], ["VERSION", "docs/", "AGENTS.md", "CLAUDE.md", "README.md"]);
+  assert.deepEqual([...DEFAULT_LEAD_PATHS], ["VERSION"]);
   const { product, records, baseline } = makeFixture(), other = "b".repeat(40);
   assert.deepEqual([
     readProvenanceBaseline({}), readProvenanceBaseline({ cfg: { provenanceBaseline: "not-a-sha" } }),
@@ -84,7 +84,7 @@ test("DEFAULT_LEAD_PATHS, readProvenanceBaseline, and isLeadOnlyCommit handle le
   ], [null, null, baseline, other, null]);
 
   const docsSha = commitFile(product, "docs/guide.md", "# Guide\n"), verSha = commitFile(product, "VERSION", "0.0.2\n");
-  assert.deepEqual([isLeadOnlyCommit(product, docsSha), isLeadOnlyCommit(product, docsSha, ["VERSION"]), isLeadOnlyCommit(product, verSha)], [true, false, true]);
+  assert.deepEqual([isLeadOnlyCommit(product, docsSha), isLeadOnlyCommit(product, docsSha, ["VERSION"]), isLeadOnlyCommit(product, verSha)], [false, false, true]);
   writeFiles(product, { "docs/note.md": "# Note\n", "scripts/x.mjs": "export const x = 1;\n" });
   const mixedSha = commitAll(product, "mixed");
   assert.equal(isLeadOnlyCommit(product, mixedSha), false);
@@ -421,4 +421,72 @@ test("F-0021 R64-3: evaluateCertifiedWaveCoverage wraps explicit live-only files
   const badSnap = recordsSnapshot(fx.records, "HEAD");
   const badExplicit = cov(fx, w7, { revision: "HEAD", files: new Set(badSnap.files.keys()), read: badSnap.read, judge: j7 });
   assert.deepEqual([vp(fx, w7, "main").ok, badExplicit.ok], [false, false]);
+});
+
+test("F-0027 active cut preserves exact historical documentation and refuses new uses, including caller-filtered wave lists", () => {
+  const w = makeFixture(), { product, records, baseline } = w;
+  const docs = commitFile(product, "docs/history.md", "# History\n");
+  git(product, "branch", "-f", "loop/v1", docs);
+  const result = runNode("records-check.mjs", ["--repo", records, "--activate-authority", "--write"]);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(vp(w, docs, "main").ok, true);
+  const cfg = { provenanceBaseline: null, leadPaths: ["docs/"] };
+  const tip = commitFile(product, "VERSION", "0.0.2\n");
+  assert.equal(vp(w, tip, "main", { cfg }).ok, true);
+  const bad = commitFile(product, "docs/history.md", "# Altered\n");
+  assert.equal(vp(w, bad, "main", { cfg }).ok, false);
+  const old = recordsSnapshot(records);
+  w.rec(1, "actor", "actor-doc", tip, bad, CLAUDE);
+  w.rec(1, "judge", "judge", bad, bad, CODEX);
+  w.appendTraj(1, bad);
+  const ruling = w.handoffById("R-0001-judge");
+  const fake = { cfg, snap: old, actors: [], allHandoffs: [ruling], judge: ruling, requireActor: false };
+  assert.match(cov(w, bad, fake).problem, /landing-proof/);
+  assert.equal(hasConvergence(product, records, bad, cfg), false);
+  assert.equal(vw(w, bad, "main").ok, false);
+  assert.equal(vp(w, bad, undefined, { mode: "base", cfg }).ok, false);
+  assert.equal(vp(w, docs).ok, true);
+  const loop = JSON.parse(old.read("loop.json"));
+  delete loop.authorityCut;
+  commitFile(records, "loop.json", JSON.stringify(loop));
+  assert.match(vp(w, baseline, "main").reasons.join(), /authorityCut/);
+});
+
+test("F-0027 a historical plan retains its cut bytes and a new writer cannot borrow a baseline commit", () => {
+  const w = makeFixture();
+  const actor = commitFile(w.product, "scripts/x.mjs", "export const x = 1;\n");
+  w.rec(1, "actor", "actor", w.baseline, actor, CLAUDE);
+  w.rec(1, "critic", "critic", actor, actor, CODEX);
+  w.rec(1, "judge", "judge", actor, actor, CODEX);
+  git(w.product, "branch", "-f", "loop/v1", actor);
+  const activation = runNode("records-check.mjs", ["--repo", w.records, "--activate-authority", "--write"]);
+  assert.equal(activation.status, 0, activation.stderr);
+  assert.equal(vp(w, actor).ok, true);
+  commitFile(w.records, "plans/PL-0001.md", "# edited\n");
+  assert.match(vp(w, actor).reasons.join(), /PL-0001/);
+  w.rec(2, "actor", "actor", w.baseline, w.baseline, CLAUDE);
+  assert.match(vp(w, w.baseline).reasons.join(), /landing-proof/);
+});
+
+test("F-0027 a code ruling cannot substitute for a post-patch critic, even on a VERSION change", () => {
+  const w = makeFixture();
+  git(w.product, "checkout", "-q", "loop/v1");
+  w.rec(1, "critic", "critic-before", w.baseline, w.baseline, CODEX);
+  put(w.product, "VERSION", "0.0.2\n");
+  const result = runNode("lead-patch.mjs", ["--records", w.records, "--files", "VERSION", "--verify", "true", "--reason", "bump"]);
+  assert.equal(result.status, 0, result.stderr);
+  const patch = git(w.product, "rev-parse", "HEAD");
+  w.rec(2, "judge", "judge", patch, patch, CLAUDE);
+  w.appendTraj(2, patch);
+  const judge = w.handoffById("R-0002-judge");
+  assert.equal(vp(w, patch, null, { mode: "base" }).ok, true);
+  assert.deepEqual([...gatesOk(w, patch), hasConvergence(w.product, w.records, patch)], [false, false, false]);
+  assert.match(cov(w, patch, { judge, allHandoffs: [], critics: [] }).problem, /LP-0001/);
+  w.rec(3, "critic", "critic-after", patch, patch, CODEX);
+  assert.deepEqual([...gatesOk(w, patch), hasConvergence(w.product, w.records, patch)], [true, true, true]);
+  const next = commitFile(w.product, "VERSION", "0.0.3\n");
+  assert.equal(vp(w, next, "main").ok, true);
+  const log = "metrics/handoffs.jsonl";
+  commitFile(w.records, log, recordsSnapshot(w.records).read(log).replace('"files":["VERSION"]', '"files":["README.md"]'));
+  assert.match(vp(w, patch, "main").reasons.join(), /actual paths/);
 });

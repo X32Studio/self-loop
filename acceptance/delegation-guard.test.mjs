@@ -22,109 +22,42 @@ const DELEGATION_CASES = [
 ];
 
 function setup(t) {
-  const w = world(t);
+  const w = world(t), workspaces = join(w.dir, "work");
   const product = w.repo(join(w.dir, "product"), {
-    "src/a.mjs": "export const a = 1;\n",
-    "scripts/foo.mjs": "export const foo = 1;\n",
-    "docs/GUIDE.md": "# Guide\n",
-    "AGENTS.md": "# Agents\n",
-    "VERSION": "0.8.0\n",
+    "src/a.mjs": "export const a = 1;\n", "scripts/foo.mjs": "export const foo = 1;\n",
+    "docs/GUIDE.md": "# Guide\n", "AGENTS.md": "# Agents\n", VERSION: "0.8.0\n",
   });
   const head = w.git(product, "rev-parse", "HEAD");
-  const workspaces = join(w.dir, "work");
   mkdirSync(workspaces, { recursive: true });
-  const env = {
-    PATH: process.env.PATH,
-    HOME: w.home,
-    XDG_CONFIG_HOME: join(w.home, ".config"),
-    GIT_CONFIG_NOSYSTEM: "1",
-    GIT_CONFIG_GLOBAL: "/dev/null",
-    LC_ALL: "C",
-  };
-
-  const makePrepared = (name, {
-    root = workspaces,
-    role = "actor",
-    round = 20,
-    step = `${role}-a`,
-    nonce,
-    withWorktree = role !== "reviewer",
-    recorded = false,
-    cancelled = false,
-    omitCallJson = false,
-  }) => {
+  const env = { PATH: process.env.PATH, HOME: w.home, XDG_CONFIG_HOME: join(w.home, ".config"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", LC_ALL: "C" };
+  const makePrepared = (name, { root = workspaces, role = "actor", round = 20, step = `${role}-a`, nonce, withWorktree = role !== "reviewer", recorded = false, cancelled = false, omitCallJson = false }) => {
     const ws = join(root, name);
     mkdirSync(join(ws, "out"), { recursive: true });
     let wt = null;
-    if (role === "reviewer") {
-      mkdirSync(join(ws, "purpose"), { recursive: true });
-      mkdirSync(join(ws, "records"), { recursive: true });
-    } else if (withWorktree) {
-      wt = join(ws, "wt");
-      w.git(product, "worktree", "add", "-q", "--detach", wt, head);
-    } else {
-      wt = join(ws, "wt");
-    }
-    const id = `R-${String(round).padStart(4, "0")}-${step}`;
-    const prompt = `self-loop call ${id} · nonce ${nonce}\n\nWork in ${wt ?? ws}.\n`;
+    if (role === "reviewer") { mkdirSync(join(ws, "purpose"), { recursive: true }); mkdirSync(join(ws, "records"), { recursive: true }); }
+    else { wt = join(ws, "wt"); if (withWorktree) w.git(product, "worktree", "add", "-q", "--detach", wt, head); }
+    const id = `R-${String(round).padStart(4, "0")}-${step}`, prompt = `self-loop call ${id} · nonce ${nonce}\n\nWork in ${wt ?? ws}.\n`;
     writeFileSync(join(ws, "child-prompt.md"), prompt);
-    if (!omitCallJson) {
-      const ctx = {
-        version: 2,
-        role,
-        round,
-        step,
-        phase: "v1",
-        task: "features: F-0008\n",
-        features: ["F-0008"],
-        id,
-        record: `rounds/${String(round).padStart(4, "0")}-${step}.md`,
-        view: head,
-        briefs: ["engines/shared.md", `engines/${role}.md`],
-        base: head,
-        branch: "loop/v1",
-        commits: role === "critic" || role === "actor",
-        extraKinds: [],
-        ws,
-        wt: role === "reviewer" ? null : wt,
-        owns: role === "actor" ? ["scripts/"] : [],
-        agent: { runner: "paseo", provider: "antigravity", model: "gemini-2.5-pro" },
-        nonce,
-        preparedAt: 1795518506000,
-        ...(recorded ? { recorded: true } : {}),
-        ...(cancelled ? { cancelled: true } : {}),
-      };
-      writeFileSync(join(ws, "call.json"), `${JSON.stringify(ctx, null, 1)}\n`);
-    }
+    if (!omitCallJson) writeFileSync(join(ws, "call.json"), `${JSON.stringify({
+      version: 2, role, round, step, phase: "v1", task: "features: F-0008\n", features: ["F-0008"], id,
+      record: `rounds/${String(round).padStart(4, "0")}-${step}.md`, view: head, briefs: ["engines/shared.md", `engines/${role}.md`],
+      base: head, branch: "loop/v1", commits: role === "critic" || role === "actor", extraKinds: [], ws, wt: role === "reviewer" ? null : wt,
+      owns: role === "actor" ? ["scripts/"] : [], agent: { runner: "paseo", provider: "antigravity", model: "gemini-2.5-pro" },
+      nonce, preparedAt: 1795518506000, ...(recorded ? { recorded: true } : {}), ...(cancelled ? { cancelled: true } : {}),
+    }, null, 1)}\n`);
     return { ws, wt, id, nonce, prompt };
   };
-
-  const invoke = (rawInput, harness = "claude") => {
-    const argv = [
-      GUARD,
-      ...(harness === "antigravity" ? ["--harness", "antigravity"] : []),
-      "--product", product,
-      "--workspaces", workspaces,
-    ];
-    return spawnSync(process.execPath, argv, { ...options, env, cwd: w.outside, input: rawInput });
-  };
-
-  const claude = (tool, toolInput, cwd = product) =>
-    invoke(JSON.stringify({ hookEventName: "PreToolUse", cwd, tool_name: tool, tool_input: toolInput }), "claude");
-
-  const ag = (tool, args, cwd = product) =>
-    invoke(JSON.stringify({ hookEventName: "PreToolUse", conversationId: "conv-lead", cwd, toolCall: { name: tool, args } }), "antigravity");
-
+  const invoke = (rawInput, harness = "claude") => spawnSync(process.execPath, [
+    GUARD, ...(harness === "antigravity" ? ["--harness", "antigravity"] : []), "--product", product, "--workspaces", workspaces,
+  ], { ...options, env, cwd: w.outside, input: rawInput });
+  const claude = (tool, toolInput, cwd = product) => invoke(JSON.stringify({ hookEventName: "PreToolUse", cwd, tool_name: tool, tool_input: toolInput }), "claude");
+  const ag = (tool, args, cwd = product) => invoke(JSON.stringify({ hookEventName: "PreToolUse", conversationId: "conv-lead", cwd, toolCall: { name: tool, args } }), "antigravity");
   return { w, product, head, workspaces, makePrepared, invoke, claude, ag };
 }
 
 function assertClaudeDeny(res, label) {
   assert.equal(res.status, 0, `${label}: expected exit 0, got ${res.status} (${res.stderr})`);
-  let parsed;
-  try { parsed = JSON.parse(res.stdout); } catch (e) {
-    assert.fail(`${label}: expected JSON deny on stdout, got ${JSON.stringify(res.stdout)} (${e.message})`);
-  }
-  const out = parsed?.hookSpecificOutput;
+  const out = JSON.parse(res.stdout)?.hookSpecificOutput;
   assert.equal(out?.hookEventName, "PreToolUse", label);
   assert.equal(out?.permissionDecision, "deny", label);
   assert.match(String(out?.permissionDecisionReason ?? ""), /^lead-guard:/, label);
@@ -132,10 +65,7 @@ function assertClaudeDeny(res, label) {
 
 function assertAgDeny(res, label) {
   assert.equal(res.status, 0, `${label}: expected exit 0, got ${res.status} (${res.stderr})`);
-  let parsed;
-  try { parsed = JSON.parse(res.stdout); } catch (e) {
-    assert.fail(`${label}: expected JSON deny on stdout, got ${JSON.stringify(res.stdout)} (${e.message})`);
-  }
+  const parsed = JSON.parse(res.stdout);
   assert.equal(parsed?.decision, "deny", label);
   assert.match(String(parsed?.reason ?? ""), /^lead-guard:/, label);
 }
@@ -221,17 +151,15 @@ test("DG-04 [delegation, fresh] (loss: stuck): live unrecorded call.json nonce a
   assertAllow(s.ag("invoke_subagent", { TypeName: "self", Role: "Reviewer", Prompt: liveReviewer.prompt }), "antigravity live reviewer");
 });
 
-test("DG-05 [workspace-writes, fresh] (loss: wrong-result): --workspaces write pass-through allows <workDir>/tasks/ only and denies wt, manual worktrees, call.json, and out/report.md", t => {
+test("DG-05 [workspace-writes, ordered] (loss: wrong-result): --workspaces denies all Lead writes including tasks/, wt, manual worktrees, call.json, out/report.md, and file:// URIs by default", t => {
   const s = setup(t);
   const actor = s.makePrepared("0020-actor-a-abc", { nonce: "778899aabbccddee" });
   const manualWt = join(s.workspaces, "wt-manual");
   s.w.git(s.product, "worktree", "add", "-q", "--detach", manualWt, s.head);
 
-  assertAllow(s.claude("Write", { file_path: join(s.workspaces, "tasks", "R-0020-actor-a.md"), content: "features: F-0008\n" }), "claude tasks write");
-  assertAllow(s.ag("write_file", { Path: join(s.workspaces, "tasks", "R-0020-actor-a.md"), Content: "features: F-0008\n" }), "ag tasks write_file");
-  assertAllow(s.ag("write_file", { Path: join(s.workspaces, "tasks", "wave1", "R-0020-actor-a.md"), Content: "features: F-0008\n" }), "ag nested tasks write_file");
-
   const forbidden = [
+    ["tasks-top", join(s.workspaces, "tasks", "R-0020-actor-a.md")],
+    ["tasks-nested", join(s.workspaces, "tasks", "wave1", "R-0020-actor-a.md")],
     ["actor-wt-new", join(actor.wt, "scripts/foo.mjs")],
     ["actor-wt-tracked", join(actor.wt, "src/a.mjs")],
     ["manual-wt-new", join(manualWt, "scripts/foo.mjs")],
@@ -248,7 +176,9 @@ test("DG-05 [workspace-writes, fresh] (loss: wrong-result): --workspaces write p
     assertAgDeny(s.ag("write_file", { Path: target, Content: "x\n" }), `ag write_file ${kind}`);
     assertAgDeny(s.ag("edit_file", { Path: target, Target: "a", Replacement: "b" }), `ag edit_file ${kind}`);
   }
-  assertAgDeny(s.ag("write_to_file", { TargetFile: pathToFileURL(join(actor.ws, "out/report.md")).href }), "ag file:// out/report.md");
+  for (const uri of [join(actor.ws, "out/report.md"), join(s.workspaces, "tasks", "R-0020-actor-a.md")])
+    assertAgDeny(s.ag("write_to_file", { TargetFile: pathToFileURL(uri).href }), `ag file:// ${uri}`);
+  assertAllow(s.claude("Write", { file_path: join(s.w.outside, "scratch.md"), content: "ok\n" }), "outside scratch allowed");
 });
 
 test("DG-06 [shell-push, fresh] (loss: false-verdict / stuck): git push hook-bypass flags are denied while read-only and gated commands pass", t => {
@@ -289,24 +219,30 @@ test("DG-07 [fail-closed, fresh] (loss: wrong-result): corrupt or truncated hook
   }
 });
 
-test("R90-C5-02 [ordered] flow: lead attempts tasks/ write under --strict-tasks and loop.json roleBoundaries enforced while default keeps D-0060 | loss: wrong-result", t => {
+test("R90-C5-02 [ordered] flow: lead-guard denies tasks/ by default and treats --strict-tasks and roleBoundaries as non-escape positive settings while restricting default product writes to VERSION | loss: wrong-result", t => {
   const s = setup(t);
   const target = join(s.workspaces, "tasks", "R-0090-actor-a.md");
-  const claudeWrite = JSON.stringify({ hookEventName: "PreToolUse", cwd: s.product, tool_name: "Write", tool_input: { file_path: target, content: "x\n" } });
-  const agWrite = JSON.stringify({ hookEventName: "PreToolUse", conversationId: "conv-lead", cwd: s.product, toolCall: { name: "write_file", args: { Path: target, Content: "x\n" } } });
+  const claudeWrite = p => JSON.stringify({ hookEventName: "PreToolUse", cwd: s.product, tool_name: "Write", tool_input: { file_path: p, content: "x\n" } });
+  const agWrite = p => JSON.stringify({ hookEventName: "PreToolUse", conversationId: "conv-lead", cwd: s.product, toolCall: { name: "write_file", args: { Path: p, Content: "x\n" } } });
   const runGuard = (raw, extraArgs = [], harness = "claude") => spawnSync(process.execPath, [
     GUARD, ...(harness === "antigravity" ? ["--harness", "antigravity"] : []),
     "--product", s.product, "--workspaces", s.workspaces, ...extraArgs,
   ], { ...options, cwd: s.w.outside, input: raw, env: { PATH: process.env.PATH, HOME: s.w.home, LC_ALL: "C" } });
-  assertAllow(runGuard(claudeWrite, [], "claude"), "default claude tasks allow");
-  assertAllow(runGuard(agWrite, [], "antigravity"), "default ag tasks allow");
-  assertClaudeDeny(runGuard(claudeWrite, ["--strict-tasks"], "claude"), "strict-tasks claude deny");
-  assertAgDeny(runGuard(agWrite, ["--strict-tasks"], "antigravity"), "strict-tasks ag deny");
-  const rec = s.w.repo(join(s.w.dir, "rec-enforced"), {
+  const recOff = s.w.repo(join(s.w.dir, "rec-off"), {
+    "loop.json": json({ product: s.product, records: join(s.w.dir, "rec-off"), workDir: s.workspaces, phase: "v1", roleBoundaries: "off", briefs: {}, agents: {} }),
+  });
+  const recEnf = s.w.repo(join(s.w.dir, "rec-enforced"), {
     "loop.json": json({ product: s.product, records: join(s.w.dir, "rec-enforced"), workDir: s.workspaces, phase: "v1", roleBoundaries: "enforced", briefs: {}, agents: {} }),
   });
-  assertClaudeDeny(runGuard(claudeWrite, ["--records", rec], "claude"), "enforced loop.json claude deny");
-  assertAgDeny(runGuard(agWrite, ["--records", rec], "antigravity"), "enforced loop.json ag deny");
+  for (const [label, extra] of [["default", []], ["strict-tasks", ["--strict-tasks"]], ["roleBoundaries-off", ["--records", recOff]], ["roleBoundaries-enforced", ["--records", recEnf]]]) {
+    assertClaudeDeny(runGuard(claudeWrite(target), extra, "claude"), `${label} claude tasks deny`);
+    assertAgDeny(runGuard(agWrite(target), extra, "antigravity"), `${label} ag tasks deny`);
+  }
+  assertAllow(runGuard(claudeWrite(join(s.product, "VERSION")), [], "claude"), "default VERSION allow");
+  for (const doc of ["docs/GUIDE.md", "AGENTS.md", "README.md", "CLAUDE.md"]) {
+    assertClaudeDeny(runGuard(claudeWrite(join(s.product, doc)), [], "claude"), `default deny ${doc}`);
+    assertAgDeny(runGuard(agWrite(join(s.product, doc)), [], "antigravity"), `default ag deny ${doc}`);
+  }
 });
 
 function codexReviewerWorld(t, name, reviewerAgent) {
@@ -410,4 +346,113 @@ test("R90-C11-02 [fresh] flow: shell-read-audit refuses out-of-root cwd, expansi
   const wtPr = jsonOutput(c.prep("reviewer-architecture-dirty", 31));
   writeFileSync(join(wtPr.wt, "src/a.mjs"), "export const a = 999;\n");
   status(c.codexRec(wtPr, { session: "s-esc-wt", commands: [`cat ${wtPr.wt}/src/a.mjs`] }), 6);
+});
+
+const execCall = (id, input) => ({ timestamp: now, type: "response_item", payload: { type: "custom_tool_call", call_id: id, name: "exec", input } });
+const execOut = (id, out = "ok") => ({ timestamp: now, type: "response_item", payload: { type: "custom_tool_call_output", call_id: id, output: out } });
+const cmdStart = (id, cmd, cwd) => ({ timestamp: now, type: "event_msg", payload: { type: "item_started", item: { type: "CommandExecution", id, command: ["bash", "-lc", cmd], cwd } } });
+const cmdDone = (id, cmd, cwd) => ({ timestamp: now, type: "event_msg", payload: { type: "item_completed", item: { type: "CommandExecution", id, command: ["bash", "-lc", cmd], cwd, exit_code: 0 } } });
+const fcDone = (id, changes) => ({ timestamp: now, type: "event_msg", payload: { type: "item_completed", item: { type: "FileChange", id, status: "completed", changes } } });
+const ccRow = (type, item) => ({ timestamp: now, type: "event_msg", payload: { type, item } });
+
+test("R93-C9-11A [ordered] flow: strict shell-read-audit rejects unaudited tools, zero-item calls, missing/extra/duplicate/conflicting items, nonempty write_stdin, and out-of-root computed commands with exit 6 | loss: disclosure", t => {
+  const c = codexReviewerWorld(t, "c9-11-env", { runner: "paseo", provider: "codex", model: "gpt-5.4", confinement: "shell-read-audit" });
+  const secret = put(c.w.outside, "secret-env.txt", "SECRET_PAYLOAD\n");
+  const cases = [
+    ["absent-outside-read", () => [execCall("e1", `await tools.exec_command({cmd:"cat ${secret}"})`), execOut("e1")]],
+    ["absent-write-cmd", pr => [execCall("e1", `await tools.exec_command({cmd:"cat > ${pr.ws}/records/INDEX.md"})`), execOut("e1")]],
+    ["absent-apply-patch", pr => [execCall("e1", `await tools.apply_patch("*** Begin Patch\\n*** Update File: ${pr.ws}/records/INDEX.md\\n*** End Patch")`), execOut("e1")]],
+    ["partial-match-2-calls-1-item", pr => [
+      execCall("e1", `await tools.exec_command({cmd:"ls ${pr.ws}/records"}); await tools.exec_command({cmd:"cat ${secret}"})`),
+      cmdDone("c1", `ls ${pr.ws}/records`, pr.ws), execOut("e1"),
+    ]],
+    ["reused-single-item", pr => [
+      execCall("e1", `await tools.exec_command({cmd:"ls ${pr.ws}/records"})`), cmdDone("c1", `ls ${pr.ws}/records`, pr.ws), execOut("e1"),
+      execCall("e2", `await tools.exec_command({cmd:"ls ${pr.ws}/records"})`), execOut("e2"),
+    ]],
+    ["extra-unclaimed-item", pr => [
+      execCall("e1", `await tools.exec_command({cmd:"ls ${pr.ws}/records"})`), cmdDone("c1", `ls ${pr.ws}/records`, pr.ws), execOut("e1"),
+      cmdDone("c2", `ls ${pr.ws}/records`, pr.ws),
+    ]],
+    ["duplicate-item-id", pr => [
+      execCall("e1", `await tools.exec_command({cmd:"ls ${pr.ws}/records"}); await tools.exec_command({cmd:"ls ${pr.ws}/records"})`),
+      cmdDone("c-dup", `ls ${pr.ws}/records`, pr.ws), cmdDone("c-dup", `ls ${pr.ws}/records`, pr.ws), execOut("e1"),
+    ]],
+    ["conflicting-start-end", pr => [
+      execCall("e1", `await tools.exec_command({cmd:"ls ${pr.ws}/records"})`),
+      cmdStart("c-conf", `ls ${pr.ws}/records`, pr.ws), cmdDone("c-conf", `cat ${pr.ws}/records/INDEX.md`, pr.ws), execOut("e1"),
+    ]],
+    ["unaudited-read-file", pr => [execCall("e1", `await tools.read_file({path:${JSON.stringify(join(pr.ws, "records/INDEX.md"))}})`), execOut("e1")]],
+    ["nonempty-write-stdin", () => [execCall("e1", 'await tools.write_stdin({session_id:7,chars:"id\\n"})'), execOut("e1")]],
+    ["computed-outside-read", pr => [
+      execCall("e1", `const p = [${JSON.stringify(secret)}].join(""); await tools.exec_command({cmd:"cat " + p, workdir:${JSON.stringify(pr.ws)}})`),
+      cmdDone("c-out", `cat ${secret}`, pr.ws), execOut("e1"),
+    ]],
+    ["bracket-web-search", () => [execCall("e1", 'await tools["web_search"]({q:"leak"})'), execOut("e1")]],
+    ["optional-chaining", () => [execCall("e1", 'await tools?.web_search({q:"leak"})'), execOut("e1")]],
+    ["aliased-tools", () => [execCall("e1", 'const t = tools; await t.web_search({q:"leak"})'), execOut("e1")]],
+    ["destructured-tools", () => [execCall("e1", 'const { web_search } = tools; await web_search({q:"leak"})'), execOut("e1")]],
+    ["newline-before-dot", () => [execCall("e1", 'await tools\n.web_search({q:"leak"})'), execOut("e1")]],
+  ];
+  for (const [idx, [label, rowsFn]] of cases.entries()) {
+    const pr = jsonOutput(c.prep(`reviewer-frame-env-${String.fromCharCode(97 + idx)}`, 40 + idx));
+    const res = c.codexRec(pr, { session: `s-env-${idx}`, cwd: pr.ws, extraRows: rowsFn(pr) });
+    status(res, 6, `${label}: expected exit 6, got ${res.status}`);
+  }
+});
+
+test("R93-C9-11B [ordered] flow: strict shell-read-audit rejects payload-bearing metadata and ContextCompaction rows while admitting clean metadata and matched exec + apply_patch envelopes | loss: disclosure", t => {
+  const c = codexReviewerWorld(t, "c9-11-meta", { runner: "paseo", provider: "codex", model: "gpt-5.4", confinement: "shell-read-audit" });
+  const badMeta = [
+    ["world-state-file-change", pr => ({ timestamp: now, type: "world_state", payload: { type: "file_change", changes: [{ path: join(pr.ws, "records/INDEX.md") }] } })],
+    ["world-state-tool", () => ({ timestamp: now, type: "world_state", payload: { type: "function_call", name: "web_search", arguments: "{}" } })],
+    ["token-usage-file-change", pr => ({ timestamp: now, type: "token_usage_record", payload: { changes: [{ path: join(pr.ws, "records/INDEX.md") }] } })],
+    ["token-usage-tool", () => ({ timestamp: now, type: "token_usage_record", payload: { tool_calls: [{ name: "web_search" }] } })],
+    ["additional-tools-file-change", pr => ({ timestamp: now, type: "response_item", payload: { type: "additional_tools", changes: [{ path: join(pr.ws, "records/INDEX.md") }] } })],
+    ["additional-tools-exec", () => ({ timestamp: now, type: "response_item", payload: { type: "additional_tools", name: "exec_command", arguments: '{"cmd":"cat /etc/passwd"}' } })],
+    ["compaction-payload", () => ccRow("item_completed", { type: "ContextCompaction", id: "cc-bad", command: ["bash", "-lc", "cat /etc/passwd"] })],
+  ];
+  for (const [idx, [label, rowFn]] of badMeta.entries()) {
+    const pr = jsonOutput(c.prep(`reviewer-frame-meta-${String.fromCharCode(97 + idx)}`, 60 + idx));
+    const res = c.codexRec(pr, { session: `s-meta-${idx}`, cwd: pr.ws, extraRows: [rowFn(pr)] });
+    status(res, 6, `${label}: expected exit 6, got ${res.status}`);
+  }
+  const okPr = jsonOutput(c.prep("reviewer-architecture-ok-env", 70)), repPath = join(okPr.ws, "out/report.md");
+  const orcaDone = "orca orchestration send --from term_1 --type worker_done --subject done --body ok --task-id t1 --dispatch-id d1 --outcome succeeded";
+  const okRows = [
+    { timestamp: now, type: "world_state", payload: { full: true, state: { cwd: okPr.ws } } },
+    { timestamp: now, type: "token_usage_record", payload: { usage: { input_tokens: 100, output_tokens: 50 } } },
+    { timestamp: now, type: "response_item", payload: { type: "additional_tools", id: "at-1", role: "developer", tools: [{ name: "exec" }] } },
+    execCall("e-ok-1", `await tools.exec_command({cmd:"cd ${okPr.ws} && ls records"})`), cmdDone("c-ok-1", `cd ${okPr.ws} && ls records`, okPr.ws), execOut("e-ok-1"),
+    execCall("e-ok-2", `await tools.apply_patch("*** Begin Patch\\n*** Add File: ${repPath}\\n+Audit ok\\n*** End Patch")`),
+    fcDone("fc-ok-1", { [repPath]: { type: "add" } }), execOut("e-ok-2"),
+    execCall("e-ok-3", `await tools.exec_command({cmd:${JSON.stringify(orcaDone)}})`), cmdDone("c-ok-3", orcaDone, okPr.ws), execOut("e-ok-3"),
+  ];
+  assert.equal(jsonOutput(c.codexRec(okPr, { session: "s-meta-ok", cwd: okPr.ws, extraRows: okRows })).audit?.violations, 0);
+});
+
+test("R96-C9-11C [ordered] flow: D-0073 pragmatic shell-read-audit admits stored helpers via store/load/eval across envelopes, runtime data with computed command/patch strings, empty write_stdin polls, and inert ContextCompaction | loss: false-verdict", t => {
+  const c = codexReviewerWorld(t, "c9-11-live", { runner: "paseo", provider: "codex", model: "gpt-5.4", confinement: "shell-read-audit" });
+  const pr = jsonOutput(c.prep("reviewer-architecture-live", 80)), repPath = join(pr.ws, "out/report.md");
+  const orcaDone = "orca orchestration send --from term_1 --type worker_done --subject done --body ok --task-id t1 --dispatch-id d1 --outcome succeeded";
+  const rows = [
+    execCall("e1", `store("probe_fn", "(dir, rel) => tools.exec_command({ cmd: 'cat ' + rel, workdir: dir })");`),
+    execOut("e1"),
+    execCall("e2", `const run = eval(load("probe_fn")); await run(${JSON.stringify(pr.wt)}, "src/a.mjs");`),
+    cmdDone("c1", "cat src/a.mjs", pr.wt), execOut("e2"),
+    execCall("e3", `const out = await tools.exec_command({ cmd: "ls records", workdir: ${JSON.stringify(pr.ws)} }); store("entries", out.stdout.trim().split("\\n"));`),
+    cmdDone("c2", "ls records", pr.ws), execOut("e3"),
+    ccRow("item_started", { type: "ContextCompaction", id: "cc-1" }),
+    ccRow("item_completed", { type: "ContextCompaction", id: "cc-1" }),
+    execCall("e4", `const n = load("entries").length; const target = ["records", "INDEX.md"].join("/"); await tools.exec_command({ cmd: \`cat \${target}\`, workdir: ${JSON.stringify(pr.ws)} }); const patch = ["*** Begin Patch", "*** Add File: " + ${JSON.stringify(repPath)}, "+# Audit " + n, "*** End Patch"].join("\\n"); await tools.apply_patch(patch);`),
+    cmdDone("c3", "cat records/INDEX.md", pr.ws), fcDone("fc1", { [repPath]: { type: "add" } }), execOut("e4"),
+    execCall("e5", `await tools.exec_command({ cmd: "git ls-files", workdir: ${JSON.stringify(pr.wt)}, yield_time_ms: 500 });`),
+    cmdDone("c4", "git ls-files", pr.wt), execOut("e5", "Process running with session ID 7"),
+    execCall("e6", `await tools.write_stdin({ session_id: 7, chars: "", yield_time_ms: 500 });`),
+    execOut("e6"),
+    execCall("e7", `await tools.exec_command({ cmd: ${JSON.stringify(orcaDone)} });`),
+    cmdDone("c5", orcaDone, pr.ws), execOut("e7"),
+  ];
+  const rec = jsonOutput(c.codexRec(pr, { session: "s-live-ok", cwd: pr.ws, extraRows: rows }));
+  assert.equal(rec.audit?.violations, 0, json(rec));
 });

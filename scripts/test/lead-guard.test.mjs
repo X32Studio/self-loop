@@ -65,7 +65,7 @@ function makePatchFixture(files) {
   return { product, records, workspaces, runPatch };
 }
 
-test("edits: product code across main/linked checkouts and role workspaces is refused; docs, tasks, and other repos pass", () => {
+test("edits: product code across main/linked checkouts and role workspaces is refused, explicit allow and unrelated repos pass", () => {
   const s = setup();
   const edit = (file, tool = "Edit", opts = s.opts, cwd = s.product) => refusal({ tool_name: tool, cwd, tool_input: { file_path: file } }, opts);
   const mainDeny = edit(join(s.product, "src/a.js"));
@@ -73,14 +73,14 @@ test("edits: product code across main/linked checkouts and role workspaces is re
   assert.match(edit(join(s.lead, "src/a.js"), "Write"), /product code/);
   assert.match(edit(join(s.lead, "src/new/b.js"), "Write"), /product code/);
   assert.match(edit(join(s.wt, "src/a.js")), /inside workspace root/);
-  for (const ok of [join(s.product, "docs/PRODUCT.md"), join(s.lead, "AGENTS.md"), join(s.workspaces, "tasks/R-0001-actor.md"), join(s.other, "src/a.js"), "/tmp/scratch.txt"]) {
+  for (const ok of [join(s.product, "docs/PRODUCT.md"), join(s.lead, "AGENTS.md"), join(s.other, "src/a.js"), "/tmp/scratch.txt"]) {
     assert.equal(edit(ok, "Write"), null, ok);
   }
   const linkedOpts = { ...s.opts, product: s.lead };
   assert.match(edit(join(s.product, "src/a.js"), "Write", linkedOpts, s.lead), /product code/);
   assert.match(edit(join(s.lead, "src/new.js"), "Write", linkedOpts, s.lead), /product code/);
   assert.match(edit(join(s.wt, "src/a.js"), "Write", linkedOpts, s.lead), /inside workspace root/);
-  assert.equal(edit(join(s.workspaces, "tasks/R-0001-actor.md"), "Write", linkedOpts, s.lead), null);
+  assert.match(edit(join(s.workspaces, "tasks/R-0001-actor.md"), "Write", linkedOpts, s.lead), /--render-task/);
   assert.equal(edit(join(s.product, "docs/PRODUCT.md"), "Write", linkedOpts, s.lead), null);
 });
 
@@ -190,10 +190,11 @@ test("Antigravity confirmed-child PreToolUse scopes writes to own out/ and write
   ], [actor.prompt, null, null, null]);
 
   const leadAllowed = [
-    join(s.workspaces, "tasks/hijack.md"), join(records, "rounds/0040-fake.md"),
+    join(records, "rounds/0040-fake.md"),
     join(s.product, "docs/PRODUCT.md"), join(s.product, "README.md"),
     join(s.product, ".env"), join(external, "escape.txt"), "/tmp/lead-guard-child-escape.txt",
   ];
+  for (const tx of [ownerTx, actor.tx, reviewer.tx, null]) assert.ok(ag.agWrite(tx, join(s.workspaces, "tasks/hijack.md")));
   for (const target of leadAllowed) assert.deepEqual([ag.agWrite(ownerTx, target), ag.agWrite(null, target)], [null, null], target);
   assert.match(ag.agWrite(ownerTx, join(s.product, "src/a.js")), /product code/);
   assert.match(ag.agWrite(ownerTx, join(actor.ws, "out/report.md")), /inside workspace root/);
@@ -318,9 +319,9 @@ test("D-0064 T5 & F-0016 A5: self-loop.mjs patch enforces caps/comments/verify/b
   const callLead = (name, args) => refusal({ hookEventName: "PreToolUse", conversationId: "lead", cwd: e2e.product, toolCall: { name, argumentsJson: JSON.stringify(args) } }, agOpts);
   const editDenied = callLead("edit_file", { Path: join(e2e.product, "src/a.mjs"), Target: "a = 1", Replacement: "a = 2" });
   assert.ok(editDenied?.includes("src/a.mjs") && /product code/.test(editDenied));
-  const patchPath = join(e2e.workspaces, "tasks/micro.patch");
+  const patchPath = join(temp("lp-scratch-"), "micro.patch");
   assert.equal(callLead("write_file", { Path: patchPath, Content: "diff\n" }), null);
-  mkdirSync(join(e2e.workspaces, "tasks"), { recursive: true });
+  assert.match(callLead("write_file", { Path: join(e2e.workspaces, "tasks/micro.patch") }), /--render-task/);
   writeFileSync(patchPath, "diff --git a/src/a.mjs b/src/a.mjs\n--- a/src/a.mjs\n+++ b/src/a.mjs\n@@ -1 +1 @@\n-export const a = 1;\n+export const a = 2;\n");
   const cmd = `node ${join(scripts, "self-loop.mjs")} patch --records ${e2e.records} --diff ${patchPath} --reason "micro fix" --verify "true"`;
   assert.equal(callLead("run_command", { CommandLine: cmd }), null);
@@ -368,7 +369,7 @@ test("P-0024/TB-15: Lead blocks gh run watch and gh workflow run --watch/-w with
   assert.equal(agRun("gh run watch 12345", { parentConversationId: "lead-parent" }), null);
 });
 
-test("roleBoundaries scopes strict Lead writes to each configured workDir, including relative roots", () => {
+test("Lead writes denied in every configured workDir, including relative roots", () => {
   const a = loopProduct({ loop: { workDir: "../work", roleBoundaries: "enforced" } });
   const b = loopProduct();
   const store = ownerStore([{ name: "strict", records: a.records }, { name: "default", records: b.records }]);
@@ -378,10 +379,29 @@ test("roleBoundaries scopes strict Lead writes to each configured workDir, inclu
   assert.match(write(a.dir), /--render-task/);
   assert.match(write(a.dir, { ownerStore: null, records: a.records }), /--render-task/);
   assert.match(write(b.dir, { ownerStore: null, records: b.records, strictTasks: true }), /--render-task/);
-  assert.equal(write(b.dir), null);
+  assert.match(write(b.dir), /--render-task/);
   assert.match(write(b.dir, { strictTasks: true }), /--render-task/);
   const s = setup(), h = makeAgHarness(s);
   const actor = h.prep("actor-strict", { role: "actor", nonce: "abcdabcdabcdabcd" });
   h.agOpts.strictTasks = true;
   assert.equal(h.agWrite(actor.tx, join(actor.ws, "out/report.md")), null);
+});
+
+test("records-only roots cover nested workspaces, link parents, missing leaves and every edit", () => {
+  const a = loopProduct({ loop: { workDir: "../work", roleBoundaries: "off" } });
+  const root = join(a.dir, "work"), scratch = temp("external-"), opts = { records: a.records };
+  mkdirSync(join(root, "nested", "tasks"), { recursive: true });
+  const alias = join(scratch, "alias"), dangling = join(scratch, "new");
+  symlinkSync(join(root, "nested"), alias);
+  symlinkSync(join(root, "tasks", "new"), dangling);
+  symlinkSync(scratch, join(root, "escape"));
+  const edit = (file_path, extra = {}) => refusal({ tool_name: "MultiEdit", cwd: scratch, tool_input: { file_path, ...extra } }, opts);
+  for (const path of ["alias/tasks/new", "alias/../tasks/new", dangling, join(root, "escape", "file"), pathToFileURL(join(root, "tasks/a b")).href]) {
+    assert.match(edit(path), /--render-task/);
+    assert.match(edit("safe", { edits: [{ file_path: path }] }), /--render-task/);
+    assert.match(edit("safe", { changes: { before: { move_path: path } } }), /--render-task/);
+  }
+  assert.equal(edit(join(root + "-other", "tasks", "x")), null);
+  assert.equal(edit(join(a.product, "VERSION")), null);
+  assert.match(edit(join(a.product, "README.md")), /product code/);
 });

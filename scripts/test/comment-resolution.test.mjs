@@ -1,7 +1,14 @@
-// D-0016, R-0008-judge-frame
+// D-0016, R-0008-judge-frame, F-0027
 import assert from "node:assert/strict";
+import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, dirname } from "node:path";
+import { execFileSync } from "node:child_process";
 import test from "node:test";
-import { addedProse, proseLines } from "../lib/comments.mjs";
+import { addedProse, commentResolutions, ProseBudgetExceededError, proseCacheDir, proseInTree, proseLines } from "../lib/comments.mjs";
+import { HANDOFFS } from "../lib/handoff.mjs";
+import { appendJsonLines, recordsSnapshot } from "../lib/records-commit.mjs";
+import { commitAll, git, initGitRepo, makeHandoff, writeFiles } from "./helpers.mjs";
 
 test("flow: actor hands off division after an object; loss: false-verdict from guessing regex context", () => {
   const source = 'const ratio = {} / 2; const label = "// data"; // Explain ratio.\n';
@@ -30,72 +37,60 @@ test("flow: ordinary prose and recognized directives reach hand-off; loss: false
   assert.deepEqual(proseLines("a.mjs", "// @ts-check\nexport {};\n"), []);
 });
 
-import { chmodSync, existsSync, mkdtempSync, readdirSync, readFileSync, realpathSync, writeFileSync, mkdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join, dirname } from "node:path";
-import { execFileSync } from "node:child_process";
-import { commentResolutions, ProseBudgetExceededError, proseCacheDir, proseInTree } from "../lib/comments.mjs";
+function writeRuling(records, round, rows, { base, exit = 0, missingAudit = false, attempt = 1 } = {}) {
+  const view = recordsSnapshot(records);
+  const agent = { runner: "custom", session: `judge-${round}-${attempt}` };
+  const prefix = `sealed/judge/${String(round).padStart(4, "0")}/judge-${attempt}`;
+  const file = prefix + "/out/comment-resolutions.json", audit = prefix + "-audit.json";
+  const h = makeHandoff({ role: "judge", round, attempt, view: view.head, agent, exit: 0,
+    product: base ? { base, commit: base } : null, audit: { violations: 0, file: audit } });
+  h.files.push(file, audit);
+  const evidence = { id: h.id, role: h.role, attempt, agent, exit, violations: [] };
+  writeFiles(records, { [h.record]: "# " + h.id + "\n", [file]: rows, [HANDOFFS]: appendJsonLines(view.read(HANDOFFS), [h]),
+    ...(!missingAudit && { [audit]: evidence }) });
+  return { h, file, audit, evidence };
+}
 
 test("flow: audited judge resolves a frozen source at hand-off and phase-close; loss: actor bypass or stale approval", t => {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "comment-resolution-")));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const records = join(root, "records"), product = join(root, "product");
-  const git = (repo, ...args) => execFileSync("git", ["-C", repo, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
-  const put = (repo, path, data) => { mkdirSync(dirname(join(repo, path)), { recursive: true }); writeFileSync(join(repo, path), data); };
-  for (const repo of [records, product]) {
-    mkdirSync(repo); git(repo, "init", "-q"); git(repo, "config", "user.email", "test@example.test"); git(repo, "config", "user.name", "Test");
-  }
-  const commit = repo => { git(repo, "add", "."); git(repo, "commit", "-qm", "fixture"); return git(repo, "rev-parse", "HEAD"); };
   const path = "a.mjs", text = "// @new-tool-mode enabled\nexport {};\n";
-  put(product, path, text);
-  const sha = commit(product), [candidate] = proseLines(path, text);
-  assert.throws(() => proseInTree(product, sha), /pending independent/);
+  const product = initGitRepo({ [path]: text }, { t });
+  const sha = git(product, "rev-parse", "HEAD"), [candidate] = proseLines(path, text);
+  const pending = source => e => e.message.includes("D-0016") && e.message.includes(source);
+  assert.throws(() => proseInTree(product, sha), pending(candidate.source));
   const row = { ...candidate, verdict: "directive", evidence: "https://consumer.example/syntax" };
-  put(records, "actor-exceptions.json", JSON.stringify([row])); commit(records);
+  const records = initGitRepo({ "actor-exceptions.json": [row] }, { t });
   assert.deepEqual(commentResolutions(records), []);
-  const prefix = "sealed/judge/0001/judge-1", auditFile = `${prefix}-audit.json`, file = `${prefix}/out/comment-resolutions.json`;
-  const h = { id: "R-0001-judge", role: "judge", step: "judge", round: 1, phase: "v1", attempt: 1, view: sha,
-    agent: { runner: "t3", session: "independent-judge" }, product: { base: sha, commit: sha }, audit: { violations: 0 },
-    record: "rounds/0001-judge.md", files: ["rounds/0001-judge.md", auditFile, file] };
-  put(records, h.record, "# R-0001-judge\n");
-  put(records, "metrics/handoffs.jsonl", JSON.stringify(h) + "\n");
-  put(records, auditFile, JSON.stringify({ id: h.id, role: "judge", attempt: 1, exit: 0, agent: h.agent }));
-  put(records, file, JSON.stringify([row]));
+  const first = writeRuling(records, 1, [row], { base: sha });
   assert.deepEqual(commentResolutions(records), []);
-  commit(records);
-  assert.equal(commentResolutions(records).length, 1);
+  commitAll(records);
+  assert.deepEqual(commentResolutions(records), [{ ...row, judge: first.h.id }]);
   assert.deepEqual(proseInTree(product, sha, { records }), []);
-  put(product, path, text + "export const n = 1;\n");
-  assert.throws(() => proseInTree(product, commit(product), { records }), /pending independent/);
-  put(records, file, JSON.stringify([{ ...row, verdict: "prose" }])); commit(records);
+  const changed = text + "export const n = 1;\n";
+  writeFiles(product, { [path]: changed });
+  const edited = commitAll(product);
+  assert.throws(() => proseInTree(product, edited, { records }), pending(proseLines(path, changed)[0].source));
+  writeFiles(records, { [first.file]: [{ ...row, verdict: "prose" }] });
+  commitAll(records);
   assert.deepEqual(proseInTree(product, sha, { records }), [], "later edits cannot replace the published judge output");
-  const handoffs = [h];
-  const fresh = rows => {
-    const attempt = handoffs.length + 1, prefix = `sealed/judge/0001/judge-${attempt}`;
-    const file = `${prefix}/out/comment-resolutions.json`, audit = `${prefix}-audit.json`;
-    const next = { ...h, attempt, files: [h.record, file, audit] };
-    handoffs.push(next);
-    put(records, file, JSON.stringify(rows));
-    put(records, audit, JSON.stringify({ id: h.id, role: "judge", attempt, exit: 0, agent: h.agent }));
-    put(records, "metrics/handoffs.jsonl", handoffs.map(r => JSON.stringify(r)).join("\n") + "\n");
-    commit(records);
-  };
   const ambiguousSql = "SELECT 'it\\'s -- data';\n";
-  put(product, "a.sql", ambiguousSql);
-  put(product, path, text);
-  const tree = commit(product), [whole] = proseLines("a.sql", ambiguousSql);
+  writeFiles(product, { "a.sql": ambiguousSql, [path]: text });
+  const tree = commitAll(product), [whole] = proseLines("a.sql", ambiguousSql);
   assert.equal(whole.scope, "source");
-  assert.throws(() => proseInTree(product, tree, { records }), /pending independent/);
+  assert.throws(() => proseInTree(product, tree, { records }), pending(whole.source));
   const wholeRuling = { ...whole, verdict: "compliant", evidence: "Independent SQL dialect review: MySQL backslash escape, no comments." };
-  fresh([wholeRuling]);
+  const second = writeRuling(records, 2, [wholeRuling], { base: tree });
+  commitAll(records);
   assert.deepEqual(proseInTree(product, tree, { records }), []);
   assert.deepEqual(addedProse([{ path: "a.sql", before: null, after: ambiguousSql }], { resolutions: commentResolutions(records) }), []);
-  fresh([{ ...wholeRuling, verdict: "prose" }]);
+  const third = writeRuling(records, 3, [{ ...wholeRuling, verdict: "prose" }], { base: tree });
+  commitAll(records);
   assert.equal(proseInTree(product, tree, { records })[0].path, "a.sql");
-  put(records, "metrics/handoffs.jsonl", [...handoffs, { ...h, role: "actor", step: "actor", id: "R-0001-actor", record: "rounds/0001-actor.md", files: ["rounds/0001-actor.md"] }].map(r => JSON.stringify(r)).join("\n") + "\n");
-  commit(records);
-  assert.deepEqual(commentResolutions(records), [], "an author session cannot independently judge its own work");
-
+  const view = recordsSnapshot(records);
+  const author = makeHandoff({ role: "actor", view: view.head, agent: third.h.agent });
+  writeFiles(records, { [author.record]: "# " + author.id, [HANDOFFS]: appendJsonLines(view.read(HANDOFFS), [author]) });
+  commitAll(records);
+  assert.deepEqual(commentResolutions(records), [{ ...row, judge: first.h.id }, { ...wholeRuling, judge: second.h.id }]);
+  assert.deepEqual(proseInTree(product, tree, { records }), []);
 });
 
 // D-0016, D-0064, R-0008-judge-frame
@@ -177,33 +172,35 @@ test("source prose retains identity and cannot spend coverage labels as move cre
 
 // D-0016, D-0064
 test("publication binds resolution and audit bytes; a fresh judge can resolve pending source", t => {
-  const records = realpathSync(mkdtempSync(join(tmpdir(), "comment-publication-")));
-  t.after(() => rmSync(records, { recursive: true, force: true }));
-  const git = (...args) => execFileSync("git", ["-C", records, ...args], { encoding: "utf8" }).trim();
-  git("init", "-q"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.test");
-  const put = (path, data) => { mkdirSync(dirname(join(records, path)), { recursive: true }); writeFileSync(join(records, path), data); };
-  const commit = () => { git("add", "."); git("commit", "-qm", "fixture"); };
+  const records = initGitRepo({ README: "records" }, { t });
   const source = "SELECT 'it\\'s -- data';\n", candidate = proseLines("a.sql", source)[0];
   const row = { ...candidate, verdict: "compliant", evidence: "Independent full source review" };
-  const handoffs = [];
-  const publish = (attempt, rows, exit = 0) => {
-    const prefix = `sealed/judge/0001/judge-${attempt}`, file = `${prefix}/out/comment-resolutions.json`, audit = `${prefix}-audit.json`;
-    const h = { id: "R-0001-judge", role: "judge", step: "judge", round: 1, phase: "v1", attempt, view: "a".repeat(40), agent: { runner: "t3", session: `judge-${attempt}` }, product: null, audit: { violations: 0 }, record: "rounds/0001-judge.md", files: ["rounds/0001-judge.md", file, audit] };
-    handoffs.push(h);
-    put(h.record, "# judge\n"); put("metrics/handoffs.jsonl", handoffs.map(h => JSON.stringify(h)).join("\n") + "\n");
-    put(file, JSON.stringify(rows)); put(audit, JSON.stringify({ id: h.id, role: h.role, attempt, exit, agent: h.agent })); commit();
-    return { file, audit, h };
+  const resolved = () => proseLines("a.sql", source, { resolutions: commentResolutions(records) });
+  const publish = (...args) => {
+    const result = writeRuling(records, ...args);
+    commitAll(records);
+    return result;
   };
   const first = publish(1, []);
-  put(first.file, JSON.stringify([row])); commit();
-  assert.equal(proseLines("a.sql", source, { resolutions: commentResolutions(records) })[0].status, "pending");
-  const second = publish(2, [row], 1);
-  put(second.audit, JSON.stringify({ id: second.h.id, role: "judge", attempt: 2, exit: 0, agent: second.h.agent })); commit();
-  assert.equal(proseLines("a.sql", source, { resolutions: commentResolutions(records) })[0].status, "pending");
-  const third = publish(3, [row]);
-  assert.deepEqual(proseLines("a.sql", source, { resolutions: commentResolutions(records) }), []);
-  put(third.file, "[]"); put(third.audit, "{}"); commit();
-  assert.deepEqual(proseLines("a.sql", source, { resolutions: commentResolutions(records) }), []);
+  writeFiles(records, { [first.file]: [row] });
+  commitAll(records);
+  assert.equal(resolved()[0].status, "pending");
+  const second = publish(2, [row], { exit: 1 });
+  writeFiles(records, { [second.audit]: { ...second.evidence, exit: 0 } });
+  commitAll(records);
+  assert.equal(resolved()[0].status, "pending");
+  const missing = publish(3, [row], { missingAudit: true });
+  writeFiles(records, { [missing.audit]: missing.evidence });
+  commitAll(records);
+  assert.equal(resolved()[0].status, "pending");
+  const fresh = publish(4, [row]);
+  assert.deepEqual(commentResolutions(records), [{ ...row, judge: fresh.h.id }]);
+  assert.deepEqual(resolved(), []);
+  writeFiles(records, { [fresh.file]: [], [fresh.audit]: {} });
+  commitAll(records);
+  assert.deepEqual(resolved(), []);
+  publish(4, [row], { attempt: 2 });
+  assert.throws(() => commentResolutions(records), e => e.message.includes(HANDOFFS) && e.message.includes(fresh.h.id));
 });
 
 // F-0015, P-0014, P-0015, R-0055-judge-frame-hygiene

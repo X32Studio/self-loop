@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { alarms, alarmsAfter, extinguishedCiAbsent, parse, parseRows, readRows, validateRow } from "../trajectory.mjs";
-import { fakeGh, fixtures, isolatedEnv, redOn, repo, scripts, temp } from "./helpers.mjs";
+import { commitAll, fakeGh, fixtures, git, isolatedEnv, redOn, repo, scripts, temp } from "./helpers.mjs";
 
 const rows = parse(readFileSync(join(fixtures, "s4-trajectory.tsv"), "utf8"));
 const sizes = JSON.parse(readFileSync(join(fixtures, "s4-access-sizes.json"), "utf8"));
@@ -251,4 +251,20 @@ test("D-0064 T10 & D-0067: role=critic convergence rows (PASS/CONVERGED) enforce
 
   const failAlarms = alarms([ruling(1, { role: "critic", verdict: "PASS", commit: c1, ci: "failure" })]);
   assert.deepEqual(failAlarms.map(a => a.type), ["ci-not-green"]);
+});
+
+test("F-0027 trajectory refuses an uncovered patch before reading CI or appending a receipt", () => {
+  const product = repo({ VERSION: "1\n" }), base = git(product, "rev-parse", "HEAD");
+  writeFileSync(join(product, "VERSION"), "2\n");
+  const commit = commitAll(product);
+  const h = { id: "LP-0001", phase: "v1", role: "lead-patch", product: { base, commit }, reason: "version",
+    verify: { command: "true", exit: 0 }, audit: { violations: 0 }, files: ["VERSION"], lines: { added: 1, deleted: 1, total: 2 } };
+  const records = repo({ "loop.json": { phase: "v1", product, provenanceBaseline: base },
+    "metrics/handoffs.jsonl": JSON.stringify(h) + "\n", "metrics/trajectory.jsonl": "" });
+  const file = join(records, "metrics", "trajectory.jsonl");
+  const refused = appendTo(file, ruling(1, { commit, suite: "1/0", verdict: "CONVERGED" }));
+  assert.equal(refused.status, 2);
+  assert.match(refused.stderr, /post-patch critic.*LP-0001/);
+  assert.equal(readFileSync(file, "utf8"), "");
+  assert.equal(existsSync(join(records, "evidence")), false);
 });

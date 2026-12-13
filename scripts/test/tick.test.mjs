@@ -1,12 +1,12 @@
-// tick: stall and next over every registered product, unregistered records found under the registry's roots, and stall
-// alarms as durable lines in each product's records (I-0001; REQUIREMENTS item 4; D-0003 item 1).
+// I-0001, D-0003, F-0012, F-0027
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { basename, join, resolve } from "node:path";
 import test from "node:test";
 import { discoverRecords } from "../lib/registry.mjs";
-import { CROWDED, git, isolatedEnv, loopProduct, ownerStore, repo, ROOMY, scripts, selfLoop, temp } from "./helpers.mjs";
+import { node } from "../lib/commands.mjs";
+import { commitAll, CROWDED, git, isolatedEnv, loopProduct, ownerStore, repo, ROOMY, scripts, selfLoop, setup, temp, writeFiles } from "./helpers.mjs";
 
 const NOW = "2026-11-21T12:00:00.000Z";
 const hoursBefore = h => new Date(Date.parse(NOW) - h * 3600_000).toISOString();
@@ -185,8 +185,7 @@ test("discovery finds a records repository at any depth under a root and nested 
   const deep = join(root, "clients", "acme", "team", "service", "records");
   mkdirSync(deep, { recursive: true });
   repo({ "records.json": "{}\n", "loop.json": "{}\n" }, deep);
-  // An ordinary code repository: its tracked test fixtures are not repositories; a records repository of its own nested
-  // in it is one.
+
   const code = join(root, "app");
   mkdirSync(code);
   repo({ "src/x.js": "x\n", "test/fixtures/records/records.json": "{}\n", "test/fixtures/records/loop.json": "{}\n" }, code);
@@ -194,7 +193,6 @@ test("discovery finds a records repository at any depth under a root and nested 
   mkdirSync(nested);
   repo({ "records.json": "{}\n" }, nested);
   const registered = loopProduct({ activity: hoursBefore(1), dir: join(root, "registered") });
-  // The registered loop's own work folder holds role workspaces and their probes, never a product.
   const probe = join(registered.dir, "work", "0001-critic-abc", "out", "probe-records");
   mkdirSync(probe, { recursive: true });
   repo({ "records.json": "{}\n" }, probe);
@@ -246,7 +244,7 @@ test("a search that reaches its folder bound says so instead of missing records 
 test("tick records a stall its records decide even when next cannot be computed, and reports next's failure", () => {
   const idle = loopProduct({ activity: hoursBefore(30) });
   const store = ownerStore([entry("idle", idle.records)]);
-  rmSync(idle.product, { recursive: true, force: true }); // the product checkout is gone: the integration head cannot be read
+  rmSync(idle.product, { recursive: true, force: true });
   const result = tick(store, "--hours", "12");
   assert.equal(result.status, 2, result.stderr);
   const byKind = Object.fromEntries(findings(result).map(f => [f.kind, f]));
@@ -268,7 +266,7 @@ test("a product whose records cannot be read hides no other product from stall -
   git(broken.records, "add", "-A");
   git(broken.records, "commit", "-qm", "a malformed trajectory line");
   const unborn = loopProduct({ activity: hoursBefore(2) });
-  rmSync(join(unborn.records, ".git"), { recursive: true, force: true }); // loop.json is there, the records repository is not
+  rmSync(join(unborn.records, ".git"), { recursive: true, force: true });
   const store = ownerStore([entry("broken", broken.records), entry("unborn", unborn.records), entry("active", active.records), entry("idle", idle.records)]);
   const env = isolatedEnv({ SELF_LOOP_OWNER_STORE: store });
 
@@ -315,6 +313,36 @@ test("tick --owner-store runs each stalled product's next with that store, whate
 
 test("A3 heartbeat: an idle package finding names each package with its plan and hand-off (flow: the heartbeat runs while the lead holds settled work unstarted; loss: stuck, nobody but the owner sees idle dispatchable work)", async () => {
   const { findingLine } = await import("../lib/tick.mjs");
-  const line = findingLine({ kind: "idle", product: "p", records: "/r", phase: "v1", packages: [{ id: "alpha", plan: "PL-0001", handoff: "R-0008-actor-alpha", steps: [] }] });
-  assert.equal(line, "IDLE p (/r): phase v1, 1 package(s) ready by the plan with no start and no recorded hold (A3, screening): alpha (PL-0001, R-0008-actor-alpha); start each, or record its hold and release in a revision of its plan");
+  const { cfg, records } = await setup();
+  writeFiles(records, { "loop.json": cfg });
+  const head = commitAll(records);
+  const task = "tasks/R-0001-actor.md";
+  writeFiles(cfg.workDir, { [task]: "features: F-0001\nImplement the settled change.\n" });
+  const store = ownerStore([entry("p", records)], { bound: ROOMY });
+  const result = tick(store, "--hours", "48");
+  assert.equal(result.status, 2, result.stderr);
+  const rows = findings(result);
+  assert.deepEqual(rows.map(f => f.kind), ["idle"]);
+  const [idle] = rows;
+  assert.deepEqual([idle.product, idle.records, idle.phase], ["p", records, "S5"]);
+  assert.deepEqual(idle.packages.map(p => [p.id, p.plan, p.handoff]), [
+    ["critic", "PL-0001", "R-0001-critic"], ["actor", "PL-0001", "R-0001-actor"], ["judge", "PL-0002", "R-0001-judge"],
+  ]);
+  const line = findingLine(idle);
+  assert.ok(line.includes(idle.product + " (" + records + ")") && line.includes(idle.phase));
+  for (const pkg of idle.packages) {
+    assert.ok(line.includes(pkg.id + " (" + pkg.plan + ", " + pkg.handoff + ")"));
+    if (pkg.id !== "actor") {
+      assert.equal(pkg.steps.length, 1);
+      assert.ok(pkg.steps[0].includes(join(cfg.workDir, "tasks", pkg.handoff + ".md")));
+      assert.match(pkg.steps[0], /reviewer-plan.*independent.*admission/);
+    }
+  }
+  assert.match(line, /reviewer-plan.*independent.*admission/);
+  const { steps } = idle.packages.find(p => p.id === "actor");
+  assert.deepEqual(steps, [node("call.mjs", join(records, "loop.json"), "actor", "--round", 1, "--step", "actor",
+    "--plan", "PL-0001", "--package", "actor", "--task", join(cfg.workDir, task))]);
+  const dry = spawnSync("bash", ["-c", steps[0] + " --dry-run"], { encoding: "utf8", env: isolatedEnv({ SELF_LOOP_OWNER_STORE: store }) });
+  assert.equal(dry.status, 0, dry.stderr);
+  assert.equal(git(records, "rev-parse", "HEAD"), head);
 });

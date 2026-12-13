@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, normalize, dirname, basename } from 'node:path';
+import { recordsHistory } from './authority-cut.mjs';
 import { parsePlan, validatePlan, planPackageMap, recordPath } from './plan.mjs';
 import { gunzipSync } from 'node:zlib';
 import { ciWord } from './check-runs.mjs';
@@ -89,42 +90,25 @@ export function selectFragment(bytes, selector) {
 }
 
 function git(repo, ...args) {
-  const opts = object(args[0]) ? args.shift() : {};
   const env = { ...process.env, GIT_NO_REPLACE_OBJECTS: '1', GIT_CONFIG_NOSYSTEM: '1', GIT_GRAFT_FILE: '/dev/null' };
   for (const k of Object.keys(env)) if (/^GIT_(?:DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|SHALLOW_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|CONFIG_COUNT|CONFIG_KEY_\d+|CONFIG_VALUE_\d+)$/.test(k)) delete env[k];
-  return execFileSync('git', ['--no-replace-objects', '-C', repo, ...args], { env, maxBuffer: 64 * 1024 * 1024, stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'pipe'], ...opts });
+  return execFileSync('git', ['--no-replace-objects', '-C', repo, ...args], { env, maxBuffer: 64 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
 }
 const ancestor = (repo, a, b) => SHA.test(a ?? '') && SHA.test(b ?? '') && isAncestorFast(repo, a, b);
-function catBlobs(repo, oids) {
-  const unique = [...new Set(oids)], map = new Map();
-  for (let i = 0; i < unique.length; i += 256) {
-    const slice = unique.slice(i, i + 256), out = git(repo, { input: `${slice.join('\n')}\n` }, 'cat-file', '--batch');
-    for (let j = 0, at = 0; j < slice.length; j++) {
-      const nl = out.indexOf(10, at), size = Number(out.subarray(at, nl).toString().split(' ')[2]);
-      map.set(slice[j], out.subarray(nl + 1, nl + 1 + size)); at = nl + 2 + size;
-    }
-  }
-  return map;
-}
-function historyChanges(repo, rev, pathspecs) {
-  const raw = git(repo, 'log', '--reverse', '--topo-order', '-m', '--root', '--raw', '--no-abbrev', '--no-renames', '-z', '--format=%x01%H', rev, '--', ...pathspecs).toString('utf8');
-  const out = [], byCommit = new Map(), tokens = raw.split('\0');
-  let cur = null;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i].replace(/^\n+/, '');
-    if (!t) continue;
-    if (t.startsWith('\x01')) { const sha = t.slice(1); cur = byCommit.get(sha); if (!cur) { cur = { commit: sha, changes: new Map() }; byCommit.set(sha, cur); out.push(cur); } }
-    else if (t.startsWith(':') && cur) { const p = t.slice(1).split(' '), path = tokens[++i]; if (path !== undefined) cur.changes.set(path, { regular: p[1] === '100644' || p[1] === '100755', oid: p[3] }); }
-  }
-  return out;
-}
 function reader(records, revision) {
   need(isAbsolute(records ?? '') && realpathSync(records) === records && SHA.test(revision ?? ''), 'pinned canonical snapshot required');
-  const cuts = new Map();
+  const cuts = new Map(), history = recordsHistory({ records, revision });
   function cut(repository, commit) {
     const key = `${repository}\0${commit}`;
     if (cuts.has(key)) return cuts.get(key);
     need(SHA.test(commit), 'full commit required');
+    if (repository === records) {
+      const state = history.snapshot(commit);
+      const bytes = path => { need(state.files.has(path), `missing regular blob: ${path}`); return state.bytes(path); };
+      const result = { ...state, bytes, read: path => bytes(path).toString() };
+      cuts.set(key, result);
+      return result;
+    }
     need(git(repository, 'rev-parse', `${commit}^{commit}`).toString().trim() === commit, 'not a commit');
     const files = new Map(git(repository, 'ls-tree', '-r', '-z', '--full-tree', commit).toString().split('\0').filter(Boolean).flatMap(line => {
       const [meta, path] = line.split('\t'), [mode, type, oid] = meta.split(' ');
@@ -146,24 +130,21 @@ function reader(records, revision) {
     else if (/\.json$/.test(ref.path) || /^[\s]*[\[{]/.test(bytes.toString())) parseExactJSON(bytes);
     return bytes;
   }
-  return { q, cut, ref };
+  return { q, cut, ref, history };
 }
 
 function scanHistory(r, root, findings) {
-  const repo = r.q.records, q = r.q.revision;
-  const shallow = git(repo, 'rev-parse', '--is-shallow-repository').toString().trim() === 'true';
-  if (shallow) findings.push('history-incomplete: shallow repository');
-  const events = historyChanges(repo, q, ['forecasts/', ':(glob)evidence/*/time-binding/**']);
-  const blobMap = catBlobs(repo, events.flatMap(e => [...e.changes.values()].filter(v => v.regular).map(v => v.oid)));
+  const repo = r.q.records;
+  const events = r.history.events(path => /^(?:forecasts|evidence\/[^/]+\/time-binding)\//.test(path));
   const seenBind = new Map(), bindings = [], seenObs = new Map();
   for (const { commit, changes } of events) {
-    for (const [path, info] of changes) {
+    for (const [path, bytes] of changes) {
       if (/^evidence\/[^/]+\/time-binding\//.test(path)) {
         const prior = seenBind.get(path);
-        if (!info.regular) { if (prior && prior.commits.some(c => ancestor(repo, c, commit))) prior.problems.add('history-incomplete: deleted binding'); continue; }
-        const bytes = blobMap.get(info.oid), digest = hash(bytes);
+        if (!bytes) { if (prior && prior.commits.some(c => ancestor(repo, c, commit))) prior.problems.add('history-incomplete: deleted binding'); continue; }
+        const digest = hash(bytes);
         if (prior) { if (prior.digest !== digest) prior.problems.add('history-incomplete: modified binding'); else prior.commits.push(commit); continue; }
-        const row = { ref: { repository: repo, commit, path, sha256: digest }, first: commit, commits: [commit], digest, problems: new Set(shallow ? ['history-incomplete: shallow repository'] : []) };
+        const row = { ref: { repository: repo, commit, path, sha256: digest }, first: commit, commits: [commit], digest, problems: new Set() };
         seenBind.set(path, row); bindings.push(row);
         try {
           need(BINDING.exec(path)?.[1] === digest, 'invalid binding filename digest');
@@ -172,8 +153,8 @@ function scanHistory(r, root, findings) {
         } catch (e) { row.problems.add(e.message); }
       } else if (path.startsWith('forecasts/')) {
         const prior = seenObs.get(path);
-        if (!info.regular) { if (prior && prior.commits.some(c => ancestor(repo, c, commit))) prior.errors.push('deleted forecast'); continue; }
-        const bytes = blobMap.get(info.oid), digest = hash(bytes);
+        if (!bytes) { if (prior && prior.commits.some(c => ancestor(repo, c, commit))) prior.errors.push('deleted forecast'); continue; }
+        const digest = hash(bytes);
         if (prior) { if (digest !== prior.ref.sha256) prior.errors.push('modified forecast'); else prior.commits.push(commit); continue; }
         try {
           need(/^forecasts\/FO-([a-f0-9]{64})\.json$/.exec(path)?.[1] === digest, 'forecast filename digest mismatch');
@@ -223,10 +204,10 @@ function scopeClaim(row, r, observations) {
   const b = row.value, c = b.claim, cut = r.cut(r.q.records, b.basedOn);
   need(object(c) && Array.isArray(c.criteria) && c.criteria.length && Array.isArray(c.deferred), 'invalid scope claim');
   const plan = parsePlan(r.ref(b.planRef, 'public', b.basedOn).toString());
-  need(!validatePlan(plan, { ...cut, files: new Set(cut.files.keys()), read: p => (cut.files.has(p) ? cut.read(p) : '') }).length, 'invalid execution plan/contract');
+  need(!validatePlan(plan, { ...cut, read: p => (cut.files.has(p) ? cut.read(p) : '') }).length, 'invalid execution plan/contract');
   const root = parsePlan(r.ref(b.rootRef, 'public', b.basedOn).toString());
   need(root.id === root.time?.rootPlan && root.scope === plan.scope && root.phase === plan.phase, 'invalid baseline root');
-  need(!git(r.q.records,'log','--format=%H','--diff-filter=MDT',r.q.revision,'--',b.rootRef.path).toString().trim(), 'immutable baseline modified or deleted');
+  need(!r.history.modified(b.rootRef.path), 'immutable baseline modified or deleted');
   const baseline = root.time?.baseline;
   need(object(baseline?.minimum) && Array.isArray(baseline.minimum.criteriaRefs) && baseline.minimum.criteriaRefs.length, 'minimum criteria unavailable');
   const byRef = planPackageMap(plan), close = ids => packageClosure(plan, ids);

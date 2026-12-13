@@ -10,7 +10,9 @@ closed list (self-loop D-0018): `data`, `wrong-result`, `false-verdict`, `disclo
 defines each). A failure with no loss from that list is a known limit to list in your report, not an attack to build.
 
 ## Surfaces
-<surfaces the owner and the phase-start review named; add any you find>
+Derive flows and expected observations independently from the admitted contracts in the rendered `task.md`. Report any supplied conclusion as a conflict. Empty `files:` means read-only. Otherwise change only assigned acceptance paths within Critic ownership.
+
+Inspect every disclosed Lead micro-patch (`LP-NNNN`, D-0072 Policy ③B), including `criticOwned` paths from the handoff’s `criticFiles` and acceptance cleanup. Confirm your base contains each patch, inspect its actual diff and test the resulting candidate independently. Report IDs, base, coverage and gaps. Lead verification cannot certify a patch. A later LP requires new coverage even on the code-Judge route. Release also requires exact suite and configured CI.
 
 ## Deliverables (only the paths you own)
 - Scenario type first, seeded generators for scale and degenerate inputs, cases grouped by surface, the runner (timing
@@ -67,6 +69,6 @@ ACCEPTANCE: pass | fail
 DISPUTES: - | <summary of disputed cases/invariants>
 OPENED: - | <class:id, ...>
 ```
-An independent Critic (distinct vendor/model from every covering Actor under `loop.json` `judgeIndependence`) emitting `VERDICT: PASS` or `CONVERGED`, `ACCEPTANCE: pass`, `DISPUTES: -`, and `OPENED: -` with `audit.violations === 0` certifies convergence directly without forcing a redundant Judge. Emit `VERDICT: CONTINUE` (and list `OPENED:` / `DISPUTES:`) whenever any realistic defect or Actor/Critic dispute remains.
+An independent Critic (independent of every covering Actor under the committed `judgeIndependence` policy) emitting `VERDICT: PASS` or `CONVERGED`, `ACCEPTANCE: pass`, `DISPUTES: -`, and `OPENED: -` with `audit.violations === 0` certifies convergence directly without forcing a redundant Judge. Emit `VERDICT: CONTINUE` (and list `OPENED:` / `DISPUTES:`) whenever any realistic defect or Actor/Critic dispute remains.
 
 Then report: case count per surface and label; the flow and loss of each case; defect-class horizontal sweep coverage; the known limits (failures with no listed loss); strongest attacks and why; the held-out pass rate of the new batch on the code it attacked; test subtraction performed (files/lines deleted or merged and every retained invariant mapped); design gaps, each with the owner question and your recommendation; contradictions found in the documents.

@@ -1,10 +1,13 @@
 // P-0012, D-0060, design/mandatory-control-plane.md#4
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import test from "node:test";
+import { once } from "node:events";
+import { createServer } from "node:net";
+import { cancelCall, launchCall, preparedIn } from "../call.mjs";
 import { prepareWave, recordWave } from "../lib/dispatch.mjs";
 import { loadPlan, parsePlan, readyPlan, snapshot, validatePlan } from "../lib/plan.mjs";
 import { openWindow } from "../lib/window.mjs";
@@ -245,4 +248,121 @@ test("prepareWave and recordWave --integrate batch-prepare tasks, record by nonc
   const parsed = JSON.parse(cliCheck.stdout);
   assert.equal(parsed.prepared.length, 1);
   assert.equal(parsed.prepared[0].id, "judge-a");
+});
+
+// F-0027, D-0072
+function child(script, args, env, flags = []) {
+  const p = spawn(process.execPath, [...flags, join(scripts, script), ...args], { env, stdio: ["ignore", "pipe", "pipe", "ipc"] });
+  let out = "", err = "";
+  p.stdout.on("data", chunk => { out += chunk; });
+  p.stderr.on("data", chunk => { err += chunk; });
+  return { p, done: once(p, "close").then(([code]) => ({ code, out, err })) };
+}
+
+async function raceWorld() {
+  const s = await makeBatchWorld();
+  const config = join(s.records, "loop.json"), plan = "PL-0001";
+  const [critic, actor] = triad();
+  put(s.records, "plans/" + plan + ".md", planMd(plan, [
+    { ...actor, needs: [], files: ["src/[az].js"] },
+    { ...actor, id: "actor-b", handoff: "R-0002-actor-b", needs: [], files: ["src/b.js"] },
+    { ...critic, needs: ["actor-a", "actor-b"], reviews: ["actor-a", "actor-b"] },
+  ]));
+  commitAll(s.records, "parallel plan");
+  const env = isolatedEnv({ SELF_LOOP_OWNER_STORE: roomyStore() });
+  const args = name => [config, "actor", "--plan", plan, "--package", name, "--step", name, "--round", "2", "--render-task", "--prepare"];
+  const wave = ["prepare", "--config", config, "--plan", plan, "--wave", "0", "--json"];
+  const claims = () => JSON.parse(readFileSync(join(s.product, ".git/self-loop-writers/claims.json"), "utf8"));
+  return { ...s, config, env, args, wave, claims };
+}
+
+test("C8 concurrent direct and wave subprocesses grant one claim per package and cancellation permits retry", async t => {
+  const s = await raceWorld();
+  const barrier = put(s.dir, "barrier.mjs", 'process.send("ready"); await new Promise(resolve => process.once("message", resolve)); process.disconnect();');
+  const pair = [["call.mjs", s.args("actor-a")], ["dispatch.mjs", s.wave]].map(([script, args]) => child(script, args, s.env, ["--import", barrier]));
+  t.after(() => pair.forEach(c => c.p.kill()));
+  await Promise.all(pair.map(c => once(c.p, "message")));
+  pair.forEach(c => c.p.send("go"));
+  const [direct, wave] = await Promise.all(pair.map(c => c.done));
+  const live = preparedIn(s.cfg);
+  assert.deepEqual(live.map(w => w.step), ["actor-a", "actor-b"], JSON.stringify({ direct, wave }));
+  assert.equal(Number(direct.code === 0) + JSON.parse(wave.out).prepared.filter(p => p.id === "actor-a").length, 1);
+  assert.equal(s.claims().length, 2);
+  for (const w of live) assert.equal(cancelCall(s.cfg, w.ws, { reason: "finished test" }).code, 0);
+  assert.equal(s.claims().length, 0);
+  const retry = await child("call.mjs", s.args("actor-a"), s.env).done;
+  assert.equal(retry.code, 0, retry.err);
+  assert.notEqual(s.claims()[0].token.id, live[0].writer.id);
+});
+
+test("C8 LP holds a literal path at its verification barrier while non-overlapping calls can prepare", async t => {
+  const s = await raceWorld();
+  git(s.product, "checkout", "-q", "loop/s5");
+  put(s.product, "src/a.js", "export const a = 3;\n");
+  const server = createServer();
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const verify = put(s.dir, "verify.cjs", `require("node:net").connect(${server.address().port},"127.0.0.1").resume()`);
+  const patch = child("self-loop.mjs", ["patch", "--records", s.records, "--files", "src/a.js", "--reason", "update", "--verify", 'node "' + verify + '"'], s.env);
+  t.after(() => { server.close(); patch.p.kill(); });
+  const [session] = await Promise.race([once(server, "connection"), patch.done.then(r => [r])]);
+  assert.ok(session.end, JSON.stringify(session.err));
+  t.after(() => session.destroy());
+  const [blocked, free] = await Promise.all(["actor-a", "actor-b"].map(name => child("call.mjs", s.args(name), s.env).done));
+  session.end();
+  const result = await patch.done;
+  assert.equal(result.code, 0, result.err);
+  assert.equal(blocked.code, 7, blocked.err);
+  assert.match(blocked.err, /overlap.*LP-/);
+  assert.equal(free.code, 0, free.err);
+  assert.deepEqual(s.claims().map(c => c.binding.package), ["actor-b"]);
+});
+
+test("C7 old views and prepared Orca launches cannot cross a new global hold", async () => {
+  const s = await raceWorld();
+  s.cfg.agents.actor = { runner: "orca", provider: "claude", model: "m" };
+  const view = git(s.records, "rev-parse", "HEAD");
+  const opts = { step: "actor-a", round: 2, package: "actor-a", plan: "PL-0001", prepare: true, view };
+  const first = s.run("actor", opts);
+  assert.equal(first.code, 0, first.message);
+  const word = wordRow("W-abcdef1234", "Stop changing the product until the scope is clear.");
+  put(s.records, "owner/words.jsonl", JSON.stringify(word) + "\n");
+  commitAll(s.records, "new owner direction");
+  const stale = s.run("actor", { ...opts, step: "actor-b", package: "actor-b" });
+  let launches = 0;
+  const launch = launchCall(s.cfg, first.prepared.ws, { execFile() { launches++; } });
+  for (const r of [stale, launch]) {
+    assert.equal(r.code, 7, r.message);
+    assert.ok(r.message.includes(word.id), r.message);
+  }
+  assert.equal(launches, 0);
+  assert.equal(s.claims().length, 1);
+});
+
+test("C8 a killed preparation rolls back only before exposure and cannot displace a published attempt", async () => {
+  const s = await raceWorld();
+  const stop = put(s.dir, "stop.mjs", `
+    import fs from "node:fs";
+    import { syncBuiltinESMExports } from "node:module";
+    const write = fs.writeFileSync;
+    fs.writeFileSync = function (path, ...args) {
+      const result = write(path, ...args);
+      if (String(path).endsWith("/call.json.tmp")) process.kill(process.pid, "SIGKILL");
+      return result;
+    };
+    syncBuiltinESMExports();
+  `);
+  const args = s.args("actor-a");
+  const killed = await child("call.mjs", args, s.env, ["--import", stop]).done;
+  assert.equal(killed.code, null, killed.err);
+  const [aborted] = s.claims();
+  const next = await child("call.mjs", args, s.env).done;
+  assert.equal(next.code, 0, next.err);
+  const [published] = s.claims();
+  assert.notEqual(published.token.id, aborted.token.id);
+  const duplicate = await child("call.mjs", args, s.env).done;
+  assert.equal(duplicate.code, 7, duplicate.err);
+  assert.deepEqual(s.claims(), [published]);
+  assert.equal(cancelCall(s.cfg, published.binding.ws, { reason: "caller confirmed no launch" }).code, 0);
+  assert.deepEqual(s.claims(), []);
 });

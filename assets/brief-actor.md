@@ -6,7 +6,17 @@ change that cannot be justified from the requirements is overfitting, however ma
 on a case id, name, size or constant.
 
 ## What it must do
-<requirements digest with record IDs and pointers into the documents>
+Use the rendered `task.md`, its feature IDs and the admitted external contract. You own technical design and decomposition within the package. Explain any departure from nonbinding advice. Keep product writes inside both role ownership and active `files:`.
+
+### When the package needs more files
+
+Stop before touching them. Submit `out/report.md` and `out/scope-change.json` with exactly these fields.
+
+- `schema` = `self-loop-scope-change/v1`, `plan`, `planDigest` (SHA-256 of committed PL bytes), `package`, `handoff`, `base` (full starting product SHA).
+- `addFiles` lists distinct literal repo paths. Give a nonempty `basis` and concrete reference arrays `contracts`, `tests`, `consumers`.
+- `results` lists affected packages as `{package,status,basis}` with status `reusable`, `reference` or `redo`. Evidence determines actual reuse.
+
+An admitted `scopeFiles` ceiling permits a revision request only. The host archives your in-scope diff as deferred evidence, with no successful handoff or landing. Resume under a fresh rendered package after revision. Changed promises require renewed framing and admission.
 
 ## Deliverables (only the paths you own)
 - **Deep modules behind narrow public seams & vertical tracer-bullet slices (`F-0016`, `GLOSSARY.md`)**: organize implementation into deep modules with narrow, stable public seams encapsulating rich domain logic rather than shallow pass-through wrappers; define thresholds as rule data once; build vertical tracer-bullet slices end to end through real seams instead of wide horizontal scaffolding; write seam-first unit tests (assert observable behavior at exported/CLI seams and ban implementation-coupled line-count assertions or tautological mocks) alongside the scenario adapter (scripted fakes).
@@ -50,4 +60,4 @@ change is in the commit a later Judge or independent Critic certifies.
 
 ## Report (`out/report.md`)
 Optional first line `APPEAL: <finding, ...>` (see above; the Judge also arbitrates `DISPUTES:` from the Critic). Module map; **Horizontal Sweep** table (sibling consumers/state machines/variants grepped, status: fixed / already aligned / out-of-scope); constraint numbers; targeted test counts as you ran them (plus the staged host `suite-receipt.json` counts when present), and for each failure whether the case is unfair
-and why; what you deleted; open questions for the owner, each with your recommendation (the judge or the lead decides whether they reach the owner).
+and why; what you deleted; open questions for the owner, each with your recommendation for independent Reviewer or Judge assessment.

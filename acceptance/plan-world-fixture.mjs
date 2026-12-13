@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { json, jsonl, jsonOutput, output, put, status } from "./fixture.mjs";
+import { json, jsonl, jsonOutput, output, put, skill, status } from "./fixture.mjs";
 import { hostMeasurement, loopWorld, phase } from "./loop-world-fixture.mjs";
 import { now, seed, seeded, shift } from "./scenario.mjs";
 
@@ -120,7 +120,7 @@ export function mechanisms(t, { cadence, agents, owns } = {}) {
     }
     const task = put(p.workDir, `tasks/${item.handoff}.md`, taskText(item));
     return jsonOutput(w.run("call.mjs", [p.config, item.role, "--round", String(Number(round)), "--step", step,
-      "--plan", entry.planId, "--package", entry.pkgId, "--task", task, "--prepare"], { at: when }));
+      "--plan", entry.planId, "--package", entry.pkgId, "--task", task, "--prepare"], { at: when, extraEnv: host(room) }));
   };
   const record = (item, prepared, { start = at(40), end = start, when = end, terminal = "complete" } = {}) => {
     const { ws, wt, id, prompt } = prepared;
@@ -244,7 +244,7 @@ export function dispatchWorld(t) {
       assert.match(args, /\bcall\.mjs\b.*(?:^|\s)--prepare(?:\s|$)/);
       assert.ok(args.includes(p.config), args);
       const extra = planId && !args.includes("--plan") ? ` --plan ${planId} --package ${item.id}` : "";
-      const options = { cwd: p.records, at: atWhen, extraEnv: w.extraEnv };
+      const options = { cwd: p.records, at: atWhen, extraEnv: { ...w.extraEnv, ...hostMeasurement(w, room) } };
       const result = Array.isArray(command)
         ? w.runSuggested([...command, ...(planId && !command.includes("--plan") ? ["--plan", planId, "--package", item.id] : [])].map(arg => "'" + arg.replaceAll("'", "'\\''") + "'").join(" "), options)
         : w.runSuggested(command + extra, options);
@@ -256,7 +256,7 @@ export function dispatchWorld(t) {
     const task = put(p.workDir, `tasks/${item.handoff}.md`, taskText(item));
     const planArgs = planId && !/^judge-frame(?:-[a-z]+)*$/.test(step) ? ["--plan", planId, "--package", item.id] : [];
     return jsonOutput(w.run("call.mjs", [p.config, item.role, "--round", String(Number(round)), "--step", step,
-      ...planArgs, "--task", task, "--prepare"], { at: atWhen }));
+      ...planArgs, "--task", task, "--prepare"], { at: atWhen, extraEnv: hostMeasurement(w, room) }));
   };
   function record(item, prepared, { start = now, end = start, at: atWhen = end, terminal = "complete", publicReport = null } = {}) {
     const { ws, wt, id, prompt } = prepared;
@@ -326,4 +326,67 @@ export function refusal(result, diagnostic) {
   assert.ok(Number.isInteger(result.status) && result.status > 0, output(result));
   assert.doesNotMatch(output(result), /MODULE_NOT_FOUND|ERR_MODULE_NOT_FOUND|SyntaxError/);
   if (diagnostic) assert.match(output(result), diagnostic);
+}
+
+export const CERTIFIED_BRIEFS = Object.freeze({
+  shared: ["engines/shared.md", "brief-shared.md"],
+  critic: ["engines/critic.md", "brief-critic.md"],
+  actor: ["engines/actor.md", "brief-actor.md"],
+  judge: ["engines/judge.md", "brief-judge.md"],
+  reviewer: ["engines/frame-reviewer.md", "brief-frame-reviewer.md"],
+});
+
+export function installCertifiedEngines(records, configPath = join(records, "loop.json")) {
+  const cfg = JSON.parse(readFileSync(configPath, "utf8"));
+  cfg.briefs = {};
+  for (const [role, [dest, asset]] of Object.entries(CERTIFIED_BRIEFS)) {
+    put(records, dest, readFileSync(join(skill, "assets", asset), "utf8"));
+    cfg.briefs[role] = dest;
+  }
+  put(records, "loop.json", json(cfg));
+  return cfg.briefs;
+}
+
+export function sampleClaim(claimId, sourceRefs = ["D-0030"], extra = {}) {
+  return {
+    claimId, sourceRefs, necessity: `Deliver ${claimId}`, costOfInaction: "Stall", simplestAlternative: "Compile",
+    falsifier: "Missing proof", minVerification: "CLI acceptance", scope: "src/", externalContract: `CONTRACT_${claimId}`,
+    openValueQuestions: [], ...extra,
+  };
+}
+
+export function runAdmittedChain({ run, configPath, dir, round = 1, suffix = "auth", proposal, admit = ["C1"], revModel = "claude-opus-4-6", judgeModel = "gpt-5.4", providerMode = "generic", extraEnv = {}, onJudgePrepared = null }) {
+  const revStep = suffix ? `reviewer-frame-${suffix}` : "reviewer-frame", jStep = suffix ? `judge-frame-${suffix}` : "judge-frame";
+  const revPrep = jsonOutput(run("call.mjs", [configPath, "reviewer", "--round", String(round), "--step", revStep, "--render-task", "--prepare"], { extraEnv }));
+  put(revPrep.ws, "out/proposal.json", json(proposal));
+  put(revPrep.ws, "out/report.md", "Proposal.\n");
+  const revSid = `s-${round}-${revStep}`;
+  const revTr = providerMode === "generic"
+    ? put(dir, `${revSid}.jsonl`, jsonl({ role: "user", content: revPrep.prompt }, { role: "assistant", model: revModel, status: "complete", content: "Done." }))
+    : put(dir, `${revSid}.jsonl`, jsonl(
+      { timestamp: now, type: "user", sessionId: revSid, cwd: revPrep.ws, message: { role: "user", content: revPrep.prompt } },
+      { timestamp: now, type: "assistant", sessionId: revSid, message: { role: "assistant", model: revModel, content: [{ type: "text", text: "Done." }], stop_reason: "end_turn" } },
+    ));
+  const revRec = jsonOutput(run("call.mjs", [configPath, "record", "--ws", revPrep.ws, "--session", revSid, "--transcript", revTr], { extraEnv }));
+  const jPrep = jsonOutput(run("call.mjs", [configPath, "judge", "--round", String(round), "--step", jStep, "--proposal", revRec.id, "--render-task", "--prepare"], { extraEnv }));
+  if (onJudgePrepared) onJudgePrepared(jPrep);
+  const meta = JSON.parse(readFileSync(join(jPrep.ws, "call.json"), "utf8"));
+  put(jPrep.ws, "out/ruling.json", json({
+    schema: "self-loop-ruling/v1", proposalHandoff: revRec.id, proposalDigest: meta.proposalDigest, wordAssessments: [],
+    claimRulings: proposal.claims.map(c => ({ claimId: c.claimId, inference: admit.includes(c.claimId) ? "SOUND" : "UNSOUND", disposition: admit.includes(c.claimId) ? "KEEP" : "REJECT", basis: "Checked" })),
+    admittedClaimIds: admit,
+  }));
+  put(jPrep.ws, "out/report.md", "VERDICT: CONTINUE\n");
+  put(jPrep.ws, "out/public.md", "VERDICT: CONTINUE\n");
+  const jSid = `s-${round}-${jStep}`;
+  const jTr = providerMode === "generic"
+    ? put(dir, `${jSid}.jsonl`, jsonl({ role: "user", content: jPrep.prompt }, { role: "assistant", model: judgeModel, status: "complete", content: "Done." }))
+    : put(dir, `${jSid}.jsonl`, jsonl(
+      { timestamp: now, type: "session_meta", payload: { cwd: jPrep.ws, id: jSid } },
+      { timestamp: now, type: "turn_context", payload: { model: judgeModel } },
+      { timestamp: now, type: "event_msg", payload: { type: "user_message", message: jPrep.prompt } },
+      { timestamp: now, type: "event_msg", payload: { type: "task_complete" } },
+    ));
+  const jRec = jsonOutput(run("call.mjs", [configPath, "record", "--ws", jPrep.ws, "--session", jSid, "--transcript", jTr], { extraEnv }));
+  return { revPrep, revRec, jPrep, jRec };
 }

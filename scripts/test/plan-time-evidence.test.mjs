@@ -124,7 +124,7 @@ test("scope validates closure, optional tokens, and refuses unauthorized or nati
 
 function positiveEvidence(t, {
   mode = "external", at = "2026-11-22T11:50:00Z", event = true, mutate = () => {}, regression = false,
-  conflict = false, forecast = null, patchPlan = () => {}, patchScope = () => {},
+  conflict = false, forecast = null, patchPlan = () => {}, patchScope = () => {}, beforePlan = () => {},
   requireChecks = ["actions/linux"], candidateDest = { host: "github.com", repository: "synthetic/product" }, ciReceipt = null,
 } = {}) {
   const f = fixture(t), product = fixture(t);
@@ -155,6 +155,7 @@ function positiveEvidence(t, {
   }
   const actorIds = plan.packages.map(p => p.id);
   plan.packages.push(mkPkg("cr", "critic", "R-0001-critic-cr", actorIds, { reviews: actorIds, files: ["test/cr.test.mjs"] }), mkPkg("j", "judge", "R-0001-judge", ["cr"]));
+  beforePlan(f);
   patchPlan(plan);
   f.put("plans/PL-0001.md", plan);
   const basedOn = f.commit(), planRef = f.ref("plans/PL-0001.md", basedOn), counts = { scope: 0, release: 0, event: 0 }, ledgerRows = [];
@@ -353,4 +354,34 @@ test("PLB-15: scope and forecast verification resolve same-plan handoff aliases 
   });
   assert.deepEqual([cyclic.scope.verification, cyclic.view.forecast.releaseEta.evidenceStatus], ["unverified", "unverified"]);
   assert.match(cyclic.result.findings.join("\n"), /invalid execution plan\/contract/);
+});
+
+test("old scope validation and positive release operands survive activation, later debt, replacement plan and answer changes", t => {
+  const { f, args, result } = positiveEvidence(t, { forecast: { packages: ["restart"] } });
+  assert.equal(result.releases[0].verification, "verified");
+  const product = initGitRepo({ README: "product" }, { t });
+  const authorityCut = { schema: "self-loop-authority/v1", records: args.stateAtQ.revision, product: git(product, "rev-parse", "HEAD") };
+  f.put("loop.json", { product, authorityCut });
+  f.commit();
+  f.put("owner/words.jsonl", JSON.stringify({ id: "W-1111111111", text: "Review release criteria" }) + "\n");
+  f.put("owner/answers.jsonl", JSON.stringify({ batch: "B-0001", time: args.now, words: "changed" }) + "\n");
+  f.put("plans/PL-0002.md", { ...args.plan, id: "PL-0002", supersedes: args.plan.id });
+  const later = f.commit();
+  assert.deepEqual(evaluateTimeEvidence(args), result);
+  const latest = evaluateTimeEvidence({ ...args, stateAtQ: { ...args.stateAtQ, revision: later } });
+  assert.deepEqual(latest.releases, result.releases);
+  assert.deepEqual(latest.scopeByObservation, result.scopeByObservation);
+});
+
+test("an unresolved owner word at the binding cut invalidates the scope even if absent at query time", t => {
+  const { f, args, forecastPath } = positiveEvidence(t, {
+    forecast: { packages: ["restart"] },
+    beforePlan: f => f.put("owner/words.jsonl", JSON.stringify({ id: "W-1111111111", text: "Review release criteria" }) + "\n"),
+  });
+  f.git("rm", "owner/words.jsonl");
+  const revision = f.commit();
+  const replay = evaluateTimeEvidence({ ...args, stateAtQ: { records: f.repo, revision } });
+  assert.equal(replay.scopeByObservation[forecastPath].verification, "unverified");
+  assert.deepEqual(replay.releaseEvidence, []);
+  assert.match(loadForecastHistory(f.repo, revision, args.plan.id).errors.join(), /W-1111111111/);
 });

@@ -1,9 +1,10 @@
 // P-0012, D-0059, D-0060, D-0063, D-0064, D-0066, F-0024, design/parallel-dispatch.md#1, design/mandatory-control-plane.md#4, design/dispatch.md#file-ownership
-import { spawnSync } from "node:child_process";
+import { isDeepStrictEqual as same } from "node:util";
+import { integrateWave, integratesHandoff, writerBranch, dispatchAuthority, packageHolds, scopeDeferrals } from "./dispatch-integration.mjs";
 import { existsSync, readFileSync } from "node:fs";
 import { resolvePackageTask } from "./task-render.mjs";
 import { call, EXIT, preparedIn, recordCall, Stop } from "../call.mjs";
-import { batchesFrom } from "../decisions.mjs";
+
 import { buildImportGraph } from "./arch-facts.mjs";
 import { withVerifiedArchivedHistory } from "./ci.mjs";
 import { node as nodeCommand } from "./commands.mjs";
@@ -17,14 +18,14 @@ import { canonical } from "./path-canonical.mjs";
 import { isPreparedRunner, resolveAdapter } from "./paseo.mjs";
 import {
   criticCausalBase, HANDOFF_ID, isCodeJudge, judgeJoinProblems,
-  loadPlan, packageOrder, PLAN_ID, planCallCommand, planContext, planPackageMap, plansFrom,
+  loadPlan, planBatches, PLAN_ID, planCallCommand, planContext, planPackageMap, plansFrom,
   readPlanWindow, readyPlan, recordPath, reviewCoverage, snapshot,
 } from "./plan.mjs";
 import { fileOverlap, globMatch } from "./plan-globs.mjs";
 import { hostLoad, resolveOwnerStore } from "./registry.mjs";
 import { childIdentity, findTranscripts, preparationFile, resolveChildSession, transcriptEvents } from "./paseo-child.mjs";
 
-export { readPlanWindow, reviewCoverage };
+export { integrateWave, readPlanWindow, reviewCoverage };
 
 const CONTRACT_PTR_RE = /(?:D|F|P)-\d{4}|R-\d{4}-judge(?:-[a-z]+)*|design\/[a-z0-9._-]+\.md(?:#\S+)?/gi;
 const isWriterPkg = p => Boolean(p && (p.role === "actor" || (p.role === "critic" && (p.files ?? []).length > 0)));
@@ -128,7 +129,15 @@ export function computeDispatchPlan({ state, plan, context, ready = null, produc
   const analysisBase = base ?? (gitOk(repo, "rev-parse", "--verify", "--quiet", `${ctx.cfg.branch ?? "HEAD"}^{commit}`)
     ? git(repo, "rev-parse", `${ctx.cfg.branch ?? "HEAD"}^{commit}`)
     : git(repo, "rev-parse", "HEAD"));
-  const resolvedReady = ready ?? readyPlan(state, plan, { context: ctx, host: resolvedHost, base, window: win, now });
+  const initial = ready ?? readyPlan(state, plan, { context: ctx, host: resolvedHost, base, window: win, now });
+  const pending = scopeDeferrals(state, plan);
+  const resolvedReady = { packages: initial.packages.map(row => {
+    const request = pending.get(row.id);
+    if (!request) return row;
+    const { command, ...rest } = row;
+    return { ...rest, status: "waiting", idle: false, holds: [...row.holds,
+      { kind: "scope-change", target: request.path, release: request.command }] };
+  }) };
   const decoupling = analyzeDecoupling({ plan, product: repo, base: analysisBase, state });
   const coverage = reviewCoverage(plan, { window: win });
   const waveMap = computeWaves(plan);
@@ -207,14 +216,14 @@ export function computeDispatchPlan({ state, plan, context, ready = null, produc
 }
 
 // P-0012, D-0059, design/parallel-dispatch.md#4
-export function validateDispatchCall({ cfg, state, planId, packageId, role, step, round, base, prepared, window = null }) {
+export function validateDispatchCall({ cfg, state, planId, packageId, role, step, round, base, prepared, window = null, renewing = false, host = null }) {
   const failEarly = msg => ({ ok: false, errors: [msg], plan: null, pkg: null, peerFiles: [], scopeFiles: [] });
   if (!PLAN_ID.test(planId ?? "") || !state.files.has(`plans/${planId}.md`)) return failEarly(`G1 missing committed plan ${planId}`);
   let plan, allPlans;
   try { plan = loadPlan(state, planId); allPlans = plansFrom(state); } catch (e) { return failEarly(`G1 invalid plan ${planId}: ${e.message}`); }
   const errors = [];
   if (plan.phase !== cfg.phase) errors.push(`G1 plan ${plan.id} phase ${plan.phase} does not match config phase ${cfg.phase}`);
-  if (allPlans.some(p => p.supersedes === plan.id)) errors.push(`G1 plan ${plan.id} is superseded; use the current plan`);
+
   const pkg = plan.packages.find(p => p.id === packageId) ?? null;
   if (!pkg) return { ok: false, errors: [...errors, `G1 package ${packageId} does not exist in ${plan.id}`], plan, pkg: null, peerFiles: [], scopeFiles: [] };
   const expectedId = idOf(round, step);
@@ -224,11 +233,37 @@ export function validateDispatchCall({ cfg, state, planId, packageId, role, step
   const phaseHandoffs = handoffsOf(state, cfg.phase);
   const completed = new Set(phaseHandoffs.map(h => h.id));
   const byRef = planPackageMap(plan);
-  const batches = batchesFrom([...state.files], state.read);
+  let current = plan;
+  try {
+    const seen = new Set();
+    for (;;) {
+      const next = allPlans.filter(p => p.supersedes === current.id);
+      if (!next.length) break;
+      if (!renewing || next.length !== 1 || seen.has(current.id) || !next[0]["scope-change"]
+          || !same(next[0].packages.find(p => p.id === packageId), pkg))
+        return failEarly("G1 plan " + plan.id + " is superseded; use the current plan");
+      seen.add(current.id);
+      current = loadPlan(state, next[0].id);
+      dispatchAuthority(cfg, state, current, base);
+    }
+    dispatchAuthority(cfg, state, plan, base);
+    errors.push(...packageHolds(state, current, pkg));
+    if (host) {
+      const context = { cfg, plans: allPlans, handoffs: phaseHandoffs, trajectory: [], prepared: prepared ?? [] };
+      const row = readyPlan(state, current, { context, base, window, host }).packages.find(r => r.id === packageId);
+      for (const h of row.holds) if (["settings", "hold", "attempt"].includes(h.kind))
+        errors.push("G6 " + h.kind + ": " + h.target + " " + h.release);
+    }
+  } catch (error) { errors.push("G1 " + error.message); }
+  if (completed.has(expectedId)) errors.push("G1 already recorded " + expectedId);
+  if (host && prepared?.some(w => w.liveWorkspace && w.id === expectedId)) errors.push("G3 already prepared " + expectedId);
+  const batches = planBatches(state);
   for (const need of pkg.needs ?? []) {
     const dep = byRef.get(need);
     if (dep) {
       if (!completed.has(dep.handoff)) errors.push(`G2 unmet dependency ${dep.id} (${dep.handoff}) has no recorded handoff`);
+    } else if (HANDOFF_ID.test(need) && !completed.has(need)) {
+      errors.push("G2 unmet handoff dependency " + need);
     } else if (/^B-\d{4}$/.test(need) && !batches.find(b => b.id === need)?.answered) {
       errors.push(`G2 unmet owner batch ${need} is not answered`);
     }
@@ -283,85 +318,15 @@ export function validateDispatchCall({ cfg, state, planId, packageId, role, step
     }
   }
 
-  const peerFiles = [...new Set(plan.packages.filter(p => p.id !== pkg.id).flatMap(p => p.files ?? []))];
+  const peerFiles = [...new Set(current.packages.filter(p => p.id !== pkg.id).flatMap(p => p.files ?? []))];
   return { ok: errors.length === 0, errors, plan, pkg, peerFiles, scopeFiles };
-}
-
-function writerBranch(cfg) {
-  const hasBranch = Boolean(cfg.branch && gitOk(cfg.product, "show-ref", "--verify", "--quiet", `refs/heads/${cfg.branch}`));
-  const branchRef = hasBranch && !(cfg.protected ?? []).includes(cfg.branch) ? cfg.branch : null;
-  const branchHead = branchRef ? git(cfg.product, "rev-parse", `refs/heads/${branchRef}`) : null;
-  const refHead = branchHead ?? (hasBranch ? git(cfg.product, "rev-parse", `refs/heads/${cfg.branch}`)
-    : gitOk(cfg.product, "rev-parse", "--verify", "--quiet", "HEAD^{commit}") ? git(cfg.product, "rev-parse", "HEAD^{commit}") : null);
-  return { branchRef, branchHead, refHead };
-}
-const integratesHandoff = (repo, pkg, h, refHead) => Boolean(h?.product?.commit
-  && (h.product.commit !== h.product.base || (pkg.role === "actor" && refHead && !isAncestorFast(repo, h.product.commit, refHead))));
-
-// P-0012, D-0059, design/parallel-dispatch.md#4
-export function integrateWave({ cfg, state, plan, wave = null, apply = false }) {
-  const waveMap = computeWaves(plan);
-  const planWriters = plan.packages.filter(p => isWriterPkg(p) && (wave === null || waveMap.get(p.id) === wave));
-  if (!planWriters.length) return { ok: false, conflicts: [], message: `no writer packages in ${plan.id}${wave !== null ? ` wave ${wave}` : ""}` };
-  const handoffById = new Map(handoffsOf(state, plan.phase).map(h => [h.id, h]));
-  if (wave !== null) {
-    const missing = planWriters.filter(p => !handoffById.has(p.handoff)).map(p => `${p.id} (${p.handoff})`);
-    if (missing.length) return { ok: false, conflicts: [], message: `wave ${wave} is incomplete; missing handoff(s): ${missing.join(", ")}` };
-  }
-  const { branchRef, branchHead, refHead } = writerBranch(cfg);
-  const landed = planWriters.flatMap(p => {
-    const h = handoffById.get(p.handoff);
-    if (!integratesHandoff(cfg.product, p, h, refHead)) return [];
-    const files = h.product.commit === h.product.base ? [] : git(cfg.product, "diff", "--name-only", `${h.product.base}..${h.product.commit}`).split("\n").filter(Boolean);
-    return [{ id: p.id, role: p.role, handoff: h.id, wave: waveMap.get(p.id), base: h.product.base, commit: h.product.commit, files }];
-  });
-  if (!landed.length) return { ok: false, conflicts: [], message: `no landed writer commits to integrate for ${plan.id}${wave !== null ? ` wave ${wave}` : ""}` };
-  const { ordered } = packageOrder(plan);
-  const conflicts = [];
-  for (let i = 0; i < landed.length; i++) {
-    const aSet = new Set(landed[i].files);
-    for (let j = i + 1; j < landed.length; j++) {
-      if (ordered(landed[i].id, landed[j].id) && (
-        isAncestorFast(cfg.product, landed[i].commit, landed[j].commit)
-        || isAncestorFast(cfg.product, landed[j].commit, landed[i].commit)
-      )) continue;
-      const shared = landed[j].files.filter(f => aSet.has(f));
-      if (shared.length) conflicts.push({ left: landed[i].id, right: landed[j].id, files: shared });
-    }
-  }
-  if (conflicts.length) {
-    return { ok: false, disjoint: false, conflicts, commits: landed, message: `overlapping modified files across wave actors: ${conflicts.map(c => `${c.left}/${c.right}: ${c.files.join(", ")}`).join("; ")}` };
-  }
-  const actorCommits = branchHead ? [] : planWriters.filter(p => p.role === "actor").map(p => handoffById.get(p.handoff)?.product?.commit).filter(Boolean);
-  const candidates = [...new Set([...(branchHead ? [branchHead] : []), ...landed.map(a => a.commit), ...actorCommits])];
-  const independent = candidates.length > 1 ? git(cfg.product, "merge-base", "--independent", ...candidates).split("\n").filter(Boolean) : candidates;
-  const parents = branchHead && independent.includes(branchHead) ? [branchHead, ...independent.filter(sha => sha !== branchHead)] : independent;
-
-  let acc = parents[0], mergedTree = git(cfg.product, "rev-parse", `${acc}^{tree}`);
-  for (let i = 1; i < parents.length; i++) {
-    const res = spawnSync("git", ["-C", cfg.product, "merge-tree", "--write-tree", "--name-only", acc, parents[i]], { encoding: "utf8" });
-    if (res.status !== 0) {
-      const lines = (res.stdout ?? "").split("\n");
-      const conflictFiles = lines.slice(1, lines.indexOf("") > 0 ? lines.indexOf("") : lines.length).filter(Boolean);
-      return { ok: false, disjoint: true, conflicts: conflictFiles.map(file => ({ file })), commits: landed, message: `git merge-tree conflict integrating ${parents[i].slice(0, 12)}: ${(res.stderr || res.stdout || "merge conflict").trim()}` };
-    }
-    mergedTree = res.stdout.trim().split("\n")[0];
-    if (i + 1 < parents.length) acc = git(cfg.product, "commit-tree", mergedTree, "-p", acc, "-p", parents[i], "-m", "self-loop: merge-tree fold");
-  }
-
-  const base = branchHead ?? landed[0].base;
-  if (!apply) return { ok: true, dryRun: true, base, commits: landed, parents, mergedTree, disjoint: true };
-  const commit = parents.length === 1 ? parents[0]
-    : git(cfg.product, "commit-tree", mergedTree, ...parents.flatMap(p => ["-p", p]), "-m", `self-loop: integrate ${plan.id}${wave !== null ? ` wave ${wave}` : ""} (${landed.map(a => a.id).join(", ")})`);
-  if (branchRef && branchHead !== commit && !gitOk(cfg.product, "update-ref", `refs/heads/${branchRef}`, commit, branchHead)) {
-    return { ok: false, conflicts: [], message: `branch ${branchRef} moved concurrently while integrating ${plan.id}` };
-  }
-  return { ok: true, dryRun: false, base, commit, parents, mergedTree, branch: branchRef, commits: landed, disjoint: true };
 }
 
 // P-0012, D-0059, design/parallel-dispatch.md#5
 export function renderDispatchLines(dp) {
   const lines = [`Plan ${dp.plan} (${dp.scope}) · review topology: ${dp.coverage.topology} · decoupled pairs: ${dp.decoupling.decoupledCount}, undeclared-coupled: ${dp.decoupling.undeclaredCoupled.length}, write-coupled: ${dp.decoupling.writeCoupled.length}`];
+  for (const row of dp.packages) for (const hold of row.holds ?? [])
+    if (hold.kind === "scope-change") lines.push("Deferred " + row.id + " " + hold.release);
   if (dp.parallelBatch.actors.length) {
     lines.push(`Parallel actor batch (${dp.parallelBatch.actors.length}): ${dp.parallelBatch.actors.map(a => `${a.id}[w${a.wave}]`).join(", ")}`, ...dp.parallelBatch.actors.map(a => `  ${a.command}`));
   }
@@ -386,25 +351,38 @@ export function prepareWave({ cfg, state, plan, context = null, wave = null, bas
     .filter(r => r.status === "ready" || (r.status === "waiting" && r.holds.length > 0 && r.holds.every(h => h.kind === "task")))
     .filter(r => wave === null || waveMap.get(r.id) === wave)
     .sort((a, b) => waveMap.get(a.id) - waveMap.get(b.id));
-  const prepared = [], errors = [];
+  const prepared = [], deferred = [], errors = [];
+  const pending = scopeDeferrals(state, plan);
+  if (!eligible.length) for (const row of ready.packages) {
+    if (row.status !== "waiting" || wave !== null && waveMap.get(row.id) !== wave) continue;
+    const word = row.holds.find(h => h.kind === "word");
+    if (word) errors.push({ id: row.id, handoff: row.handoff, role: row.role, code: EXIT.records, message: word.release });
+  }
   for (const row of eligible) {
     const pkg = pkgById.get(row.id), [, round, role, suffix] = HANDOFF_ID.exec(pkg.handoff);
+    if (pending.has(pkg.id)) {
+      deferred.push({ id: pkg.id, handoff: pkg.handoff, ...pending.get(pkg.id) });
+      continue;
+    }
     let callBase = base ?? (role === "judge" ? resolvedBase : null) ?? undefined;
     if (role === "critic") {
       const cb = criticCausalBase(plan, pkg, { repo: cfg.product, handoffs: phaseHandoffs, base: base ?? resolvedBase });
       if (!base && !cb.ok) { errors.push({ id: pkg.id, handoff: pkg.handoff, role, code: 1, message: cb.detail }); continue; }
       callBase = base ?? (cb.pinned ? cb.base : null) ?? undefined;
     }
-    const { task, taskFile } = resolvePackageTask({ cfg, state, plan, pkg, materialize: true });
+    let task, taskFile;
+    try { ({ task, taskFile } = resolvePackageTask({ cfg, state, plan, pkg, materialize: true })); }
+    catch (e) { errors.push({ id: pkg.id, handoff: pkg.handoff, role, code: EXIT.records, message: e.message }); continue; }
     const res = call(cfg, role, {
       round: Number(round), step: role + suffix, task,
       base: callBase, prepare: isPreparedRunner(cfg.agents[role]?.runner), plan: plan.id, package: pkg.id,
     }, { log });
-    if (res.code !== 0) errors.push({ id: pkg.id, handoff: pkg.handoff, role, code: res.code, message: res.message });
+    if (res.deferred) deferred.push({ id: pkg.id, handoff: pkg.handoff, ...res.deferred });
+    else if (res.code !== 0) errors.push({ id: pkg.id, handoff: pkg.handoff, role, code: res.code, message: res.message });
     else if (res.prepared) prepared.push({ ...res.prepared, id: pkg.id, handoff: pkg.handoff, role, wave: waveMap.get(pkg.id), taskFile });
     else prepared.push({ id: pkg.id, handoff: pkg.handoff, role, wave: waveMap.get(pkg.id), ws: res.ws ?? null, handoffRecord: res.handoff ?? null, taskFile });
   }
-  return { ok: errors.length === 0, plan: plan.id, wave, prepared, errors };
+  return { ok: errors.length === 0, plan: plan.id, wave, prepared, deferred, errors };
 }
 
 // D-0060, R-0019-reviewer-architecture, design/mandatory-control-plane.md#4
@@ -416,7 +394,7 @@ export function recordWave({ cfg, state, plan, wave = null, integrate = false, l
     const pkg = (w.dispatch?.plan === plan.id && byRef.get(w.dispatch.package)) || (!w.dispatch && byRef.get(w.id)) || null;
     return Boolean(pkg && (wave === null || waveMap.get(pkg.id) === wave));
   });
-  const recorded = [], pending = [], errors = [];
+  const recorded = [], pending = [], deferred = [], errors = [];
   for (const w of candidates) {
     const pkg = byRef.get(w.dispatch?.package) ?? byRef.get(w.id), provider = w.agent?.provider;
     if (!provider) { errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, code: 1, message: `prepared call has no ${w.agent?.runner ?? "paseo"} provider` }); continue; }
@@ -427,7 +405,8 @@ export function recordWave({ cfg, state, plan, wave = null, integrate = false, l
     const res = recordCall(cfg, w.ws, orca ? { log } : { session: matches[0].session, transcript: matches[0].file, log });
     const session = orca ? res.handoff?.agent?.session ?? null : matches[0].session;
     if (res.code === 0) recorded.push({ id: pkg.id, handoff: w.id, role: pkg.role, wave: waveMap.get(pkg.id), ws: w.ws, session, handoffRecord: res.handoff });
-    else if (orca && [EXIT.gate, EXIT.failure].includes(res.code)) pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, reason: res.message });
+    else if (res.deferred) deferred.push({ id: pkg.id, handoff: w.id, ws: w.ws, ...res.deferred });
+    else if (orca && [EXIT.gate, EXIT.failure].includes(res.code) && preparedIn(cfg).some(active => active.ws === w.ws && active.liveWorkspace)) pending.push({ id: pkg.id, handoff: w.id, ws: w.ws, reason: res.message });
     else errors.push({ id: pkg.id, handoff: w.id, ws: w.ws, session, code: res.code, message: res.message });
   }
   let integration = null;
@@ -443,7 +422,7 @@ export function recordWave({ cfg, state, plan, wave = null, integrate = false, l
       if (!integration.ok) errors.push({ id: "integrate", handoff: null, code: 1, message: integration.message });
     }
   }
-  return { ok: errors.length === 0, plan: plan.id, wave, recorded, pending, errors, ...(integration ? { integration } : {}) };
+  return { ok: errors.length === 0, plan: plan.id, wave, recorded, pending, deferred, errors, ...(integration ? { integration } : {}) };
 }
 
 // F-0024, D-0060, R-0067-judge-frame-orca, design/orca-launch.md#record-gate

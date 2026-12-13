@@ -25,9 +25,12 @@ import {
   wordId,
   WORDS,
 } from "./owner-words-core.mjs";
-import { appendJsonLines, commitRecords, recordsSnapshot } from "./records-commit.mjs";
+import { appendWords, parseWords } from "./owner-capture.mjs";
+import { recordsSnapshot } from "./records-commit.mjs";
 
 export {
+  appendWords,
+  parseWords,
   captureOwnerText,
   isRoutineCheckInCandidate,
   isSubstantiveOwnerWord,
@@ -400,8 +403,6 @@ export function syncClaudePromptSession(records, projects, input) {
   return syncPromptSession("claude", records, projects, input);
 }
 
-export const parseWords = text => text.split("\n").filter(Boolean).map(l => JSON.parse(l));
-
 export const CLASSES = ["direction", "answer", "routine", "not-owner"];
 export const LINKS = { direction: { flag: "intervention", pattern: /^I-\d{4}$/, form: "I-NNNN" },
   answer: { flag: "batch", pattern: /^B-\d{4}$/, form: "B-NNNN" } };
@@ -425,28 +426,6 @@ export function wordClasses(marks) {
 }
 
 export const committedWords = records => parseWords(recordsSnapshot(records).read(WORDS));
-
-export function appendWords(records, words, { message = null, attempts = 5 } = {}) {
-  const { commit, value: added } = commitRecords(records, ({ read, add }) => {
-    const old = read(WORDS);
-    const known = new Map(parseWords(old).map(w => [w.id, w]));
-    const fresh = [];
-    for (const word of words) {
-      if (known.has(word.id)) continue;
-      const matches = (id, text) => {
-        const prior = known.get(id);
-        return prior && !prior.event && prior.source === word.source && prior.session === word.session
-          && prior.text === text && Math.abs(Date.parse(prior.time) - Date.parse(word.time)) <= 2_000;
-      };
-      if (matches(word.legacyId, word.text) || matches(word.trimmedId, word.text.trim())) continue;
-      known.set(word.id, word);
-      fresh.push(word);
-    }
-    if (fresh.length) add(WORDS, appendJsonLines(old, fresh));
-    return { message: message ?? `owner: record ${fresh.length} word(s) verbatim`, value: fresh.length };
-  }, { attempts });
-  return { added, commit };
-}
 
 const QUOTE_RECORD_RE = /^(?:purpose\/(P-\d{4})|decisions\/(D-\d{4})|interventions\/(I-\d{4})|blueprint\/(F-\d{4}))\.md$/;
 const WORD_CITE_RE = /(?<![\w-])W-[0-9a-zA-Z]+(?![\w-])/g;

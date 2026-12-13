@@ -15,7 +15,7 @@ import {
 import { citedPredicates, cliClock, createPredicates, firstParentHistory, measuresLines, predicateContext, predicateReplay, queryClock, timeLines } from "../lib/predicate-replay.mjs";
 import { pruneAndCompactRecords } from "../lib/records-prune.mjs";
 import { recordsSnapshot } from "../lib/records-commit.mjs";
-import { commitAll, git, makeHandoff, repo, roomyStore, runNode, scripts, setup, temp, writeFiles } from "./helpers.mjs";
+import { commitAll, git, initGitRepo, makeHandoff, repo, roomyStore, runNode, scripts, setup, sha256, temp, writeFiles } from "./helpers.mjs";
 
 const HOST_OK = { admits: true, over: [] };
 const DEFAULT_AGENTS = { actor: { runner: "paseo" }, critic: { runner: "paseo" }, judge: { runner: "paseo" } };
@@ -448,4 +448,41 @@ test("F-0022: unified recordsSnapshot batches lazy/eager reads, supports tree SH
   assert.throws(() => recordsSnapshot(r, tree, { commit: true }));
   const entrySnap = recordsSnapshot(r, null, { entries: [{ path: "decisions/D-0001.md", sha: snap.shas.get("decisions/D-0001.md") }] });
   assert.deepEqual([entrySnap.head, [...entrySnap.files], entrySnap.read("decisions/D-0001.md")], [null, ["decisions/D-0001.md"], "# D-0001\n"]);
+});
+
+test("verified batch completion releases the dependency and stops owner waiting only at the last required item", t => {
+  const product = initGitRepo({ README: "product" }, { t }), phase = "v1";
+  const file = "evidence/0001/reviewer-frame-1/out/decisions.json";
+  const body = JSON.stringify({ questions: ["Start?", "Publish?"].map(question => ({ question, options: ["yes", "no"], recommendation: "yes" })) });
+  const records = initGitRepo({ "loop.json": { phase, product } }, { t });
+  const h = makeHandoff({ role: "reviewer", step: "reviewer-frame", view: snapshot(records).head, exit: 0,
+    artifacts: [{ path: file, sha256: sha256(body), schema: "self-loop-decisions/v1" }] });
+  h.files.push(file);
+  const save = data => { writeFiles(records, data); return commitAll(records); };
+  const previous = save({ [file]: body, [h.record]: "# " + h.id, "metrics/handoffs.jsonl": JSON.stringify(h) + "\n" });
+  save({ "loop.json": { phase, product, authorityCut: { schema: "self-loop-authority/v1", records: previous, product: git(product, "rev-parse", "HEAD") } } });
+  function run(verb, ...args) {
+    const r = runNode("decisions.mjs", [verb, "--records", records, ...args]);
+    assert.equal(r.status, 0, r.stderr);
+    commitAll(records);
+    return r.stdout;
+  }
+  run("send", "--from", h.id, "--phase", phase, "--file", join(records, file));
+  const batch = "B-0001", pl = withTasks(plan([pkg("work", { needs: [batch], release: batch })]));
+  const answer = n => {
+    const id = "W-000000000" + n, text = batch + ": " + n + ". yes", time = "2030-01-01T00:00:00Z";
+    const row = { id, text, time, source: "claude", session: "human", sha256: sha256(text) };
+    save({ "owner/words.jsonl": snapshot(records).read("owner/words.jsonl") + JSON.stringify(row) + "\n" });
+    return JSON.parse(run("answer", "--batch", batch, "--word", id));
+  };
+  answer(1);
+  const partial = snapshot(records);
+  const ready = s => readyPlan(s, pl, { context: ctxFor([pl]), host: HOST_OK });
+  assert.equal(ready(partial).packages[0].holds.some(h => h.kind === "batch"), true);
+  assert.equal(measurePlan(partial, pl).ownerWaiting.intervals[0].open, true);
+  const last = answer(2), complete = snapshot(records);
+  assert.deepEqual(ready(complete).ready, ["work"]);
+  assert.equal(measurePlan(complete, pl).ownerWaiting.intervals[0].to, new Date(last.time).toISOString());
+  assert.equal(releaseOf(batch, { state: complete }).met, true);
+  assert.equal(releaseOf(batch, { state: partial }).met, false);
 });

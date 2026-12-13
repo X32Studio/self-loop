@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { check } from "../records-check.mjs";
+import { initEngines } from "./engine-sync.mjs";
 import { UsageError } from "./args.mjs";
 import { ensureExcludeEntry, ensureGitignoreEntry, gitIgnoreTarget, gitTopLevel, isGitIgnored, isPathTracked } from "./git-exclude.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
@@ -240,13 +241,7 @@ function buildLoopConfig({ productField, branch, protectedBranches, workDir, pre
     phase: "v1",
     ...(preset.judgeIndependence ? { judgeIndependence: preset.judgeIndependence } : {}),
     purpose: [],
-    briefs: {
-      shared: "engines/shared.md",
-      critic: "engines/critic.md",
-      actor: "engines/actor.md",
-      judge: "engines/judge.md",
-      reviewer: "engines/frame-reviewer.md",
-    },
+    briefs: {},
     owns: {
       critic: [],
       actor: ["GLOSSARY.md", "EXPERIENCE.md", "docs/MONO.md", "docs/architecture.drawio"],
@@ -435,6 +430,7 @@ export function initLoop({
     const workDir = defaultWorkDir(home, productName, recordsDir);
     const recordsCfg = buildRecordsConfig();
     const loopCfg = buildLoopConfig({ productField, branch: resolvedBranch, protectedBranches, workDir, preset });
+    const engines = initEngines(recordsDir, productRoot, loopCfg);
     const readme = `# ${productName} self-loop records\n\nManaged loop records for \`${productName}\` (\`RECORDS.md\` layout).\n`;
     const recordsIgnore = ".DS_Store\n*.tmp\n";
 
@@ -444,7 +440,7 @@ export function initLoop({
     writeFileSync(join(recordsDir, ".gitignore"), recordsIgnore);
     installRecordsPreCommitHook(recordsDir);
 
-    const initialFiles = ["README.md", "records.json", LOOP, ".gitignore", ".githooks/pre-commit"];
+    const initialFiles = [...engines, "README.md", "records.json", LOOP, ".gitignore", ".githooks/pre-commit"];
     git(recordsDir, "add", "--", ...initialFiles);
     const checked = check(recordsDir, { config: recordsCfg, write: true });
     if (checked.failures.length) {

@@ -145,7 +145,7 @@ function verifyEvidence({ records, head, files, read, open, commit, handoffs, ro
           targetCommit: commit, targetRuling: judgeRuling, judge, judges, critics, actors,
           rows: phaseRows, allHandoffs: handoffs, allRows: rows,
         });
-        if (!cov.actors.length) judgeFailure = `window ${open.id} cannot close verified: no committed actor hand-off in ${HANDOFFS} covering ${commit}`;
+        if (!cov.actors.length && !cov.patchWave) judgeFailure = `window ${open.id} cannot close verified: no committed actor hand-off in ${HANDOFFS} covering ${commit}`;
         else if (cov.problem) judgeFailure = `window ${open.id} cannot close verified: judge/actor independence failed (${cov.problem})`;
         else activeRuling = judgeRuling;
       }
@@ -194,7 +194,7 @@ function verifyEvidence({ records, head, files, read, open, commit, handoffs, ro
         targetCommit: commit, targetRuling: criticRow, judge: ch, judges, critics, actors,
         rows: phaseRows, allHandoffs: handoffs, allRows: rows,
       });
-      if (!cov.actors.length) {
+      if (!cov.actors.length && !cov.patchWave) {
         criticFailure ??= `window ${open.id} cannot close verified: no committed actor hand-off in ${HANDOFFS} covering ${commit}`;
         continue;
       }

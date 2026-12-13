@@ -2,12 +2,11 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
-import { blobs, git } from './git-plumbing.mjs';
+import { recordsHistory } from './authority-cut.mjs';
 import { isAncestorFast, parentsOfFast } from './dag.mjs';
 import { snapshot, parsePlan, plansFrom, validatePlan, releaseOf, planPackageMap } from './plan.mjs';
 import { parseHandoffs } from './handoff.mjs';
 import { evaluateTimeEvidence } from './plan-time-evidence.mjs';
-import { batchesFrom } from '../decisions.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const sha = /^[a-f0-9]{40}$/;
@@ -23,31 +22,13 @@ const refOf = (state, path) => ({ repository: state.records, commit: state.revis
 const publicPath = path => typeof path === 'string' && !path.split('/').some(p => !p || p === '.' || p === '..' || /(?:private|sealed|auth|transcript|session)/i.test(p)) && (/^(?:plans|forecasts|decisions|purpose|blueprint|rounds|reviews|design|docs|evidence)\//.test(path) || /^metrics\/(?:handoffs|trajectory|blueprint)\.jsonl$/.test(path)) && !/\.(?:gz|log)$/.test(path);
 const ancestor = (repo, a, b) => sha.test(a ?? '') && sha.test(b ?? '') && isAncestorFast(repo, a, b);
 
-function forecastChanges(repo, revision) {
-  const raw = git(repo, '--no-replace-objects', 'log', '--reverse', '--topo-order', '-m', '--root', '--raw', '--no-abbrev', '--no-renames', '-z', '--format=%x01%H', revision, '--', 'forecasts/');
-  const out = [], byCommit = new Map(), tokens = raw.split('\0');
-  let cur = null;
-  for (let i = 0; i < tokens.length; i++) {
-    const t = tokens[i].replace(/^\n+/, '');
-    if (!t) continue;
-    if (t.startsWith('\x01')) {
-      const c = t.slice(1);
-      cur = byCommit.get(c);
-      if (!cur) { cur = { commit: c, changes: new Map() }; byCommit.set(c, cur); out.push(cur); }
-    } else if (t.startsWith(':') && cur) {
-      const parts = t.slice(1).split(' '), path = tokens[++i];
-      if (path !== undefined) cur.changes.set(path, { regular: parts[1] === '100644' || parts[1] === '100755', oid: parts[3] });
-    }
-  }
-  return out;
-}
-
 function checkRef(ref, state, errors, label = 'ref', snapCache = null) {
   try {
     if (!obj(ref) || !isAbsolute(ref.repository ?? '') || realpathSync(ref.repository) !== ref.repository || !sha.test(ref.commit ?? '') || !digest.test(ref.sha256 ?? '') || !publicPath(ref.path)) throw new Error('invalid public pinned reference');
     if (ref.repository === state.records && !ancestor(state.records, ref.commit, state.revision)) throw new Error('reference is not an ancestor of cut');
     const key = `${ref.repository}\0${ref.commit}`;
-    const cut = snapCache?.get(key) ?? snapshot(ref.repository, ref.commit);
+    const cut = snapCache?.get(key) ?? (ref.repository === state.records
+      ? recordsHistory(state).snapshot(ref.commit) : snapshot(ref.repository, ref.commit));
     if (snapCache && !snapCache.has(key)) snapCache.set(key, cut);
     if (!cut.files.has(ref.path) || hash(cut.bytes(ref.path)) !== ref.sha256) throw new Error('missing regular blob or hash mismatch');
     return cut;
@@ -85,11 +66,11 @@ function inheritedTime(plan, state) {
   }
   return { plan, errors };
 }
-export function validatePlanTime(plan, state) {
+export function validatePlanTime(plan, state, snapCache = new Map()) {
   const inherited = inheritedTime(plan, state);
-  return [...inherited.errors, ...validateTime(inherited.plan, state)];
+  return [...inherited.errors, ...validateTime(inherited.plan, state, snapCache)];
 }
-function validateTime(plan, state) {
+function validateTime(plan, state, snapCache = new Map()) {
   const errors = [];
   if (plan.time === undefined) return errors;
   const t = plan.time;
@@ -104,17 +85,17 @@ function validateTime(plan, state) {
     const b = root.time?.baseline;
     if (!obj(b)) return [...errors, 'root baseline missing'];
     if (b.startedAt !== null && utc(b.startedAt) === null) errors.push('invalid baseline start');
-    refs(b.startRefs, state, errors, 'start', b.startedAt !== null);
+    refs(b.startRefs, state, errors, 'start', b.startedAt !== null, snapCache);
     if (b.deadline !== null) {
       if (!obj(b.deadline) || utc(b.deadline.at) === null) errors.push('invalid deadline');
-      refs(b.deadline?.authorityRefs, state, errors, 'deadline authority', true);
+      refs(b.deadline?.authorityRefs, state, errors, 'deadline authority', true, snapCache);
     }
     if (!obj(b.minimum) || typeof b.minimum.outcome !== 'string' || !b.minimum.outcome.trim()) errors.push('minimum outcome missing');
-    refs(b.minimum?.criteriaRefs, state, errors, 'minimum criteria', true);
-    refs(b.minimum?.authorityRefs, state, errors, 'minimum authority', true);
-    promises(b.promises, state, errors);
+    refs(b.minimum?.criteriaRefs, state, errors, 'minimum criteria', true, snapCache);
+    refs(b.minimum?.authorityRefs, state, errors, 'minimum authority', true, snapCache);
+    promises(b.promises, state, errors, snapCache);
     if (b.previousRoot !== null) {
-      const cut = checkRef(b.previousRoot, state, errors, 'previous root');
+      const cut = checkRef(b.previousRoot, state, errors, 'previous root', snapCache);
       if (cut) { const prior = parsePlan(cut.read(b.previousRoot.path)); if (prior.id === root.id || prior.time?.rootPlan !== prior.id) errors.push('invalid previous root'); }
     }
     if (plan.supersedes) {
@@ -123,8 +104,7 @@ function validateTime(plan, state) {
     }
     if (state.records && sha.test(state.revision ?? '')) {
       const path = `plans/${root.id}.md`;
-      const changes = git(state.records, 'log', '--format=%H', '--diff-filter=MDT', state.revision, '--', path);
-      if (changes) errors.push('immutable root was modified or deleted');
+      if (recordsHistory(state).modified(path)) errors.push('immutable root was modified or deleted');
     }
   } catch (e) { errors.push(`root history unavailable: ${e.message}`); }
   return errors;
@@ -143,7 +123,7 @@ function validateObservation(o, cut, publication, snapCache = null) {
   }
   try {
     const plan = parsePlan(cut.read(o.planRef.path));
-    errors.push(...validatePlan(plan, cut), ...validatePlanTime(plan, cut));
+    errors.push(...validatePlan(plan, cut), ...validatePlanTime(plan, cut, snapCache));
     const heads = plansFrom(cut).filter(p => p.scope === plan.scope && p.phase === plan.phase).filter(p => !plansFrom(cut).some(q => q.supersedes === p.id));
     if (heads.length !== 1 || heads[0].id !== plan.id || `plans/${plan.time?.rootPlan}.md` !== o.rootRef.path) errors.push('forecast is not anchored to unique execution head/root');
   } catch (e) { errors.push(`plan unavailable: ${e.message}`); }
@@ -172,25 +152,18 @@ export function loadForecastHistory(recordsRepository, queryCommit, rootPlan) {
   try {
     const repo = realpathSync(recordsRepository), q = snapshot(repo, queryCommit);
     const snapCache = new Map([[`${repo}\0${q.revision}`, q]]);
-    const getSnap = rev => { const k = `${repo}\0${rev}`; let s = snapCache.get(k); if (!s) snapCache.set(k, s = snapshot(repo, rev)); return s; };
-    if (git(repo, 'rev-parse', '--is-shallow-repository') === 'true') result.errors.push('history-incomplete: shallow repository');
-    const events = forecastChanges(repo, q.revision);
-    const oids = [...new Set(events.flatMap(e => [...e.changes.values()].filter(v => v.regular).map(v => v.oid)))];
-    const blobMap = new Map();
-    for (let i = 0; i < oids.length; i += 256) {
-      const slice = oids.slice(i, i + 256);
-      blobs(repo, slice).forEach((b, j) => blobMap.set(slice[j], b));
-    }
+    const history = recordsHistory(q);
+    const getSnap = rev => { const k = `${repo}\0${rev}`; let s = snapCache.get(k); if (!s) snapCache.set(k, s = history.snapshot(rev)); return s; };
+    const events = history.events(path => path.startsWith('forecasts/'));
     const seen = new Map();
     for (const { commit, changes } of events) {
-      for (const [path, info] of changes) {
-        if (!path.startsWith('forecasts/')) continue;
-        if (!info.regular) {
+      for (const [path, bytes] of changes) {
+        if (!bytes) {
           const first = seen.get(path);
           if (first && first.commits.some(c => ancestor(repo, c, commit))) result.errors.push(`history-incomplete: deleted ${path} at ${commit}`);
           continue;
         }
-        const bytes = blobMap.get(info.oid), h = hash(bytes);
+        const h = hash(bytes);
         if (seen.has(path)) {
           const first = seen.get(path);
           if (first.hash !== h) result.errors.push(`history-incomplete: modified ${path}`);
@@ -283,7 +256,7 @@ function arithmetic(o, cut, verifiedDone = []) {
       if (foreign.length || p.hold || p.release) conditionalOn.push(`${id}: readiness and external release assumptions apply`);
       let unresolvedHold = false;
       if (p.release) {
-        const released = releaseOf(p.release, { state: cut, batches: batchesFrom([...cut.files], cut.read), host: { admits: false }, now: utc(o.outlook.asOf) });
+        const released = releaseOf(p.release, { state: cut, host: { admits: false }, now: utc(o.outlook.asOf) });
         const bounds = p.release.split(',').map(v => utc(v.trim()));
         const bound = bounds.length && bounds.every(v => v !== null) ? Math.max(...bounds) : null;
         const supportedDelay = bound === null ? null : Math.max(0, Math.ceil((bound - utc(o.outlook.asOf)) / 1000));

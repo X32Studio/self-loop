@@ -6,7 +6,7 @@ import { ALARM_DETECTOR_REVISION, buildAlarmContext, readNormalEntry } from "./l
 import { existsSync, realpathSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { HEAVY_ROLES, load, preparedIn, Stop } from "./call.mjs";
+import { load, preparedIn, Stop } from "./call.mjs";
 import { ANSWERS, batchesFrom } from "./decisions.mjs";
 import { ALARMS, currentStall, parseAlarms } from "./lib/alarms.mjs";
 import { evaluateAntiRotRatchet, formatAntiRotFindings, normalizeRatchetConfig } from "./lib/anti-rot-gate.mjs";
@@ -14,24 +14,21 @@ import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
 import { collectArchFacts } from "./lib/arch-facts.mjs";
 import { blockerState as foldRulings, CRITIC_TAIL_THRESHOLD, escalatingCriticTail, isMetaJudgeStep, pendingActorAppeals, withStatus } from "./lib/blockers.mjs";
 import { FEATURE_EVENTS, inspectBlueprint } from "./lib/blueprint.mjs";
-import { advancingAction, ARCH_STEP, JUDGE_FRAME_STEP, cadenceLines, cadenceOf, cadenceState, docAlignState, dueReason, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
+import { advancingAction, ARCH_STEP, cadenceLines, cadenceOf, cadenceState, docAlignState, dueReason, outerCadenceOf, outerLoopLines, outerLoopState } from "./lib/cadence.mjs";
 import { ciGreen, judgeAccepted, receiptMatches, withVerifiedArchivedHistory } from "./lib/ci.mjs";
 import { gatesOf } from "./lib/ci-receipt.mjs";
 import { command, env, evidencePrefix, gatherCommand, node, shell } from "./lib/commands.mjs";
 import { proseInTree } from "./lib/comments.mjs";
-import { packageClaimIds, verifyDerivationChain } from "./lib/derivation.mjs";
 import { firings, undiagnosedAlarms } from "./lib/diagnosis.mjs";
-import { computeDispatchPlan, renderDispatchLines } from "./lib/dispatch.mjs";
+import { dispatchState, idleSteps, nextActions, scopeSteps, showPlans } from "./lib/next-actions.mjs";
 import { git, gitOk } from "./lib/git-plumbing.mjs";
-import { HANDOFFS, hasPhaseFrame, idOf, parseHandoffs } from "./lib/handoff.mjs";
+import { HANDOFFS, hasPhaseFrame, parseHandoffs } from "./lib/handoff.mjs";
 import { hostLine } from "./lib/host.mjs";
 import { certifiedCriticOn, checkouts, integrationOf, recordedAfter } from "./lib/integration.mjs";
 import { phaseMetrics } from "./lib/owner-metrics.mjs";
 import { INTAKE } from "./lib/owner-intake.mjs";
 import { MARKS, WORDS } from "./lib/owner-words.mjs";
-import { isPreparedRunner } from "./lib/paseo.mjs";
-import { compiledPlanProblems } from "./lib/plan-compile.mjs";
-import { isIdle, LEAD_STEPS, plansFrom, reconcilePlans } from "./lib/plan.mjs";
+import { reconcilePlans } from "./lib/plan.mjs";
 import { citedPredicates, cliClock, createPredicates, firstParentHistory, measuresLines, predicateContext as makePredicateContext, predicateReplay as replayPredicates, queryClock, timeLines } from "./lib/predicate-replay.mjs";
 import { evaluateCertifiedWaveCoverage } from "./lib/provenance.mjs";
 import { recordsSnapshot } from "./lib/records-commit.mjs";
@@ -46,7 +43,7 @@ import { check, ownerTree, RUNGS } from "./records-check.mjs";
 import { parseRows, TRAJECTORY } from "./trajectory.mjs";
 import { reconcileReleases } from "./version-gate.mjs";
 
-export { certifiedCriticOn, checkouts, citedPredicates, cliClock, createPredicates, firstParentHistory, integrationOf, measuresLines, queryClock, reconcilePlans, recordedAfter, timeLines };
+export { idleSteps, certifiedCriticOn, checkouts, citedPredicates, cliClock, createPredicates, firstParentHistory, integrationOf, measuresLines, queryClock, reconcilePlans, recordedAfter, timeLines };
 
 const pad = n => String(n).padStart(4, "0");
 const evidenceJson = path => path.startsWith("evidence/") && path.endsWith(".json");
@@ -63,7 +60,7 @@ export function recordsOf(cfg, at = "HEAD") {
   const features = [...blueprint.features.values()].filter(f => f.phase === cfg.phase).map(f => ({ ...f, event: blueprint.latest.get(f.id) }));
   return { revision: snap.head, files, read: snap.read, blueprint, features, building: features.filter(f => f.event?.status === "building"),
     handoffs: parseHandoffs(snap.read(HANDOFFS)), rows: parseRows(snap.read(TRAJECTORY)), windows: parseWindows(snap.read(WINDOWS), WINDOWS),
-    batches: batchesFrom(files, snap.read).filter(b => b.phase === cfg.phase) };
+    batches: batchesFrom(snap).filter(b => b.phase === cfg.phase) };
 }
 
 function nextRound(state, prepared) {
@@ -140,12 +137,10 @@ function convergence({ words, state, rows, cfg, target, integration, ci, suite, 
 }
 
 // F-0012, R-0008-judge-mechanisms, design/generative-engine.md#idle-packages-and-holds
-export const idleSteps = row => row.command ? [row.command] : row.holds.filter(h => LEAD_STEPS.includes(h.kind)).map(h => `${h.kind}: ${h.target}; ${h.release}`);
-
 function idleAction(reconciled) {
   const { idle } = reconciled;
   return { title: `${idle.length} package${idle.length === 1 ? "" : "s"} ready by the plan with no start and no recorded hold (A3, screening): ${idle.map(p => `${p.id} (${p.plan})`).join(", ")}`,
-    steps: ["Start each now, or record why it waits: a revision of its plan whose package carries hold: <why> and release: <record IDs, owner batch IDs, capacity or ISO times, comma-separated, which next computes>. A release in words is not checked: it stays listed for review on every reading until the plan names a computable one. No minute threshold applies until a launch or acknowledgement event is recorded.",
+    steps: ["Start each ready package. Request reviewer-plan and independent admission for changes to holds or release conditions.",
       ...idle.flatMap(p => [`${p.id} (${p.handoff}, ${p.plan})${p.unheld ? `: its hold "${p.unheld.hold}" ${p.unheld.why}` : ""}${p.released ? `: its hold is released (${p.released.release})` : ""}:`,
         ...idleSteps(p).map(step => `  ${step}`)])] };
 }
@@ -155,56 +150,7 @@ function wordedAction(reconciled) {
   const { unchecked } = reconciled;
   return { title: `${unchecked.length} release${unchecked.length === 1 ? "" : "s"} in words that no code can check, awaiting review (A3, screening): ${unchecked.map(p => `${p.id} (${p.plan})`).join(", ")}`,
     steps: [...unchecked.map(p => `${p.id} (${p.handoff}, ${p.plan}) waits "${p.unchecked.hold}" until "${p.unchecked.release}": ${p.unchecked.review}.`),
-      "Each stays a wait; nothing is refused. Revise the plan with a computable release once the condition can be named, or start the package if the condition already holds."] };
-}
-
-// F-0027, D-0070
-function showAdmissions(action, snap, handoffs, reconciled) {
-  const judges = handoffs.filter(h => h.role === "judge" && JUDGE_FRAME_STEP.test(h.step) && h.artifacts?.length);
-  if (!judges.length || reconciled?.problem) return;
-  snap.preload(handoffs.flatMap(h => (h.artifacts ?? []).map(a => a.path)));
-  const carried = new Map();
-  for (const plan of plansFrom(snap)) {
-    if (!plan["source-handoff"] || compiledPlanProblems(plan, snap).length) continue;
-    const ruling = plan["ruling-handoff"];
-    if (!carried.has(ruling)) carried.set(ruling, new Set());
-    for (const id of plan.claims.split(", ")) carried.get(ruling).add(id);
-  }
-  for (const { id: ruling } of judges) {
-    let chain;
-    try { chain = verifyDerivationChain(snap, { ruling }); }
-    catch (err) {
-      action(`Cannot verify ${ruling}: ${err.message}`, HANDOFFS, node("records-check.mjs", "--repo", snap.records));
-      continue;
-    }
-    const pending = chain.ruling.admittedClaimIds.filter(id => !carried.get(ruling)?.has(id));
-    if (!pending.length) continue;
-    const packaged = new Set(chain.proposal.packages?.flatMap(pkg => packageClaimIds(pkg, chain.proposal)));
-    const missing = pending.filter(id => !packaged.has(id));
-    action(`Admitted claims awaiting compilation: ${pending.join(", ")}`, ruling,
-      ...(missing.length ? [`Request reviewer-plan and a new ruling for claims without packages: ${missing.join(", ")}.`] : []),
-      node("plan.mjs", "compile", "--records", snap.records, "--from", chain.proposalHandoff, "--ruling", ruling, "--dry-run"));
-  }
-}
-
-function planActions(records, reconciled) {
-  if (reconciled.problem) return [{ title: reconciled.problem, steps: [node("records-check.mjs", "--repo", records)] }];
-  return reconciled.plans.flatMap(({ plan, errors, result, problem }) => {
-    const query = node("plan.mjs", "ready", "--records", records, "--plan", plan.id);
-    if (errors) return [{ title: `plan ${plan.id} does not validate`, steps: [...errors, node("plan.mjs", "validate", join(records, "plans", `${plan.id}.md`), "--records", records)] }];
-    if (problem) return [{ title: `plan ${plan.id} cannot be reconciled: ${problem}`, steps: [query] }];
-    const by = status => result.packages.filter(p => p.status === status);
-    const waiting = by("waiting").filter(p => !p.idle);
-    if (!by("ready").length && !by("waiting").length) return [];
-    return [{
-      title: `plan ${plan.id} (${plan.scope}): ${by("ready").length} ready, ${by("waiting").length} waiting, ${by("running").length} running, ${by("done").length} done`,
-      steps: [...(result.idle.length ? [`Ready by the plan and not started: ${result.idle.join(", ")} (the A3 item above).`] : []),
-        ...waiting.map(p => `${p.id} (${p.handoff}) waits: ${p.holds.map(h => `${h.kind} ${h.target}; release: ${h.release}${h.computed === false ? " (in words, not checked)" : ""}`).join(" · ")}`),
-        ...(plan["source-handoff"] ? [...by("ready"), ...by("waiting")].map(p =>
-          node("plan.mjs", "render-task", "--records", records, "--plan", plan.id, "--package", p.id)) : []),
-        "This reading reserves no capacity and records no launch.", query],
-    }];
-  });
+      "Request reviewer-plan and independent admission for a computable release."] };
 }
 
 // F-0011, R-0008-judge-mechanisms, design/generative-engine.md#intervention-dispositions
@@ -242,7 +188,7 @@ export function integrationTarget(cfg, state = recordsOf(cfg)) {
   return integration.sha ?? integration.merge ?? null;
 }
 
-export function nextLines(cfg, config, state, { store = null, load: measured = null, now, clockMode, full: fullDiag = false } = {}) {
+export function nextLines(cfg, config, state, { store = null, load: measured = null, now, clockMode, onPlans, full: fullDiag = false } = {}) {
   const clock = queryClock({ now, clockMode });
   const { records, product, phase } = cfg;
   const managed = new Set(state.files);
@@ -301,18 +247,6 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   const host = measured ?? hostLoad({ store: store ?? resolveOwnerStore({ env: process.env }), cfg });
   const full = !host.admits;
   const waiting = `Waiting on the host load: ${host.over.join("; ")}. No new heavy call (critic, actor, judge or suite) is suggested until the host is back within the bound (maxLoadRatio and minAvailableMemoryGB in the owner store's ${REGISTRY}; D-0025).`;
-  const mergeWait = "Waiting on the merge of the diverged heads: the judge runs on one integration SHA.";
-  const callFor = (role, step = role, at = round) => {
-    if (HEAVY_ROLES.includes(role) && full) return [waiting];
-    if (role === "judge" && !target) return [mergeWait];
-    const task = join(cfg.workDir, "tasks", `${idOf(at, step)}.md`);
-    const base = role === "judge" || (role === "reviewer" && ARCH_STEP.test(step) && target) ? ["--base", target] : [];
-    const mode = step === role ? [] : ["--step", step];
-    const prepare = isPreparedRunner(cfg.agents[role]?.runner) ? ["--prepare"] : [];
-    if (step === "reviewer-distill") return [node("call.mjs", config, role, "--round", at, ...mode, "--render-task", ...prepare)];
-    return [`Write task ${task} before calling. Include features: (IDs or none for the reviewer).`,
-      node("call.mjs", config, role, "--round", at, ...mode, ...base, "--task", task, ...prepare)];
-  };
   const setting = cadenceOf(cfg);
   const outerSetting = outerCadenceOf(cfg);
   const cadence = { ...setting, state: cadenceState({ handoffs, rows, adversarial: setting.adversarial, nextRound: round,
@@ -335,29 +269,11 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     deliveries: outerSetting.deliveries, outerGrace: outerSetting.outerGrace, phase, targetSha: target,
   });
   const win = windowState({ windows: state.windows ?? parseWindows(state.read(WINDOWS), WINDOWS), handoffs, rows, phase, nextRound: round, read: hist.read, files: hist.files });
-  const reconciled = state.files.some(path => /^plans\/PL-\d{4}\.md$/.test(path)) ? reconcilePlans(records, state.revision, phase, { host, base: target, now: clock.now }) : null;
+  const reconciled = dispatchState(cfg, state, { host, base: target, now: clock.now, window: win });
+  onPlans?.(reconciled);
   const snap = reconciled?.state ?? recordsSnapshot(records, state.revision, { commit: true });
   const { open, unacknowledged, undecided } = ownerTree(snap);
-  const judgeFor = brief => {
-    if (full) return [waiting];
-    if (!target) return [mergeWait];
-    const packages = (reconciled?.plans ?? []).flatMap(({ plan, result }) => (result?.packages ?? [])
-      .filter(p => p.role === "judge" && p.status !== "done" && !isMetaJudgeStep(String(p.handoff).replace(/^R-\d{4}-/, "")))
-      .map(p => ({ ...p, plan: plan.id })));
-    const ready = packages.filter(p => p.status === "ready" && p.command);
-    const named = p => `${p.plan}/${p.id} (${p.handoff})`;
-    if (ready.length) return [`${brief} Write that into the task of an admitted judge package (${ready.map(named).join(", ")}) and run its call:`, ...ready.map(p => p.command)];
-    if (packages.length) return [`${brief} The judge package ${packages.map(p => `${named(p)} is ${p.status}${p.holds?.length ? `: ${p.holds.map(h => `${h.kind} ${h.target}; release: ${h.release}`).join(" · ")}` : ""}`).join("; ")}. Release its holds, then run the call plan.mjs ready prints.`,
-      ...[...new Set(packages.map(p => p.plan))].map(id => node("plan.mjs", "ready", "--records", records, "--plan", id))];
-    const unread = reconciled?.problem ? [reconciled.problem] : (reconciled?.plans ?? []).filter(p => !p.result).map(p => `${p.plan.id}: ${p.problem ?? p.errors.join("; ")}`);
-    if (unread.length) return [`${brief} A code judge call needs an admitted judge package (--plan and --package, D-0060), and the plans cannot be read: ${unread.join(" · ")}. Fix them, then run the judge call plan.mjs ready prints.`,
-      ...(reconciled?.problem ? [node("records-check.mjs", "--repo", records)] : reconciled.plans.filter(p => !p.result).map(p => node("plan.mjs", "ready", "--records", records, "--plan", p.plan.id)))];
-    const plan = reconciled?.plans.at(-1)?.plan.id ?? "PL-NNNN";
-    const task = join(cfg.workDir, "tasks", `${idOf(round, "judge-<word>")}.md`);
-    const prepare = isPreparedRunner(cfg.agents.judge?.runner) ? ["--prepare"] : [];
-    return [`${brief} No plan holds an open code judge package, and a code judge call needs --plan and --package (D-0060). Add a package to plans/${plan}.md with role: judge, handoff: ${idOf(round, "judge-<word>")}, files: (empty), write its task ${task}, check it with plan.mjs ready, then run:`,
-      node("call.mjs", config, "judge", "--round", round, "--step", "judge-<word>", "--base", target, "--plan", plan, "--package", "<judge-package>", "--task", task, ...prepare)];
-  };
+  const { callFor, admissions } = nextActions({ cfg, config, round, target, branchHead, reconciled, waiting: full ? waiting : null, frame });
   let metrics = null, metricsProblem = null;
   try { metrics = phaseMetrics(records, phase, { revision: state.revision, falseAlarms: false }); } catch (error) { metricsProblem = error.message; }
   const subtraction = handoffs.findLast(h => SUBTRACTION.test(h.step)) ?? null;
@@ -476,11 +392,12 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
       ...callFor("reviewer", "reviewer-architecture", round),
     );
   }
-  for (const p of pending.filter(p => p.agent?.runner === "orca" && !p.launch))
+  const unfrozen = pending.filter(p => !reconciled?.frozen?.has(p.id));
+  for (const p of unfrozen.filter(p => p.agent?.runner === "orca" && !p.launch))
     action(`unlaunched Orca preparation ${p.id}`, join(p.ws, "call.json"),
       "Launch it from your registered Orca workspace so the child is visible in Orca; record it after it has finished.",
       node("call.mjs", config, "launch", "--ws", p.ws));
-  for (const p of pending.filter(p => p.agent?.runner !== "orca" || p.launch))
+  for (const p of unfrozen.filter(p => p.agent?.runner !== "orca" || p.launch))
     action(`unrecorded prepared workspace ${p.id}${p.phase ? "" : " (phase unverified)"}`, join(p.ws, "call.json"),
       "Record after the child has finished (--session optional when nonce uniquely matches).",
       node("call.mjs", config, "record", "--ws", p.ws));
@@ -495,22 +412,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
     const { title, steps } = wordedAction(reconciled);
     action(title, "plans/, R-0008-judge", ...steps);
   }
-  if (reconciled) {
-    for (const { title, steps } of planActions(records, reconciled)) action(title, `plans/, ${HANDOFFS}, prepared call.json, D-0025`, ...steps);
-    for (const { plan, result } of reconciled.plans.filter(p => p.result)) {
-      try {
-        const dp = computeDispatchPlan({ state: reconciled.state, plan, ready: result, product, base: target, host, window: win, now: clock.now });
-        const hasBatch = dp.parallelBatch.actors.length >= 2 || dp.parallelBatch.critics.length >= 2;
-        if (hasBatch || dp.needsIntegration) {
-          action(
-            `Parallel wave (${plan.id}, topology: ${dp.coverage.topology}): ${dp.parallelBatch.actors.length} parallel actor(s), ${dp.parallelBatch.critics.length} ready critic(s)${dp.needsIntegration ? ", integration needed" : ""}`,
-            "plans/, D-0059, P-0012",
-            ...renderDispatchLines(dp),
-          );
-        }
-      } catch {}
-    }
-  }
+  if (reconciled) showPlans(action, records, reconciled, callFor);
   if (metrics?.interventions.some(i => !i.disposed)) {
     const { title, steps } = dispositionAction(metrics);
     action(title, "interventions/, RECORDS.md", ...steps);
@@ -520,9 +422,9 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   if (unacknowledged.length) action(`Intake debt: ${unacknowledged.length} unacknowledged`, INTAKE,
     node("owner-words.mjs", "intake", "--records", records, "--ids", unacknowledged.map(w => w.id).join(",")));
   if (undecided.length) action(`Decision debt: ${undecided.length} substantive open owner word(s) (${undecided.map(w => w.id).join(", ")})`, `${MARKS}, ${HANDOFFS}, D-0060`,
-    "Critic and actor calls are blocked pending independent derivation and review or a valid mark.",
-    ...callFor("reviewer", "reviewer-distill", round));
-  showAdmissions(action, snap, handoffs, reconciled);
+    ...scopeSteps(snap, phase, undecided.map(w => w.id)),
+    ...callFor("reviewer", "reviewer-distill", round, { intake: undecided.map(w => w.id) }));
+  admissions(action, snap, handoffs);
   if (!frame) action("no phase frame", HANDOFFS, ...callFor("reviewer", "reviewer-frame"));
 
   const unclassified = state.features.filter(f => !f.event);
@@ -551,8 +453,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   } else if (idle.length)
     action(`building features without a recorded running call: ${idle.map(f => f.id).join(", ")}`, `${FEATURE_EVENTS}, prepared call.json`,
       ...(cadence.state.due ? [`The advancing round ${cadence.state.next.round} above runs alongside: prepare a critic here only for a feature whose direction is settled and whose area is not under review (D-0032 item 1).`] : []),
-      "Check live calls before starting work. Prepare the next critic task for the selected features.",
-      ...callFor("critic", "critic", cadence.state.due ? Math.max(round, cadence.state.next.round + 1) : round));
+      ...callFor("critic", "critic", round, { features: idle.map(f => f.id) }));
 
   const places = checkouts(product);
   const inBranch = (...steps) => places.has(branch)
@@ -619,8 +520,7 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
       `window horizon alarm needs diagnosis: ${win.alarm.key}`,
       `${WINDOWS}, ${TRAJECTORY}`,
       win.alarm.message,
-      `Put this line in the diagnosis task: alarms: ${win.alarm.key}`,
-      ...callFor("reviewer", "reviewer-diagnosis"),
+      ...callFor("reviewer", "reviewer-diagnosis", round, { alarms: [win.alarm.key] }),
       node("window.mjs", "close", "--records", records, "--id", win.active.id, "--verdict", "reframed"));
   }
   for (const h of judges) {
@@ -638,15 +538,15 @@ export function nextLines(cfg, config, state, { store = null, load: measured = n
   }
   if (actorAppeals.length)
     action(`actor appeal awaiting neutral judge review: ${actorAppeals.map(a => `${a.id} appeals ${a.appeals.join(", ")}`).join("; ")}`,
-      `${actorAppeals.map(a => a.record).join(", ")}, P-0030`, ...judgeFor(`The judge task names each appeal (${actorAppeals.flatMap(a => a.appeals).join(", ")}) and rules it KEEP, PRODUCT-LUBRICATE, SHELVED or REJECT.`));
+      `${actorAppeals.map(a => a.record).join(", ")}, P-0030`, "Independent disposition: KEEP, PRODUCT-LUBRICATE, SHELVED or REJECT.", ...callFor("judge"));
   if (criticTail)
     action(`critic repeated blocker tail (>= ${CRITIC_TAIL_THRESHOLD} consecutive CONTINUE without judge): ${criticTail.repeated.join(", ")} (${criticTail.critics.join(", ")}) — consider neutral judge review (KEEP/PRODUCT-LUBRICATE/SHELVED/REJECT) before adding defensive code`,
-      `${criticTail.records.join(", ")}, P-0030`, ...judgeFor(`The judge task names the repeated findings (${criticTail.repeated.join(", ")}) and screens them KEEP, PRODUCT-LUBRICATE, SHELVED or REJECT.`));
+      `${criticTail.records.join(", ")}, P-0030`, ...callFor("judge"));
   if (alarmGateError) action(`the alarm gate cannot be computed: ${alarmGateError.message}`, `${TRAJECTORY}, ${HANDOFFS}`, node("records-check.mjs", "--repo", records));
   if (openAlarms?.length)
     action(`alarms need diagnosis: ${openAlarms.map(a => a.key).join(", ")}`, `${TRAJECTORY}, lib/diagnosis.mjs`,
       ...openAlarms.map(a => `${a.key}: ${a.message}`), node("trajectory.mjs", "alarms", "--file", trajectory),
-      `Put this line in the diagnosis task: alarms: ${openAlarms.map(a => a.key).join(", ")}`, ...callFor("reviewer", "reviewer-diagnosis"));
+      ...callFor("reviewer", "reviewer-diagnosis", round, { alarms: openAlarms.map(a => a.key) }));
   if (subtraction && prose.lines?.length)
     action(`${prose.lines.length} prose comment lines remain at ${prose.sha} after ${subtraction.id}`, "D-0016, lib/comments.mjs",
       ...prose.lines.slice(0, SHOWN_PROSE).map(p => `${p.path}:${p.line}: ${p.text}`),

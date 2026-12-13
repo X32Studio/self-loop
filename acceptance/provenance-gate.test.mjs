@@ -102,7 +102,7 @@ function provenanceWorld(t, { withHooks = false, extraCommits = 0, branch = "loo
 
   const recordHandoff = ({
     round = 1, role, step, base, commit = base, planId = "PL-0001", pkgId, files = [], agent,
-    verdict = "CONVERGED", acceptance = "pass",
+    verdict = "CONVERGED", acceptance = "pass", check = true,
   }) => {
     const view = w.git(records, "rev-parse", "HEAD");
     const id = `R-${pad(round)}-${step}`, record = `rounds/${pad(round)}-${step}.md`;
@@ -135,7 +135,7 @@ function provenanceWorld(t, { withHooks = false, extraCommits = 0, branch = "loo
       record, files: ownFiles, dispatch: { plan: planId, package: pkgId, files },
     }));
     w.git(records, "add", "-A");
-    status(w.run(["--repo", records, "--write"], { entry: "records-check.mjs" }), 0);
+    if (check) status(w.run(["--repo", records, "--write"], { entry: "records-check.mjs" }), 0);
     return w.commit(records, `Record ${id}`);
   };
 
@@ -289,7 +289,7 @@ test("PROV-05 evil merge smuggling unattested file is refused; clean merge-tree 
   passPush(pw, "loop/v1", cleanMerge);
 });
 
-test("PROV-06 leadPaths-only commit and exact reverts pass; mixed lead+code and impure revert are refused", t => {
+test("PROV-06 VERSION-only commit and exact reverts pass; docs-only, mixed lead+code, and impure revert are refused", t => {
   const pw = provenanceWorld(t);
   writeStandardPlan(pw, "scripts/feature-a.mjs");
   const actorA = pw.makeManualCommit("scripts/feature-a.mjs", "export const featureA = 1;\n", "Actor A");
@@ -297,9 +297,10 @@ test("PROV-06 leadPaths-only commit and exact reverts pass; mixed lead+code and 
   pw.recordHandoff({ round: 1, role: "critic", step: "critic-a", base: actorA, commit: actorA, pkgId: "critic-a", files: ["acceptance/a.test.mjs"], agent: CODEX_REVIEWER });
   pw.recordHandoff({ round: 1, role: "judge", step: "judge", base: actorA, commit: actorA, pkgId: "judge", agent: CODEX_REVIEWER });
 
-  const leadOnly = pw.commitFiles({ "docs/note.md": "# Release note\n", VERSION: "0.0.2\n" }, "Lead docs and VERSION update");
+  const leadOnly = pw.commitFiles({ VERSION: "0.0.2\n" }, "Lead VERSION bump");
   passPush(pw, "loop/v1", leadOnly);
 
+  pw.w.git(pw.product, "checkout", "-q", "--detach", leadOnly);
   const mixedSha = pw.commitFiles({ "docs/note.md": "# Updated note\n", "scripts/sneaky.mjs": "export const sneaky = 1;\n" }, "Docs + sneaky script");
   refusedPush(pw.push("loop/v1", mixedSha), leadOnly, () => pw.remoteRef("refs/heads/loop/v1"), mixedSha);
 
@@ -326,6 +327,14 @@ test("PROV-06 leadPaths-only commit and exact reverts pass; mixed lead+code and 
   const impureRevert = pw.w.commit(pw.product, 'Revert "Actor A"');
   pw.w.git(pw.product, "branch", "-f", "loop/v1", impureRevert);
   refusedPush(pw.push("loop/v1", impureRevert), exactTipRevert, () => pw.remoteRef("refs/heads/loop/v1"), impureRevert);
+
+  pw.w.git(pw.product, "checkout", "-q", "--detach", exactTipRevert);
+  pw.w.git(pw.product, "branch", "-f", "loop/v1", exactTipRevert);
+  status(pw.w.run(["--repo", pw.records, "--activate-authority", "--write"], { entry: "records-check.mjs" }), 0);
+  const postVersion = pw.commitFiles({ VERSION: "0.0.3\n" }, "Post-cut VERSION bump");
+  passPush(pw, "loop/v1", postVersion);
+  const docsSha = pw.commitFiles({ "docs/note.md": "# Unplanned doc suffix\n" }, "Post-cut Lead docs update");
+  refusedPush(pw.push("loop/v1", docsSha), postVersion, () => pw.remoteRef("refs/heads/loop/v1"), docsSha);
 });
 
 test("PROV-07 commits at or before provenanceBaseline are exempt; commits above are strictly checked", t => {
@@ -349,4 +358,66 @@ test("PROV-08 direct git push on unattested commit is blocked by .githooks/pre-p
   assert.notEqual(direct.status, 0, output(direct));
   assert.equal(pw.remoteRef("refs/heads/loop/v1"), pw.baseline, "remote branch must remain at baseline");
   assert.equal(pw.remoteRef("refs/tags/v0.0.2"), null, "unattested tag must not reach remote");
+});
+
+test("R93-C9-05 [ordered] flow: authority activation pins records/product cut, replays pre-cut docs-only commit cleanly, and refuses post-cut docs-only suffix and forged plan handoffs | loss: false-verdict", t => {
+  const pw = provenanceWorld(t);
+  writeStandardPlan(pw, "scripts/feature-a.mjs");
+  const actorA = pw.makeManualCommit("scripts/feature-a.mjs", "export const a = 1;\n", "Actor A");
+  pw.recordHandoff({ round: 1, role: "actor", step: "actor-a", base: pw.baseline, commit: actorA, pkgId: "actor-a", files: ["scripts/feature-a.mjs"], agent: CLAUDE_ACTOR });
+  pw.recordHandoff({ round: 1, role: "critic", step: "critic-a", base: actorA, commit: actorA, pkgId: "critic-a", files: ["acceptance/a.test.mjs"], agent: CODEX_REVIEWER });
+  pw.recordHandoff({ round: 1, role: "judge", step: "judge", base: actorA, commit: actorA, pkgId: "judge", agent: CODEX_REVIEWER });
+  const preCutDocs = pw.commitFiles({ "docs/legacy-note.md": "# Historical pre-cut doc\n" }, "Historical docs-only commit");
+  passPush(pw, "loop/v1", preCutDocs);
+
+  const act1 = pw.w.run(["--repo", pw.records, "--activate-authority", "--write"], { entry: "records-check.mjs" });
+  status(act1, 0);
+  const cut = JSON.parse(readFileSync(join(pw.records, "loop.json"), "utf8")).authorityCut;
+  assert.equal(cut?.schema, "self-loop-authority/v1");
+  assert.match(String(cut?.records ?? ""), /^[0-9a-f]{40}$/);
+  assert.match(String(cut?.product ?? ""), /^[0-9a-f]{40}$/);
+  const headAfterAct = pw.w.git(pw.records, "rev-parse", "HEAD");
+  status(pw.w.run(["--repo", pw.records, "--activate-authority", "--write"], { entry: "records-check.mjs" }), 0);
+  assert.equal(pw.w.git(pw.records, "rev-parse", "HEAD"), headAfterAct);
+
+  passPush(pw, "loop/v1", preCutDocs);
+
+  const postCutDocs = pw.commitFiles({ "docs/post-cut.md": "# Unauthorized post-cut doc\n" }, "Post-cut docs-only commit");
+  refusedPush(pw.push("loop/v1", postCutDocs), preCutDocs, () => pw.remoteRef("refs/heads/loop/v1"), postCutDocs);
+
+  pw.w.git(pw.product, "checkout", "-q", "--detach", preCutDocs);
+  put(pw.records, "plans/PL-0099.md", "# PL-0099 Forged unbacked plan\n\nscope: forged\nphase: v1\n");
+  pw.w.git(pw.records, "add", "plans/PL-0099.md");
+  pw.w.commit(pw.records, "Bypass hook with forged plan");
+  assert.notEqual(pw.w.run(["--repo", pw.records], { entry: "records-check.mjs" }).status, 0);
+  const forgedSha = pw.makeManualCommit("scripts/forged.mjs", "export const forged = 1;\n", "Forged actor commit");
+  pw.recordHandoff({ round: 2, role: "actor", step: "actor-forged", base: preCutDocs, commit: forgedSha, planId: "PL-0099", pkgId: "actor-forged", files: ["scripts/forged.mjs"], agent: CLAUDE_ACTOR, check: false });
+  pw.recordHandoff({ round: 2, role: "critic", step: "critic-forged", base: forgedSha, commit: forgedSha, planId: "PL-0099", pkgId: "critic-forged", files: [], agent: CODEX_REVIEWER, check: false });
+  pw.recordHandoff({ round: 2, role: "judge", step: "judge-forged", base: forgedSha, commit: forgedSha, planId: "PL-0099", pkgId: "judge-forged", files: [], agent: CODEX_REVIEWER, check: false });
+  refusedPush(pw.push("loop/v1", forgedSha), preCutDocs, () => pw.remoteRef("refs/heads/loop/v1"));
+});
+
+test("R93-C10-02 [ordered] flow: a post-certification LP-NNNN patch invalidates prior coverage and requires post-patch independent Critic evidence before push | loss: false-verdict", t => {
+  const pw = provenanceWorld(t);
+  writeStandardPlan(pw, "scripts/feature-a.mjs");
+  const actorA = pw.makeManualCommit("scripts/feature-a.mjs", "export const a = 1;\n", "Actor A");
+  pw.recordHandoff({ round: 1, role: "actor", step: "actor-a", base: pw.baseline, commit: actorA, pkgId: "actor-a", files: ["scripts/feature-a.mjs"], agent: CLAUDE_ACTOR });
+  pw.recordHandoff({ round: 1, role: "critic", step: "critic-a", base: actorA, commit: actorA, pkgId: "critic-a", files: ["acceptance/a.test.mjs"], agent: CODEX_REVIEWER });
+  pw.recordHandoff({ round: 1, role: "judge", step: "judge", base: actorA, commit: actorA, pkgId: "judge", agent: CODEX_REVIEWER });
+  passPush(pw, "loop/v1", actorA);
+
+  pw.w.git(pw.product, "checkout", "-q", "loop/v1");
+  put(pw.product, "scripts/feature-a.mjs", "export const a = 2;\n");
+  const lpRes = pw.w.run(["patch", "--records", pw.records, "--reason", "Tiny fix after cert", "--verify", "node --test scripts/test/smoke.test.mjs", "--json"], { entry: "self-loop.mjs" });
+  status(lpRes, 0);
+  const lpSha = JSON.parse(lpRes.stdout).handoff.product.commit;
+  refusedPush(pw.push("loop/v1", lpSha), actorA, () => pw.remoteRef("refs/heads/loop/v1"));
+
+  pw.writePlan("PL-0002", [
+    { id: "critic-lp", role: "critic", handoff: "R-0002-critic-lp", files: [], needs: [] },
+    { id: "judge-lp", role: "judge", handoff: "R-0002-judge-lp", files: [], needs: ["critic-lp"] },
+  ]);
+  pw.recordHandoff({ round: 2, role: "critic", step: "critic-lp", base: lpSha, commit: lpSha, planId: "PL-0002", pkgId: "critic-lp", files: [], agent: CODEX_REVIEWER });
+  pw.recordHandoff({ round: 2, role: "judge", step: "judge-lp", base: lpSha, commit: lpSha, planId: "PL-0002", pkgId: "judge-lp", files: [], agent: CODEX_REVIEWER });
+  passPush(pw, "loop/v1", lpSha);
 });

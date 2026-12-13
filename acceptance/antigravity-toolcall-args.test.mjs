@@ -35,6 +35,7 @@ function setup(t) {
     "docs/GUIDE.md": "# Guide\n",
     "docs/OK.md": "# OK\n",
     "AGENTS.md": "# Agents\n",
+    "VERSION": "0.9.19\n",
     ".gitignore": "ignored.log\n",
   });
   const head = w.git(product, "rev-parse", "HEAD");
@@ -187,6 +188,8 @@ test("AG-ARG-02 [toolcall-args, fresh] (loss: wrong-result / false-verdict): arg
         ["product-abs", join(s.product, "src/app.mjs")],
         ["call-json", join(actor.ws, "call.json")],
         ["actor-wt", join(actor.wt, "src/app.mjs")],
+        ["tasks", join(s.workspaces, "tasks", "T.md")],
+        ["docs", "docs/GUIDE.md"],
       ]) {
         assertAgDeny(s.agCall(buildToolCall(tool, makePayload(target))), `${enc} ${tool} ${kind}`);
       }
@@ -196,8 +199,7 @@ test("AG-ARG-02 [toolcall-args, fresh] (loss: wrong-result / false-verdict): arg
         /requires hook cwd/
       );
       for (const [kind, target] of [
-        ["tasks", join(s.workspaces, "tasks", "T.md")],
-        ["docs", "docs/GUIDE.md"],
+        ["version", "VERSION"],
         ["gitignored", "ignored.log"],
       ]) {
         assertAllow(s.agCall(buildToolCall(tool, makePayload(target))), `${enc} ${tool} allow ${kind}`);
@@ -238,17 +240,21 @@ test("AG-ARG-03 [toolcall-args, fresh] (loss: wrong-result / stuck): dual-field 
     "empty args must not shadow argumentsJson live nonce"
   );
   assertAllow(
-    s.agCall({ id: "call_a4", name: "write_file", args: {}, argumentsJson: JSON.stringify({ Path: "docs/GUIDE.md" }) }),
-    "empty args with docs write allowed"
+    s.agCall({ id: "call_a4", name: "write_file", args: {}, argumentsJson: JSON.stringify({ Path: "VERSION" }) }),
+    "empty args with VERSION write allowed"
+  );
+  assertAgDeny(
+    s.agCall({ id: "call_a5", name: "write_file", args: {}, argumentsJson: JSON.stringify({ Path: "docs/GUIDE.md" }) }),
+    "empty args with docs write denied"
   );
 
   assertAgDeny(
-    s.agCall({ id: "call_b1", name: "write_file", args: { Path: "docs/OK.md" }, argumentsJson: JSON.stringify({ Path: "src/secret.js" }) }),
+    s.agCall({ id: "call_b1", name: "write_file", args: { Path: "VERSION" }, argumentsJson: JSON.stringify({ Path: "src/secret.js" }) }),
     "conflicting args and argumentsJson",
     /conflicting/i
   );
   assertAgDeny(
-    s.agCall({ id: "call_b2", name: "write_file", args: { Path: "docs/OK.md" }, arguments: { Path: "src/secret.js" } }),
+    s.agCall({ id: "call_b2", name: "write_file", args: { Path: "VERSION" }, arguments: { Path: "src/secret.js" } }),
     "conflicting args and arguments",
     /conflicting/i
   );
@@ -258,7 +264,7 @@ test("AG-ARG-03 [toolcall-args, fresh] (loss: wrong-result / stuck): dual-field 
     /conflicting/i
   );
   assertAllow(
-    s.agCall({ id: "call_b4", name: "write_file", args: { Path: "docs/OK.md" }, argumentsJson: JSON.stringify({ Path: "docs/OK.md" }) }),
+    s.agCall({ id: "call_b4", name: "write_file", args: { Path: "VERSION" }, argumentsJson: JSON.stringify({ Path: "VERSION" }) }),
     "identical dual fields allowed"
   );
 

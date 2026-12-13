@@ -6,9 +6,9 @@ import test from "node:test";
 import { taskFeatures } from "../lib/blueprint.mjs";
 import { alarmKeys } from "../lib/diagnosis.mjs";
 import { parseHandoffs, validateHandoff } from "../lib/handoff.mjs";
-import { parsePlan } from "../lib/plan.mjs";
+import { parsePlan, snapshot } from "../lib/plan.mjs";
 import { renderMetaTask, renderPackageTask, resolvePackageTask, verifyRenderedTask } from "../lib/task-render.mjs";
-import { makeHandoff, mkTmp, sha256, writeFiles } from "./helpers.mjs";
+import { commitAll, git, initGitRepo, makeHandoff, mkTmp, sha256, writeFiles } from "./helpers.mjs";
 
 const proposalHandoff = "R-0001-reviewer-frame", proposalDigest = sha256("proposal");
 const constraint = "必须保留 src/api.mjs  的 openFile(name, flags) 接口，兼容 F-0099。";
@@ -125,4 +125,47 @@ test("only reviewers and frame judges can record empty features, with or without
   for (const change of [{ path: "../escape" }, { path: "/absolute" }, { path: "a\\..\\b" }, { schema: "" }, { sha256: "bad" }])
     assert.throws(() => validateHandoff({ ...h, artifacts: [{ ...artifact, ...change }] }), /artifacts/);
   for (const artifacts of [null, [null], artifact]) assert.throws(() => validateHandoff({ ...h, artifacts }), /artifacts/);
+});
+
+test("meta rendering checks pointers against one view and regenerates the same structured command", t => {
+  const product = initGitRepo({ "src/file": "content" }, { t }), base = git(product, "rev-parse", "HEAD");
+  const id = "W-0abcde0001", text = "Preserve the interface.";
+  const records = initGitRepo({
+    "loop.json": { product, phase: "build" }, "blueprint/F-0001.md": "# F-0001",
+    "owner/words.jsonl": JSON.stringify({ id, text, sha256: sha256(text) }),
+    "metrics/windows.jsonl": JSON.stringify({ type: "open", phase: "build", id: "W-0001", startRound: 1, horizon: 2,
+      goal: "test", invariants: ["stable"], openedAt: "2026-12-01T00:00:00Z", openedBy: "reviewer" }),
+    "metrics/trajectory.jsonl": JSON.stringify({ phase: "build", round: 2, role: "judge", area: "core", verdict: "CONTINUE",
+      opened: "-", closed: "-", suite: "1/0", ci: "absent" }),
+  }, { t });
+  const state = snapshot(records), args = { state, features: ["F-0001"], base, intakeIds: [id], step: "reviewer-frame" };
+  const task = renderMetaTask(args);
+  for (const step of ["reviewer-frame-blind", "reviewer-architecture", "reviewer-distill", "reviewer-plan", "judge-frame", "judge-comments"])
+    assert.ok(renderMetaTask({ state, step, base, features: args.features }).includes(base));
+  const keys = ["ci-absent:build:2", "window-horizon:build:W-0001"];
+  const diagnosis = renderMetaTask({ state, base, step: "reviewer-diagnosis", alarmKeys: keys });
+  assert.deepEqual(alarmKeys(diagnosis), keys);
+  const diff = verifyRenderedTask(task, task + "!", { ...args, records, round: 3 });
+  for (const value of ["--render-task", "--round 3", "--intake " + id, "--features F-0001", "--base " + base])
+    assert.ok(diff.command.includes(value));
+  for (const extra of [{ base: "0".repeat(40) }, { intakeIds: ["W-aaaaaaaaaa"] }, { features: ["F-9999"] },
+    { step: "judge-frame", proposalHandoff, proposalDigest }, { alarmKeys: ["ci-absent:build:3"] }])
+    assert.throws(() => renderMetaTask({ ...args, ...extra }));
+  writeFiles(records, { "owner/words.jsonl": JSON.stringify({ id, text: "altered", sha256: sha256(text) }) });
+  commitAll(records);
+  assert.equal(renderMetaTask(args), task);
+  assert.throws(() => renderMetaTask({ ...args, state: snapshot(records) }), /intake/);
+});
+
+test("active task resolution rejects old task files and takes all compiled instructions from the committed package", t => {
+  const cfg = config(t), product = initGitRepo({ source: "content" }, { t });
+  const records = initGitRepo({ "loop.json": { product, authorityCut: { schema: "self-loop-authority/v1", records: null,
+    product: git(product, "rev-parse", "HEAD") } }, "plans/PL-0001.md": JSON.stringify(compiled) }, { t });
+  const state = snapshot(records), plan = parsePlan(state.read("plans/PL-0001.md"));
+  writeFiles(cfg.workDir, { [taskPath]: "untrusted" });
+  assert.throws(() => resolvePackageTask({ cfg, state, plan: prior, pkg }), /reviewer-plan/);
+  const expected = resolvePackageTask({ state, plan, pkg });
+  assert.deepEqual(resolvePackageTask({ state, plan, pkg: { ...pkg, goal: "untrusted" } }), expected);
+  assert.throws(() => resolvePackageTask({ state, plan: { ...plan, features: "F-0030" }, pkg }));
+  assert.throws(() => renderPackageTask({ plan: { ...compiled, "scope-change": "untrusted" }, pkg, planDigest: sha256("plan") }));
 });

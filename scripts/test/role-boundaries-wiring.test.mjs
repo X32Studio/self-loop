@@ -1,17 +1,20 @@
 // F-0027, D-0070
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { call, cancelCall, load } from "../call.mjs";
 import { projectBlueprintFeature, verifyDerivationChain } from "../lib/derivation.mjs";
-import { extractMonoSubsystems, verifyDrawioParity } from "../lib/drawio-check.mjs";
+import { extractMonoSubsystems, parseDrawioXml, verifyDrawioParity } from "../lib/drawio-check.mjs";
 import { HANDOFFS } from "../lib/handoff.mjs";
 import { appendIntake } from "../lib/owner-intake.mjs";
+import { shellReviewer } from "../lib/paseo-child.mjs";
+import { vendorOfModel } from "../lib/vendor.mjs";
 import { WORDS } from "../lib/owner-words.mjs";
 import { compilePlan } from "../lib/plan-compile.mjs";
 import { canonical } from "../lib/plan-time-evidence.mjs";
 import { snapshot } from "../lib/plan.mjs";
-import { commitAll, git, isolatedEnv, loopProduct, makeHandoff, roomyStore, runNode, sha256, skill, writeFiles } from "./helpers.mjs";
+import { commitAll, git, initGitRepo, isolatedEnv, mkTmp, loopProduct, makeHandoff, roomyStore, runNode, sha256, skill, writeFiles } from "./helpers.mjs";
 
 const doc = path => readFileSync(join(skill, path), "utf8");
 const lines = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
@@ -144,14 +147,66 @@ test("record schemas and operator entry points expose the derivation and task co
     assert.ok(cli.includes(token), token);
 });
 
-test("role boundary modules and deferred claims share the architecture ledger and diagram", () => {
+test("implemented subsystems own every production module once and match the diagram", () => {
   const monoText = doc("docs/MONO.md"), drawioText = doc("docs/architecture.drawio");
   const { implemented, unimplemented } = extractMonoSubsystems(monoText);
-  const modules = implemented.flatMap(row => row.codeModules);
-  for (const name of ["owner-intake", "derivation", "plan-compile", "task-render", "shell-read-audit"])
-    assert.ok(modules.includes("scripts/lib/" + name + ".mjs"), name);
-  const stage = unimplemented.find(row => row.id === "role-boundaries-stage2");
-  assert.equal(stage?.status, "partial");
-  for (const id of ["C7", "C8", "C9", "C10"]) assert.ok(stage.scope.includes(id), id);
-  assert.deepEqual(verifyDrawioParity({ monoText, drawioText }).failures, []);
+  const modules = ["scripts", "scripts/lib"].flatMap(dir => readdirSync(join(skill, dir))
+    .filter(name => name.endsWith(".mjs")).map(name => dir + "/" + name));
+  assert.deepEqual(implemented.flatMap(row => row.codeModules).sort(), modules.sort());
+  const id = "role-boundaries-stage2";
+  const stage = implemented.find(row => row.id === id);
+  assert.equal(stage?.status, "implemented");
+  assert.ok(!unimplemented.some(row => row.id === id));
+  assert.ok(stage.featureIds.includes("F-0027"));
+  assert.deepEqual(verifyDrawioParity({ monoText, drawioText }), { ok: true, failures: [], warnings: [] });
+  const { vertices, edges } = parseDrawioXml(drawioText);
+  const node = vertices.find(v => v.ssotId === id), guard = vertices.find(v => v.ssotId === "window-guard");
+  assert.equal(node.parent, guard.parent);
+  assert.ok(node.label.includes(id));
+  assert.ok(node.y >= guard.y + guard.height);
+  const edge = edges.find(e => e.source === guard.id && e.target === node.id);
+  assert.equal(edge?.parent, node.parent);
+  const style = drawioText.match(/<mxCell\s[^>]+>/g).find(cell => cell.includes('id="' + edge.id + '"'));
+  assert.doesNotMatch(style, /\bdashed=1\b/);
+});
+
+test("configured activation projects all five certified briefs and prepares the example Codex Reviewer", t => {
+  const example = JSON.parse(doc("assets/self-loop.example.json"));
+  const { agents, briefs, judgeIndependence } = example;
+  assert.equal(judgeIndependence, "vendor");
+  const vendors = Object.fromEntries(Object.entries(agents).map(([role, a]) => [role, vendorOfModel(a.model)]));
+  assert.ok(Object.values(vendors).every(Boolean));
+  assert.equal(new Set([vendors.actor, vendors.critic, vendors.judge]).size, 3);
+  assert.notEqual(vendors.reviewer, vendors.judge);
+  for (const runner of ["codex", "paseo", "orca"]) {
+    const agent = { ...agents.reviewer, runner };
+    assert.ok(shellReviewer("reviewer", agent));
+    delete agent.confinement;
+    assert.equal(shellReviewer("reviewer", agent), false);
+  }
+  const product = initGitRepo({ README: "example" }, { t, branch: example.branch });
+  const records = mkTmp("brief-records-", t);
+  const cfg = { ...example, product, records, workDir: mkTmp("brief-work-", t), sealed: [], setup: [] };
+  delete cfg.ssot;
+  initGitRepo({ "loop.json": cfg, "records.json": {} }, { t, dir: records });
+  const config = join(records, "loop.json");
+  const result = runNode("records-check.mjs", ["--repo", records, "--activate-authority", "--write"]);
+  assert.equal(result.status, 0, result.stderr);
+  const installed = JSON.parse(readFileSync(config, "utf8"));
+  assert.deepEqual(installed.briefs, briefs);
+  const roles = ["shared", "reviewer", "actor", "critic", "judge"];
+  assert.deepEqual(Object.keys(installed.engineDigests).sort(), roles.sort());
+  for (const role of roles) {
+    const template = doc("assets/brief-" + (role === "reviewer" ? "frame-reviewer" : role) + ".md");
+    assert.equal(installed.engineDigests[role], sha256(template));
+    assert.equal(readFileSync(join(records, briefs[role]), "utf8"), template);
+  }
+  const effective = load(config);
+  const prepared = call(effective, "reviewer", { round: 1, step: "reviewer-plan", renderTask: true, prepare: true });
+  assert.equal(prepared.code, 0, prepared.message);
+  const { ws } = prepared.prepared;
+  assert.equal(readFileSync(join(ws, "brief-shared.md"), "utf8"), doc("assets/brief-shared.md"));
+  assert.equal(readFileSync(join(ws, "brief.md"), "utf8"), doc("assets/brief-frame-reviewer.md"));
+  const cancelled = cancelCall(effective, ws, { reason: "preview" });
+  assert.equal(cancelled.code, 0, cancelled.message);
 });

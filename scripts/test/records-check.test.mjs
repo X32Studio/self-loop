@@ -490,3 +490,10 @@ test("F-0021: records-check verifies prune-tree, archive-history, and filesCompa
   commitFiles(standalone, { "metrics/handoffs.jsonl": compRow("PR-0001"), "prune/PR-0001.md": row7("0".repeat(40)) }, "tampered standalone prune-tree");
   assert.ok(byRule(checkRec(standalone).failures, "prune").some(f => /treeSha/.test(f.detail)));
 });
+
+test("staged checks use the hook index and reject unmerged entries", () => {
+  const dir = recRepo({}), env = { ...process.env, GIT_INDEX_FILE: join(dir, ".git", "candidate") };
+  const input = "100644 " + git(dir, "rev-parse", "HEAD:README.md") + " 2\tREADME.md\n";
+  assert.equal(spawnSync("git", ["-C", dir, "update-index", "--index-info"], { env, input }).status, 0);
+  assert.match(spawnSync(process.execPath, [join(scripts, "records-check.mjs"), "--repo", dir, "--staged"], { env, encoding: "utf8" }).stderr, /unmerged/);
+});

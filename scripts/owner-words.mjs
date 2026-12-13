@@ -15,8 +15,9 @@ import { appendWords, captureOwnerText, claudeHookSession, CLASSES, committedWor
   wordClasses, WORDS } from "./lib/owner-words.mjs";
 import { isHumanOrigin, screenedMail } from "./lib/owner-words-core.mjs";
 import { loadHookStore, matchHookProduct, productState } from "./lib/registry.mjs";
+import { refreshIndex } from "./lib/owner-capture.mjs";
 import { appendIntake } from "./lib/owner-intake.mjs";
-import { indexOfTree, openWords, ownerTree } from "./records-check.mjs";
+import { openWords, ownerTree } from "./records-check.mjs";
 
 export { findVerbatimQuoteMatches, isRoutineCheckInCandidate };
 
@@ -25,11 +26,6 @@ const agInject = message => JSON.stringify({ injectSteps: [{ systemMessage: { sy
 const joinNotes = (...notes) => notes.filter(Boolean).join("\n") || null;
 const agNotices = (...notes) => joinNotes(...notes) ? agInject(joinNotes(...notes)) : "{}";
 export const recordsWorkDirs = records => [productState({ name: null, records: resolve(records) }).cfg?.workDir].filter(Boolean);
-
-function refreshIndex({ records, tree, read, add }) {
-  const index = indexOfTree(records, tree());
-  if (index !== read("INDEX.md")) add("INDEX.md", index);
-}
 
 function parseWordIds(argv) {
   const raw = [];

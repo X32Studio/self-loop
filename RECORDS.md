@@ -14,8 +14,8 @@ One versioned records repo per product loop outside scratch space, created befor
 
 | Kind | Path | Writer | Changes | Cited as |
 |---|---|---|---|---|
-| Purpose | `purpose/P-NNNN.md` | lead, distilling dated requirements from owner words | append-only; later entry may supersede | `P-NNNN` |
-| Decisions | `decisions/D-NNNN.md` | owner, lead or judge (field `by`) | immutable; status changes via new decision with `supersedes` | `D-NNNN` |
+| Purpose | `purpose/P-NNNN.md` | `records-check.mjs --publish-authority` from admitted claims | append-only; later entry may supersede | `P-NNNN` |
+| Decisions | `decisions/D-NNNN.md` | `records-check.mjs --publish-authority` from an admitted projection or selected owner item | immutable; status changes via new decision with `supersedes` | `D-NNNN` |
 | Design | `design/<area>.md` | `call.mjs`, from actor `out/design/<area>.md` | edited in place, current state only; history in Git | `design/<area>.md@<commit>` |
 | Rounds | `rounds/<NNNN>-<role>.md` | `call.mjs`: task, report verbatim, view commit; judge uses `out/public.md` | immutable | `R-NNNN-<role>` |
 | Sealed | `sealed/` | critic (held-out cases), `call.mjs` (judge full record, log, audit, outputs) | immutable; judge and lead only; public cases live in product | path at commit |
@@ -27,16 +27,16 @@ One versioned records repo per product loop outside scratch space, created befor
 | Alarms | `metrics/alarms.jsonl` | `self-loop.mjs tick`, one line per stall period + action taken | append-only | line, by its key |
 | Windows | `metrics/windows.jsonl` | `window.mjs open\|close`, bounded horizon window events | append-only | line, by `W-NNNN` |
 | SSOT sync | `metrics/ssot-sync.jsonl` | `ssot-check.mjs attest`, one line per authority doc sync/no-contract-change | append-only | line, by entry ID |
-| Owner batches | `owner/B-NNNN.md` | `decisions.mjs send`, validated questions only | immutable | `B-NNNN` |
-| Owner answers | `owner/answers.jsonl` | `decisions.mjs answer` (owner words verbatim) and `replace` (no words) | append-only | line, by batch |
+| Owner batches | `owner/B-NNNN.md` | `decisions.mjs send` from verified Reviewer or Judge artifact | immutable | `B-NNNN` |
+| Owner answers | `owner/answers.jsonl` | `decisions.mjs answer --word` (confirmed capture) and `replace` (no words) | append-only | line, by batch |
 | Interventions | `interventions/I-NNNN.md` | lead | append-only | `I-NNNN` |
 | Lessons | `lessons/L-NNNN.md` | lead | append-only; `applies-to: skill / product / both` + change | `L-NNNN` |
-| Engines | `engines/<engine>.md` | lead | versioned; names backtest score | at commit |
+| Engines | `engines/<engine>.md` | init, activation and certified engine sync | pinned by path and SHA-256 | at commit |
 | Backtests | `backtests/<date>/` | builder, reviewers, grader (separate) | immutable | path |
 | Research | `research/<topic>.md` | lead or research agent | edited in place, dated | `research/<topic>.md@<commit>` |
-| Blueprint | `blueprint/F-NNNN.md` | `blueprint.mjs publish` from an admitted ruling or lead from a frame review or owner requirement | edited in place, current state only; no `status:` field | `F-NNNN` |
+| Blueprint | `blueprint/F-NNNN.md` | `blueprint.mjs publish` from an admitted ruling | verified projection, no `status:` field | `F-NNNN` |
 | Feature status | `metrics/blueprint.jsonl` | `blueprint.mjs set`, one event per status change + evidence | append-only | line, by feature |
-| Plan | `plans/PL-NNNN.md` | `plan.mjs compile` from admitted packages or lead for prior-format plans | immutable; revised via new plan with `supersedes:` | `PL-NNNN` |
+| Plan | `plans/PL-NNNN.md` | `plan.mjs compile` from admitted packages or a verified scope revision | immutable; revised via new plan with `supersedes:` | `PL-NNNN` |
 | Prune | `prune/PR-NNNN.md` | `lib/records-prune.mjs` (`clean`/`prune`/`records gc`/`compact`/`records-check --prune`) | immutable | `PR-NNNN` |
 | Forecast observation | `forecasts/FO-<digest>.json` | lead, explicit-path records commit | immutable; digest is SHA-256 of exact UTF-8 JSON bytes | path at commit plus SHA-256; no `citedAs` |
 | Repository | `README.md`, `records.json`, `loop.json`, `.gitignore`, `.githooks/pre-commit` | lead, `self-loop.mjs init`, `hooks install --records` | edited in place | — |
@@ -55,6 +55,14 @@ Forecast observations (`plan-forecast/v1`, distinct from `plan-time/v2` in `plan
 
 - No `citedAs`; filename digest is lowercase 64-hex SHA-256 of exact UTF-8 bytes (no self-hash). `scripts/lib/plan-time.mjs` reads committed blobs at one query commit (ignoring worktree edits); missing/invalid/conflicting forecasts remain visible uncertainty.
 - Forecast updates never alter execution plans or delegation (plan changes need supersession); restarts preserve root start, deadline, minimum, promises, and checkpoints; never widens `PUBLIC_KINDS` or proves usable delivery (`DEBT.md`).
+
+### Publication and use (F-0027 C9–C10)
+
+`loop.json` carries `authorityCut: {schema:"self-loop-authority/v1",records,product}`. Pin the original activation parent and verified product tip, with null records only at genesis. Keep the existing provenance baseline. Historical status attaches to exact original bytes, ledger prefixes and product ancestry. Old IDs alone grant no authority. Restore missing history before retrying.
+
+`briefs` maps shared, reviewer, actor, critic and judge to five distinct regular Markdown files under `engines/`. The reviewer template is `assets/brief-frame-reviewer.md`. Bind `engineDigests` by role. At the launched view verify paths and actual bytes against the activated or certified digests. Unrecognized local changes require independent migration. See [activation and replay](assets/reference-cli-and-gates.md#activation-and-replay).
+
+The staged hook and private-index writers compare both sides of the full proposed tree with the committed parent, including modes, moves, append prefixes, tombstones and generated views. A staged grant cannot authorize its own change. Protect policy changes with prior authorization. Publish all admitted `authorityRecords` rows (`path,text,claimId`) from one ruling together or project one selected batch item by W. A pending purpose pointer cannot serve as a requirement. Publication requires an effective selected item for each `B-NNNN#N` open value reference. Use the source proposal’s `feature` metadata (id, title, depends) and the handoff phase for feature projection. Replay publication against its original parent and recheck current sources at use. Landing binds the audited attempt, role settings, brief and rendered task hashes, plan and package, exact product base, commit, tree and actual changed paths.
 
 ### Time-binding evidence contract
 
@@ -92,7 +100,7 @@ Resolve criteria/promises independently per branch; sources must carry the same 
   - For `reviewer-distill*`, `reviewer-frame*` and `judge-frame*`, `projectedWordsDigest` is the lowercase SHA-256 of the exact read-only `projected-words.json` bytes from `view`. Each projected entry contains `id`, `time`, `source`, `sha256`, `text` and `intake`. The private ledgers stay outside public views.
   - `artifacts[]` entries hold `{ path, sha256, schema }`. The digest binds the exact bytes of the committed path in `files`. A Reviewer’s `self-loop-proposal/v1` lives at `evidence/<NNNN>/<step>-<attempt>/out/proposal.json`. An independent `judge-frame*` call records `self-loop-ruling/v1` at `sealed/judge/<NNNN>/<step>-<attempt>/out/ruling.json`.
   - Proposals carry `sourceWords`, `sourceDecisions`, a `claims` array with distinct `claimId` values, optional `packages` and a required `noChangeReason` for empty claims. The ruling binds `proposalHandoff` and `proposalDigest`, gives `wordAssessments` and `claimRulings` with their basis, and lists `admittedClaimIds` drawn only from `SOUND` + `KEEP` claims. Proposal and ruling digests in provenance headers use SHA-256 of canonical JSON. The Judge must use a different session and vendor.
-  - Lead micro-patches (`self-loop.mjs patch`, `D-0064` T5): `role: "lead-patch"` (`<= 20L`, `<= 3` files, `<= 2` consecutive/wave). Independent no-dispute Critic (`audit.violations === 0`, `VERDICT: PASS|CONVERGED`, `ACCEPTANCE: pass`, `DISPUTES: -`, `OPENED: -`) certifies convergence directly (`D-0064` T10). Actor reports carry **Horizontal Sweep** (`D-0067`).
+  - Owner-authorized micro-patches (D-0072 Policy ③B, D-0064 T5) record `LP-NNNN`, `role: "lead-patch"`, product base and commit, files, `criticFiles`, line counts, reason, verify and audit tree. Both modes cap additions plus deletions at 20 across 3 regular text files and 2 consecutive patches per phase. Successful Actor, Critic or Judge work resets the counter. Deferral does not. Require independent post-patch Critic coverage on the candidate even for code Judge arbitration, the exact suite and configured CI on both platforms. Independent no-dispute Critic (`audit.violations === 0`, `VERDICT: PASS|CONVERGED`, `ACCEPTANCE: pass`, `DISPUTES: -`, `OPENED: -`) certifies convergence directly (`D-0064` T10). Actor reports carry **Horizontal Sweep** (`D-0067`).
   - `reviewer-frame` establishes phase frame; `reviewer-architecture` commits zero product changes (`commit === base`), writes `evidence/<NNNN>/<step>-<k>-arch-facts.json` (`compareArchFacts` `T3` baseline, `D-0058`), and resets `T1`/`T3` cadence.
   - Post-`provenanceBaseline` `critic`/`actor`/code `judge` calls carry `dispatch: { plan, package, files }` (`D-0060`). `call.mjs` stages host `suite-receipt.json` (`D-0061`), purges stale cached receipts, reclaims workspace payloads keeping `<ws>/call.json` (`F-0015`), filters `<ws>/out/` via `collectCleanOutFiles` (dropping DB/cache/`tmp`/`node_modules`/`.git`/binary dumps, `> 2 MiB` files, and non-canonical attachments past `64` files / `10 MiB`, logging `excludedOutPaths`/`excludedOutCount`), caps `*-audit.json` at `<= 1 MiB` (`serializeBoundedAudit`, preserving Tier-0 flags and truncating `> 240`-char previews with `commandHash`/`commandBytes`), and checks `prune/PR-NNNN.md` against attempt reuse.
   - Pre-window closed hand-offs (excluding `lead-patch` and live `comment-resolutions.json` judge rows) may compact pruned `files[]` into `filesCompacted: { count, sha256, tombstone }` (retaining `record` and live paths), verified offline against `prune/PR-NNNN.md`.
@@ -101,16 +109,18 @@ Resolve criteria/promises independently per branch; sources must carry the same 
 - **Judge blocker bar (D-0018)**: judge records whose `view:` includes `decisions/D-0018.md` (or `records.json` `blockerBar`) must contain, per trajectory `opened` key, a block naming the key with `flow:` and `loss:` (`data|wrong-result|false-verdict|disclosure|stuck`). Missing blocks fail `records-check`; recover via `--step judge-<word>`.
 - **Alarms (`metrics/alarms.jsonl`)**: `tick` appends once per idle period `{ type: "stall", key: "stall:<phase>:<since>", time, phase, since, source, hours, threshold, unsettled, by: "tick", onStall, action }`. Live while matching phase and last activity; `start`/`next` read-only.
 - **Windows (`metrics/windows.jsonl`)**: `window.mjs open|close` writes `open` (`W-NNNN`, `phase`, `startRound`, `horizon` `2..12`, `goal`, `invariants`, `openedAt`, `openedBy`; <= 1 open/phase) and `close` (`verdict: "verified"|"reframed"`, `commit`, `suiteReceipt?`, `ciReceipt?`). `verified` needs committed `CONVERGED` row covering `commit` (`[1-9]\d*/0`), independent judge across unjudged actors above `provenanceBaseline` under committed `loop.json` `judgeIndependence` history (`"vendor"` default; `"model"` opt-in requiring single-model `observedModels`/`observedModel`), green `suite-green`, and green CI if `gates.require` is set (`window-state.mjs` accepts no-dispute Critic verdicts/hand-offs per `D-0064` T10/`D-0067`). `reframed` needs post-open `reviewer-diagnosis` citing `window-horizon:<phase>:<id>`.
-- **Owner batches & answers (`owner/B-NNNN.md`, `owner/answers.jsonl`)**: intent batches (`D-0031`) carry `kind: intent`, `requirement: P-NNNN`, `phase:`, `from:`, flattened `Why asked:`, optional `Depends on: question N`, `If question N is answered "<option>":` (<= 1 intent + 1 follow-up per requirement/phase). Closed by verbatim answer `{ batch, time, words, outcome?: "as-recommended"|"amended"|"other" }` or replacement `{ batch: "B-NNNN", time, replacedBy: "B-MMMM", note? }` (`MMMM > NNNN`, `B-MMMM` answered & names `B-NNNN`; `decisions.mjs replace`). Late owner words still append as answers.
+- **Owner batches & answers (`owner/B-NNNN.md`, `owner/answers.jsonl`)**: intent batches (`D-0031`) carry `kind: intent`, `requirement: P-NNNN`, `phase:`, `from:`, flattened `Why asked:`, optional `Depends on: question N`, `If question N is answered "<option>":` (<= 1 intent + 1 follow-up per requirement/phase). Historical batches close by verbatim answer `{ batch, time, words, outcome?: "as-recommended"|"amended"|"other" }` or replacement `{ batch: "B-NNNN", time, replacedBy: "B-MMMM", note? }` (`MMMM > NNNN`, `B-MMMM` answered & names `B-NNNN`; `decisions.mjs replace`). Later observations remain on record.
 - **Interventions (`interventions/I-NNNN.md`)**: time, owner words, frame, reframe, general question, `raised-first:`, disposition (`rung:`, `carried-by:`), feeding engine question banks.
+
+After activation each new batch binds a verified Reviewer or Judge handoff with an original `self-loop-decisions/v1` artifact. The generated B headers include `source-commit`, `source-digest` and `question-digest`. A captured answer binds the committed batch digest, W ID, original capture commit, verbatim text, hash and one-based items. Only a confirmed word after the batch and before answer publication qualifies. A free observation or `outcome` grants nothing. For mixed replies verify `answerItems` and admitted claim references through a captured assessment. A selection authorizes only its own option. Unresolved or withdrawn items remain open, rejection gives no grant and a conflicting revision names the superseded W. Check effective selections again at use. Completion and replacement require full coverage.
 
 ### The owner's words
 
-Latest valid mark in `owner/word-marks.jsonl` classifies each word: `direction` (`intervention: "I-NNNN"`), `answer` (`batch: "B-NNNN"`), or `routine|not-owner` (`note`). A `direction` mark settles once `I-NNNN` exists. The other marks settle immediately. Without intake, unmarked words settle on citation by Purpose, Decisions, Blueprint, Interventions, Lessons or `extraKinds` with `settlesOwnerWords: true`.
+Before activation the latest valid mark in `owner/word-marks.jsonl` classifies each word: `direction` (`intervention: "I-NNNN"`), `answer` (`batch: "B-NNNN"`), or `routine|not-owner` (`note`). A `direction` mark settles once `I-NNNN` exists. The other marks settle immediately. Without intake, unmarked words settle on citation by Purpose, Decisions, Blueprint, Interventions, Lessons or `extraKinds` with `settlesOwnerWords: true`.
 
 `owner-words.mjs intake` acknowledges committed words by ID. Each event records `id`, `wordSha256` (verbatim UTF-8 text), `capturedAt` (word time), `recordedAt`, `sourceCommit` (records HEAD read by the writer), `facts`, `openQuestions` and `status` (`received` by default or `needs-facts`). Repeating the latest facts, questions and status for the same capture adds no event. Pending transcript captures remain pending.
 
-Stop checks this session’s pending captures and unacknowledged words (no intake or prior settlement). After intake, substantive words remain undecided until settled by a mark or assessed as `captured` in `wordAssessments` of a committed `self-loop-ruling/v1` blob verified against a `judge-frame*` hand-off’s `artifacts[]` SHA-256. Citations alone no longer settle those words. `open --json` lists the union in capture order. Add `--hints` for separate `unacknowledged` and `undecided` lists (`F-0027` C1).
+Stop checks this session’s pending captures and unacknowledged words (no intake or prior settlement). Under pre-activation rules, acknowledged substantive words remain undecided until settled by a mark or assessed as `captured` in `wordAssessments` of a committed `self-loop-ruling/v1` blob verified against a `judge-frame*` hand-off’s `artifacts[]` SHA-256. Citations alone no longer settle those words. `open --json` lists the union in capture order. Add `--hints` for separate `unacknowledged` and `undecided` lists (`F-0027` C1).
 
 Interventions (`interventions/I-NNNN.md`, append-only) carry `words:`, `raised-first: no | <IDs>`, and disposition (`F-0011` A1): `rung:` (`construction|hard gate|screening predicate|question bank|owner-only`) and `carried-by: <mechanism/feature | none: reason>` (missing/bare `none` screens; `screening predicate` matches `PREDICATES` IDs in `scripts/loop.mjs`).
 - **Hard fail (`raised-first`)**: != `no` and names no ID, unknown ID, uncommitted record, or earliest adding commit in `HEAD` not strictly `<` every cited word's capture timestamp. Missing line/word/timestamp or shallow history screens; only fully compared passing claims count as raised-first.
@@ -122,7 +132,9 @@ Capture/sync deterministically ignore harness envelopes (`Delegated task node:de
 and whole-message `<paseo-system ...>` `agent-notification`/`agent-message` envelopes, preserving human text).
 Antigravity `PreInvocation` deduplicates strictly against active pending user-step entries.
 `owner-words.mjs mark` supports multi-ID batch marking (`--id a,b`, `--ids a,b`, repeated `--id`; exit 64 on bad args); `open` prints verbatim hints.
-Substantive open words (`isSubstantiveOwnerWord`) trigger `reviewer-distill` and block `plan.mjs validate` and `critic`/`actor` calls (`exit 7`, 0-turn grace, `D-0060`).
+After activation preserve prior settlements under their original rules. A new citation, unsupported mark, scope ruling or bare captured label cannot resolve substantive debt. Replay the verified source and assessment, admitted claim or reason for no change, and required owner item decisions. Every substantive undecided W blocks phase convergence.
+
+Policy ②A uses a separate scope-only proposal and ruling. Read-only `scope-inputs.json` supplies word SHA-256, canonical intake digest and graph digest over phase, current plan and feature hashes, ownership and dependencies. Bind each `wordScopes` row to those inputs. Only a verified cross-vendor `scopeRulings` KEEP on the canonical row digest can localize. The claim, admission and word assessment lists stay empty. Explicit successors name the prior ruling. Missing intake, conflicting heads, stale graph, rejected, unknown, global or unresolved scope holds all tracks. Local holds union package, feature and file seeds with overlapping writers and transitive dependents across plans, including reviews and completed predecessors. Recheck at current HEAD before launch and landing.
 
 ### Plans
 
@@ -138,7 +150,7 @@ features: <published F-NNNN IDs, comma-separated>
 product-base: <full product commit SHA>
 ```
 
-`source-handoff:` selects deterministic replay. G1 verifies both artifacts and re-derives the package contracts, admitted claim subset and features published from the same ruling. `plan.mjs render-task` binds task bytes to the committed plan digest and package. Local task files cannot override this output. Plans without `source-handoff:` retain the prior format and task lookup shown below.
+`source-handoff:` selects deterministic replay. G1 verifies both artifacts and re-derives the package contracts, admitted claim subset and features published from the same ruling. `plan.mjs render-task` binds task bytes to the committed plan digest and package. Local task files cannot override this output. After activation replace prior-format plans through PLAN and independent admission before new launches. The layout below illustrates package fields.
 
 ```
 # PL-NNNN <title>
@@ -156,13 +168,14 @@ role: actor
 settings: current
 acceptance: <text or a record pointer>
 handoff: R-NNNN-actor-<word>
-task: <path>
 ```
 
 - `supersedes:` appears only on revisions (must name the current head of the same scope+phase); contract changes require a new `handoff` ID, while `hold:` / `release:` changes keep the `handoff` ID (`F-0012` A3).
 - Computable `release:` values (record IDs, answered/replaced batches, `capacity`, ISO times, comma-separated) auto-release when all parts hold; non-computable prose releases hold and surface for review in `next`/`tick`/`start` (blank `release:` = no hold).
 - Empty `files:` = read-only; trailing `/` owns a directory. Concurrent/unordered packages (`!reaches(A, B) && !reaches(B, A)` over transitive in-plan `needs:`) never overlap (`D-0063`), while transitively `needs:`-ordered packages (e.g. `critic-initial -> actor -> critic-post-actor`) may share living domain acceptance files serialized by G2/G3 `writer` holds (with G5 isolating non-overlapping peers and enabling `MERGE`/`RETIRE` subtraction). Cross-plan overlaps serialize in plan-ID then package order via `writer` holds.
-- `settings` is `current` (default) or JSON matching the role's configured agent; a prior-format `task` defaults to `<workDir>/tasks/<handoff>.md`; lists accept comma-separated or JSON arrays (globs like `[A-Z]*.md` are not JSON arrays); JSON-object plans also parse. `plan.mjs validate` checks drafts against committed records; `ready`/`measure` read one commit. Legacy `extraKinds` overrides replace the native row.
+- `settings` is `current` (default) or JSON matching the role's configured agent; before activation only, a prior-format `task` defaults to `<workDir>/tasks/<handoff>.md`; lists accept comma-separated or JSON arrays (globs like `[A-Z]*.md` are not JSON arrays); JSON-object plans also parse. `plan.mjs validate` checks drafts against committed records; `ready`/`measure` read one commit. Legacy `extraKinds` overrides replace the native row.
+
+For an Actor deferral, `evidence/NNNN/<step>-<attempt>/out/scope-change.json` uses `self-loop-scope-change/v1` with `plan,planDigest,package,handoff,base,addFiles,basis,contracts,tests,consumers,results`. The host binds `scope-change-receipt.json`, `scope-change.diff`, audit and report to the attempt. There is no successful handoff, design promotion, dependency credit or product move. A compiled successor preserves the admission chain and binds `scope-change:` and `scope-digest:` in PL and task. Only literal additions within admitted `scopeFiles` and role ownership can qualify. Changed work gets fresh handoffs. Of `reusable`, `reference` and `redo`, only independently verified unchanged results carry credit. A cropped delivery records `product.outside` and fresh `candidate-suite.json` evidence.
 
 ### The owner store
 

@@ -21,6 +21,7 @@ import { reconcilePlans } from "../scripts/lib/plan.mjs";
 import { hostLoad } from "../scripts/lib/registry.mjs";
 import { pruneSuiteStore, suiteGreen, suiteStore } from "../scripts/suite-green.mjs";
 import { BRIEFS, git, isolatedEnv, loopProduct, ownerStore, repo, ROOMY, roomyStore, scripts, selfLoop, setup, temp } from "../scripts/test/helpers.mjs";
+import { runAdmittedChain, sampleClaim } from "./plan-world-fixture.mjs";
 
 const put = (root, rel, data) => {
   const abs = join(root, rel);
@@ -251,17 +252,15 @@ test("Surface 3 (flow: multi-round P1-P6 + uncited + >1MiB audit + forged tombst
   assert.match(badCheck.stdout, /PR-0001|tombstone|originCommit/i);
 });
 
-test("Surface 4 (flow: portable pre-commit blocks stray/drift with blueprint while start stays read-only on unhooked repo; loss: stuck or disclosure)", () => {
+test("Surface 4 (flow: portable pre-commit blocks stray/unsourced/drift while proved publication passes and start stays read-only on unhooked repo; loss: stuck or disclosure)", () => {
   const env = isolatedEnv({ SELF_LOOP_OWNER_STORE: roomyStore() });
   const freshProduct = repo({ "src/a.js": "export const a = 1;\n" });
-  const initRes = selfLoop(["init", "--json"], { cwd: freshProduct, env });
+  const initRes = selfLoop(["init", "--harness", "paseo", "--provider", "custom", "--adapter", "generic", "--reviewer-model", "claude-opus-4-6", "--actor-model", "claude-opus-4-6", "--critic-model", "gpt-5.4", "--judge-model", "gpt-5.4", "--json"], { cwd: freshProduct, env });
   assert.equal(initRes.status, 0, initRes.stderr);
-  const freshRecords = join(freshProduct, ".self-loop");
-  const hookPath = join(freshRecords, ".githooks/pre-commit");
+  const freshRecords = join(freshProduct, ".self-loop"), hookPath = join(freshRecords, ".githooks/pre-commit");
   assert.equal(existsSync(hookPath), true);
   assert.ok((statSync(hookPath).mode & 0o111) !== 0);
-  const hookBody = readFileSync(hookPath, "utf8");
-  assert.doesNotMatch(hookBody, new RegExp(freshProduct.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
+  assert.doesNotMatch(readFileSync(hookPath, "utf8"), new RegExp(freshProduct.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
   assert.equal(git(freshRecords, "config", "--local", "--get", "core.hooksPath"), ".githooks");
 
   const hookEnv = { ...env, SELF_LOOP_HOME: dirname(scripts) };
@@ -273,9 +272,30 @@ test("Surface 4 (flow: portable pre-commit blocks stray/drift with blueprint whi
   git(freshRecords, "reset", "-q", "HEAD", "--", "prompts/draft.md");
   rmSync(join(freshRecords, "prompts"), { recursive: true, force: true });
 
-  put(freshRecords, "purpose/P-0002.md", "# P-0002 More\n");
-  put(freshRecords, "blueprint/F-0002.md", "# F-0002 More\n\nid: F-0002\nphase: v1\nrequirements: P-0002\n");
+  put(freshRecords, "purpose/P-0002.md", "# P-0002 Unsourced\n");
+  put(freshRecords, "blueprint/F-0002.md", "# F-0002 Unsourced\n\nid: F-0002\nphase: v1\nrequirements: P-0002\n");
   git(freshRecords, "add", "purpose/P-0002.md", "blueprint/F-0002.md");
+  assert.notEqual(spawnSync("git", ["-C", freshRecords, "commit", "-m", "unsourced"], { encoding: "utf8", env: hookEnv }).status, 0);
+  runCli("records-check.mjs", ["--repo", freshRecords, "--write"], { env });
+  git(freshRecords, "add", "INDEX.md", "BLUEPRINT.md");
+  const unsourcedSynced = spawnSync("git", ["-C", freshRecords, "commit", "-m", "unsourced synced"], { encoding: "utf8", env: hookEnv });
+  assert.notEqual(unsourcedSynced.status, 0);
+  assert.match(unsourcedSynced.stderr, /authority/i);
+  git(freshRecords, "reset", "-q", "HEAD");
+  git(freshRecords, "checkout", "-q", "--", "INDEX.md");
+  for (const p of ["purpose/P-0002.md", "blueprint/F-0002.md", "BLUEPRINT.md"]) rmSync(join(freshRecords, p), { force: true });
+
+  const { jRec } = runAdmittedChain({
+    run: (s, a) => runCli(s, a, { env }), configPath: join(freshRecords, "loop.json"), dir: temp("oh-s4-tx-"),
+    round: 1, suffix: "", proposal: {
+      schema: "self-loop-proposal/v1", sourceWords: [], sourceDecisions: [], feature: { id: "F-0001", title: "More" },
+      claims: [sampleClaim("C1", ["R-0001-reviewer-frame"])],
+      authorityRecords: [{ path: "purpose/P-0001.md", claimId: "C1", text: "# P-0001 Admitted\n\nstatus: active\n" }],
+    },
+  });
+  assert.equal(runCli("records-check.mjs", ["--repo", freshRecords, "--publish-authority", "--ruling", jRec.id, "--write"], { env }).status, 0);
+  assert.equal(runCli("blueprint.mjs", ["publish", "--records", freshRecords, "--ruling", jRec.id, "--feature", "F-0001", "--phase", "v1", "--title", "More", "--write"], { env }).status, 0);
+  git(freshRecords, "add", "blueprint/F-0001.md");
   const driftCommit = spawnSync("git", ["-C", freshRecords, "commit", "-m", "drift"], { encoding: "utf8", env: hookEnv });
   assert.notEqual(driftCommit.status, 0);
   assert.match(driftCommit.stderr, /staged-index-drift|INDEX\.md|BLUEPRINT\.md/);

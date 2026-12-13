@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { bytes } from "./closing-fixture.mjs";
-import { has, json, output, put, status, world } from "./fixture.mjs";
-import { now, product } from "./scenario.mjs";
+import { has, json, jsonl, output, put, status, world } from "./fixture.mjs";
+import { now, product, shift } from "./scenario.mjs";
 
 const first = "B-0001";
 const second = "B-0002";
@@ -101,8 +103,6 @@ test("R5-BAT-09 a valid replacement closes the original with no words and surviv
   for (const path of ["owner/words.jsonl", "owner/B-0001.md", "owner/B-0002.md"]) {
     assert.deepEqual(after[path], before[path], path);
   }
-  // A replacement can be represented in the same append-only ledger as answers.
-  // Existing owner answers still have exactly their original words and attribution.
   for (const [index, byte] of before["owner/answers.jsonl"].entries()) {
     assert.equal(after["owner/answers.jsonl"][index], byte);
   }
@@ -119,4 +119,90 @@ test("R5-BAT-09 a valid replacement closes the original with no words and surviv
   s.commit();
   status(s.check(), 0);
   assert.doesNotMatch(s.next(), /open owner batches:/);
+});
+
+const sha256Hex = data => createHash("sha256").update(data).digest("hex");
+
+function seedReviewerDecisions(s, rawQuestions, round = 2, step = "reviewer-frame") {
+  const num = String(round).padStart(4, "0"), id = `R-${num}-${step}`, record = `rounds/${num}-${step}.md`;
+  const artPath = `evidence/${num}/${step}-1/out/decisions.json`;
+  const artBytes = json(rawQuestions);
+  put(s.records, record, `# ${id}\n\nphase: v1\nrole: reviewer\n`);
+  put(s.records, artPath, artBytes);
+  put(s.records, "metrics/handoffs.jsonl", jsonl({
+    id, round, phase: "v1", role: "reviewer", step, time: now, attempt: 1,
+    agent: { runner: "paseo:claude", model: "claude-opus-4-6", session: `sess-${id}` },
+    view: s.w.git(s.records, "rev-parse", "HEAD"), briefs: ["engines/frame-reviewer.md"], task: sha256Hex(id),
+    product: null, exit: 0, audit: { violations: 0, denied: 0, flags: 0, unrecognized: 0 },
+    record, files: [record, artPath],
+    artifacts: [{ path: artPath, sha256: sha256Hex(artBytes), schema: "self-loop-decisions/v1" }],
+  }));
+  s.commit();
+  return { id, artPath, artBytes };
+}
+
+test("R93-C9-06 [ordered] flow: decisions.mjs send enforces committed reviewer/judge decisions.json provenance and rejects forged --from or tampered items with exit 2 | loss: false-verdict", t => {
+  const s = batchWorld(t);
+  const payload = {
+    kind: "intent",
+    requirement: "P-0001",
+    questions: [{ question: "Keep micro-patch bounded?", options: ["Keep bounded", "Retire"], recommendation: "Keep bounded", whyAsked: "Owner policy choice." }],
+  };
+  const { id, artPath } = seedReviewerDecisions(s, payload);
+  const tamperedFile = put(s.w.dir, "tampered-decisions.json", json({
+    ...payload,
+    questions: [{ ...payload.questions[0], recommendation: "Retire" }],
+  }));
+  const exactFile = put(s.w.dir, "exact-decisions.json", readFileSync(join(s.records, artPath), "utf8"));
+  status(s.w.run(["--repo", s.records, "--activate-authority", "--write"], { entry: "records-check.mjs" }), 0);
+
+  status(s.run("send", "--file", exactFile, "--phase", "v1", "--from", "lead"), 2);
+  status(s.run("send", "--file", tamperedFile, "--phase", "v1", "--from", id), 2);
+  status(s.run("send", "--file", exactFile, "--phase", "v1", "--from", id), 0);
+  s.commit();
+  status(s.check(), 0);
+});
+
+test("R93-C9-07 [ordered] flow: decisions.mjs answer --word rejects --words combo and predating/unknown words, settles explicit choice, keeps ambiguous prose open, and renders deterministic D-NNNN via render-decision and --publish-authority | loss: wrong-result", t => {
+  const s = batchWorld(t);
+  const payload = {
+    kind: "intent",
+    requirement: "P-0001",
+    questions: [{ question: "Keep micro-patch bounded?", options: ["Keep bounded", "Retire"], recommendation: "Keep bounded", whyAsked: "Owner policy choice." }],
+  };
+  const { id, artPath } = seedReviewerDecisions(s, payload);
+  status(s.w.run(["--repo", s.records, "--activate-authority", "--write"], { entry: "records-check.mjs" }), 0);
+  const preText = "Old directive before batch.";
+  const preWord = { id: "W-00000000aa", time: shift(now, -60_000), source: "claude", session: "lead-s0", text: preText, sha256: sha256Hex(preText), ordinal: 1 };
+  put(s.records, "owner/words.jsonl", jsonl(preWord));
+  s.commit();
+
+  const exactFile = put(s.w.dir, "exact-decisions.json", readFileSync(join(s.records, artPath), "utf8"));
+  status(s.run("send", "--file", exactFile, "--phase", "v1", "--from", id), 0);
+  s.commit();
+
+  const ansText = "B-0001: Keep bounded";
+  const ansWord = { id: "W-11112222bb", time: shift(now, 60_000), source: "claude", session: "lead-s1", text: ansText, sha256: sha256Hex(ansText), ordinal: 2 };
+  const ambigText = "Maybe keep parts of it, need to think.";
+  const ambigWord = { id: "W-33334444cc", time: shift(now, 120_000), source: "claude", session: "lead-s1", text: ambigText, sha256: sha256Hex(ambigText), ordinal: 3 };
+  put(s.records, "owner/words.jsonl", jsonl(preWord, ansWord, ambigWord));
+  s.commit();
+
+  assert.notEqual(s.run("answer", "--batch", first, "--word", ansWord.id, "--words", ansText).status, 0);
+  status(s.run("answer", "--batch", first, "--word", "W-deadbeef99"), 2);
+  status(s.run("answer", "--batch", first, "--word", preWord.id), 2);
+
+  status(s.run("answer", "--batch", first, "--word", ansWord.id), 0);
+  s.commit();
+  const r1 = status(s.run("render-decision", "--batch", first, "--item", "1", "--word", ansWord.id), 0);
+  const r2 = status(s.run("render-decision", "--batch", first, "--item", "1", "--word", ansWord.id), 0);
+  assert.equal(r1, r2);
+  assert.ok(r1.includes(ansWord.id) && r1.includes(first) && r1.includes("Keep bounded"), r1);
+
+  const pub = s.w.run(["--repo", s.records, "--publish-authority", "--batch", first, "--item", "1", "--word", ansWord.id, "--write"], { entry: "records-check.mjs" });
+  status(pub, 0);
+  const headAfterPub = s.w.git(s.records, "rev-parse", "HEAD");
+  status(s.w.run(["--repo", s.records, "--publish-authority", "--batch", first, "--item", "1", "--word", ansWord.id, "--write"], { entry: "records-check.mjs" }), 0);
+  assert.equal(s.w.git(s.records, "rev-parse", "HEAD"), headAfterPub);
+  status(s.check(), 0);
 });

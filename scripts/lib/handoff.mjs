@@ -1,4 +1,4 @@
-// D-0016, D-0064, D-0067
+// D-0016, D-0064, D-0067, F-0027
 import { JUDGE_FRAME_STEP } from "./blockers.mjs";
 import { FEATURE_ID } from "./blueprint.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
@@ -74,6 +74,22 @@ export function validateHandoff(h) {
     fail("projectedWordsDigest must be a 64-hex SHA-256");
   if (!h.audit || h.audit.violations !== 0) fail("a hand-off exists only for a call whose audit found no violation");
   if (!Array.isArray(h.files) || !h.files.every(relPath) || !h.files.includes(h.record)) fail("files must be relative paths and include the record");
+  if (h.artifacts?.length) {
+    if (h.filesCompacted && (!Number.isInteger(h.filesCompacted.count) || h.filesCompacted.count <= h.files.length
+        || !digest(h.filesCompacted.sha256) || !/^PR-\d{4}$/.test(h.filesCompacted.tombstone)))
+      fail("artifacts require a valid filesCompacted tombstone");
+    const tag = (h.role === "judge" ? "sealed/judge" : "evidence") + "/" + pad(h.round) + "/" + h.step + "-" + h.attempt + "/out/";
+    const paths = new Set();
+    for (const a of h.artifacts) {
+      if (a.schema === "self-loop-scope-change/v1" || a.path.endsWith("/out/scope-change.json"))
+        fail("scope-change is a deferred attempt, not a successful hand-off");
+      const name = /^self-loop-(proposal|ruling|decisions)\/v1$/.exec(a.schema)?.[1];
+      if (name && a.path !== tag + name + ".json") fail("artifacts must name this attempt's " + name + ".json");
+      if (!a.path.startsWith(tag) || paths.has(a.path) || (!h.filesCompacted && h.files.filter(p => p === a.path).length !== 1))
+        fail("artifacts must be distinct files of this attempt");
+      paths.add(a.path);
+    }
+  }
   if ("designConflicts" in h && (h.role !== "actor" || !Array.isArray(h.designConflicts) || h.designConflicts.some(c =>
     !c || !/^design\/[^/]+\.md$/.test(c.path) || !(c.current === null || /^[0-9a-f]{64}$/.test(c.current))
     || !SHA.test(c.changed) || !h.files.includes(c.proposal))))
@@ -85,9 +101,23 @@ export function validateHandoff(h) {
   return h;
 }
 
+const memberCount = line => line.replace(/"(?:[^"\\]|\\.)*"/g, "").split(":").length - 1;
+
+export function parseUniqueJSON(line) {
+  const value = JSON.parse(line), rendered = JSON.stringify(value);
+  if (line !== rendered && memberCount(line) !== memberCount(rendered)) throw new Error("duplicate JSON key");
+  return value;
+}
+
 export function parseHandoffs(text) {
+  const ids = new Set();
   return text.split("\n").filter(Boolean).map((line, i) => {
-    try { return validateHandoff(JSON.parse(line)); } catch (e) { throw new Error(`${HANDOFFS}:${i + 1}: not a valid hand-off (${e.message})`); }
+    try {
+      const h = validateHandoff(parseUniqueJSON(line));
+      if (ids.has(h.id)) throw new Error("duplicate ID " + h.id + ": two hand-offs for " + (h.record ?? h.id));
+      ids.add(h.id);
+      return h;
+    } catch (e) { throw new Error(`${HANDOFFS}:${i + 1}: not a valid hand-off (${e.message})`); }
   });
 }
 

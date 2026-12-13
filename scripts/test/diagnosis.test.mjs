@@ -5,11 +5,12 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import test from "node:test";
 import { EXIT, recordCall } from "../call.mjs";
+import { node } from "../lib/commands.mjs";
 import { alarmKeys, firings, taskOfRecord, undiagnosedAlarms } from "../lib/diagnosis.mjs";
-import { recordOf } from "../lib/handoff.mjs";
+import { idOf, recordOf } from "../lib/handoff.mjs";
 import { pruneAndCompactRecords } from "../lib/records-prune.mjs";
 import { parseRows } from "../trajectory.mjs";
-import { fixtures, git, repo, scripts, setup, temp } from "./helpers.mjs";
+import { fixtures, git, isolatedEnv, repo, roomyStore, scripts, setup, temp } from "./helpers.mjs";
 
 process.env.SELF_LOOP_LOAD_DIR = temp("self-loop-load-");
 
@@ -127,8 +128,37 @@ test("recorded after (D-0017 item 3): the later time decides; on the same second
   assert.deepEqual(world("-", "2026-11-21T17:00:00Z", "diagnosis first"), [key], "a row without a time: commit order decides");
 });
 
+function configure(s) {
+  s.cfg.configFile = join(s.dir, "loop.json");
+  writeFileSync(s.cfg.configFile, JSON.stringify(s.cfg));
+}
+
+function recovery(s, text, round, key, ...flags) {
+  if (!flags.includes("--base")) assert.deepEqual(alarmKeys(text.replace(/^[ \t]+/gm, "")), [key]);
+  const commands = text.match(/node .*call\.mjs.* --step reviewer-diagnosis\b.*/g);
+  assert.deepEqual(commands, [node("call.mjs", s.cfg.configFile, "reviewer", "--round", round,
+    "--step", "reviewer-diagnosis", "--render-task", "--alarms", key, ...flags)]);
+  return commands[0];
+}
+
+function execute(command) {
+  const result = spawnSync("bash", ["-c", command], { encoding: "utf8", env: isolatedEnv({ SELF_LOOP_OWNER_STORE: roomyStore() }) });
+  assert.equal(result.status, EXIT.done, result.stderr);
+  return JSON.parse(result.stdout);
+}
+
+function checkDiagnosis(s, handoff, round, key) {
+  assert.equal(handoff.id, idOf(round, "reviewer-diagnosis"));
+  const task = taskOfRecord(git(s.records, "show", "HEAD:" + handoff.record));
+  assert.deepEqual(alarmKeys(task), [key]);
+  assert.ok(task.includes("base: " + git(s.product, "rev-parse", s.cfg.branch)));
+  assert.deepEqual(undiagnosedAlarms(s.records, "HEAD", s.cfg.phase), []);
+}
+
 test("call.mjs refuses a critic, actor or judge call, dry run and preparation while an alarm waits; the reviewer is never refused", async () => {
   const s = await setup({});
+  configure(s);
+  let command;
   append(s.records, ...partly);
   const head = git(s.records, "rev-parse", "HEAD");
   for (const role of ["critic", "actor", "judge"]) {
@@ -136,22 +166,20 @@ test("call.mjs refuses a critic, actor or judge call, dry run and preparation wh
       const r = s.run(role, { dry });
       assert.equal(r.code, EXIT.records, r.message);
       assert.equal(r.ws, undefined, "no workspace");
-      assert.match(r.message, /partly-closed:S5:core:2/);
-      assert.match(r.message, /alarms: partly-closed:S5:core:2/);
-      assert.match(r.message, /call\.mjs .* reviewer --round 1 --step reviewer-diagnosis --task/);
+      command = recovery(s, r.message, 1, "partly-closed:S5:core:2");
     }
     s.cfg.agents[role] = { runner: "paseo", provider: "claude" };
     const prepared = s.run(role, { prepare: true });
     assert.equal(prepared.code, EXIT.records, prepared.message);
+    assert.equal(recovery(s, prepared.message, 1, "partly-closed:S5:core:2"), command);
     const snapshots = join(s.cfg.workDir, ".prepared");
     assert.ok(!existsSync(snapshots) || !readdirSync(snapshots).length, "no preparation snapshot");
   }
   assert.deepEqual(s.counts(), {});
   assert.equal(git(s.records, "rev-parse", "HEAD"), head, "nothing recorded");
-  const r = s.run("reviewer", { round: 2, step: "reviewer-diagnosis", task: diagnosis("partly-closed:S5:core:2") });
-  assert.equal(r.code, EXIT.done, r.message);
+  checkDiagnosis(s, execute(command), 1, "partly-closed:S5:core:2");
   for (const role of ["critic", "actor", "judge"]) s.cfg.agents[role] = { runner: "cmd", cmd: s.cfg.agents.reviewer.cmd };
-  const critic = s.run("critic", { round: 2 });
+  const critic = s.run("critic", { round: 1 });
   assert.equal(critic.code, EXIT.done, critic.message);
 });
 
@@ -201,9 +229,9 @@ test("the gate reads the view the role gets: a view pinned before the row has no
 
 test("loop.mjs next lists exactly the alarms the gate refuses on, with the gate's own matching", async () => {
   const s = await setup({});
+  configure(s);
+  const config = s.cfg.configFile;
   const next = () => {
-    const config = join(s.dir, "loop.json");
-    writeFileSync(config, JSON.stringify(s.cfg));
     const r = spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", config], { encoding: "utf8" });
     assert.equal(r.status, 0, r.stderr);
     return r.stdout;
@@ -212,13 +240,14 @@ test("loop.mjs next lists exactly the alarms the gate refuses on, with the gate'
   assert.equal(s.run("reviewer", { round: 2, step: "reviewer-diagnosis", task: diagnosis(null, "Diagnose `partly-closed:S5:core:2`.\n") }).code, EXIT.done);
   assert.equal(s.run("critic", { round: 3, dry: true }).code, EXIT.records, "a backquoted key in prose is no diagnosis");
   const listed = next();
-  assert.match(listed, /alarms need diagnosis: partly-closed:S5:core:2/);
-  assert.match(listed, /alarms: partly-closed:S5:core:2/);
+  const key = "partly-closed:S5:core:2";
+  const command = recovery(s, listed, 3, key, "--base", git(s.product, "rev-parse", s.cfg.branch));
+  assert.ok(listed.split("\n").some(line => line.includes(key) && line.includes("metrics/trajectory.jsonl, lib/diagnosis.mjs")));
   assert.match(listed, /diagnosis \(metrics\/handoffs\.jsonl, metrics\/trajectory\.jsonl\)/);
-  assert.equal(s.run("reviewer", { round: 3, step: "reviewer-diagnosis", task: diagnosis("partly-closed:S5:core:2") }).code, EXIT.done);
+  checkDiagnosis(s, execute(command), 3, key);
   assert.equal(s.run("critic", { round: 4, dry: true }).code, EXIT.done);
   const cleared = next();
-  assert.doesNotMatch(cleared, /alarms need diagnosis|diagnosis \(metrics\/handoffs\.jsonl/);
+  assert.doesNotMatch(cleared, /--step reviewer-diagnosis|partly-closed:S5:core:2|diagnosis \(metrics\/handoffs\.jsonl/);
 });
 
 test("a malformed trajectory at the view refuses the call with the reason, never a silent pass", async () => {
@@ -258,15 +287,13 @@ test("alarm-deadlock regression: ci-absent blocks judge --prepare with reviewer 
       actor: { runner: "paseo", provider: "antigravity", model: "gemini-2.5-flash" },
     },
   });
+  configure(s);
   append(s.records, row(30, { ci: "absent" }));
   const blocked = s.run("judge", { round: 31, prepare: true });
   assert.equal(blocked.code, EXIT.records, blocked.message);
-  assert.match(blocked.message, /ci-absent:S5:30/);
-  assert.match(blocked.message, /call\.mjs .* reviewer --round 31 --step reviewer-diagnosis --task .* --prepare/);
-
-  const prep = s.run("reviewer", { round: 31, step: "reviewer-diagnosis", task: diagnosis("ci-absent:S5:30"), prepare: true });
-  assert.equal(prep.code, EXIT.done, prep.message);
-  const { ws, wt, prompt } = prep.prepared;
+  const key = "ci-absent:S5:30";
+  const { ws, wt, prompt } = execute(recovery(s, blocked.message, 31, key, "--prepare"));
+  assert.deepEqual(alarmKeys(readFileSync(join(ws, "task.md"), "utf8")), [key]);
   assert.equal(wt, null);
   put(ws, "out/report.md", "VERDICT: CONTINUE\nPREMISE: ci was absent in round 30.\n");
 
@@ -287,7 +314,7 @@ test("alarm-deadlock regression: ci-absent blocks judge --prepare with reviewer 
     ].map(r => JSON.stringify(r)).join("\n") + "\n");
     const rec = recordCall(s.cfg, ws, { session: convId });
     assert.equal(rec.code, EXIT.done, rec.message);
-    assert.equal(rec.handoff.id, "R-0031-reviewer-diagnosis");
+    checkDiagnosis(s, rec.handoff, 31, key);
     assert.equal(rec.handoff.agent.runner, "paseo:antigravity");
   } finally {
     if (prevAg === undefined) delete process.env.ANTIGRAVITY_APP_DATA_DIR; else process.env.ANTIGRAVITY_APP_DATA_DIR = prevAg;

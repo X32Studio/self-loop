@@ -3,6 +3,7 @@ import { citedPredicates, predicateReplay } from "../loop.mjs";
 import { interventionDisposition, ownerRecords } from "../records-check.mjs";
 import { UsageError } from "./args.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
+import { recordsSnapshot } from "./records-commit.mjs";
 import { CLASSES } from "./owner-words.mjs";
 import { firstPublication } from "./plan-measures.mjs";
 
@@ -54,8 +55,7 @@ export function phaseMetrics(records, phase, { revision = "HEAD", falseAlarms = 
   });
   const raisedFirst = directions.filter(d => d.verified).length;
   const covered = directions.filter(d => d.wouldHaveFired.length);
-  const batches = batchesFrom([...tree.ids.values()].filter(p => /^owner\/B-\d{4}\.md$/.test(p)), path => tree.read(path))
-    .filter(b => b.phase === phase);
+  const batches = batchesFrom(recordsSnapshot(records, tree.rev)).filter(b => b.phase === phase);
   const answersByOutcome = Object.fromEntries([...OUTCOMES, "unlabelled"].map(o => [o, 0]));
   for (const answer of batches.flatMap(b => b.answers)) answersByOutcome[OUTCOMES.includes(answer.outcome) ? answer.outcome : "unlabelled"]++;
   const labelled = OUTCOMES.reduce((n, o) => n + answersByOutcome[o], 0);
@@ -82,8 +82,8 @@ const stamp = value => typeof value === "string" && Number.isFinite(Date.parse(v
 export function ownerWaiting(batches, { records, revision, events, now = Date.now(), published = path => firstPublication({ records, revision }, path) }) {
   const intervals = batches.map(b => {
     const from = published(b.file);
-    const replaced = events.find(e => e.batch === b.id && "replacedBy" in e);
-    const answered = b.answers.length ? Math.min(...b.answers.map(a => stamp(a.time) ?? Infinity)) : null;
+    const replaced = b.replacedBy && events.find(e => e.batch === b.id && e.replacedBy === b.replacedBy);
+    const answered = b.settledAt ? stamp(b.settledAt) : b.answers.length ? Math.min(...b.answers.map(a => stamp(a.time) ?? Infinity)) : null;
     const state = b.answers.length ? "answered" : replaced ? "replaced" : "open";
     const to = state === "answered" ? (Number.isFinite(answered) ? answered : null) : state === "replaced" ? stamp(replaced.time) : Math.floor(now / 1000) * 1000;
     const seconds = from !== null && to !== null && to >= from ? (to - from) / 1000 : null;
@@ -95,7 +95,7 @@ export function ownerWaiting(batches, { records, revision, events, now = Date.no
   const unknowns = intervals.filter(i => i.unknown).map(i => i.unknown);
   return { seconds: unknowns.length ? null : intervals.reduce((sum, i) => sum + i.seconds, 0), batches: intervals.length,
     open: intervals.filter(i => i.state === "open").map(i => i.batch), intervals, unknowns,
-    definition: "each batch of the phase from its first publication to its first answer, to its replacement, or, while open, to now; summed" };
+    definition: "each batch of the phase from its first publication to its settlement, to its replacement, or, while open, to now; summed" };
 }
 
 export function waitingText(w) {

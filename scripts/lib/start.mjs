@@ -3,6 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { load, Stop } from "../call.mjs";
 import { UsageError } from "./args.mjs";
+import { command } from "./commands.mjs";
 import { git } from "./git-plumbing.mjs";
 import { checkAntigravityHooks } from "./hooks.mjs";
 import { liveEvidenceStats } from "./records-prune.mjs";
@@ -116,7 +117,7 @@ export function startText(report, { selfLoop = "self-loop.mjs", full = false } =
     const shown = full ? report.findings : report.findings.slice(0, 5);
     for (const f of shown) {
       lines.push(findingLine(f));
-      if (f.kind === "stall" || f.kind === "idle" || f.kind === "unchecked-release") lines.push(`  next: node ${selfLoop} next --config ${f.loop}`);
+      if (f.kind === "stall" || f.kind === "idle" || f.kind === "unchecked-release") lines.push("  next: " + command("node", selfLoop, "next", "--config", f.loop));
     }
     if (report.findings.length > shown.length) lines.push(`  (+${report.findings.length - shown.length} more finding(s); run self-loop.mjs start --full)`);
     lines.push(`${quietCount(report)} registered product(s) quiet`);

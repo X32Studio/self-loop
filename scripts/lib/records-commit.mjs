@@ -3,7 +3,10 @@ import { spawnSync } from "node:child_process";
 import { closeSync, copyFileSync, existsSync, mkdtempSync, openSync, realpathSync, renameSync, rmdirSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { blobs, git, regularFiles, run } from "./git-plumbing.mjs";
+import { git, run } from "./git-plumbing.mjs";
+import { recordsCut, treeChanges, treeEntries } from "./records-stage.mjs";
+import { fileURLToPath } from "node:url";
+import { parseUniqueJSON } from "./handoff.mjs";
 
 const INVALID_PATH_RE = /["\x00-\x1f]|^\s|\s$/;
 const PATHSPEC_BYTE_LIMIT = 64 * 1024;
@@ -32,7 +35,7 @@ function chunkPaths(paths, maxBytes = PATHSPEC_BYTE_LIMIT) {
 function dirtyChangesFor(repo, allPaths) {
   const totalBytes = allPaths.reduce((n, p) => n + Buffer.byteLength(p, "utf8") + 1, 0);
   if (totalBytes <= PATHSPEC_BYTE_LIMIT && allPaths.length <= 200) {
-    return git(repo, "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", ...allPaths);
+    return git(repo, "--literal-pathspecs", "--no-optional-locks", "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--", ...allPaths);
   }
   const wanted = new Set(allPaths);
   const raw = run("git", ["-C", repo, "--no-optional-locks", "status", "--porcelain", "-z", "--untracked-files=all", "--ignored=matching"], { encoding: "utf8" });
@@ -67,6 +70,18 @@ function restoreWorkTree(repo, commit, added, removed, env) {
   }
 }
 
+function originalBlobs(repo, ids) {
+  const data = run("git", ["--no-replace-objects", "-C", repo, "cat-file", "--batch"], { input: ids.join("\n") + "\n" });
+  let offset = 0;
+  return ids.map(id => {
+    const end = data.indexOf(10, offset);
+    const [sha, type, size] = data.toString("ascii", offset, end).split(" ");
+    if (sha !== id || type !== "blob" || !/^\d+$/.test(size)) throw new Error("restore-history: missing records blob " + id);
+    offset = end + 2 + Number(size);
+    return data.subarray(end + 1, offset - 1);
+  });
+}
+
 const SNAPSHOT_BATCH_SIZE = 256;
 const SNAPSHOT_BATCH_DIRS = /^(?:decisions|plans|purpose|blueprint|rounds|interventions|metrics|owner|prune|design)$/;
 const snapshotBatchKey = p => {
@@ -76,8 +91,9 @@ const snapshotBatchKey = p => {
 
 export function recordsSnapshot(repo, revision = "HEAD", { filter = null, commit = false, entries: givenEntries = null } = {}) {
   const dir = realpathSync(resolve(repo));
-  const head = givenEntries ? null : git(dir, "rev-parse", "--verify", commit ? `${revision}^{commit}` : `${revision}^{object}`);
-  const entries = givenEntries ?? regularFiles(dir, head);
+  const head = givenEntries ? null : git(dir, "--no-replace-objects", "rev-parse", "--verify", commit ? `${revision}^{commit}` : `${revision}^{object}`);
+  const modes = givenEntries ? new Map(givenEntries.map(e => [e.path, { regular: true, mode: "100644", ...e }])) : treeEntries(dir, head);
+  const entries = givenEntries ?? [...modes.values()].filter(e => e.regular).map(({ path, sha }) => ({ path, sha }));
   const files = new Set(), shas = new Map(), cache = new Map(), byKey = new Map(), done = new Set();
   for (const e of entries) {
     files.add(e.path);
@@ -89,7 +105,7 @@ export function recordsSnapshot(repo, revision = "HEAD", { filter = null, commit
     const missing = [...new Set(paths)].filter(p => shas.has(p) && !cache.has(p));
     for (let i = 0; i < missing.length; i += SNAPSHOT_BATCH_SIZE) {
       const chunk = missing.slice(i, i + SNAPSHOT_BATCH_SIZE);
-      blobs(dir, chunk.map(p => shas.get(p))).forEach((b, j) => cache.set(chunk[j], b));
+      originalBlobs(dir, chunk.map(p => shas.get(p))).forEach((b, j) => cache.set(chunk[j], b));
     }
   };
   if (typeof filter === "function") preload(entries.filter(e => filter(e.path)).map(e => e.path));
@@ -98,12 +114,12 @@ export function recordsSnapshot(repo, revision = "HEAD", { filter = null, commit
     if (!cache.has(path)) {
       const k = snapshotBatchKey(path);
       if (k && !done.has(k)) { done.add(k); preload((byKey.get(k) ?? []).map(e => e.path)); }
-      if (!cache.has(path)) cache.set(path, blobs(dir, [shas.get(path)])[0]);
+      if (!cache.has(path)) cache.set(path, originalBlobs(dir, [shas.get(path)])[0]);
     }
     return cache.get(path);
   };
   const read = path => bytes(path)?.toString("utf8") ?? "";
-  return { records: dir, head, revision: head, entries, files, shas, bytes, read, preload };
+  return { records: dir, head, revision: head, modes, entries, files, shas, bytes, read, preload };
 }
 
 export const appendJsonLines = (old, rows) => old + (old && !old.endsWith("\n") ? "\n" : "")
@@ -135,7 +151,7 @@ function publish(repo, tmp, branch, head, commit, message, added, removed) {
 
     const stage = join(tmp, "published-index");
     if (existsSync(index)) copyFileSync(index, stage);
-    const env = { ...process.env, GIT_INDEX_FILE: stage };
+    const env = { ...process.env, GIT_INDEX_FILE: stage, GIT_LITERAL_PATHSPECS: "1", GIT_NO_REPLACE_OBJECTS: "1" };
     const update = (...args) => run("git", ["-C", repo, ...args], { env });
     if (removed.length) {
       run("git", ["-C", repo, "update-index", "--force-remove", "-z", "--stdin"], { env, input: `${removed.join("\0")}\0` });
@@ -162,13 +178,20 @@ function publish(repo, tmp, branch, head, commit, message, added, removed) {
   } finally { if (locked) rmSync(lock, { force: true }); }
 }
 
+function transactionProblems(before, after) {
+  const cfg = parseUniqueJSON(after.read("loop.json") || "{}");
+  if (!recordsCut(before) && !cfg.authorityCut && !cfg.engineDigests) return [];
+  const gate = fileURLToPath(new URL("./authority-check.mjs", import.meta.url));
+  return JSON.parse(run(process.execPath, [gate, before.records, before.head, after.head], { encoding: "utf8" }));
+}
+
 export function commitRecords(repo, build, { attempts = 5 } = {}) {
   repo = resolve(repo);
   const branch = git(repo, "symbolic-ref", "HEAD");
   for (let attempt = 0; attempt < attempts; attempt++) {
     const snapshot = recordsSnapshot(repo);
     const tmp = mkdtempSync(join(tmpdir(), "self-loop-index-"));
-    const env = { ...process.env, GIT_INDEX_FILE: join(tmp, "index") };
+    const env = { ...process.env, GIT_INDEX_FILE: join(tmp, "index"), GIT_NO_REPLACE_OBJECTS: "1", GIT_LITERAL_PATHSPECS: "1" };
     const g = (...args) => run("git", ["-C", repo, ...args], { encoding: "utf8", env }).trim();
     const added = new Set();
     const removed = new Set();
@@ -201,8 +224,21 @@ export function commitRecords(repo, build, { attempts = 5 } = {}) {
       const tree = () => { flushRemovals(); return g("write-tree"); };
       const { message, value } = build({ ...snapshot, add, remove, tree });
       flushRemovals();
-      if (!added.size && !removed.size) return { commit: snapshot.head, value };
-      const commit = git(repo, "commit-tree", g("write-tree"), "-p", snapshot.head, "-m", message);
+      if (!added.size && !removed.size) {
+        if (git(repo, "rev-parse", "HEAD") !== snapshot.head) continue;
+        return { commit: snapshot.head, value };
+      }
+      const candidate = tree();
+      const before = recordsSnapshot(repo, snapshot.head), after = recordsSnapshot(repo, candidate);
+      const changes = treeChanges(before, after);
+      if (!changes.length) {
+        if (git(repo, "rev-parse", "HEAD") !== snapshot.head) continue;
+        return { commit: snapshot.head, value };
+      }
+      const errors = transactionProblems(before, after);
+      if (git(repo, "rev-parse", "HEAD") !== snapshot.head) continue;
+      if (errors.length) throw new RecordsConflict(errors.map(e => e.rule + " " + e.path + ": " + e.detail).join("\n"));
+      const commit = git(repo, "--no-replace-objects", "commit-tree", candidate, "-p", snapshot.head, "-m", message);
       if (publish(repo, tmp, branch, snapshot.head, commit, message, [...added], [...removed])) return { commit, value };
     } finally { rmSync(tmp, { recursive: true, force: true }); }
   }

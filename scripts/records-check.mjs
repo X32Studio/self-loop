@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 // D-0015, D-0016, D-0064, D-0067, F-0015, F-0016, F-0020, F-0021, P-0024, P-0025, R-0055-judge-frame-hygiene, R-0060-judge-frame-doc-system
+import { recordsCut, stagedTree, treeChanges } from "./lib/records-stage.mjs";
 import "./lib/unbind-git.mjs";
+import { authorityCommand, authorityProblems, checkAuthorityState } from "./lib/authority-check.mjs";
+import { decisionState } from "./lib/decision-proof.mjs";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
@@ -12,7 +15,7 @@ import { HANDOFFS, LEAD_PATCH_ROLE, parseHandoffs } from "./lib/handoff.mjs";
 import { BLUEPRINT, FEATURE_EVENTS, FEATURE_FILE, inspectBlueprint, renderBlueprint } from "./lib/blueprint.mjs";
 import { blueprintAlarms, ownerAlarms } from "./lib/blueprint-alarms.mjs";
 import { rowReceiptProblem } from "./lib/ci-receipt.mjs";
-import { run } from "./lib/git-plumbing.mjs";
+import { gitOk } from "./lib/git-plumbing.mjs";
 import { BAR, judgeBarFindings } from "./lib/judge-bar.mjs";
 import { INTAKE, ownerWordAccounting } from "./lib/owner-intake.mjs";
 import { MARKS, WORDS } from "./lib/owner-words.mjs";
@@ -84,11 +87,11 @@ export function parseLayout(recordsMd, extraKinds = []) {
 const recordId = (cite, m) => cite ? cite.replace(/<NNNN>|NNNN/, m.groups?.n ?? "")
   .replace(/<([a-z]+)>/g, (_, name) => m.groups?.[name] ?? "") : null;
 
-export function classify(layout, path, { legacyLogIds = false } = {}) {
+export function classify(layout, path, { citeLogs = false } = {}) {
   for (const kind of layout) for (const matcher of kind.matchers) {
     const m = matcher.exec(path);
     if (!m) continue;
-    const id = !legacyLogIds && JSONL.test(path) ? null : recordId(kind.cite, m);
+    const id = !citeLogs && JSONL.test(path) ? null : recordId(kind.cite, m);
     const record = { kind: kind.kind, id, changes: kind.changes };
     if (kind.settlesOwnerWords) record.settlesOwnerWords = true;
     return record;
@@ -304,7 +307,7 @@ function sealedScreenText(record, text) {
 
 const ownStatus = text => /^status:\s*(.+)$/mi.exec(text)?.[1]?.trim() ?? "";
 
-export function inspect(repo, { layoutText, config = {}, files, own, screenOnly, read, blueprint: includeBlueprint = true, fast = false } = {}) {
+export function inspect(repo, { layoutText, config = {}, files, own, screenOnly, read, blueprint: includeBlueprint = true, fast = false, before, write } = {}) {
   repo = resolve(repo);
   const given = Boolean(read && files);
   read ??= p => readFileSync(join(repo, p), "utf8");
@@ -312,7 +315,10 @@ export function inspect(repo, { layoutText, config = {}, files, own, screenOnly,
   const sealedReaders = new Set(config.sealedReaders ?? ["judge", "lead"]);
   const sealedRoots = [join(repo, "sealed"), ...(config.sealed ?? []).map(p => resolve(repo, p))];
   const untracked = files || !existsSync(join(repo, ".git")) ? [] : listFiles(repo, { untracked: true });
-  files = (files ?? listFiles(repo)).filter(p => given || existsSync(join(repo, p))).sort();
+  files = (files ?? listFiles(repo)).filter(p => given || existsSync(join(repo, p)));
+  if (write && !given && files.includes("loop.json") && /"authorityCut"/.test(read("loop.json")))
+    files.push(...untracked.filter(p => /^owner\/(?:B-\d{4}\.md|answers\.jsonl)$/.test(p)));
+  files.sort();
   const checked = new Set(own ?? files);
   const records = [], failures = [], screening = [], ids = new Map(), idKinds = new Map();
   for (const path of files) {
@@ -431,14 +437,21 @@ export function inspect(repo, { layoutText, config = {}, files, own, screenOnly,
     screenChanged(repo, records, screening);
   }
   const answered = new Set(), replaced = new Map();
-  if (has.has(ANSWERS)) {
-    try {
+  try {
+    if (has.has("loop.json") && /"authorityCut"/.test(read("loop.json")) && !before && existsSync(join(repo, ".git"))
+      && gitOk(repo, "rev-parse", "--verify", "HEAD^{commit}")) before = recordsSnapshot(repo);
+    if (before?.head && recordsCut(before)) {
+      for (const b of decisionState(before, { files: has, read: p => has.has(p) ? read(p) : "" })) {
+        if (b.replacedBy) replaced.set(b.id, b.replacedBy);
+        else if (b.answered) answered.add(b.id);
+      }
+    } else if (has.has(ANSWERS)) {
       const events = parseEvents(read(ANSWERS));
       for (const e of events) if ("replacedBy" in e) { if (!replaced.has(e.batch)) replaced.set(e.batch, e.replacedBy); } else answered.add(e.batch);
       const batch = id => `owner/${id}.md`;
       for (const detail of replacementProblems(events, { exists: id => has.has(batch(id)), textOf: id => read(batch(id)) })) failures.push({ rule: "answers", path: ANSWERS, detail });
-    } catch (e) { failures.push({ rule: "answers", path: ANSWERS, detail: e.message }); }
-  }
+    }
+  } catch (e) { failures.push({ rule: "answers", path: ANSWERS, detail: e.message }); }
   let blueprint;
   if (includeBlueprint) {
     const owner = checkOwnerWords(repo, records, texts, read, has, ids, failures, screening);
@@ -576,7 +589,7 @@ const rangeLabel = items => {
   return items.length === 1 ? `\`${first}\`` : `\`${first}\`..\`${last}\``;
 };
 
-export function renderIndex(state, { legacyLogIds = false } = {}) {
+export function renderIndex(state, { citeLogs = false } = {}) {
   const { layout, records, supersededBy } = state;
   if (!state.answered) throw new Error("renderIndex needs the state from inspect");
   const lines = ["# Index", "", "Generated by `node scripts/records-check.mjs --write`; do not edit. A record not listed here does not exist for the loop.", ""];
@@ -633,7 +646,7 @@ export function renderIndex(state, { legacyLogIds = false } = {}) {
       const by = supersededBy.get(r.id ?? r.path);
       if (by) status = `superseded by ${by}`;
       status = compactCell(status, MAX_INDEX_STATUS);
-      const id = legacyLogIds && JSONL.test(r.path) ? classify(layout, r.path, { legacyLogIds }).id : r.id;
+      const id = citeLogs && JSONL.test(r.path) ? classify(layout, r.path, { citeLogs }).id : r.id;
       lines.push(`| ${id ?? "—"} | \`${r.path}\` | ${title} | ${status} |`);
     }
     lines.push("");
@@ -641,41 +654,35 @@ export function renderIndex(state, { legacyLogIds = false } = {}) {
   return `${lines.join("\n").trimEnd()}\n`;
 }
 
-export function indexOfTree(repo, treeish, { layoutText = readFileSync(DEFAULT_LAYOUT, "utf8") } = {}) {
+export function indexOfTree(repo, treeish, { before, layoutText = readFileSync(DEFAULT_LAYOUT, "utf8") } = {}) {
   const snap = recordsSnapshot(repo, treeish);
   const all = [...snap.files].filter(p => p !== "INDEX.md");
   const config = snap.files.has("records.json") ? JSON.parse(snap.read("records.json")) : {};
   const layout = parseLayout(layoutText, config.extraKinds ?? []);
   snap.preload(all.filter(p => p === ANSWERS || (/\.md$/.test(p) && !QUOTED.has(classify(layout, p)?.kind) && classify(layout, p)?.kind !== "Prune")));
-  return renderIndex(inspect(repo, { layoutText, config, files: all, screenOnly: [], blueprint: false, fast: true, read: snap.read }));
+  return renderIndex(inspect(repo, { before, layoutText, config, files: all, screenOnly: [], blueprint: false, fast: true, read: snap.read }));
 }
 
 export function checkStaged(repo, { layoutText = readFileSync(DEFAULT_LAYOUT, "utf8") } = {}) {
   repo = resolve(repo);
-  const tokens = run("git", ["-C", repo, "diff", "--cached", "--name-status", "-z", "--diff-filter=ACMRD"], { encoding: "utf8" }).split("\0");
-  const stagedAcmr = [];
-  let stagedCount = 0;
-  for (let i = 0; i < tokens.length; i++) {
-    const st = tokens[i];
-    if (!st) continue;
-    stagedCount++;
-    if (st[0] === "R" || st[0] === "C") { i++; const p = tokens[++i]; if (p) stagedAcmr.push(p); }
-    else { const p = tokens[++i]; if (st[0] !== "D" && p) stagedAcmr.push(p); }
+  try {
+    const { head, tree } = stagedTree(repo);
+    const before = head ? recordsSnapshot(repo, head) : recordsSnapshot(repo, null, { entries: [] });
+    const snap = recordsSnapshot(repo, tree);
+    return inspectStage(before, snap, { layoutText });
+  } catch (e) {
+    return { ok: false, failures: [{ rule: "staged-records", path: "index", detail: e.message }], stagedCount: 0 };
   }
-  if (!stagedCount) return { ok: true, failures: [], stagedCount: 0 };
+}
 
-  const stagedEntries = [];
-  for (const entry of run("git", ["-C", repo, "ls-files", "--stage", "-z"], { encoding: "utf8" }).split("\0")) {
-    const tab = entry.indexOf("\t");
-    if (tab < 0) continue;
-    const [mode, sha] = entry.slice(0, tab).split(" ");
-    if (mode === "100644" || mode === "100755") stagedEntries.push({ path: entry.slice(tab + 1), sha });
-  }
-  const snap = recordsSnapshot(repo, null, { entries: stagedEntries });
+export function inspectStage(before, snap, { layoutText = readFileSync(DEFAULT_LAYOUT, "utf8"), generatedOnly = false } = {}) {
+  const repo = before.records, changes = treeChanges(before, snap), stagedCount = changes.length;
+  const failures = generatedOnly ? [] : authorityProblems({ before, after: snap, changes });
+  if (!stagedCount) return { ok: !failures.length, failures, stagedCount };
   const config = snap.files.has("records.json") ? JSON.parse(snap.read("records.json")) : {};
   const layout = parseLayout(layoutText, config.extraKinds ?? []);
-  const failures = [];
-  for (const p of stagedAcmr) {
+  for (const { path: p, next } of changes) {
+    if (!next) continue;
     if (INVALID_STAGED_PATH.test(p) || !classify(layout, p))
       failures.push({ rule: "staged-stray-file", path: p, detail: `staged path is outside declared RECORDS.md kinds and records.json extraKinds (unstage with: git reset HEAD -- ${JSON.stringify(p)})` });
   }
@@ -690,16 +697,17 @@ export function checkStaged(repo, { layoutText = readFileSync(DEFAULT_LAYOUT, "u
     }
     snap.preload(ciPaths);
   }
-  const state = inspect(repo, { layoutText, config, files: allPaths.filter(p => p !== "INDEX.md"), screenOnly: [], blueprint: false, fast: true, read: snap.read });
+  const state = inspect(repo, { before, layoutText, config, files: allPaths.filter(p => p !== "INDEX.md"), screenOnly: [], blueprint: false, fast: true, read: snap.read });
+  failures.push(...state.failures.filter(f => f.rule === "answers"));
   const actualIdx = snap.files.has("INDEX.md") ? snap.read("INDEX.md") : null;
-  if (actualIdx !== renderIndex(state) && actualIdx !== renderIndex(state, { legacyLogIds: true })) {
+  if (actualIdx !== renderIndex(state) && actualIdx !== renderIndex(state, { citeLogs: true })) {
     failures.push({ rule: "staged-index-drift", path: "INDEX.md", detail: `INDEX.md out of sync with staged records. Run: node ${join(here, "records-check.mjs")} --repo ${repo} --write && git add INDEX.md${hasBp ? " BLUEPRINT.md" : ""}` });
   }
   if (hasBp) {
     const bp = inspectBlueprint(repo, { files: allPaths, read: snap.read });
     const alarms = ownerAlarms(bp).map(a => a.detail);
     const actualBp = snap.files.has(BLUEPRINT) ? snap.read(BLUEPRINT) : null;
-    if (actualBp !== renderBlueprint(bp, alarms) && actualBp !== renderBlueprint(bp, alarms, { legacyCount: true })) {
+    if (actualBp !== renderBlueprint(bp, alarms) && actualBp !== renderBlueprint(bp, alarms, { doneOnly: true })) {
       failures.push({ rule: "staged-index-drift", path: BLUEPRINT, detail: `BLUEPRINT.md out of sync with staged records. Run: node ${join(here, "records-check.mjs")} --repo ${repo} --write && git add INDEX.md BLUEPRINT.md` });
     }
   }
@@ -708,29 +716,33 @@ export function checkStaged(repo, { layoutText = readFileSync(DEFAULT_LAYOUT, "u
 
 export function check(repo, options = {}) {
   const state = inspect(repo, options);
-  checkGenerated("INDEX.md", renderIndex(state), "index-drift", () => renderIndex(state, { legacyLogIds: true }));
+  if (existsSync(join(state.repo, ".git")) && gitOk(state.repo, "rev-parse", "--verify", "HEAD^{commit}"))
+    checkAuthorityState(state, options);
+  checkGenerated("INDEX.md", renderIndex(state), "index-drift", () => renderIndex(state, { citeLogs: true }));
   if (state.blueprint && state.files.some(p => p === BLUEPRINT || p === FEATURE_EVENTS || FEATURE_FILE.test(p))) {
     const alarms = ownerAlarms(state.blueprint).map(alarm => alarm.detail);
-    checkGenerated(BLUEPRINT, renderBlueprint(state.blueprint, alarms), "blueprint-drift", () => renderBlueprint(state.blueprint, alarms, { legacyCount: true }));
+    checkGenerated(BLUEPRINT, renderBlueprint(state.blueprint, alarms), "blueprint-drift", () => renderBlueprint(state.blueprint, alarms, { doneOnly: true }));
   }
   return state;
 
-  function checkGenerated(path, expected, rule, legacy) {
+  function checkGenerated(path, expected, rule, previousFormat) {
     const file = join(state.repo, path);
     if (options.write) { writeFileSync(file, expected); return; }
     const actual = existsSync(file) ? readFileSync(file, "utf8") : null;
     if (actual === expected) return;
-    if (actual !== null && actual === legacy()) { state.screening.push({ rule: "generated-format", path, detail: "matches the previous generated format; regenerate with --write" }); return; }
+    if (actual !== null && actual === previousFormat()) { state.screening.push({ rule: "generated-format", path, detail: "matches the previous generated format; regenerate with --write" }); return; }
     state.failures.push({ rule, path, detail: `${actual === null ? "missing" : "differs from the generated " + (path === BLUEPRINT ? "blueprint" : "index")}; fix: node ${join(here, "records-check.mjs")} --repo ${state.repo} --write` });
   }
 }
 
 const loadConfig = repo => existsSync(join(repo, "records.json")) ? JSON.parse(readFileSync(join(repo, "records.json"), "utf8")) : {};
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) cli(() => {
+if (process.argv[1] === fileURLToPath(import.meta.url)) process.nextTick(() => cli(() => {
   const args = parseArgs(process.argv.slice(2));
   need(args, "repo");
   const repo = resolve(args.repo), layoutText = readFileSync(args.layout || DEFAULT_LAYOUT, "utf8");
+  if (["activate-authority", "publish-authority", "sync-engines"].some(k => k in args))
+    return authorityCommand(repo, args, process.argv.slice(2));
   if ("staged" in args) {
     const res = checkStaged(repo, { layoutText });
     if ("json" in args) console.log(JSON.stringify(res, null, 2));
@@ -775,4 +787,4 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) cli(() => {
     if (!state.failures.length) console.log("records check passed");
   }
   return state.failures.length ? 1 : 0;
-});
+}));

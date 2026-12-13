@@ -6,6 +6,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { commitAll, git, initGitRepo, makeHandoff, makeRecordsRepo, repo, roomyStore, scripts, setup, temp, writeFiles } from "./helpers.mjs";
 import { admit, blockerState, escalatingCriticTail, isMetaJudgeStep, isRuling, pendingActorAppeals, readAppeals, readRuling, reportBody, transition, verbatimRecord } from "../lib/blockers.mjs";
+import { node } from "../lib/commands.mjs";
 import { parseHandoffs } from "../lib/handoff.mjs";
 import { hasConvergence } from "../lib/ci.mjs";
 import { blockerState as driver } from "../loop.mjs";
@@ -260,21 +261,39 @@ test("flow: the lead follows the appeal and tail judge actions; loss: wrong-resu
     writeFiles(s.records, { ...Object.fromEntries(rows.map(([h, text]) => [h.record, record("", text)])), "loop.json": JSON.stringify({ ...s.cfg, records: "." }),
       "metrics/handoffs.jsonl": readFileSync(join(s.records, "metrics/handoffs.jsonl"), "utf8") + rows.map(([h]) => JSON.stringify(h)).join("\n") + "\n" });
     git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "rounds");
-    return { s, next: () => spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", join(s.records, "loop.json")], { encoding: "utf8", env }).stdout };
+    const config = join(s.records, "loop.json");
+    return { s, head, config, next() {
+      const result = spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", config], { encoding: "utf8", env });
+      assert.equal(result.status, 0, result.stderr);
+      return result.stdout;
+    } };
   };
-  const { s, next } = await start({});
-  for (const title of titles) assert.ok(stepsOf(next(), title).some(step => /R-0001-judge\) is waiting: task /.test(step)), title);
-  writeFiles(s.cfg.workDir, { "tasks/R-0001-judge.md": "features: F-0001\nRule the appeal.\n" });
-  const ready = next();
-  for (const title of titles) {
-    const command = stepsOf(ready, title).find(step => step.includes("call.mjs"));
-    assert.match(command, / judge --round 1 --step judge --base [0-9a-f]{40} --plan PL-0002 --package judge --task /);
-    const dry = cmd => spawnSync("bash", ["-c", `${cmd} --dry-run`], { encoding: "utf8", env: { ...env, HOME: temp("self-loop-home-") } });
-    assert.equal(dry(command).status, 0, dry(command).stderr);
-    assert.equal(dry(command.replace(/ --plan \S+ --package \S+/, "")).status, 7);
-  }
-  const bare = await start({ plans: false });
-  for (const title of titles) assert.match(stepsOf(bare.next(), title).at(-1), / judge --round \d+ --step 'judge-<word>' --base [0-9a-f]{40} --plan PL-NNNN --package '<judge-package>' --task /);
+  const dry = cmd => spawnSync("bash", ["-c", cmd + " --dry-run"], { encoding: "utf8", env: { ...env, HOME: temp("self-loop-home-") } });
+  const verifyRoutes = (world, missingTask) => {
+    const output = world.next();
+    const expected = node("call.mjs", world.config, "reviewer", "--round", 5, "--step", "reviewer-plan", "--render-task", "--base", world.head);
+    assert.doesNotMatch(output, /call\.mjs .* judge --round/);
+    for (const title of titles) {
+      const steps = stepsOf(output, title);
+      if (missingTask) assert.ok(steps.some(line => line.includes("PL-0002/judge (R-0001-judge)") && line.includes("task " + missingTask)));
+      assert.deepEqual(steps.filter(step => step.includes("call.mjs")), [expected], title);
+    }
+    const result = dry(expected);
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const planned = await start({}), task = join(planned.s.cfg.workDir, "tasks/R-0001-judge.md");
+  verifyRoutes(planned, task);
+  writeFiles(planned.s.cfg.workDir, { "tasks/R-0001-judge.md": "features: F-0001\nRule the appeal.\n" });
+  const ready = planned.next();
+  const command = node("call.mjs", planned.config, "judge", "--round", 1, "--step", "judge", "--base", planned.head,
+    "--plan", "PL-0002", "--package", "judge", "--task", task);
+  for (const title of titles)
+    assert.deepEqual(stepsOf(ready, title).filter(step => step.includes("call.mjs")), [command], title);
+  assert.deepEqual([...new Set(ready.match(/node .*call\.mjs .* judge --round .*/g))], [command]);
+  const result = dry(command);
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(dry(command.replace(" --plan PL-0002 --package judge", "")).status, 7);
+  verifyRoutes(await start({ plans: false }));
 });
 test("flow: an actor documents an unfenced APPEAL example under a later heading of a modern or legacy record; loss: false-verdict; APPEAL is read from the first section only and never routes", () => {
   const head = ["# R-0002-actor", "", "phase: v1", `product: ${"b".repeat(40)}`];

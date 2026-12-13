@@ -164,8 +164,9 @@ test("MCP-01 (D-0060): lead-guard denies nonce-less delegation, workspace writes
   assert.equal(guardCheck(w, "Agent", { description: "actor", prompt: "fake nonce deadbeefcafebabe" }, "claude")?.hookSpecificOutput?.permissionDecision, "deny");
   const p = prepCall(w, "actor", { step: "actor-a", plan: "PL-0001", pkg: "actor-a", taskName: "R-0002-actor-a" });
   for (const [tool, args] of [["create_agent", { initialPrompt: p.prompt }], ["invoke_subagent", { TypeName: "self", Role: "Actor", Prompt: p.prompt }],
-    ["mcp_paseo_create_agent", { initialPrompt: p.prompt }], ["write_file", { Path: join(w.workDir, "tasks", "R-0002-actor-a.md"), Content: "ok" }]]) assert.equal(guardCheck(w, tool, args), null);
-  for (const bad of [join(p.wt, "src", "x.js"), join(p.ws, "call.json"), join(p.ws, "out", "report.md")]) assert.match(guardCheck(w, "write_file", { Path: bad, Content: "hack" })?.reason, /tasks/);
+    ["mcp_paseo_create_agent", { initialPrompt: p.prompt }]]) assert.equal(guardCheck(w, tool, args), null);
+  for (const bad of [join(w.workDir, "tasks", "R-0002-actor-a.md"), join(p.wt, "src", "x.js"), join(p.ws, "call.json"), join(p.ws, "out", "report.md")])
+    assert.match(guardCheck(w, "write_file", { Path: bad, Content: "hack" })?.reason, /workspace|tasks/);
   for (const cmd of ["git push --no-verify origin loop/v1", "git push -n origin loop/v1", "git -c core.hooksPath=/dev/null push origin loop/v1"]) assert.match(guardCheck(w, "run_command", { CommandLine: cmd })?.reason, /gated-push\.mjs/);
   put(w.product, "src/laundered.mjs", "export const laundered = true;\n");
   const unattested = commitAll(w.product, w.env, "manual commit outside call.mjs");

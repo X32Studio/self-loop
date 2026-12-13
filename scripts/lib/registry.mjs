@@ -10,6 +10,7 @@ import { HEAVY_ROLES, load, loadDir, preparedIn, Stop } from "../call.mjs";
 import { UsageError } from "./args.mjs";
 import { commitRecords } from "./records-commit.mjs";
 import { measureHost, overBound } from "./host.mjs";
+import { DEFAULT_LEAD_PATHS as DEFAULT_HOOK_ALLOW } from "./patch-coverage.mjs";
 import { canonical, commonGitDir } from "./path-canonical.mjs";
 import { MAX_LOAD_RATIO, MIN_AVAILABLE_MEMORY_GB, MIN_AVAILABLE_MEMORY_SHARE, ON_STALL, ROOT_SCAN_FOLDERS } from "./thresholds.mjs";
 
@@ -18,7 +19,7 @@ export const LOOP = "loop.json";
 export const DEFAULT_RECORDS_DIR = ".self-loop";
 const STORE_ENV = "SELF_LOOP_OWNER_STORE";
 export const CONFIG_ENV = "SELF_LOOP_CONFIG";
-export const DEFAULT_HOOK_ALLOW = Object.freeze(["docs/", "AGENTS.md", "CLAUDE.md", "README.md"]);
+export { DEFAULT_HOOK_ALLOW };
 export const HOST_BOUND = { maxLoadRatio: MAX_LOAD_RATIO, minAvailableMemoryGB: MIN_AVAILABLE_MEMORY_GB, minAvailableMemoryShare: MIN_AVAILABLE_MEMORY_SHARE };
 const BOUND_FIELDS = ["maxLoadRatio", "minAvailableMemoryGB"];
 const FIELDS = ["products", "roots", ...BOUND_FIELDS];
@@ -145,7 +146,7 @@ export function loadHookStore(ownerStore, { defaultAllow = DEFAULT_HOOK_ALLOW } 
     if (!prodGit) return { ok: false, error: `owner-store product "${s.name}" product path is not a Git repository (${s.cfg.product})` };
     const recGit = commonGitDir(s.cfg.records), repoCommon = real(prodGit.common);
     const repoCommons = new Set([repoCommon, ...(recGit ? [real(recGit.common)] : [])]);
-    const allow = Array.isArray(s.cfg.allow) ? [...s.cfg.allow] : Array.isArray(s.cfg.leadPaths) ? [...s.cfg.leadPaths] : [...defaultAllow];
+    const allow = [...defaultAllow];
     const projects = dedupePaths([s.cfg.product, s.cfg.records, ...(s.settings?.projects ?? [])]);
     products.push({ name: s.name, records: resolve(s.cfg.records), product: resolve(s.cfg.product), workDir: resolve(s.cfg.workDir), repoCommon, repoCommons, allow, projects });
   }

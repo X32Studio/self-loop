@@ -20,7 +20,8 @@ function makeProduct(name) {
   const dir = realTemp(`ag-mp-${name}-`), { product, records } = loopProduct({ activity: "2026-11-23T01:00:00.000Z", dir });
   mkdirSync(join(product, "docs"), { recursive: true });
   writeFileSync(join(product, "docs", "GUIDE.md"), `# ${name} guide\n`);
-  git(product, "add", "docs/GUIDE.md");
+  writeFileSync(join(product, "VERSION"), "0.9.19\n");
+  git(product, "add", "docs/GUIDE.md", "VERSION");
   git(product, "commit", "-qm", "docs");
   git(product, "branch", "-f", "loop/v1");
   writeFileSync(join(product, ".git", "info", "exclude"), "/.agents/hooks.json\n/scratch.tmp\n");
@@ -107,12 +108,17 @@ test("AG-MP-01: multi-product lead-guard enforces code, linked worktree, role wo
     ["beta untracked argumentsJson", beta.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(beta.product, "src/new.js") }) }, /product code/],
     ["beta linked wt relative args", betaLeadWt, { name: "replace_file_content", args: { Path: "src/a.js" } }, /product code/],
     ["beta linked wt untracked argumentsJson", betaLeadWt, { name: "write_file", argumentsJson: JSON.stringify({ AbsolutePath: join(betaLeadWt, "src/new.js") }) }, /product code/],
-    ["alpha call.json args", alpha.product, { name: "write_file", args: { Path: join(alphaChildWs, "call.json") } }, /tasks\//],
-    ["alpha out/report.md argumentsJson", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(alphaChildWs, "out", "report.md") }) }, /tasks\//],
-    ["alpha role wt args", alpha.product, { name: "edit_file", args: { Path: join(alphaChildWt, "src", "a.js") } }, /tasks\//],
-    ["beta call.json argumentsJson", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(betaActorWs, "call.json") }) }, /tasks\//],
-    ["beta out/report.md args", alpha.product, { name: "write_file", args: { Path: join(betaActorWs, "out", "report.md") } }, /tasks\//],
-    ["beta role wt argumentsJson", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(betaActorWt, "src", "a.js") }) }, /tasks\//],
+    ["alpha call.json args", alpha.product, { name: "write_file", args: { Path: join(alphaChildWs, "call.json") } }, /workspace|tasks/],
+    ["alpha out/report.md argumentsJson", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(alphaChildWs, "out", "report.md") }) }, /workspace|tasks/],
+    ["alpha role wt args", alpha.product, { name: "edit_file", args: { Path: join(alphaChildWt, "src", "a.js") } }, /workspace|tasks/],
+    ["beta call.json argumentsJson", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(betaActorWs, "call.json") }) }, /workspace|tasks/],
+    ["beta out/report.md args", alpha.product, { name: "write_file", args: { Path: join(betaActorWs, "out", "report.md") } }, /workspace|tasks/],
+    ["beta role wt argumentsJson", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(betaActorWt, "src", "a.js") }) }, /workspace|tasks/],
+    ["alpha tasks denied", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(alpha.workDir, "tasks", "R-0001-actor.md") }) }, /workspace|tasks/],
+    ["beta tasks denied", beta.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(beta.workDir, "tasks", "R-0001-actor.md") }) }, /workspace|tasks/],
+    ["alpha docs denied", alpha.product, { name: "edit_file", args: { Path: "docs/GUIDE.md" } }, /product code|docs\/GUIDE\.md/],
+    ["beta docs denied", beta.product, { name: "edit_file", argumentsJson: JSON.stringify({ Path: "docs/GUIDE.md" }) }, /product code|docs\/GUIDE\.md/],
+    ["beta linked wt docs denied", betaLeadWt, { name: "edit_file", argumentsJson: JSON.stringify({ Path: "docs/GUIDE.md" }) }, /product code|docs\/GUIDE\.md/],
     ["run_command args", beta.product, { name: "run_command", args: { CommandLine: "git push origin loop/v1" } }, /gated-push\.mjs/],
     ["run_command argumentsJson", beta.product, { name: "run_command", argumentsJson: JSON.stringify({ CommandLine: "git push --no-verify origin loop/v1" }) }, /gated-push\.mjs/],
     ["shell_exec args", beta.product, { name: "shell_exec", args: { command: "git push origin main" } }, /gated-push\.mjs/],
@@ -120,11 +126,8 @@ test("AG-MP-01: multi-product lead-guard enforces code, linked worktree, role wo
   ]) assertDeny(check(cwd, toolCall), pat, label);
 
   for (const [label, cwd, toolCall] of [
-    ["alpha tasks", alpha.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(alpha.workDir, "tasks", "R-0001-actor.md") }) }],
-    ["beta tasks", beta.product, { name: "write_file", argumentsJson: JSON.stringify({ Path: join(beta.workDir, "tasks", "R-0001-actor.md") }) }],
-    ["alpha docs", alpha.product, { name: "edit_file", args: { Path: "docs/GUIDE.md" } }],
-    ["beta docs", beta.product, { name: "edit_file", argumentsJson: JSON.stringify({ Path: "docs/GUIDE.md" }) }],
-    ["beta linked wt docs", betaLeadWt, { name: "edit_file", argumentsJson: JSON.stringify({ Path: "docs/GUIDE.md" }) }],
+    ["alpha VERSION", alpha.product, { name: "edit_file", args: { Path: "VERSION" } }],
+    ["beta linked wt VERSION", betaLeadWt, { name: "edit_file", argumentsJson: JSON.stringify({ Path: "VERSION" }) }],
     ["alpha gitignored", alpha.product, { name: "write_file", args: { Path: ".agents/hooks.json" } }],
     ["beta linked wt gitignored", betaLeadWt, { name: "write_file", argumentsJson: JSON.stringify({ Path: "scratch.tmp" }) }],
     ["unregistered gamma relative", gamma, { name: "write_file", args: { Path: "src/c.js" } }],
@@ -159,10 +162,10 @@ test("AG-MP-02: cross-product call.json nonces admit delegation and registry add
   const gLive = makeManifest(gamma, "0001-actor", { nonce: "eeee9999ffff0000", wt: "make" });
   for (const [label, toolCall, pat] of [
     ["gamma product write", { name: "write_file", argumentsJson: JSON.stringify({ Path: "src/a.js" }) }, /product code/],
-    ["gamma workspace write", { name: "write_file", argumentsJson: JSON.stringify({ Path: join(gLive.ws, "out", "report.md") }) }, /tasks\//],
+    ["gamma workspace write", { name: "write_file", argumentsJson: JSON.stringify({ Path: join(gLive.ws, "out", "report.md") }) }, /workspace|tasks/],
+    ["gamma tasks write denied", { name: "write_file", argumentsJson: JSON.stringify({ Path: join(gamma.workDir, "tasks", "R-0001-actor.md") }) }, /workspace|tasks/],
   ]) assertDeny(runGuard({ hookEventName: "PreToolUse", conversationId: "c1", cwd: gamma.product, toolCall }), pat, label);
   for (const [label, toolCall] of [
-    ["gamma tasks write", { name: "write_file", argumentsJson: JSON.stringify({ Path: join(gamma.workDir, "tasks", "R-0001-actor.md") }) }],
     ["gamma live nonce", { name: "mcp_paseo_create_agent", argumentsJson: JSON.stringify({ initialPrompt: `self-loop call R-0001-actor · nonce ${gLive.nonce}` }) }],
   ]) assertAllow(runGuard({ hookEventName: "PreToolUse", conversationId: "c1", cwd: gamma.product, toolCall }), label);
 });

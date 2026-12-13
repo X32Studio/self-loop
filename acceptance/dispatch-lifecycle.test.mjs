@@ -197,8 +197,16 @@ test("R8-D2-07 fresh · flow: a lead replans a file already owned by an in-fligh
   const held = x.ready({ id: "PL-0002" });
   states(held, { [next.id]: "waiting", [independent.id]: "ready" });
   waits(held.get(next.id), /actor-d|plan\.mjs/);
-  jsonOutput(x.record(old, active));
-  states(x.ready({ id: "PL-0002" }), { [next.id]: "ready", [independent.id]: "ready" });
+  const stale = x.record(old, active);
+  status(stale, 7);
+  refusal(stale, /superseded|PL-0001/i);
+  assert.ok(!x.w.git(x.p.records, "show", `HEAD:${handoffs}`).includes(old.handoff));
+  assert.ok(x.w.git(x.p.records, "ls-tree", "-r", "--name-only", "HEAD", "--", "evidence/0008").includes("actor-d-1"));
+  assert.equal(JSON.parse(readFileSync(join(active.ws, "call.json"), "utf8")).cancelled, true);
+  const unblocked = x.ready({ id: "PL-0002" });
+  states(unblocked, { [next.id]: "ready", [independent.id]: "ready" });
+  jsonOutput(x.record(next, x.prepare(next, { row: unblocked.get(next.id) })));
+  states(x.ready({ id: "PL-0002" }), { [next.id]: "done", [independent.id]: "ready" });
 });
 
 test("R8-A5-04 ordered · flow: lead prepares, revises the plan around a live attempt, loses the attempt, retries and records it, bound 3 packages x 4 events · loss: wrong-result", t => {
@@ -272,6 +280,7 @@ function compileWorld(t, name, { withRejectedPkg = false } = {}) {
       {
         id: "pkg-alpha", role: "actor", handoff: "R-0009-actor-alpha", authority: ["D-0090"],
         goal: "Implement C1 honoring OWNER_CONSTRAINT_KEEP_ZERO_DEPS", files: ["src/alpha.mjs"],
+        scopeFiles: ["src/alpha*.mjs"],
         interface: "F-0027", needs: [], acceptance: "Verify C1 contract", claims: withRejectedPkg ? ["C1", "C2"] : ["C1"],
       },
       {
@@ -454,4 +463,36 @@ test("R90-C6-02 [fresh] flow: after a judge-frame ruling admits a claim with no 
   const text = status(c.w.run("self-loop.mjs", ["next", "--config", c.p.config]), 0);
   assert.match(text, /plan\.mjs\s+compile/, text);
   assert.ok(text.includes(c.jRec.id), text);
+});
+
+test("R93-C8-01 [ordered] flow: actor finishes with out/scope-change.json deferred attempt (exit 7) and plan.mjs compile --scope-change deterministically revises within scopeFiles ceiling | loss: wrong-result", t => {
+  const c = compileWorld(t, "c8-scope");
+  status(c.w.run("plan.mjs", ["compile", "--records", c.p.records, "--from", c.revRec.id, "--ruling", c.jRec.id,
+    "--plan", "PL-0010", "--scope", "v1/scope-rev", "--phase", "v1", "--write"]), 0);
+  c.w.git(c.p.records, "add", "-A");
+  status(c.w.run("records-check.mjs", ["--repo", c.p.records, "--write"]), 0);
+  c.w.commit(c.p.records, "Commit PL-0010");
+  const planDigest = createHash("sha256").update(readFileSync(join(c.p.records, "plans/PL-0010.md"))).digest("hex");
+  const baseSha = c.w.git(c.p.product, "rev-parse", "HEAD");
+  const prep = jsonOutput(c.w.run("call.mjs", [c.p.config, "actor", "--round", "9", "--step", "actor-alpha", "--plan", "PL-0010", "--package", "pkg-alpha", "--render-task", "--prepare"]));
+  put(prep.ws, "out/scope-change.json", json({
+    schema: "self-loop-scope-change/v1", plan: "PL-0010", planDigest, package: "pkg-alpha", handoff: "R-0009-actor-alpha",
+    base: baseSha, addFiles: ["src/alpha-helper.mjs"], basis: "Extract helper within scopeFiles ceiling.",
+    contracts: ["F-0027"], tests: ["acceptance/alpha.test.mjs"], consumers: ["pkg-alpha-critic"],
+    results: [{ package: "pkg-alpha-critic", status: "redo", basis: "Downstream critic must verify added helper." }],
+  }));
+  const defRes = c.rec(prep, { provider: "codex", session: "s-c8-def" });
+  status(defRes, 7);
+  assert.equal(c.w.git(c.p.product, "rev-parse", "HEAD"), baseSha, "deferred scope-change must not move product branch");
+  assert.ok(!c.w.git(c.p.records, "show", `HEAD:${handoffs}`).includes("R-0009-actor-alpha"), "deferred attempt must not write success handoff row");
+  const reqPath = "evidence/0009/actor-alpha-1/out/scope-change.json";
+  assert.ok(existsSync(join(c.p.records, reqPath)), "scope-change artifact must be committed");
+  const dry1 = status(c.w.run("plan.mjs", ["compile", "--records", c.p.records, "--scope-change", reqPath, "--dry-run"]), 0);
+  const dry2 = status(c.w.run("plan.mjs", ["compile", "--records", c.p.records, "--scope-change", reqPath, "--dry-run"]), 0);
+  assert.equal(dry1, dry2);
+  const revOut = jsonOutput(c.w.run("plan.mjs", ["compile", "--records", c.p.records, "--scope-change", reqPath, "--write", "--json"]));
+  assert.match(revOut.text, /^supersedes:\s*PL-0010$/m);
+  assert.ok(revOut.text.includes("src/alpha-helper.mjs") && revOut.text.includes("scope-digest:"));
+  const idem = jsonOutput(c.w.run("plan.mjs", ["compile", "--records", c.p.records, "--scope-change", reqPath, "--write", "--json"]));
+  assert.equal(idem.path, revOut.path);
 });

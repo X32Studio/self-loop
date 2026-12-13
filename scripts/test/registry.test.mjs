@@ -81,7 +81,7 @@ test("inside a registered project next and stall find the configuration with no 
 
 test("zero or several candidate products is a usage error naming them, never a guess", () => {
   const shared = temp("self-loop-shared-");
-  const a = loopProduct({ loop: { projects: [shared] } });
+  const a = loopProduct({ loop: { projects: [shared], leadPaths: ["docs/"], allow: ["README.md"] } });
   const b = loopProduct({ loop: { projects: [shared] } });
   const store = ownerStore([entry("alpha", a.records), entry("beta", b.records)]);
   const env = isolatedEnv({ SELF_LOOP_OWNER_STORE: store });
@@ -206,7 +206,8 @@ test("loadHookStore and matchHookProduct validate fail-closed and route primary,
   const loaded = loadHookStore(store);
   assert.equal(loaded.ok, true, loaded.error);
   assert.equal(loaded.products.length, 2);
-  assert.deepEqual(loaded.products[0].allow, [...DEFAULT_HOOK_ALLOW]);
+  assert.deepEqual(DEFAULT_HOOK_ALLOW, ["VERSION"]);
+  for (const p of loaded.products) assert.deepEqual(p.allow, [...DEFAULT_HOOK_ALLOW]);
 
   assert.equal(matchHookProduct([a.product], loaded.products).product.name, "alpha");
   const wtMatch = matchHookProduct([bWt], loaded.products);

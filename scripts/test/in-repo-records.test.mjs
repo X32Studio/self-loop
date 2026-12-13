@@ -1,15 +1,24 @@
-// F-0001, F-0003, F-0009, F-0010, F-0015, F-0021, D-0016, D-0069
+// F-0001, F-0003, F-0009, F-0010, F-0015, F-0021, F-0027, D-0016, D-0069
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join, relative } from "node:path";
 import test from "node:test";
+import { gzipSync } from "node:zlib";
+import { verbatimRecord } from "../lib/blockers.mjs";
+import { projectTargetWords, readProposal } from "../lib/derivation.mjs";
+import { HANDOFFS } from "../lib/handoff.mjs";
+import { appendWords, refreshIndex } from "../lib/owner-capture.mjs";
+import { appendIntake } from "../lib/owner-intake.mjs";
+import { numberWords } from "../lib/owner-words-core.mjs";
+import { appendJsonLines, recordsSnapshot } from "../lib/records-commit.mjs";
+import { renderMetaTask } from "../lib/task-render.mjs";
 import { auditAccess } from "../audit-access.mjs";
 import { load } from "../call.mjs";
 import { refusal } from "../lead-guard.mjs";
 import { ensureGitignoreEntry } from "../lib/git-exclude.mjs";
 import { discoverLocalLoop, resolveConfig } from "../lib/registry.mjs";
-import { cleanEnv, commitAll, git, initGitRepo, loopProduct, ownerStore, repo, runNode, scripts, selfLoop, temp, writeFiles } from "./helpers.mjs";
+import { BRIEFS, cleanEnv, commitAll, git, initGitRepo, loopProduct, makeHandoff, ownerStore, repo, runNode, scripts, selfLoop, sha256, temp, writeFiles } from "./helpers.mjs";
 
 const recordsCheck = (recordsDir, extra = []) => runNode("records-check.mjs", ["--repo", recordsDir, ...extra]);
 const toolUse = (name, input) => ({ type: "assistant", message: { content: [{ type: "tool_use", name, input }] } });
@@ -28,8 +37,24 @@ test("1. default init creates nested .self-loop/, updates .gitignore, passes rec
   assert.deepEqual(info.ignore, { mode: "gitignore", file: join(realProd, ".gitignore"), pattern: ".self-loop/", changed: true });
   assert.match(info.commit, /^[0-9a-f]{40}$/);
   assert.deepEqual([existsSync(join(expectedRecords, ".git")), git(expectedRecords, "status", "--porcelain")], [true, ""]);
-  assert.deepEqual(git(expectedRecords, "ls-files").split("\n").sort(), [".githooks/pre-commit", ".gitignore", "INDEX.md", "README.md", "loop.json", "records.json"]);
-  assert.notEqual(git(expectedRecords, "rev-parse", "HEAD"), git(product, "rev-parse", "HEAD"));
+  const genesis = recordsSnapshot(expectedRecords);
+  assert.equal(genesis.head, info.commit);
+  assert.equal(git(expectedRecords, "rev-list", "--count", "HEAD"), "1");
+  assert.deepEqual(git(expectedRecords, "ls-files").split("\n").sort(), [".githooks/pre-commit", ".gitignore", "INDEX.md", "README.md",
+    ...Object.values(BRIEFS).sort(), "loop.json", "records.json"]);
+  const installed = JSON.parse(genesis.read("loop.json"));
+  assert.deepEqual(installed.authorityCut, { schema: "self-loop-authority/v1", records: null, product: git(product, "rev-parse", "HEAD") });
+  assert.notEqual(info.commit, installed.authorityCut.product);
+  assert.deepEqual(installed.briefs, BRIEFS);
+  assert.equal(Object.keys(BRIEFS).length, 5);
+  const digests = {};
+  for (const [role, path] of Object.entries(BRIEFS)) {
+    const template = readFileSync(join(scripts, "..", "assets", "brief-" + (role === "reviewer" ? "frame-reviewer" : role) + ".md"));
+    assert.equal(genesis.modes.get(path).mode, "100644");
+    assert.deepEqual(genesis.bytes(path), template);
+    digests[role] = sha256(template);
+  }
+  assert.deepEqual(installed.engineDigests, digests);
   const cfg = load(info.config);
   assert.deepEqual([realpathSync(cfg.product), realpathSync(cfg.records)], [realProd, expectedRecords]);
   okRecords(expectedRecords);
@@ -209,6 +234,47 @@ test("7. B2 negating .gitignore rules and B3 identity-less init roll back cleanl
   assert.deepEqual([hexOf(gi2), existsSync(join(p2, ".self-loop"))], [orig2.toString("hex"), false]);
 });
 
+function admitDecision(records, decision, publish) {
+  const words = numberWords("owner", [{ time: "2026-12-01T01:00:00Z", text: "Retain the original records." }], "claude");
+  const ids = words.map(w => w.id);
+  appendWords(records, words);
+  const { added: intakes } = appendIntake(records, ids, { refreshIndex });
+  const record = (round, step, data, binding = {}) => {
+    const state = recordsSnapshot(records), cfg = JSON.parse(state.read("loop.json"));
+    const role = step.split("-")[0], judge = role === "judge", base = cfg.authorityCut.product;
+    const task = renderMetaTask({ state, step, base, intakeIds: ids, ...binding });
+    const agent = { ...cfg.agents[role], session: step, model: role };
+    const briefs = [cfg.briefs.shared, cfg.briefs[role]];
+    const tag = (judge ? "sealed/judge/" : "evidence/") + String(round).padStart(4, "0") + "/" + step + "-1";
+    const file = tag + "-audit.json", path = tag + "/out/" + (judge ? "ruling" : "proposal") + ".json";
+    const bytes = JSON.stringify(data) + "\n";
+    const { projectedWordsDigest } = projectTargetWords({ role, step, words, ids, intakes });
+    const h = makeHandoff({ round, step, role, agent, briefs, view: state.head, product: { base, commit: base },
+      exit: 0, audit: { file, violations: 0 }, features: [], task: sha256(task), projectedWordsDigest,
+      artifacts: [{ path, sha256: sha256(bytes), schema: data.schema }] });
+    const full = judge ? tag + ".md" : h.record;
+    const report = verbatimRecord(["# " + h.id, "", "phase: " + h.phase, "role: " + role, "agent: " + agent.runner,
+      "view: records@" + h.view, "briefs: " + briefs.join(", "), "product: " + base, "audit: 0 violations (" + file + ")"], task, "Reviewed.");
+    const evidence = { [h.record]: "# " + h.id + "\n", [full]: report, [path]: bytes, [tag + ".log.gz"]: gzipSync(report),
+      [file]: { id: h.id, role, attempt: h.attempt, agent, exit: 0, violations: [] } };
+    h.files = Object.keys(evidence);
+    publish({ ...evidence, [HANDOFFS]: appendJsonLines(state.read(HANDOFFS), [h]) });
+    return h.id;
+  };
+  const proposalHandoff = record(1, "reviewer-distill", {
+    schema: "self-loop-proposal/v1", sourceWords: ids, sourceDecisions: [], authorityRecords: [decision],
+    claims: [{ claimId: decision.claimId, sourceRefs: ids, necessity: "Replay", costOfInaction: "Lost evidence",
+      simplestAlternative: "Snapshot", falsifier: "Missing original", minVerification: "Compare bytes",
+      scope: "Records", externalContract: words[0].text, openValueQuestions: [] }],
+  });
+  const { proposalDigest } = readProposal(recordsSnapshot(records), proposalHandoff);
+  const binding = { proposalHandoff, proposalDigest };
+  return record(2, "judge-frame", { schema: "self-loop-ruling/v1", ...binding,
+    wordAssessments: [{ id: ids[0], assessment: "captured", basis: "Original records retained" }],
+    claimRulings: [{ claimId: decision.claimId, disposition: "KEEP", inference: "SOUND", basis: "Matches owner request" }],
+    admittedClaimIds: [decision.claimId] }, binding);
+}
+
 test("8. N4/B4 branch defaults, gated-push integration, and F-0015 portable records pre-commit hook", async () => {
   const storeDir = join(temp("self-loop-qs-store-"), "owner-store"), env = cleanEnv({ SELF_LOOP_OWNER_STORE: storeDir });
   const pMain = repo({ "src/a.js": "1\n" });
@@ -248,10 +314,43 @@ test("8. N4/B4 branch defaults, gated-push integration, and F-0015 portable reco
   assert.notEqual(badStray.status, 0); assert.match(badStray.stderr + badStray.stdout, /staged-stray-file/);
   git(records, "reset", "-q", "HEAD", "--", "prompts/draft.md"); rmSync(join(records, "prompts"), { recursive: true, force: true });
 
-  writeFiles(records, { "decisions/D-0001.md": "# D-0001 Policy\n\nby: owner\n" }); git(records, "add", "decisions/D-0001.md");
-  const badDrift = spawnSync("git", ["-C", records, "commit", "-m", "missing index"], { encoding: "utf8", env: hookEnv });
-  assert.notEqual(badDrift.status, 0); assert.match(badDrift.stderr + badDrift.stdout, /staged-index-drift/);
-  assert.equal(recordsCheck(records, ["--write"]).status, 0);
-  git(records, "add", "INDEX.md");
-  assert.equal(spawnSync("git", ["-C", records, "commit", "-m", "synced"], { encoding: "utf8", env: hookEnv }).status, 0);
+  const decision = { path: "decisions/D-0001.md", claimId: "retain", text: "# D-0001 Retain original records\n\nby: owner\n" };
+  const head = () => git(records, "rev-parse", "HEAD"), original = head();
+  const attempt = () => spawnSync("git", ["-C", records, "commit", "-m", "publish"], { encoding: "utf8", env: hookEnv });
+  const sync = () => {
+    const generated = recordsCheck(records, ["--write"]);
+    assert.equal(generated.status, 0, generated.stdout + generated.stderr);
+    git(records, "add", "INDEX.md");
+  };
+  writeFiles(records, { [decision.path]: decision.text });
+  git(records, "add", decision.path);
+  const badDrift = attempt();
+  assert.notEqual(badDrift.status, 0);
+  assert.match(badDrift.stderr, /staged-index-drift/);
+  sync();
+  const staged = recordsCheck(records, ["--staged", "--json"]);
+  assert.equal(staged.status, 2);
+  assert.deepEqual(JSON.parse(staged.stdout).failures.map(f => f.rule), ["authority"]);
+  const denied = attempt();
+  assert.notEqual(denied.status, 0);
+  assert.match(denied.stderr, /\bauthority\b/);
+  assert.equal(head(), original);
+  git(records, "restore", "--staged", "--worktree", "--", "INDEX.md", decision.path);
+  const publish = files => {
+    writeFiles(records, files);
+    git(records, "add", ...Object.keys(files));
+    sync();
+    const result = attempt();
+    assert.equal(result.status, 0, result.stderr);
+  };
+  const ruling = admitDecision(records, decision, publish);
+  const preview = recordsCheck(records, ["--publish-authority", "--ruling", ruling]);
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.deepEqual(JSON.parse(preview.stdout).rows, [decision]);
+  const parent = head();
+  publish({ [decision.path]: decision.text });
+  assert.equal(git(records, "rev-parse", "HEAD^"), parent);
+  assert.equal(recordsSnapshot(records).read(decision.path), decision.text);
+  assert.equal(git(records, "status", "--porcelain"), "");
+  okRecords(records);
 });

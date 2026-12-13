@@ -341,3 +341,15 @@ test("only reviewer and frame judge tasks may declare no feature", () => {
   for (const [role, step] of [["actor", "judge-frame"], ["critic"], ["judge"], ["judge", "judge-code"], ["judge", "judge-frames"]])
     assert.throws(() => taskFeatures(text, role, step), /features/);
 });
+
+test("F-0027 blueprint done checks the actual product lineage on the judge route", () => {
+  const product = repo({ VERSION: "1\n" }), base = git(product, "rev-parse", "HEAD");
+  writeFileSync(join(product, "unplanned.txt"), "change\n");
+  const commit = commitAll(product);
+  const records = setup({ "loop.json": { phase: "A1", product, provenanceBaseline: base },
+    "metrics/trajectory.jsonl": converged(1, { commit }) + "\n", [receiptPath]: { ...receipt, sha: commit } });
+  const result = set(records, "done", ...done);
+  assert.equal(result.status, 2);
+  assert.match(result.stderr, /unattested/);
+  assert.equal(existsSync(join(records, eventFile)), false);
+});

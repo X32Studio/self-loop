@@ -5,22 +5,23 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdtempSync, readFileSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { load, Stop } from "./call.mjs";
 import { cli, need, parseArgs, UsageError } from "./lib/args.mjs";
-import { addedProse } from "./lib/comments.mjs";
-import { git, gitOk } from "./lib/git-plumbing.mjs";
+import { inspectPatch, nextPatch, PATCH_LIMITS } from "./lib/patch-coverage.mjs";
+import { reserveWriter, releaseWriter } from "./lib/write-reservation.mjs";
+import { globMatch } from "./lib/plan-globs.mjs";
+import { preparedIn } from "./lib/paseo-child.mjs";
+import { indexOfTree, ownerTree } from "./records-check.mjs";
+import { git, gitOk, run } from "./lib/git-plumbing.mjs";
 import { HANDOFFS } from "./lib/handoff.mjs";
-import { parseProvenanceHandoffs, validateLeadPatchHandoff } from "./lib/provenance.mjs";
-import { appendJsonLines, commitRecords, RecordsConflict } from "./lib/records-commit.mjs";
+import { verifyProvenance, parseProvenanceHandoffs, validateLeadPatchHandoff } from "./lib/provenance.mjs";
+import { appendJsonLines, commitRecords, recordsSnapshot, RecordsConflict } from "./lib/records-commit.mjs";
 
-export const PATCH_LIMITS = Object.freeze({ maxLines: 20, maxFiles: 3, maxConsecutive: 2 });
-const RESET_ROLES = new Set(["actor", "critic", "judge"]);
-const ALLOWED_MODES = new Set(["000000", "100644", "100755"]);
+export { PATCH_LIMITS };
 const USAGE = 'self-loop.mjs patch --records <dir> --reason "<why>" --verify "<cmd>" [--diff <file|-> | --files <p1,p2>] [--dry-run] [--json]';
 const cleanEnv = env => Object.fromEntries(Object.entries(env).filter(([k]) => k !== "NODE_TEST_CONTEXT"));
-const pad = n => String(n).padStart(4, "0");
 const gitRun = (repo, argv, env, opts = {}) =>
   spawnSync("git", ["-C", repo, ...argv], { encoding: "utf8", maxBuffer: 1 << 28, env: { GIT_TERMINAL_PROMPT: "0", ...env }, ...opts });
 
@@ -38,16 +39,6 @@ function normalizeRelPath(raw) {
   const p = raw.trim().replace(/\\/g, "/").replace(/^\.\//, "");
   if (!p || p.startsWith("/") || p.split("/").includes("..")) throw new UsageError(`invalid relative path: ${raw}`);
   return p;
-}
-
-function validatePatchPath(raw) {
-  if (typeof raw !== "string" || !raw || raw.startsWith("/") || raw.includes("\\")) return `invalid patch path: ${raw}`;
-  const parts = raw.split("/");
-  if (parts.some(p => !p || p === "." || p === "..")) return `invalid patch path: ${raw}`;
-  if (parts.some(p => p.toLowerCase() === ".git")) return `disallowed .git path in patch: ${raw}`;
-  if (parts[0].toLowerCase() === "sealed" || (parts[0] === ".self-loop" && parts[1]?.toLowerCase() === "sealed"))
-    return `disallowed sealed path in patch: ${raw}`;
-  return null;
 }
 
 function readDiffInput({ diff, diffText, stdin, cwd }) {
@@ -75,177 +66,11 @@ function statusEntries(repo) {
   return { tracked, untracked };
 }
 
-function countFileLines(filePath) {
-  const buf = readFileSync(filePath);
-  if (buf.includes(0)) return null;
-  const text = buf.toString("utf8");
-  return text ? text.split("\n").length - (text.endsWith("\n") ? 1 : 0) : 0;
-}
-
-function computeDiffStats(repo, selected, untrackedSet) {
-  const tracked = selected.filter(p => !untrackedSet.has(p)), untracked = selected.filter(p => untrackedSet.has(p));
-  let added = 0, deleted = 0;
-  if (tracked.length) {
-    const r = spawnSync("git", ["-C", repo, "diff", "--numstat", "-z", "HEAD", "--", ...tracked], { encoding: "utf8", maxBuffer: 1 << 28 });
-    if (r.status !== 0) throw new Error(`git diff --numstat failed: ${(r.stderr || "").trim()}`);
-    for (const part of r.stdout.split("\0").filter(Boolean)) {
-      const m = /^(\d+|-)\t(\d+|-)\t(.*)$/.exec(part);
-      if (!m) continue;
-      if (m[1] === "-" || m[2] === "-") return { error: `binary file ${m[3] || tracked[0]} is not allowed in a lead micro-patch` };
-      added += Number(m[1]); deleted += Number(m[2]);
-    }
-  }
-  for (const path of untracked) {
-    const full = join(repo, path), st = lstatSync(full, { throwIfNoEntry: false });
-    if (!st || !st.isFile()) return { error: `untracked path ${path} is not a regular file` };
-    const n = countFileLines(full);
-    if (n === null) return { error: `binary file ${path} is not allowed in a lead micro-patch` };
-    added += n;
-  }
-  return { added, deleted, total: added + deleted };
-}
-
-function checkProse(repo, selected) {
-  return addedProse(selected.map(path => {
-    const prev = spawnSync("git", ["-C", repo, "show", `HEAD:${path}`], { encoding: "utf8", maxBuffer: 1 << 26 });
-    const full = join(repo, path), st = lstatSync(full, { throwIfNoEntry: false });
-    return { path, before: prev.status === 0 ? prev.stdout : null, after: st?.isFile() ? readFileSync(full, "utf8") : null };
-  }));
-}
-
 function runVerify(verifyCmd, cwd, env) {
   const r = spawnSync("sh", ["-c", verifyCmd], { cwd, encoding: "utf8", env, maxBuffer: 1 << 26 });
   if (r.status === 0) return null;
   const tail = `${r.stdout ?? ""}${r.stderr ?? ""}`.trim().slice(-600);
   return `--verify command exited ${r.status ?? -1}: ${verifyCmd}${tail ? `\n${tail}` : ""}`;
-}
-
-function inspectStagedDiff(wt, base, product, gitEnv) {
-  const rawRes = gitRun(wt, ["diff", "--cached", "--raw", "-z", base], gitEnv);
-  if (rawRes.status !== 0) return { error: `git diff --cached --raw failed: ${(rawRes.stderr || "").trim()}` };
-  const entries = [], pathSet = new Set();
-  for (let i = 0, tokens = rawRes.stdout.split("\0"); i < tokens.length && tokens[i] !== "";) {
-    const m = /^:(\d{6}) (\d{6}) [0-9a-f]+ [0-9a-f]+ ([A-Z]\d*)$/.exec(tokens[i]);
-    if (!m) return { error: `unexpected git diff --raw entry: ${tokens[i]}` };
-    const [, oldMode, newMode, status] = m, isRC = status[0] === "R" || status[0] === "C";
-    const entry = isRC ? { oldMode, newMode, srcPath: tokens[i + 1], path: tokens[i + 2], isNew: true }
-      : { oldMode, newMode, srcPath: null, path: tokens[i + 1], isNew: oldMode === "000000" };
-    i += isRC ? 3 : 2;
-    if (!ALLOWED_MODES.has(oldMode) || !ALLOWED_MODES.has(newMode))
-      return { error: `disallowed file mode (${oldMode} -> ${newMode}) for ${entry.path}; only regular files (100644/100755) are allowed` };
-    for (const p of entry.srcPath ? [entry.srcPath, entry.path] : [entry.path]) {
-      const bad = validatePatchPath(p);
-      if (bad) return { error: bad };
-      pathSet.add(p);
-    }
-    entries.push(entry);
-  }
-  const files = [...pathSet].sort();
-  if (!files.length) return { error: "diff produces no file changes" };
-  if (files.length > PATCH_LIMITS.maxFiles)
-    return { error: `changed files (${files.length}) exceeds hard cap (${PATCH_LIMITS.maxFiles}): ${files.join(", ")}` };
-
-  const numRes = gitRun(wt, ["diff", "--cached", "--numstat", "-z", base], gitEnv);
-  if (numRes.status !== 0) return { error: `git diff --cached --numstat failed: ${(numRes.stderr || "").trim()}` };
-  let added = 0, deleted = 0;
-  for (let i = 0, tokens = numRes.stdout.split("\0"); i < tokens.length && tokens[i] !== "";) {
-    const m = /^(\d+|-)\t(\d+|-)\t(.*)$/.exec(tokens[i]);
-    if (!m) { i++; continue; }
-    const label = m[3] === "" ? (tokens[i + 2] || tokens[i + 1] || "") : m[3];
-    i += m[3] === "" ? 3 : 1;
-    if (m[1] === "-" || m[2] === "-") return { error: `binary file ${label} is not allowed in a lead micro-patch` };
-    added += Number(m[1]); deleted += Number(m[2]);
-  }
-  const stats = { added, deleted, total: added + deleted };
-  if (stats.total <= 0) return { error: "no changed lines in diff" };
-  if (stats.total > PATCH_LIMITS.maxLines) return { error: `changed lines (${stats.total} = +${stats.added}/-${stats.deleted}) exceeds hard cap (${PATCH_LIMITS.maxLines})` };
-  for (const e of entries) {
-    if (!e.isNew || gitOk(product, "cat-file", "-e", `${base}:${e.path}`)) continue;
-    if (lstatSync(join(product, e.path), { throwIfNoEntry: false })) return { error: `untracked file collision in product repository: ${e.path}` };
-    for (let parts = e.path.split("/"), k = 1; k < parts.length; k++) {
-      const prefix = parts.slice(0, k).join("/"), st = lstatSync(join(product, prefix), { throwIfNoEntry: false });
-      if (st && !st.isDirectory()) return { error: `untracked file collision in product repository: ${prefix}` };
-    }
-  }
-  const proseInput = [];
-  for (const path of files) {
-    const prev = gitRun(wt, ["show", `${base}:${path}`], gitEnv, { encoding: null });
-    const next = gitRun(wt, ["show", `:${path}`], gitEnv, { encoding: null });
-    if (next.status === 0 && next.stdout.includes(0)) return { error: `binary file ${path} is not allowed in a lead micro-patch` };
-    proseInput.push({ path, before: prev.status === 0 ? prev.stdout.toString("utf8") : null, after: next.status === 0 ? next.stdout.toString("utf8") : null });
-  }
-  const prose = addedProse(proseInput);
-  if (prose.length) return { error: `added prose or pending comment(s) refused (D-0016): ${prose.map(p => `${p.path}:${p.line}: ${p.text}`).join("; ")}` };
-  return { files, stats };
-}
-
-function consecutiveLeadPatches(handoffs, phase) {
-  const scoped = phase ? handoffs.filter(h => h.phase === phase) : handoffs;
-  let count = 0;
-  for (let i = scoped.length - 1; i >= 0; i--) {
-    if (scoped[i].role === "lead-patch") count++;
-    else if (RESET_ROLES.has(scoped[i].role)) break;
-  }
-  return count;
-}
-
-function recordLeadPatch(cfg, { base, commit, files, stats, cleanReason, verifyCmd, diffMode, diffSha256, now }) {
-  return commitRecords(cfg.records, ({ read, add }) => {
-    const existing = parseProvenanceHandoffs(read(HANDOFFS));
-    const curStreak = consecutiveLeadPatches(existing, cfg.phase);
-    if (curStreak >= PATCH_LIMITS.maxConsecutive)
-      throw new RecordsConflict(`consecutive lead-patch limit reached (${curStreak}/${PATCH_LIMITS.maxConsecutive})`);
-    const entry = validateLeadPatchHandoff({
-      id: `LP-${pad(existing.filter(h => h.role === "lead-patch").length + 1)}`,
-      time: now().toISOString().slice(0, 19) + "Z",
-      phase: cfg.phase, role: "lead-patch", product: { base, commit }, files,
-      lines: stats, reason: cleanReason, verify: { command: verifyCmd, exit: 0 }, audit: { violations: 0 },
-      ...(diffMode ? { diffMode: true, diffSha256 } : {}),
-    });
-    add(HANDOFFS, appendJsonLines(read(HANDOFFS), [entry]));
-    return { message: `${cfg.commitPrefix ?? "self-loop"}: ${entry.id} lead-patch`, value: entry };
-  });
-}
-
-function leadPatchFromDiff(cfg, { rawDiff, cleanReason, verifyCmd, currentBranch, dryRun, env, now, fail }) {
-  const diffSha256 = createHash("sha256").update(rawDiff, "utf8").digest("hex");
-  const base = git(cfg.product, "rev-parse", "HEAD"), gitEnv = withNoGitMaintenance(env);
-  const tmpParent = mkdtempSync(join(tmpdir(), "self-loop-lead-patch-")), tmpWt = join(tmpParent, "wt");
-  let wtAdded = false;
-  try {
-    const addedWt = gitRun(cfg.product, ["worktree", "add", "-q", "--detach", tmpWt, base], gitEnv);
-    if (addedWt.status !== 0) return fail(`git worktree add failed: ${(addedWt.stderr || "").trim()}`);
-    wtAdded = true;
-    const applied = gitRun(tmpWt, ["apply", "--index", "--whitespace=nowarn", "-"], gitEnv, { input: rawDiff });
-    if (applied.status !== 0) return fail(`git apply failed: ${(applied.stderr || applied.stdout || `exit ${applied.status}`).trim()}`);
-    const checked = inspectStagedDiff(tmpWt, base, cfg.product, gitEnv);
-    if (checked.error) return fail(checked.error);
-    const stagedTree = gitRun(tmpWt, ["write-tree"], gitEnv);
-    if (stagedTree.status !== 0) return fail(`git write-tree failed: ${(stagedTree.stderr || "").trim()}`);
-    const verifyErr = runVerify(verifyCmd, tmpWt, gitEnv);
-    if (verifyErr) return fail(verifyErr);
-    if (dryRun) return { ok: true, code: 0, dryRun: true, diffMode: true, diffSha256, branch: currentBranch, base, files: checked.files, lines: checked.stats, verify: { command: verifyCmd, exit: 0 } };
-    const restored = gitRun(tmpWt, ["read-tree", stagedTree.stdout.trim()], gitEnv);
-    if (restored.status !== 0) return fail(`git read-tree failed: ${(restored.stderr || "").trim()}`);
-    const committedWt = gitRun(tmpWt, ["commit", "-q", "--no-verify", "-m", `loop(${cfg.phase}): lead-patch - ${cleanReason}`], gitEnv);
-    if (committedWt.status !== 0) return fail(`git commit failed: ${(committedWt.stderr || "").trim()}`);
-    const commit = gitRun(tmpWt, ["rev-parse", "HEAD"], gitEnv).stdout.trim();
-    const merged = gitRun(cfg.product, ["merge", "--ff-only", "-q", commit], gitEnv);
-    if (merged.status !== 0) return fail(`git merge --ff-only failed: ${(merged.stderr || merged.stdout || `exit ${merged.status}`).trim()}`);
-    try {
-      const committed = recordLeadPatch(cfg, { base, commit, files: checked.files, stats: checked.stats, cleanReason, verifyCmd, diffMode: true, diffSha256, now });
-      return { ok: true, code: 0, dryRun: false, diffMode: true, diffSha256, branch: currentBranch, handoff: committed.value, recordsCommit: committed.commit };
-    } catch (e) {
-      spawnSync("git", ["-C", cfg.product, "reset", "-q", "--hard", base], { stdio: "ignore", env: gitEnv });
-      return fail(`records commit failed (product commit rolled back): ${e.message}`);
-    }
-  } finally {
-    if (wtAdded) {
-      spawnSync("git", ["-C", cfg.product, "worktree", "remove", "--force", tmpWt], { stdio: "ignore", env: gitEnv });
-      spawnSync("git", ["-C", cfg.product, "worktree", "prune"], { stdio: "ignore", env: gitEnv });
-    }
-    rmSync(tmpParent, { recursive: true, force: true });
-  }
 }
 
 export function leadPatch(cfg, { reason, verify, files = null, diff = null, diffText = null, stdin = null, dryRun = false, cwd = process.cwd(), env = process.env, now = () => new Date() } = {}) {
@@ -254,6 +79,9 @@ export function leadPatch(cfg, { reason, verify, files = null, diff = null, diff
   if (typeof verify !== "string" || !verify.trim()) throw new UsageError("--verify must be non-empty");
   const diffMode = (diff !== null && diff !== undefined) || (diffText !== null && diffText !== undefined);
   if (diffMode && files !== null && files !== undefined) throw new UsageError("--diff and --files cannot be combined");
+  if (typeof diff === "string" && diff !== "-" && existsSync(resolve(cwd, diff)) && existsSync(cfg.workDir)
+    && realpathSync(resolve(cwd, diff)).startsWith(realpathSync(cfg.workDir) + sep))
+    return fail("use --diff - or a scratch file outside the workspace root");
   const rawDiff = diffMode ? readDiffInput({ diff, diffText, stdin, cwd }) : null;
   const cleanReason = reason.trim().replace(/\s+/g, " "), verifyCmd = verify.trim();
   const branchRes = spawnSync("git", ["-C", cfg.product, "symbolic-ref", "--short", "-q", "HEAD"], { encoding: "utf8" });
@@ -267,48 +95,126 @@ export function leadPatch(cfg, { reason, verify, files = null, diff = null, diff
   if (!dryRun && handoffsDirty.status === 0 && handoffsDirty.stdout.trim())
     return fail(`${HANDOFFS} has uncommitted changes; commit or discard them first`);
 
-  const rawHandoffs = gitOk(cfg.records, "cat-file", "-e", `HEAD:${HANDOFFS}`) ? git(cfg.records, "show", `HEAD:${HANDOFFS}`) : "";
-  const streak = consecutiveLeadPatches(parseProvenanceHandoffs(rawHandoffs), cfg.phase);
-  if (streak >= PATCH_LIMITS.maxConsecutive)
-    return fail(`consecutive lead-patch limit reached (${streak}/${PATCH_LIMITS.maxConsecutive}); dispatch a planned actor instead`);
-
-  const { tracked, untracked } = statusEntries(cfg.product);
-  if (diffMode) {
-    if (tracked.size > 0)
-      return fail(`product repository has uncommitted tracked changes (${[...tracked].sort().join(", ")}); commit or discard them before using --diff`);
-    return leadPatchFromDiff(cfg, { rawDiff, cleanReason, verifyCmd, currentBranch, dryRun, env, now, fail });
-  }
-
-  const allDirty = [...new Set([...tracked, ...untracked])].sort();
-  let selected = allDirty;
-  if (Array.isArray(files) && files.length) {
-    const wanted = [...new Set(files.map(normalizeRelPath))].sort(), dirtySet = new Set(allDirty);
-    const clean = wanted.filter(p => !dirtySet.has(p));
-    if (clean.length) return fail(`requested file(s) have no uncommitted changes: ${clean.join(", ")}`);
-    selected = wanted;
-  }
-  if (!selected.length) return fail("no changed files in product repository");
-  if (selected.length > PATCH_LIMITS.maxFiles) return fail(`changed files (${selected.length}) exceeds hard cap (${PATCH_LIMITS.maxFiles}): ${selected.join(", ")}`);
-  const stats = computeDiffStats(cfg.product, selected, untracked);
-  if (stats.error) return fail(stats.error);
-  if (stats.total <= 0) return fail("no changed lines in selected files");
-  if (stats.total > PATCH_LIMITS.maxLines) return fail(`changed lines (${stats.total} = +${stats.added}/-${stats.deleted}) exceeds hard cap (${PATCH_LIMITS.maxLines})`);
-  const prose = checkProse(cfg.product, selected);
-  if (prose.length) return fail(`added prose or pending comment(s) refused (D-0016): ${prose.map(p => `${p.path}:${p.line}: ${p.text}`).join("; ")}`);
-  const verifyErr = runVerify(verifyCmd, cfg.product, cleanEnv(env));
-  if (verifyErr) return fail(verifyErr);
-
-  const base = git(cfg.product, "rev-parse", "HEAD");
-  if (dryRun) return { ok: true, code: 0, dryRun: true, branch: currentBranch, base, files: selected, lines: stats, verify: { command: verifyCmd, exit: 0 } };
-  git(cfg.product, "add", "-A", "--", ...selected);
-  git(cfg.product, "commit", "-q", "--no-verify", "-m", `loop(${cfg.phase}): lead-patch - ${cleanReason}`, "--", ...selected);
-  const commit = git(cfg.product, "rev-parse", "HEAD");
   try {
-    const committed = recordLeadPatch(cfg, { base, commit, files: selected, stats, cleanReason, verifyCmd, diffMode: false, diffSha256: null, now });
-    return { ok: true, code: 0, dryRun: false, branch: currentBranch, handoff: committed.value, recordsCommit: committed.commit };
-  } catch (e) {
-    spawnSync("git", ["-C", cfg.product, "reset", "-q", "--soft", base], { stdio: "ignore" });
-    return fail(`records commit failed (product commit rolled back): ${e.message}`);
+    const { tracked, untracked } = statusEntries(cfg.product);
+    if (diffMode && tracked.size) return fail("product repository has uncommitted tracked changes, commit or discard them before using --diff");
+    const dirty = new Set([...tracked, ...untracked]);
+    const selected = files?.length ? [...new Set(files.map(normalizeRelPath))].sort() : [...dirty].sort();
+    if (!diffMode && !selected.length) return fail("no changed files in product repository");
+    if (!diffMode && selected.some(p => !dirty.has(p))) return fail("requested file(s) have no uncommitted changes");
+    const raw = rawDiff === null ? {} : { diffMode: true, diffSha256: createHash("sha256").update(rawDiff).digest("hex") };
+    return preparePatch(cfg, { rawDiff, raw, selected, verifyCmd, cleanReason, currentBranch, dryRun, env, now });
+  } catch (e) { return fail(e.message); }
+}
+
+function selectedTree(repo, base, selected, index, env) {
+  const staged = { ...env, GIT_INDEX_FILE: index, GIT_LITERAL_PATHSPECS: "1" };
+  const g = (...args) => run("git", ["--no-replace-objects", "-C", repo, ...args], { env: staged, encoding: "utf8" }).trim();
+  g("read-tree", base);
+  g("add", "-A", "--", ...selected);
+  return g("write-tree");
+}
+
+function collision(product, base, files) {
+  for (const path of files) {
+    if (gitOk(product, "--no-replace-objects", "cat-file", "-e", base + ":" + path)) continue;
+    const parts = path.split("/");
+    for (let k = 1; k <= parts.length; k++) {
+      const prefix = parts.slice(0, k).join("/"), st = lstatSync(join(product, prefix), { throwIfNoEntry: false });
+      if (st && (k === parts.length || !st.isDirectory())) throw new Error("untracked file collision in product repository: " + prefix);
+    }
+  }
+}
+
+function validatePatch(cfg, snapshot, id, files) {
+  const policy = JSON.parse(snapshot.read("loop.json") || "{}");
+  if (policy.phase && policy.phase !== cfg.phase || policy.branch && policy.branch !== cfg.branch
+      || policy.protected?.includes(cfg.branch) || git(cfg.product, "symbolic-ref", "-q", "HEAD") !== "refs/heads/" + cfg.branch)
+    throw new RecordsConflict("working branch or phase changed, recheck the patch");
+  const handoffs = parseProvenanceHandoffs(snapshot.read(HANDOFFS));
+  if (nextPatch(handoffs, cfg.phase) !== id) throw new RecordsConflict("patch sequence changed, retry on the new head");
+  const pending = ownerTree(snapshot).undecided;
+  if (pending.length) throw new RecordsConflict("settle undecided owner words before unplanned patch: " + pending.map(w => w.id).join(", "));
+  const current = policy.workDir ? { ...cfg, workDir: resolve(cfg.records, policy.workDir) } : cfg;
+  for (const p of preparedIn(current, { includeStale: true })) {
+    if (p.cancelled || p.recorded || p.deferred || handoffs.some(h => h.id === p.id)) continue;
+    if (p.dispatch?.files?.some(pattern => files.some(path => globMatch(pattern, path))))
+      throw new RecordsConflict("writer overlap with " + p.id + ", reconcile that attempt first");
+  }
+}
+
+function preparePatch(cfg, { rawDiff, raw, selected, verifyCmd, cleanReason, currentBranch, dryRun, env, now }) {
+  const { product, records, phase } = cfg;
+  const base = git(product, "--no-replace-objects", "rev-parse", "HEAD");
+  const handoffs = parseProvenanceHandoffs(recordsSnapshot(records).read(HANDOFFS));
+  const id = nextPatch(handoffs, phase);
+  const tmp = mkdtempSync(join(tmpdir(), "self-loop-lead-patch-"));
+  const wt = raw.diffMode ? join(tmp, "wt") : product, gitEnv = { ...withNoGitMaintenance(env), GIT_NO_REPLACE_OBJECTS: "1" };
+  const index = join(tmp, "index");
+  let token, added = false, recorded = false;
+  try {
+    if (raw.diffMode) {
+      const worktree = gitRun(product, ["worktree", "add", "-q", "--detach", wt, base], gitEnv);
+      if (worktree.status !== 0) throw new Error("git worktree add failed: " + worktree.stderr);
+      added = true;
+      const apply = gitRun(wt, ["apply", "--index", "--whitespace=nowarn", "-"], gitEnv, { input: rawDiff });
+      if (apply.status !== 0) throw new Error("git apply failed: " + apply.stderr);
+    }
+    const snapshotTree = () => raw.diffMode ? git(wt, "write-tree") : selectedTree(wt, base, selected, index, gitEnv);
+    const tree = snapshotTree();
+    const { files, stats } = inspectPatch(wt, base, tree);
+    if (!raw.diffMode && JSON.stringify(files) !== JSON.stringify(selected)) throw new Error("actual patch paths differ from selected files");
+    if (raw.diffMode) collision(product, base, files);
+    const request = { records, product, role: "lead-patch", handoff: id, attempt: 1, files,
+      validate({ head, productHead }) {
+        if (productHead !== base) throw new RecordsConflict("product HEAD changed, retry the patch");
+        validatePatch(cfg, recordsSnapshot(records, head), id, files);
+        const proof = verifyProvenance({ repo: product, records, sha: base, cfg, mode: "base" });
+        if (!proof.ok) throw new RecordsConflict(proof.reasons.join(", "));
+        return true;
+      } };
+    token = reserveWriter(request);
+    const error = runVerify(verifyCmd, wt, gitEnv);
+    if (error) throw new Error(error);
+    reserveWriter({ ...request, token });
+    if (git(wt, "rev-parse", "HEAD") !== base || snapshotTree() !== tree
+      || (raw.diffMode && (!gitOk(wt, "diff", "--quiet", "--") || statusEntries(product).tracked.size)))
+      throw new RecordsConflict("patch changed during verification, restore the intended diff and retry");
+    if (raw.diffMode) collision(product, base, files);
+    inspectPatch(wt, base, tree);
+    const verify = { command: verifyCmd, exit: 0 };
+    const result = { ok: true, code: 0, dryRun, ...raw, branch: currentBranch };
+    if (dryRun) return { ...result, base, files, lines: stats, verify };
+    const commit = git(product, "--no-replace-objects", "commit-tree", tree, "-p", base, "-m", `loop(${phase}): lead-patch - ${cleanReason}`);
+    const criticFiles = files.filter(p => cfg.owns?.critic?.some(path => path === p || p.startsWith(path.replace(/\/$/, "") + "/")));
+    const entry = validateLeadPatchHandoff({ id, time: now().toISOString().slice(0, 19) + "Z", phase, role: "lead-patch",
+      product: { base, commit }, files, lines: stats, reason: cleanReason, verify, audit: { violations: 0, tree }, criticFiles, ...raw });
+    const branch = "refs/heads/" + currentBranch;
+    git(product, "update-ref", branch, commit, base);
+    try {
+      const publication = commitRecords(records, snapshot => {
+        validatePatch(cfg, snapshot, id, files);
+        if (git(product, "rev-parse", "HEAD") !== commit) throw new RecordsConflict("product HEAD moved before patch publication");
+        snapshot.add(HANDOFFS, appendJsonLines(snapshot.read(HANDOFFS), [entry]));
+        if (snapshot.files.has("INDEX.md")) {
+          const index = indexOfTree(records, snapshot.tree(), { before: snapshot });
+          if (index !== snapshot.read("INDEX.md")) snapshot.add("INDEX.md", index);
+        }
+        return { message: `${cfg.commitPrefix ?? "self-loop"}: ${id} lead-patch` };
+      });
+      recorded = true;
+      if (git(product, "rev-parse", "HEAD") !== commit) throw new Error(id + " recorded but HEAD changed, reconcile the checkout");
+      git(product, "--literal-pathspecs", "restore", "--source=" + commit, "--staged", ...(raw.diffMode ? ["--worktree"] : []), "--", ...files);
+      return { ...result, handoff: entry, recordsCommit: publication.commit };
+    } catch (e) {
+      if (recorded) throw e;
+      git(product, "update-ref", branch, base, commit);
+      throw new RecordsConflict("records commit failed (product commit rolled back): " + e.message);
+    }
+  } finally {
+    if (added) gitRun(product, ["worktree", "remove", "--force", wt], gitEnv);
+    rmSync(tmp, { recursive: true, force: true });
+    if (token) releaseWriter(token, () => ({ token, kind: recorded ? "recorded" : "rollback" }));
   }
 }
 

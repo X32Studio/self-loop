@@ -377,3 +377,31 @@ test("F-0027 intake validates the entire batch against HEAD and preserves open J
   assert.equal(cli("mark", "--id", a.id, "--as", "routine", "--note", "no change").status, 0);
   assert.equal(cli("open").status, 0);
 });
+
+test("first confirmed capture and first sync each publish the index atomically and preserve unrelated staged bytes", () => {
+  for (const hook of [true, false]) {
+    const r = records(), home = temp(), cwd = temp();
+    const env = cleanEnv({ CLAUDE_CONFIG_DIR: home, CODEX_HOME: temp(), GEMINI_HOME: temp(), ANTIGRAVITY_APP_DATA_DIR: "" });
+    const tx = writeJsonl(join(home, "projects", claudeSlug(cwd), "s1.jsonl"), [claudeRow("New choice", { cwd, uuid: "turn" })]);
+    const check = (...args) => runNode("records-check.mjs", ["--repo", r, ...args], { env });
+    assert.equal(check("--write").status, 0);
+    commitAll(r);
+    const before = git(r, "rev-parse", "HEAD");
+    writeFiles(r, { "notes-staged.txt": "keep staged" });
+    git(r, "add", "notes-staged.txt");
+    const sync = () => owCli(["sync", "--records", r, "--project", cwd], { env });
+    const first = hook ? captureCli(r, { session_id: "s1", cwd, prompt: "New choice", prompt_id: "turn", transcript_path: tx }, { proj: cwd, env }) : sync();
+    assert.equal(first.status, 0, first.stderr);
+    const after = git(r, "rev-parse", "HEAD");
+    assert.equal(git(r, "rev-parse", "HEAD^"), before);
+    assert.equal(git(r, "diff", "--name-only", before, after), "INDEX.md\n" + WORDS);
+    assert.match(git(r, "show", "HEAD:INDEX.md"), /owner\/words\.jsonl/);
+    assert.equal(git(r, "show", ":notes-staged.txt"), "keep staged");
+    assert.deepEqual(textsOf(committedWords(r)), ["New choice"]);
+    assert.equal(JSON.parse(sync().stdout).added, 0);
+    assert.equal(git(r, "rev-parse", "HEAD"), after);
+    assert.equal(git(r, "diff", "--cached", "--name-only"), "notes-staged.txt");
+    git(r, "restore", "--staged", "notes-staged.txt");
+    assert.equal(check().status, 0);
+  }
+});

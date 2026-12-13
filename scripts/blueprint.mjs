@@ -13,7 +13,7 @@ import { isAncestorFast } from "./lib/dag.mjs";
 import { projectBlueprintFeature, verifyDerivationChain } from "./lib/derivation.mjs";
 import { recordsSnapshot } from "./lib/records-commit.mjs";
 import { HANDOFFS, parseHandoffs } from "./lib/handoff.mjs";
-import { evaluateCertifiedWaveCoverage } from "./lib/provenance.mjs";
+import { certificationProblem, evaluateCertifiedWaveCoverage } from "./lib/provenance.mjs";
 import { listFiles } from "./records-check.mjs";
 import { readRows, TRAJECTORY } from "./trajectory.mjs";
 
@@ -30,7 +30,7 @@ function load(repo) {
 }
 
 // D-0015, D-0064, D-0067
-function roundEvidence(repo, round) {
+function roundEvidence(repo, round, feature) {
   let rows;
   try { rows = readRows(join(repo, TRAJECTORY)); } catch (e) { return { problem: e.message }; }
   const ref = parseRoundRef(round);
@@ -39,6 +39,8 @@ function roundEvidence(repo, round) {
     const row = rows.findLast(r => r.role === "judge" && r.round === ref.round);
     if (row?.verdict !== "CONVERGED") return { problem: `done --round ${round} needs that round's CONVERGED row in ${TRAJECTORY}; ${row ? `its last judge row says ${row.verdict}` : "it has none"}` };
     if (!row.ciReceipt) return { problem: `${round}'s CONVERGED row names no ciReceipt (it predates the append's own CI reading), so it carries no CI receipt for a done` };
+    const problem = certificationProblem({ records: repo, target: row.tip ?? row.commit, row, round, feature });
+    if (problem) return { problem };
     return { evidence: { commit: row.commit, ...(row.tip ? { tip: row.tip } : {}), ci: row.ciReceipt } };
   }
   const handoffPath = join(repo, HANDOFFS);
@@ -60,6 +62,8 @@ function roundEvidence(repo, round) {
   let rawLoop = null, loop = null;
   try { if (has("loop.json")) rawLoop = JSON.parse(read("loop.json")); } catch {}
   try { loop = recordsLoop(repo); } catch {}
+  const problem = certificationProblem({ records: repo, target: row.tip ?? row.commit, row, round, feature });
+  if (problem) return { problem };
   const certified = certSha ?? row.commit;
   const appeal = unsettledAppealFor({ handoffs, read, has, phase: handoff.phase, commit: certified,
     isAncestor: loop?.product ? (a, b) => isAncestorFast(loop.product, a, b) : null });
@@ -87,6 +91,8 @@ function baselineProblem(repo, evidence) {
   let loop;
   try { loop = recordsLoop(repo); } catch (e) { return e.message; }
   if (!loop) return `a done needs the loop's CI, and ${repo} holds no loop.json`;
+  const issue = certificationProblem({ records: repo, repo: loop.product, target: evidence.commit });
+  if (issue) return issue;
   const reading = readCi(loop, evidence.commit);
   return reading.ci === "success" ? null : notGreen("a done", loop, evidence.commit, reading);
 }
@@ -115,7 +121,7 @@ function set(repo, args) {
     const state = load(repo);
     if (state.failures.length) { show(state.failures); return 2; }
     if (derived) {
-      const found = roundEvidence(repo, evidence.round);
+      const found = roundEvidence(repo, evidence.round, args.feature);
       if (found.problem) { console.error(found.problem); return 2; }
       Object.assign(evidence, found.evidence);
     }

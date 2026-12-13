@@ -3,10 +3,10 @@ import assert from "node:assert/strict";
 import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { loadPlan, parsePlan, readyPlan, snapshot, validatePlan } from "../lib/plan.mjs";
+import { loadPlan, parsePlan, readyPlan, releaseOf, snapshot, validatePlan } from "../lib/plan.mjs";
 import { loadForecastHistory, projectPlanTime, validatePlanTime } from "../lib/plan-time.mjs";
 import { reconcilePlans } from "../loop.mjs";
-import { commitAll, git, initGitRepo, makeHandoff, sha256, writeFiles } from "./helpers.mjs";
+import { commitAll, git, initGitRepo, makeHandoff, mkTmp, sha256, writeFiles } from "./helpers.mjs";
 
 const at = s => new Date(Date.parse("2026-11-22T00:00:00Z") + s * 1000).toISOString();
 
@@ -240,4 +240,66 @@ test("single-pass loadForecastHistory handles intervening commits, add, modify, 
   };
   assert.match(evilMerge("branch-b", () => rmSync(join(f.repo, pathA)), "del").errors.join("\n"), /deleted/);
   assert.match(evilMerge("branch-c", () => f.write(pathA, '{"tampered":true}\n'), "mod").errors.join("\n"), /modified/);
+});
+
+test("forecast bounds and release conditions use the exact basedOn records cut and asOf clock", t => {
+  const f = fixture(t), product = initGitRepo({ README: "product" }, { t });
+  const plan = { ...structuredClone(f.plan), id: "PL-0002", supersedes: f.plan.id, time: { schema: "plan-time/v2", rootPlan: f.plan.id } };
+  plan.packages[1].release = "B-0001, " + at(10);
+  f.write("owner/B-0001.md", "# B-0001\nphase: v1\n");
+  f.write("plans/PL-0002.md", plan);
+  const parent = f.commit();
+  f.write("loop.json", { product, phase: "v1", authorityCut: { schema: "self-loop-authority/v1", product: git(product, "rev-parse", "HEAD"), records: parent } });
+  const basedOn = f.commit(), o = f.observation();
+  o.outlook.basedOn = basedOn;
+  o.planRef = f.ref("plans/PL-0002.md");
+  f.publish(o);
+  const pinned = snapshot(f.repo);
+  const query = cut => projectPlanTime(cut, plan, { now: at(1), clockMode: "simulation" });
+  const old = query(pinned);
+  assert.equal(old.forecast.latestAt, null);
+  assert.match(old.forecast.unknowns.join(), /unresolved hold/);
+  f.write("owner/answers.jsonl", JSON.stringify({ batch: "B-0001", time: at(2), words: "unverified" }) + "\n");
+  f.write("owner/words.jsonl", JSON.stringify({ id: "W-1111111111", text: "Change the deadline" }) + "\n");
+  f.write("plans/PL-0003.md", { ...plan, supersedes: plan.id, id: "PL-0003" });
+  f.commit();
+  const now = snapshot(f.repo);
+  assert.ok(validatePlan(plan, now).some(e => e.includes("W-1111111111")));
+  assert.deepEqual(validatePlan(plan, pinned), []);
+  assert.deepEqual(query(pinned), old);
+  assert.deepEqual(query(now).history, old.history);
+  const release = (state, sec) => releaseOf(plan.packages[1].release, { state, now: Date.parse(at(sec)), batches: [{ id: "B-0001", answered: true }] });
+  assert.deepEqual(release(pinned, 1).conditions.map(c => c.met), [false, false]);
+  assert.deepEqual(release(now, 10).conditions.map(c => c.met), [false, true]);
+});
+
+test("distinct forecast cuts share original objects and retain their own root mutation boundary", t => {
+  const f = fixture(t), product = initGitRepo({ README: "base" }, { t });
+  let last = f.publish(f.observation());
+  const policy = { product, phase: "v1", authorityCut: { schema: "self-loop-authority/v1", records: git(f.repo, "rev-parse", "HEAD"), product: git(product, "rev-parse", "HEAD") } };
+  f.write("loop.json", policy);
+  f.commit();
+  for (let i = 1; i <= 12; ++i) last = f.refresh([last], i);
+  f.write("plans/PL-0001.md", { ...f.plan, scope: "edited" });
+  f.commit();
+  f.write("plans/PL-0001.md", f.plan);
+  f.commit();
+  f.refresh([last], 13);
+  rmSync(join(f.repo, "loop.json"));
+  const revision = f.commit();
+  const trace = join(mkTmp("history-", t), "trace.jsonl"), saved = process.env.GIT_TRACE2_EVENT;
+  process.env.GIT_TRACE2_EVENT = trace;
+  let history;
+  try { history = loadForecastHistory(f.repo, revision, f.plan.id); }
+  finally {
+    if (saved === undefined) delete process.env.GIT_TRACE2_EVENT;
+    else process.env.GIT_TRACE2_EVENT = saved;
+  }
+  assert.equal(history.observations.length, 14, history.errors.join());
+  assert.deepEqual(history.observations.slice(0, -1).flatMap(o => o.errors), []);
+  assert.match(history.observations.at(-1).errors.join(), /immutable root/);
+  const calls = readFileSync(trace, "utf8").trim().split("\n").map(JSON.parse).filter(r => r.event === "start");
+  const counts = ["log", "ls-tree", "merge-base"].map(cmd => calls.filter(row => row.argv.includes(cmd)).length);
+  t.diagnostic(JSON.stringify({ counts, processes: calls.length }));
+  assert.ok(counts[0] > 0 && counts[0] <= 4 && counts[1] <= 16 && counts[2] === 0);
 });

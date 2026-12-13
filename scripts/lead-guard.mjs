@@ -14,6 +14,7 @@ import {
 import { antigravitySessionState } from "./lib/antigravity-words.mjs";
 import { activeForceLease, appendForceAudit, isForceLeaseTarget, shellTouchesForceLease } from "./lib/force-lease.mjs";
 import { commandIndex, hasGitPush, isPureOrcaCompleteCommand, orcaShellScreen, shellCommandSegments } from "./lib/git-push-command.mjs";
+import { configuredRoots, writeTargets } from "./lib/lead-workspaces.mjs";
 import { claudeSessionState } from "./lib/owner-words.mjs";
 import { canonical, commonGitDir } from "./lib/path-canonical.mjs";
 import { DEFAULT_HOOK_ALLOW, LOOP, loadHookStore, matchHookProduct, real } from "./lib/registry.mjs";
@@ -156,8 +157,8 @@ function hasGitSegment(root, target) {
 function childWriteScope(proof) {
   if (!proof?.matched || !proof.active || typeof proof.ws !== "string") return null;
   const ws = canonical(proof.ws), rawOut = canonical(join(ws, "out"));
-  const out = withinStrict(rawOut, ws) ? rawOut : null;
-  const wt = CHILD_WT_ROLES.has(proof.role) && typeof proof.wt === "string" && proof.wt && withinStrict(canonical(proof.wt), ws) ? canonical(proof.wt) : null;
+  const out = rawOut === join(ws, "out") ? rawOut : null;
+  const wt = CHILD_WT_ROLES.has(proof.role) && typeof proof.wt === "string" && proof.wt && canonical(proof.wt) === join(ws, "wt") ? canonical(proof.wt) : null;
   const readRoots = [ws, ...(proof.role === "reviewer" && typeof proof.wt === "string" && proof.wt ? [canonical(proof.wt)] : [])];
   return { ws, out, wt, readRoots, role: proof.role, runner: proof.runner ?? null };
 }
@@ -333,18 +334,7 @@ function orcaShellRefusal(cmd, child, { env, launch, liveReviewer }) {
   return null;
 }
 
-function enforcedRoots(records, strictTasks) {
-  const roots = [];
-  for (const dir of records) {
-    try {
-      const cfg = JSON.parse(readFileSync(join(dir, LOOP), "utf8"));
-      if ((strictTasks || cfg.roleBoundaries === "enforced") && cfg.workDir) roots.push(resolve(dir, cfg.workDir));
-    } catch {}
-  }
-  return roots;
-}
-
-export function refusal(input, { product = null, workspaces = [], strictTasks = false, allow = null, records = null, ownerStore = null, format = null, gitTimeoutMs = GIT_TIMEOUT_MS, env = process.env } = {}) {
+export function refusal(input, { product: productPath = null, workspaces = [], allow = null, records = null, ownerStore = null, format = null, gitTimeoutMs = GIT_TIMEOUT_MS, env = process.env } = {}) {
   const { format: hookFormat, tool, args, cwd, argError } = normalizeHookInput(input, format);
   if (argError) return argError;
   const sessionId = hookFormat === "antigravity" ? input?.conversationId : input?.session_id;
@@ -353,17 +343,19 @@ export function refusal(input, { product = null, workspaces = [], strictTasks = 
   if (ownerStore !== null && ownerStore !== undefined) {
     const loaded = loadHookStore(ownerStore, { defaultAllow: explicitAllow ?? DEFAULT_HOOK_ALLOW });
     if (!loaded.ok) return loaded.error;
-    for (const p of loaded.products) allProducts.push(explicitAllow ? { ...p, allow: explicitAllow } : p);
+    allProducts.push(...loaded.products);
     rawWorkspaces.push(...loaded.workspaces);
     rawRecords.push(...loaded.recordsDirs);
   }
-  if (product) {
+  const allRecords = dedupePaths(rawRecords);
+  const configured = configuredRoots(allRecords);
+  const allWorkspaces = dedupePaths([...rawWorkspaces, ...configured.workspaces]);
+  const known = new Set(allProducts.map(p => canonical(p.product)));
+  for (const product of dedupePaths([productPath, ...configured.products])) {
+    if (known.has(canonical(product))) continue;
     const prodRepo = commonGitDir(product);
     allProducts.push({ name: null, product, repoCommon: prodRepo ? real(prodRepo.common) : null, allow: explicitAllow ?? [...DEFAULT_HOOK_ALLOW] });
   }
-  const allRecords = dedupePaths(rawRecords);
-  const configured = WRITE_TOOLS.has(tool) ? enforcedRoots(allRecords, strictTasks) : [];
-  const allWorkspaces = dedupePaths([...rawWorkspaces, ...configured]);
   let identity = null;
   const child = () => (identity ??= sessionChild(input, hookFormat, allWorkspaces));
   let liveReviewer = null;
@@ -382,47 +374,41 @@ export function refusal(input, { product = null, workspaces = [], strictTasks = 
     return null;
   }
   if (WRITE_TOOLS.has(tool)) {
-    const files = extractStructuredToolPaths(args);
-    const strict = strictTasks ? allWorkspaces : configured;
+    let files;
+    try { files = writeTargets(args, cwd, env.HOME || homedir()); }
+    catch (error) { return tool + " requires a structured destination path: " + error.message; }
     if (!files.length) return `${tool} requires a structured destination path`;
     const childScope = allWorkspaces.length ? child().scope : null;
-    for (const file of files) {
-      if (!isAbsolute(file) && !cwd) return `relative write path "${file}" requires hook cwd`;
-      const rawPath = resolve(cwd ?? "/", file);
-      const path = canonical(rawPath);
-      if (isForceLeaseTarget(rawPath, env) || isForceLeaseTarget(path, env))
+    for (const { raw, path, normalized } of files) {
+      if ([raw, path, normalized].some(p => isForceLeaseTarget(p, env)))
         return `${path} is inside the protected force-lease directory; the agent may never create, edit, or forge a /force lease.`;
       if (childScope) {
-        if (allowedByChildScope(path, childScope)) continue;
-        return childScopeRefusal(path, childScope);
+        const denied = [path, normalized].find(p => !allowedByChildScope(p, childScope));
+        if (denied) return childScopeRefusal(denied, childScope);
+        continue;
       }
-      const enforced = strict.find(w => within(path, w));
-      if (enforced) return `Lead writes inside ${enforced} are disabled, including tasks/. Use call.mjs --render-task.`;
-      const containingWs = allWorkspaces.filter(w => within(path, w));
-      if (containingWs.length > 0) {
-        if (containingWs.every(w => withinStrict(path, join(w, "tasks")))) continue;
-        const ws = containingWs.find(w => !withinStrict(path, join(w, "tasks"))) ?? containingWs[0];
-        const relWs = relative(canonical(ws), path).split(sep).join("/") || ".";
-        return `${relWs} is inside workspace root ${ws}. The lead may write only under ${join(ws, "tasks")}/, never inside role workspaces, worktrees, call.json, or out/.`;
-      }
-      const repo = commonGitDir(existsSync(path) ? path : dirname(path));
-      const targetProd = repo ? allProducts.find(p => p.repoCommon && real(repo.common) === p.repoCommon) : null;
-      if (!targetProd) continue;
-      const rel = relative(repo.top, path).split(sep).join("/");
-      if (targetProd.allow.some(a => (a.endsWith("/") ? rel.startsWith(a) : rel === a))) continue;
-      const why = productCode(repo.top, rel, { timeoutMs: gitTimeoutMs });
-      if (!why) continue;
-      if (!childScope && typeof sessionId === "string" && sessionId) {
-        const lease = activeForceLease(sessionId, { env });
-        if (lease && !child().delegated) {
-          appendForceAudit({
-            event: "allow-write", time: new Date().toISOString(), sessionId, harness: hookFormat,
-            mode: lease.mode, repo: repo.top, path: rel, promptSha256: lease.promptSha256,
-          }, env);
-          continue;
+      const ws = allWorkspaces.find(w => within(path, w) || within(normalized, w) || within(raw, w) || raw === resolve(w) || raw.startsWith(resolve(w) + sep));
+      if (ws) return `${raw} is inside workspace root ${ws}, including tasks/. Use call.mjs --render-task or store patch input outside workDir.`;
+      for (const target of new Set([path, normalized])) {
+        const repo = commonGitDir(existsSync(target) ? target : dirname(target));
+        const targetProd = repo ? allProducts.find(p => p.repoCommon && real(repo.common) === p.repoCommon) : null;
+        if (!targetProd) continue;
+        const rel = relative(repo.top, target).split(sep).join("/");
+        if (targetProd.allow.some(a => (a.endsWith("/") ? rel.startsWith(a) : rel === a))) continue;
+        const why = productCode(repo.top, rel, { timeoutMs: gitTimeoutMs });
+        if (!why) continue;
+        if (typeof sessionId === "string" && sessionId) {
+          const lease = activeForceLease(sessionId, { env });
+          if (lease && !child().delegated) {
+            appendForceAudit({
+              event: "allow-write", time: new Date().toISOString(), sessionId, harness: hookFormat,
+              mode: lease.mode, repo: repo.top, path: rel, promptSha256: lease.promptSha256,
+            }, env);
+            continue;
+          }
         }
+        return `${rel} is product code in ${repo.top} (${why}). The lead does not write product code: a self-loop actor does, in its workspace (call.mjs actor --prepare, then record). The lead edits only ${targetProd.allow.join(", ")} and files Git ignores.`;
       }
-      return `${rel} is product code in ${repo.top} (${why}). The lead does not write product code: a self-loop actor does, in its workspace (call.mjs actor --prepare, then record). The lead edits only ${targetProd.allow.join(", ")} and files Git ignores.`;
     }
     return null;
   }
@@ -481,7 +467,6 @@ if (process.argv[1] === fileURLToPath(import.meta.url)) {
         workspaces: String(args.workspaces ?? "").split(",").filter(Boolean).map(w => resolve(w)),
         allow: args.allow ? String(args.allow).split(",").map(s => s.trim()).filter(Boolean) : null,
         records: args.records ? resolve(args.records) : null,
-        strictTasks: "strict-tasks" in args,
         format: formatFlag,
       };
       isAg = isAntigravityHook(input, formatFlag);

@@ -25,7 +25,8 @@ function makeProduct(name) {
   const { product, records } = loopProduct({ activity: "2026-11-25T01:00:00.000Z", dir });
   mkdirSync(join(product, "src"), { recursive: true });
   writeFileSync(join(product, "src", "app.js"), `export const app = "${name}";\n`);
-  git(product, "add", "src/app.js");
+  writeFileSync(join(product, "VERSION"), "0.9.19\n");
+  git(product, "add", "src/app.js", "VERSION");
   git(product, "commit", "-qm", "add app.js");
   git(product, "branch", "-f", "loop/v1");
   const workDir = join(dir, "work");
@@ -280,10 +281,13 @@ test("AG-CHILD-06: bound child refuses all writes outside granted role dirs incl
   assertAllow(callWrite("conv-actor-6", actorTx, join(actor.ws, "out", "report.md")), "actor out/report.md");
   assertAllow(callWrite("conv-actor-6", actorTx, join(actor.wt, "src", "app.js")), "actor wt/src/app.js");
   for (const [label, target] of [
-    ["lead workDir/tasks/next.md", join(alpha.workDir, "tasks", "next.md")],
-    ["lead product/docs/guide.md", join(alpha.product, "docs", "guide.md")],
+    ["lead product/VERSION", join(alpha.product, "VERSION")],
     ["lead outsideDir/lead-note.txt", join(outsideDir, "lead-note.txt")],
   ]) assertAllow(callWrite("conv-owner-6", ownerTx, target), label);
+  for (const [label, target] of [
+    ["lead workDir/tasks/next.md", join(alpha.workDir, "tasks", "next.md")],
+    ["lead product/docs/guide.md", join(alpha.product, "docs", "guide.md")],
+  ]) assertDeny(callWrite("conv-owner-6", ownerTx, target), label);
 
   for (const [roleLabel, convId, tx] of [["reviewer", "conv-rev-6", revTx], ["actor", "conv-actor-6", actorTx]]) {
     for (const [sub, target] of [
@@ -327,7 +331,8 @@ test("AG-CHILD-07: installed global PreToolUse allows embedded file:// URIs in w
     ReplacementChunks: [{ TargetContent: "const a = 1;", ReplacementContent: `// ${recUri} ${extUri}\nconst a = 2;` }],
   }), "actor multi_replace_file_content wt/src/sample.mjs with embedded file:// URIs");
   assertAllow(callInstalled("conv-rev-7", revTx, "write_file", writeArgs(join(rev.ws, "out", "report.md"), `See [notes](${scriptUri}) and [round](${recUri}) and ${extUri}.\n`)), "reviewer write_file out/report.md with embedded file:// links");
-  assertAllow(callInstalled("conv-owner-7", ownerTx, "write_file", writeArgs(join(alpha.product, "docs", "guide.md"), `Ref [app](${pathToFileURL(join(alpha.product, "src", "app.js")).href})\n`)), "owner write_file docs/guide.md with embedded file:// link");
+  assertAllow(callInstalled("conv-owner-7", ownerTx, "write_file", writeArgs(join(alpha.product, "VERSION"), `0.9.20 # ${pathToFileURL(join(alpha.product, "src", "app.js")).href}\n`)), "owner write_file VERSION with embedded file:// link");
+  assertDeny(callInstalled("conv-owner-7", ownerTx, "write_file", writeArgs(join(alpha.product, "docs", "guide.md"), `Ref [app](${pathToFileURL(join(alpha.product, "src", "app.js")).href})\n`)), "owner denied docs/guide.md");
 
   const tasksTarget = join(alpha.workDir, "tasks", "hijack.md");
   const recordsTarget = join(alpha.records, "rounds", "0001.md");

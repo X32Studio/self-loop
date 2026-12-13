@@ -8,6 +8,7 @@ import { dirname, join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { loadPlan, parsePlan, readyPlan, snapshot, validatePlan } from "../scripts/lib/plan.mjs";
+import { CERTIFIED_BRIEFS, runAdmittedChain, sampleClaim } from "./plan-world-fixture.mjs";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const scriptsDir = join(here, "..", "scripts");
@@ -245,41 +246,49 @@ test("PLB-05 fresh · flow: dispatch.mjs prepare|record and self-loop.mjs dispat
 });
 
 test("PLB-12 ordered · flow: self-loop.mjs init and call.mjs smoke with updated assets/brief-critic.md and assets/brief-judge.md deliver D-0063/D-0098 briefs cleanly · loss: stuck", t => {
-  const sb = makeSandbox(t), product = join(sb.root, "init-product");
-  sb.repo(product, { "src/a.js": "export const a = 1;\n", "acceptance/domain.test.mjs": stubTest("seed") });
-  const initRes = sb.runScript("self-loop.mjs", ["init", "--product", product, "--json"], { cwd: product });
+  const sb = makeSandbox(t), product = join(sb.root, "init-product"), assetsDir = join(here, "..", "assets");
+  sb.repo(product, { "src/a.js": "export const a = 1;\n", "docs/MONO.md": "# Mono\n", "acceptance/domain.test.mjs": stubTest("seed") });
+  const initRes = sb.runScript("self-loop.mjs", ["init", "--product", product, "--harness", "paseo", "--provider", "custom", "--adapter", "generic",
+    "--reviewer-model", "claude-opus-4-6", "--actor-model", "claude-opus-4-6", "--critic-model", "gpt-5.4", "--judge-model", "gpt-5.4", "--json"], { cwd: product });
   assert.equal(initRes.status, 0, initRes.stderr + initRes.stdout);
-  const info = JSON.parse(initRes.stdout), assetsDir = join(here, "..", "assets");
-  const briefFiles = { shared: "brief-shared.md", critic: "brief-critic.md", actor: "brief-actor.md", judge: "brief-judge.md", reviewer: "brief-frame-reviewer.md" };
-  for (const [role, file] of Object.entries(briefFiles)) sb.put(info.records, BRIEFS[role], readFileSync(join(assetsDir, file), "utf8"));
-  const cfg = { ...JSON.parse(readFileSync(info.config, "utf8")), owns: { critic: ["acceptance"], actor: ["src"] }, agents: AGENTS };
-  sb.put(info.records, "loop.json", JSON.stringify(cfg, null, 2) + "\n");
-  sb.put(info.records, "decisions/D-0001.md", "# D-0001 Adopt sequential suites\n\nid: D-0001\nby: owner\ndate: 2026-11-26\nstatus: active\n");
-  sb.put(info.records, "blueprint/F-0001.md", "# F-0001 Feature\n\nid: F-0001\nphase: v1\nrequirements: P-0001\n");
-  sb.put(info.records, "purpose/P-0001.md", "# P-0001 Purpose\n\nstatus: active\n");
-  sb.put(info.records, "rounds/0001-reviewer-frame.md", "# R-0001-reviewer-frame\n\nVERDICT: CONTINUE\n");
-  sb.put(info.records, "metrics/handoffs.jsonl", JSON.stringify({ ...mkH("R-0001-reviewer-frame", 1, "reviewer-frame", "reviewer", CLAUDE_A, null, "rounds/0001-reviewer-frame.md", ["rounds/0001-reviewer-frame.md"], null, "2026-11-26T08:00:00Z"), phase: "v1" }) + "\n");
-  const p12Pkgs = [
-    pkg("critic-initial", "critic", "R-0002-critic-initial", ["acceptance/domain.test.mjs"], [], ["actor-fix"]),
-    pkg("actor-fix", "actor", "R-0002-actor-fix", ["src/a.js"], ["critic-initial"]),
-    pkg("critic-post", "critic", "R-0002-critic-post", ["acceptance/domain.test.mjs"], ["actor-fix"], ["actor-fix"]),
-    pkg("judge-final", "judge", "R-0002-judge", [], ["critic-post"], ["critic-initial", "actor-fix", "critic-post"]),
-  ].map(p => ({ ...p, authority: "D-0001" }));
-  sb.put(info.records, "plans/PL-0001.md", planText("PL-0001", p12Pkgs, { scope: "v1/round-2", phase: "v1" }));
+  const info = JSON.parse(initRes.stdout);
+  for (const [, [dest, asset]] of Object.entries(CERTIFIED_BRIEFS))
+    assert.equal(readFileSync(join(info.records, dest), "utf8"), readFileSync(join(assetsDir, asset), "utf8"), dest);
+  let jBrief = "";
+  const proposal = {
+    schema: "self-loop-proposal/v1", sourceWords: [], sourceDecisions: [], scope: "v1/round-2",
+    feature: { id: "F-0001", title: "Feature" }, claims: [sampleClaim("C1", ["R-0001-reviewer-frame"])],
+    authorityRecords: [
+      { path: "purpose/P-0001.md", claimId: "C1", text: "# P-0001 Purpose\n\nstatus: active\n" },
+      { path: "decisions/D-0001.md", claimId: "C1", text: "# D-0001 Adopt sequential suites\n\nid: D-0001\nby: owner\ndate: 2026-11-26\nstatus: active\n" },
+    ],
+    packages: [
+      { id: "critic-initial", role: "critic", handoff: "R-0002-critic-initial", authority: ["D-0001"], goal: "Init critic", files: [], interface: "F-0001", needs: [], reviews: ["actor-fix"], acceptance: "pass", claims: ["C1"] },
+      { id: "actor-fix", role: "actor", handoff: "R-0002-actor-fix", authority: ["D-0001"], goal: "Fix", files: ["docs/MONO.md"], interface: "F-0001", needs: ["critic-initial"], acceptance: "pass", claims: ["C1"] },
+      { id: "critic-post", role: "critic", handoff: "R-0002-critic-post", authority: ["D-0001"], goal: "Post critic", files: [], interface: "F-0001", needs: ["actor-fix"], reviews: ["actor-fix"], acceptance: "pass", claims: ["C1"] },
+      { id: "judge-final", role: "judge", handoff: "R-0002-judge", authority: ["D-0001"], goal: "Judge", files: [], interface: "F-0001", needs: ["critic-post"], reviews: ["critic-initial", "actor-fix", "critic-post"], acceptance: "pass", claims: ["C1"] },
+    ],
+  };
+  const { revRec, jRec } = runAdmittedChain({
+    run: (s, a) => sb.runScript(s, a), configPath: info.config, dir: sb.root, round: 1, suffix: "", proposal,
+    onJudgePrepared: jp => { jBrief = readFileSync(join(jp.ws, "brief.md"), "utf8"); },
+  });
+  assert.equal(jBrief.trimEnd(), readFileSync(join(assetsDir, "brief-judge.md"), "utf8").trimEnd());
+  assert.ok(/D-0098/.test(jBrief) && /MERGE.*RETIRE/.test(jBrief));
+  assert.equal(sb.runScript("records-check.mjs", ["--repo", info.records, "--publish-authority", "--ruling", jRec.id, "--write"]).status, 0);
+  assert.equal(sb.runScript("blueprint.mjs", ["publish", "--records", info.records, "--ruling", jRec.id, "--feature", "F-0001", "--phase", "v1", "--title", "Feature", "--write"]).status, 0);
   sb.git(info.records, "add", "-A");
-  const chk = sb.runScript("records-check.mjs", ["--repo", info.records, "--write", "--json"]);
-  assert.deepEqual([chk.status, JSON.parse(chk.stdout).failures], [0, []]);
-  sb.git(info.records, "add", "-A"); sb.git(info.records, "commit", "-qm", "commit briefs and PL-0001");
-  const cTask = sb.put(cfg.workDir, "tasks/R-0002-critic-initial.md", "features: F-0001\nRun critic.\n");
-  const cPrep = sb.runScript("call.mjs", [info.config, "critic", "--round", "2", "--step", "critic-initial", "--plan", "PL-0001", "--package", "critic-initial", "--task", cTask, "--prepare"]);
+  assert.equal(sb.runScript("records-check.mjs", ["--repo", info.records, "--write"]).status, 0);
+  sb.git(info.records, "add", "-A"); sb.git(info.records, "commit", "-qm", "commit F-0001");
+  assert.equal(sb.runScript("plan.mjs", ["compile", "--records", info.records, "--from", revRec.id, "--ruling", jRec.id, "--plan", "PL-0001", "--scope", "v1/round-2", "--phase", "v1", "--write"]).status, 0);
+  sb.git(info.records, "add", "-A");
+  assert.equal(sb.runScript("records-check.mjs", ["--repo", info.records, "--write"]).status, 0);
+  sb.git(info.records, "add", "-A"); sb.git(info.records, "commit", "-qm", "commit PL-0001");
+  const cPrep = sb.runScript("call.mjs", [info.config, "critic", "--round", "2", "--step", "critic-initial", "--plan", "PL-0001", "--package", "critic-initial", "--render-task", "--prepare"]);
   assert.equal(cPrep.status, 0, cPrep.stderr + cPrep.stdout);
   const cBrief = readFileSync(join(JSON.parse(cPrep.stdout).ws, "brief.md"), "utf8");
-  assert.equal(cBrief.trimEnd(), readFileSync(join(assetsDir, "brief-critic.md"), "utf8").trimEnd()); assert.match(cBrief, /D-0063, D-0098/);
-  const jTask = sb.put(cfg.workDir, "tasks/R-0002-judge-frame.md", "features: F-0001\nRule frame.\n");
-  const jPrep = sb.runScript("call.mjs", [info.config, "judge", "--round", "2", "--step", "judge-frame", "--task", jTask, "--prepare"]);
-  assert.equal(jPrep.status, 0, jPrep.stderr + jPrep.stdout);
-  const jBrief = readFileSync(join(JSON.parse(jPrep.stdout).ws, "brief.md"), "utf8");
-  assert.equal(jBrief.trimEnd(), readFileSync(join(assetsDir, "brief-judge.md"), "utf8").trimEnd()); assert.ok(/D-0098/.test(jBrief) && /MERGE.*RETIRE/.test(jBrief));
+  assert.equal(cBrief.trimEnd(), readFileSync(join(assetsDir, "brief-critic.md"), "utf8").trimEnd());
+  assert.match(cBrief, /D-0063, D-0098/);
 });
 
 test("PLB-16 fresh · flow: pre-actor critic stays unpinned, post-actor critic pins 2-actor off-branch chain across ready/waves/dispatch-prepare, holds diverged actors, and refuses stale explicit bases · loss: wrong-result", t => {

@@ -1,20 +1,19 @@
 // P-0006, F-0012, D-0060, D-0063, D-0064, D-0069, design/dispatch.md#file-ownership, design/dispatch.md#ready-state, design/mandatory-control-plane.md#4
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { gunzipSync } from 'node:zlib';
+import { indexAuditFiles, terminalAttempt } from './plan-audit.mjs';
 import { withVerifiedArchivedHistory } from './ci.mjs';
 import { recordsSnapshot } from './records-commit.mjs';
 import { canonical } from './path-canonical.mjs';
 import { HEAVY_ROLES, normalize, preparedIn } from '../call.mjs';
-import { HANDOFFS, parseHandoffs, ROLES } from './handoff.mjs';
+import { HANDOFFS, parseHandoffs, parseUniqueJSON, ROLES } from './handoff.mjs';
 import { batchesFrom } from '../decisions.mjs';
-import { WORDS } from './owner-words.mjs';
+import { wordHolds } from './word-scope.mjs';
 import { hostLoad, resolveOwnerStore } from './registry.mjs';
 import { fileOverlap, globOverlap } from './plan-globs.mjs';
 import { criticCausalBase, HANDOFF_ID, isCodeJudge, judgeCoverageProblems, judgeJoinProblems, judgeLineageProblems, packageOrder, planCallCommand, planPackageMap, reviewCoverage } from './plan-lineage.mjs';
 import { parseWindows, WINDOWS, windowState } from './window-state.mjs';
 import { compiledPlanProblems } from './plan-compile.mjs';
-import { ownerTree } from '../records-check.mjs';
 import { parseRows, TRAJECTORY } from '../trajectory.mjs';
 
 export { criticCausalBase, HANDOFF_ID, isCodeJudge, judgeCoverageProblems, judgeJoinProblems, judgeLineageProblems, packageOrder, planCallCommand, planPackageMap, reviewCoverage };
@@ -43,9 +42,15 @@ function list(value) {
   return [...parts, chars.slice(start).join('').trim()];
 }
 
+const sources = new WeakMap();
+export function planSource(plan) {
+  const saved = sources.get(plan);
+  return saved?.shape === JSON.stringify(plan) ? saved.text : null;
+}
+
 export function parsePlan(source) {
   let plan;
-  if (source.trim().startsWith('{')) plan = JSON.parse(source);
+  if (source.trim().startsWith('{')) plan = parseUniqueJSON(source);
   else {
     plan = { packages: [] };
     let current = plan;
@@ -65,6 +70,7 @@ export function parsePlan(source) {
       ...(p.reviews !== undefined ? { reviews: list(p.reviews) } : {}),
       settings: typeof p.settings === 'string' && p.settings.startsWith('{') ? JSON.parse(p.settings) : p.settings };
   });
+  sources.set(plan, { text: source, shape: JSON.stringify(plan) });
   return plan;
 }
 
@@ -92,10 +98,11 @@ const BATCH_CITE = /(?<![\w-])B-\d{4}(?![\w-])/g;
 const REVIEW_OR_JUDGE_CITE = /(?<![\w-])R-\d{4}-(?:reviewer|judge)(?:-[a-z]+)*(?![\w-])/g;
 
 // F-0027, D-0060
-function undecidedWords(state) {
-  if (!state.files.has(WORDS)) return [];
-  const snap = state.entries ? state : { ...state, entries: Array.from(state.files, path => ({ path })), preload() {} };
-  return ownerTree(snap).undecided;
+const batchCache = new WeakMap();
+export function planBatches(state) {
+  if (!state.records || !(state.head || state.revision)) return batchesFrom([...state.files], state.read);
+  if (!batchCache.has(state)) batchCache.set(state, batchesFrom(state));
+  return batchCache.get(state);
 }
 
 // D-0060, design/mandatory-control-plane.md#4
@@ -132,13 +139,21 @@ function checkActorCoverage(plan, state, handoffs, fail) {
 }
 
 export function validatePlan(plan, state) {
+  const errors = structuralProblems(plan, state);
+  if (Array.isArray(plan.packages)) {
+    for (const id of wordHolds(state, { plans: [plan], phase: plan.phase }).global)
+      errors.push(`open substantive owner word ${id} requires independent scope review or settlement before planning (0-turn grace)`);
+  }
+  return errors;
+}
+
+function structuralProblems(plan, state) {
   const errors = compiledPlanProblems(plan, state), fail = message => errors.push(message);
   if (!PLAN_ID.test(plan.id)) fail('plan id must be PL-NNNN');
   for (const key of ['scope', 'phase']) if (!text(plan[key])) fail(`plan needs ${key}`);
   if (!Array.isArray(plan.packages)) return [...errors, 'plan needs a packages list'];
-  for (const w of undecidedWords(state)) fail(`open substantive owner word ${w.id} must be distilled or marked before planning (0-turn grace)`);
   const hist = historyOf(state), hasHandoffs = state.files.has(HANDOFFS), handoffs = hasHandoffs ? parseHandoffs(state.read(HANDOFFS)) : [];
-  const handoffIds = new Set(handoffs.map(h => h.id)), batches = batchesFrom([...state.files], state.read), packages = new Map(), handoffsSeen = new Set();
+  const handoffIds = new Set(handoffs.map(h => h.id)), batches = planBatches(state), packages = new Map(), handoffsSeen = new Set();
   const hasRecord = id => recordPath(id) && hist.files.has(recordPath(id));
   const reference = (id, at) => { if (!hasRecord(id)) fail(`${at}: missing committed record ${id}`); };
   for (const p of plan.packages) {
@@ -225,75 +240,9 @@ export function loadPlan(state, id) {
   if (!PLAN_ID.test(id) || !state.files.has(`plans/${id}.md`)) throw new Error(`missing committed plan ${id}`);
   const plan = parsePlan(state.read(`plans/${id}.md`));
   if (plan.id !== id) throw new Error(`${id}: plan ID differs from its path`);
-  const errors = validatePlan(plan, state);
+  const errors = structuralProblems(plan, state);
   if (errors.length) throw new Error(errors.join('\n'));
   return plan;
-}
-
-const AUDIT_STEP_RE = /^(?:evidence|sealed\/judge)\/(\d{4})\/([a-z]+(?:-[a-z]+)*)-\d+-audit\.json$/;
-const MAX_AUDIT_PARSE_BYTES = 1048576, AUDIT_SLICE_BYTES = 65536, AUDIT_META_KEYS = new Set(['id', 'nonce', 'agent']);
-
-function indexAuditFiles(files) {
-  const byStep = new Map();
-  for (const f of files) {
-    const m = AUDIT_STEP_RE.exec(f);
-    if (!m) continue;
-    const key = `${m[1]}/${m[2]}`;
-    (byStep.get(key) ?? byStep.set(key, []).get(key)).push(f);
-  }
-  return byStep;
-}
-
-const stepKeyOf = w => Number.isInteger(w.round) && typeof w.step === 'string' && w.step
-  ? `${String(w.round).padStart(4, '0')}/${w.step}`
-  : (m => m ? `${m[1]}/${m[2]}${m[3]}` : null)(HANDOFF_ID.exec(w.id ?? ''));
-
-function skipJsonString(src, i) {
-  for (i++; i < src.length; i++) { if (src[i] === '\\') i++; else if (src[i] === '"') return i + 1; }
-  return src.length;
-}
-
-function extractTopLevelFields(src) {
-  const found = {};
-  for (let i = 0, depth = 0; i < src.length && Object.keys(found).length < AUDIT_META_KEYS.size;) {
-    const ch = src[i];
-    if (ch === '{' || ch === '[') { depth++; i++; continue; }
-    if (ch === '}' || ch === ']') { depth--; i++; continue; }
-    if (ch !== '"') { i++; continue; }
-    const end = skipJsonString(src, i);
-    if (depth !== 1) { i = end; continue; }
-    let j = end;
-    while (j < src.length && /\s/.test(src[j])) j++;
-    if (src[j] !== ':') { i = end; continue; }
-    let key; try { key = JSON.parse(src.slice(i, end)); } catch { i = end; continue; }
-    for (j++; j < src.length && /\s/.test(src[j]); j++);
-    if (!AUDIT_META_KEYS.has(key)) { i = j; continue; }
-    if (src[j] === '"') { const ve = skipJsonString(src, j); try { found[key] = JSON.parse(src.slice(j, ve)); } catch {} i = ve; }
-    else if (src[j] === '{') {
-      let d = 0, k = j;
-      while (k < src.length) {
-        if (src[k] === '"') k = skipJsonString(src, k);
-        else if (src[k] === '{') { d++; k++; }
-        else if (src[k] === '}') { k++; if (--d === 0) break; }
-        else k++;
-      }
-      if (d === 0) { try { found[key] = JSON.parse(src.slice(j, k)); } catch {} i = k; } else i = j + 1;
-    } else {
-      const m = /^(?:null|true|false|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(src.slice(j));
-      if (m) { try { found[key] = JSON.parse(m[0]); } catch {} i = j + m[0].length; } else i = j;
-    }
-  }
-  return found;
-}
-
-function readAuditMeta(state, file) {
-  const raw = state.bytes?.(file), buf = raw == null ? null : (Buffer.isBuffer(raw) ? raw : Buffer.from(raw));
-  if (!buf) { const txt = state.read(file); if (!txt) return null; try { return JSON.parse(txt); } catch { return null; } }
-  if (buf.length <= MAX_AUDIT_PARSE_BYTES) { try { return JSON.parse(buf.toString('utf8')); } catch { return null; } }
-  const head = extractTopLevelFields(buf.subarray(0, AUDIT_SLICE_BYTES).toString('utf8'));
-  if (head.id !== undefined && head.agent !== undefined) return head;
-  const tail = buf.subarray(Math.max(0, buf.length - AUDIT_SLICE_BYTES)).toString('utf8'), close = tail.lastIndexOf(']');
-  return close >= 0 ? { ...extractTopLevelFields(`{${tail.slice(close + 1)}`), ...head } : head;
 }
 
 // F-0015, P-0014, P-0015, R-0055-judge-frame-hygiene
@@ -303,7 +252,7 @@ export function buildSharedPlanContext(state, cfg = null, { live = true, plans =
     cfg = { ...normalize(JSON.parse(state.read('loop.json')), state.records), configFile: join(state.records, 'loop.json') };
   }
   return { cfg, handoffs: parseHandoffs(state.read('metrics/handoffs.jsonl')), trajectory: parseRows(state.read('metrics/trajectory.jsonl')),
-    batches: batchesFrom([...state.files], state.read), plans: plans ?? plansFrom(state), prepared: live ? preparedIn(cfg) : [],
+    batches: planBatches(state), plans: plans ?? plansFrom(state), prepared: live ? preparedIn(cfg) : [],
     auditFilesByStep: indexAuditFiles(state.files) };
 }
 
@@ -325,7 +274,10 @@ export function releaseOf(release, { state, batches, host, now = Date.now() }) {
   const conditions = parts.map(part => {
     if (part === 'capacity') return { part, met: Boolean(host?.admits) };
     if (ISO_TIME.test(part) && Number.isFinite(Date.parse(part))) return { part, met: now >= Date.parse(part) };
-    if (/^B-\d{4}$/.test(part)) return { part, met: Boolean(batches.find(b => b.id === part)?.answered) };
+    if (/^B-\d{4}$/.test(part)) {
+      const rows = state.records || !batches ? planBatches(state) : batches;
+      return { part, met: Boolean(rows.find(b => b.id === part)?.answered) };
+    }
     if (recordPointer.test(part) && recordPath(part)) return { part, met: hist.files.has(recordPath(part)) };
     return null;
   });
@@ -334,7 +286,9 @@ export function releaseOf(release, { state, batches, host, now = Date.now() }) {
 }
 
 export function readyPlan(state, plan, { context = planContext(state, plan), host, base, window = null, now = Date.now() } = {}) {
-  const { cfg, handoffs, batches, plans, prepared } = context;
+  const { cfg, handoffs, plans, prepared } = context;
+  const batches = state.records ? planBatches(state) : context.batches;
+  const words = wordHolds(state, { plans: [plan], phase: plan.phase });
   if (plans.some(p => p.supersedes === plan.id)) throw new Error(`${plan.id} is superseded; request the current plan`);
   host ??= hostLoad({ cfg, store: resolveOwnerStore() });
   const hist = historyOf(state), phaseHandoffs = handoffs.filter(h => h.phase === plan.phase && hist.files.has(h.record));
@@ -353,6 +307,11 @@ export function readyPlan(state, plan, { context = planContext(state, plan), hos
   const hold = (row, kind, target, release) => { row.holds.push({ kind, target, release }); row.status = 'waiting'; };
   for (let i = 0; i < plan.packages.length; i++) {
     const p = plan.packages[i], row = rows[i];
+    const key = plan.id + '/' + p.id;
+    const holds = [...words.global.map(id => ({ id, path: [id, key] })), ...(words.byPackage.get(key) ?? [])];
+    for (const { id, path } of holds) row.holds.push({ kind: 'word', target: id, path,
+      release: `settle ${id} or obtain independent scope review excluding ${key} before launch or landing` });
+    if (holds.length && row.status === 'ready') row.status = 'waiting';
     if (row.status === 'done' || row.status === 'running') {
       if (row.status === 'running') row.evidence = [...matching(p.handoff).filter(w => w.liveWorkspace).map(w => ({ workspace: w.ws, state: 'prepared; launch acknowledgement unknown' })),
         ...leases(p.handoff).map(c => ({ lease: c.pid, state: 'a live call lease of call.mjs (the CLI call runs)' }))];
@@ -373,16 +332,7 @@ export function readyPlan(state, plan, { context = planContext(state, plan), hos
     const missing = matching(p.handoff).filter(w => !w.liveWorkspace);
     if (missing.length && !auditByStep) auditByStep = indexAuditFiles(state.files);
     for (const w of missing) {
-      const key = stepKeyOf(w), candidates = key ? (auditByStep.get(key) ?? []) : [];
-      const terminal = candidates.some(f => {
-        const audit = readAuditMeta(state, f);
-        if (!audit || audit.id !== w.id || !audit.agent?.session) return false;
-        if (typeof audit.nonce === 'string') return audit.nonce === w.nonce;
-        if (audit.nonce !== undefined) return false;
-        const log = f.replace(/-audit\.json$/, '.log.gz');
-        return state.files.has(log) && gunzipSync(state.bytes(log)).toString('utf8').includes(w.nonce);
-      });
-      if (!terminal) hold(row, 'attempt', w.id, `reconcile missing workspace ${w.ws}; no committed failed attempt proves it stopped`);
+      if (!terminalAttempt(state, w, auditByStep)) hold(row, 'attempt', w.id, `reconcile missing workspace ${w.ws}; no committed failed attempt proves it stopped`);
     }
     if (HEAVY_ROLES.includes(p.role) && !host.admits) for (const reason of host.over) hold(row, 'capacity', reason, 'remeasure host load and available memory within the configured bound');
     if (text(p.release)) {
@@ -458,7 +408,7 @@ export function reconcilePlans(records, revision, phase, { host, base, live = tr
     return shared;
   };
   const current = plans.filter(p => p.phase === phase && !plans.some(o => o.supersedes === p.id)).toSorted((a, b) => a.id.localeCompare(b.id)).map(plan => {
-    const errors = validatePlan(plan, state);
+    const errors = structuralProblems(plan, state);
     if (errors.length) return { plan, errors };
     try { return { plan, result: readyPlan(state, plan, { context: getShared(plan), host: resolvedHost, base, now }) }; }
     catch (error) { return { plan, problem: error.message }; }

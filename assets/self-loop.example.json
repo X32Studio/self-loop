@@ -24,11 +24,12 @@
     "docAlign": 6,
     "docAlignGrace": 2
   },
+  "judgeIndependence": "vendor",
   "agents": {
-    "critic": { "runner": "codex", "model": "gpt-5.4", "effort": "high" },
-    "actor": { "runner": "claude", "model": "claude-sonnet-4-6", "effort": "high" },
-    "judge": { "runner": "codex", "model": "gpt-5.4-pro", "effort": "high" },
-    "reviewer": { "runner": "claude", "model": "claude-opus-4-6", "effort": "high" }
+    "critic": { "runner": "orca", "provider": "antigravity", "model": "gemini-2.5-pro", "effort": "high" },
+    "actor": { "runner": "orca", "provider": "codex", "model": "gpt-5.4", "effort": "high" },
+    "judge": { "runner": "orca", "provider": "claude", "model": "claude-opus-4-6", "effort": "high" },
+    "reviewer": { "runner": "orca", "provider": "codex", "model": "gpt-5.4", "effort": "high", "confinement": "shell-read-audit" }
   },
   "setup": [["npm", "ci"]],
   "sealed": ["/path/to/product-loop-sealed"],

@@ -1,14 +1,17 @@
 // F-0027, D-0030, D-0070
 import assert from "node:assert/strict";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
-import { extractHandoffArtifacts, projectTargetWords, readProposal, verifyDerivationChain } from "../lib/derivation.mjs";
+import { extractHandoffArtifacts, projectAuthorityRecords, projectBlueprintFeature, projectTargetWords, readProposal, verifyDerivationChain } from "../lib/derivation.mjs";
 import { canonical } from "../lib/plan-time-evidence.mjs";
-import { HANDOFFS } from "../lib/handoff.mjs";
+import { verbatimRecord } from "../lib/blockers.mjs";
+import { renderMetaTask } from "../lib/task-render.mjs";
+import { renderPruneManifest } from "../lib/prune-tombstones.mjs";
+import { HANDOFFS, parseHandoffs, validateHandoff } from "../lib/handoff.mjs";
 import { compilePlan, compiledPlanProblems } from "../lib/plan-compile.mjs";
 import { parsePlan, snapshot, validatePlan } from "../lib/plan.mjs";
-import { commitAll, initGitRepo, makeHandoff, runNode, sha256, writeFiles } from "./helpers.mjs";
+import { commitAll, git, initGitRepo, makeHandoff, runNode, sha256, writeFiles } from "./helpers.mjs";
 
 const word = "W-1234567890", base = "a".repeat(40);
 const from = "R-0001-reviewer-plan", ruling = "R-0002-judge-frame-scope";
@@ -44,10 +47,12 @@ const output = (name, data) => [[name + ".json", Buffer.from(JSON.stringify(data
 const extractProposal = p => extractHandoffArtifacts({ ...generation, outputs: output("proposal", p) });
 const extractRuling = (p, r) => extractHandoffArtifacts({ ...judgment, outputs: output("ruling", r), source: sourceOf(p) });
 
-function records(t, p = proposal(), r = decision(p)) {
+function records(t, p = proposal(), r = decision(p), reviewer = generation) {
   const files = { "purpose/P-0001.md": "# P-0001 CLI\n" };
-  const rows = [generation, judgment].map(({ role, step }, i) => {
-    const artifacts = i ? extractRuling(p, r) : extractProposal(p);
+  const rows = [reviewer, judgment].map(({ role, step }, i) => {
+    const artifacts = i ? extractHandoffArtifacts({ ...judgment, outputs: output("ruling", r),
+      source: { ...sourceOf(p), proposalHandoff: r.proposalHandoff } })
+      : extractHandoffArtifacts({ ...reviewer, outputs: output("proposal", p) });
     const agent = identity(role);
     const h = makeHandoff({ role, step, round: i + 1, product: { base, commit: base }, agent, artifacts });
     h.files.push(artifacts[0].path);
@@ -204,4 +209,141 @@ test("mixed admission cannot publish an empty selection or compile an unadmitted
   const denied = records(t, p, { ...decision(p), admittedClaimIds: [] });
   assert.notEqual(publish(denied.repo, "--write").status, 0);
   assert.ok(!existsSync(join(denied.repo, featurePath)));
+});
+
+const purpose = { path: "purpose/P-0002.md", claimId: "C1", text: "# P-0002  字节  \r\n\r\n原话\r\n" };
+const grant = { path: "decisions/D-0003.md", claimId: "C1", text: "# D-0003 Test\n\nid: D-0003\n" };
+const withheld = { path: "decisions/D-0004.md", claimId: "C2", text: "# D-0004 Test" };
+const proposalWithRecords = () => ({ ...proposal(), authorityRecords: [purpose, withheld, grant] });
+
+test("authority projection requires a verified binding, preserves bytes and omits unadmitted claims", t => {
+  const { repo } = records(t, proposalWithRecords());
+  const chain = verifyDerivationChain(snapshot(repo), { ruling });
+  assert.deepEqual(projectAuthorityRecords(chain), [grant, purpose]);
+  assert.throws(() => projectAuthorityRecords({ ...chain }), /verified/);
+  chain.proposal.authorityRecords[0].text += "amended";
+  assert.throws(() => projectAuthorityRecords(chain), /verified/);
+  const denied = records(t, { ...proposal(), authorityRecords: [withheld] });
+  assert.throws(() => projectAuthorityRecords(verifyDerivationChain(snapshot(denied.repo), { ruling })), /no admitted/);
+  for (const row of [grant, { ...purpose, path: "purpose/../purpose/P-0002.md" }, { ...purpose, text: "# P-0003 Other" },
+    { ...purpose, claimId: "C3" }, { ...purpose, text: "# P-0002 Test\nid: P-0003\n" }, { ...purpose, path: "decisions/P-0002.md" }])
+    assert.throws(() => extractProposal({ ...proposal(), authorityRecords: [grant, row] }), /authorityRecords/);
+});
+
+test("scope-only evidence binds distinct assessed rows without settling or publishing", t => {
+  const row = { id: word, wordSha256: sha256("word"), graphDigest: sha256("graph"), intakeDigest: sha256("intake"),
+    impact: "local", packages: ["PL-0001/build"], features: [], files: [], basis: "one package" };
+  const p = { ...proposal(), wordScopes: [row], claims: [], packages: [], noChangeReason: "pending decision" };
+  const frame = { role: "reviewer", step: "reviewer-frame", tag: "evidence/0001/reviewer-frame-1" };
+  const propose = data => extractHandoffArtifacts({ ...frame, outputs: output("proposal", data) });
+  const r = { ...decision(p), claimRulings: [], wordAssessments: [], admittedClaimIds: [],
+    scopeRulings: [{ id: word, scopeDigest: sha256(canonical(row)), disposition: "KEEP", basis: "verified" }] };
+  assert.equal(propose(p).length, 1);
+  assert.equal(extractRuling(p, r).length, 1);
+  assert.throws(() => extractProposal(p), /scope-only/);
+  for (const bad of [{ packages: [] }, { id: "W-1111111111" }, { graphDigest: "stale" }, { files: ["src/../out"] }])
+    assert.throws(() => propose({ ...p, wordScopes: [{ ...row, ...bad }] }));
+  assert.throws(() => extractRuling(p, { ...r, scopeRulings: [{ ...r.scopeRulings[0], scopeDigest: sha256("other") }] }));
+  assert.throws(() => extractRuling(p, { ...r, wordAssessments: decision(p).wordAssessments }));
+  const { repo } = records(t, p, { ...r, proposalHandoff: "R-0001-reviewer-frame" }, frame);
+  assert.throws(() => compilePlan(snapshot(repo), { from: "R-0001-reviewer-frame", ruling }), /packages/);
+  assert.throws(() => projectBlueprintFeature(verifyDerivationChain(snapshot(repo), { ruling }), {}), /no admitted/);
+});
+
+test("exact decision and deferred request bytes have attempt-specific metadata and no duplicate keys", () => {
+  for (const options of [generation, judgment]) {
+    const outputs = output("decisions", [{ question: "Which?", options: ["yes", "no"], recommendation: "yes" }]);
+    const [artifact] = extractHandoffArtifacts({ ...options, outputs });
+    assert.deepEqual(artifact, { schema: "self-loop-decisions/v1", path: options.tag + "/out/decisions.json", sha256: sha256(outputs[0][1]) });
+    assert.throws(() => extractHandoffArtifacts({ ...options, outputs: [...outputs, ...outputs] }), /duplicate/);
+    assert.throws(() => extractHandoffArtifacts({ ...options, outputs, tag: options.tag + "/.." }), /path/);
+    const h = makeHandoff({ role: options.role, step: options.step, round: options === generation ? 1 : 2, artifacts: [artifact] });
+    assert.throws(() => validateHandoff(h), /artifacts/);
+    h.files.push(artifact.path);
+    const line = JSON.stringify(validateHandoff(h));
+    assert.throws(() => validateHandoff({ ...h, attempt: 2 }), /artifacts/);
+    assert.throws(() => parseHandoffs(line + "\n" + line), /duplicate/);
+    assert.throws(() => parseHandoffs(line.replace('"attempt":1', '"attempt":2,"attempt":1')), /duplicate/);
+  }
+  const schema = "self-loop-scope-change/v1", outputs = output("scope-change", { schema, basis: "needs another path" });
+  const [artifact] = extractHandoffArtifacts({ outputs, tag: "", step: "actor", role: "actor" });
+  assert.deepEqual(artifact, { schema, path: "/out/scope-change.json", sha256: sha256(outputs[0][1]) });
+  assert.throws(() => extractHandoffArtifacts({ ...judgment, outputs }));
+});
+
+function activeHistory(t, change = () => {}) {
+  const product = initGitRepo({ readme: "product" }, { t }), base = git(product, "rev-parse", "HEAD");
+  const repo = initGitRepo({ "loop.json": { product, authorityCut: { schema: "self-loop-authority/v1", product: base, records: null } } }, { t });
+  const p = proposalWithRecords(), rows = [];
+  let view = git(repo, "rev-parse", "HEAD");
+  for (const [i, { tag, role, step }] of [generation, judgment].entries()) {
+    const agent = identity(role), attempt = 1, file = tag + "-audit.json";
+    const artifacts = i ? extractRuling(p, decision(p)) : extractProposal(p), path = artifacts[0].path;
+    const task = renderMetaTask({ step, base, ...(i ? { proposalHandoff: from, proposalDigest: sha256(canonical(p)) } : {}) });
+    const h = makeHandoff({ round: i + 1, role, step, view, exit: 0, task: sha256(task), product: { base, commit: base },
+      agent, attempt, audit: { file, violations: 0 }, artifacts });
+    const full = i ? tag + ".md" : h.record;
+    const audit = { id: h.id, role, attempt, exit: 0, agent: { ...agent }, violations: [] };
+    h.files.push(file, path);
+    if (i) h.files.push(full);
+    change(h, audit, rows);
+    const record = verbatimRecord(["# " + h.id, "", "phase: v1", "role: " + role, "agent: custom", "view: records@" + h.view], task, "done");
+    rows.push(h);
+    writeFiles(repo, { [h.record]: "# " + h.id, [full]: record, [file]: audit,
+      [path]: output("", i ? decision(p) : p)[0][1], [HANDOFFS]: rows.map(row => JSON.stringify(row) + "\n").join("") });
+    view = commitAll(repo);
+  }
+  return { repo, rows, view };
+}
+
+test("active proofs bind original audit, task, attempt and proposal availability in the judge's view", t => {
+  const { repo, rows, view } = activeHistory(t);
+  const read = state => projectAuthorityRecords(verifyDerivationChain(state, { ruling }));
+  assert.deepEqual(read(snapshot(repo)), [grant, purpose]);
+  writeFiles(repo, { "owner/words.jsonl": "unrelated later word", "plans/PL-0042.md": "later plan" });
+  commitAll(repo);
+  assert.deepEqual(read(snapshot(repo)), [grant, purpose]);
+  const path = rows[0].artifacts[0].path;
+  const updated = readFileSync(join(repo, path), "utf8") + " ";
+  rows[0].artifacts[0].sha256 = sha256(updated);
+  writeFiles(repo, { [path]: updated, [HANDOFFS]: rows.map(h => JSON.stringify(h) + "\n").join("") });
+  commitAll(repo);
+  assert.throws(() => read(snapshot(repo)), /changed original/);
+  assert.deepEqual(read(snapshot(repo, view)), [grant, purpose]);
+  for (const mutate of [(h, a) => a.violations.push({}), h => h.task = sha256("free text"),
+    (h, a) => a.agent.session = "different", (h, a, rows) => { if (rows.length) h.view = rows[0].view; }]) {
+    const bad = activeHistory(t, mutate);
+    assert.throws(() => read(snapshot(bad.repo)), /audit|task|ruling view/);
+  }
+});
+
+test("pre-cut handoffs replay through exact file-list compaction and verified historical artifact recovery", t => {
+  const { repo, rows, files } = records(t, proposalWithRecords());
+  const originCommit = git(repo, "rev-parse", "HEAD"), product = initGitRepo({ file: "product" }, { t });
+  const path = rows[0].artifacts[0].path;
+  writeFiles(repo, { "loop.json": { product, authorityCut: { schema: "self-loop-authority/v1", records: originCommit, product: git(product, "rev-parse", "HEAD") } } });
+  commitAll(repo);
+  const h = rows[0];
+  h.filesCompacted = { count: h.files.length, sha256: sha256(JSON.stringify([...h.files].sort())), tombstone: "PR-0001" };
+  h.files = [h.record];
+  rmSync(join(repo, path));
+  writeFiles(repo, { [HANDOFFS]: rows.map(row => JSON.stringify(row) + "\n").join(""),
+    "prune/PR-0001.md": renderPruneManifest({ prId: "PR-0001", baseCommit: originCommit,
+      prunedFiles: [{ path, originCommit, sha256: sha256(files[path]), bytes: files[path].length }] }) });
+  commitAll(repo);
+  assert.deepEqual(projectAuthorityRecords(verifyDerivationChain(snapshot(repo), { ruling })), [grant, purpose]);
+  h.filesCompacted.sha256 = sha256("false");
+  writeFiles(repo, { [HANDOFFS]: rows.map(row => JSON.stringify(row) + "\n").join("") });
+  commitAll(repo);
+  assert.throws(() => verifyDerivationChain(snapshot(repo), { ruling }), /filesCompacted/);
+});
+
+test("a Git replacement cannot supply different pre-activation proposal or ruling bytes", t => {
+  const { repo, rows } = records(t);
+  const original = git(repo, "rev-parse", "HEAD");
+  writeFiles(repo, { [rows[0].artifacts[0].path]: "{}" });
+  const bad = commitAll(repo);
+  git(repo, "replace", bad, original);
+  assert.throws(() => verifyDerivationChain(snapshot(repo), { ruling }), /sha256/);
+  assert.equal(verifyDerivationChain(snapshot(repo, original), { ruling }).proposalHandoff, from);
 });

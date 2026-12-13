@@ -165,10 +165,11 @@ test("G3 and G4 refuse live writer overlap and undeclared concurrent import coup
 test("G5 confines actor commits to package globs and fails closed on peer-package edits", async () => {
   const s = await makeWorkspace(
     { "src/a.js": "export const a = 1;\n", "src/b.js": "export const b = 1;\n", "src/extra.js": "export const e = 1;\n" },
-    { scenario: { actor: [{ report: "a\n", write: { "src/a.js": "export const a = 2;\n", "src/extra.js": "export const e = 2;\n" } }, { report: "b\n", write: { "src/b.js": "export const b = 2;\n", "src/a.js": "export const a = 99;\n" } }] } },
+    { scenario: { actor: [{ report: "a\n", write: { "ws:out/outside.json": JSON.stringify({ discarded: ["src/extra.js"], required: [] }), "src/a.js": "export const a = 2;\n", "src/extra.js": "export const e = 2;\n" } }, { report: "b\n", write: { "src/b.js": "export const b = 2;\n", "src/a.js": "export const a = 99;\n" } }] } },
   );
   addPlan(s, "PL-0001", [pkgMd("a", { files: "src/a.js" }), pkgMd("b", { files: "src/b.js" }), pkgMd("cr", { role: "critic", files: "test/cr.test.js", needs: "a, b", reviews: "a, b" }), pkgMd("j", { role: "judge", handoff: "R-0002-judge", needs: "cr" })]);
   commitAll(s.records, "PL-0001");
+  s.cfg.gates = { suite: "grep -q 'e = 1' src/extra.js" };
   const base = git(s.product, "rev-parse", "loop/s5"), ok = s.run("actor", { round: 2, step: "actor-a", plan: "PL-0001", package: "a", base }), cSha = ok.handoff.product.commit;
   assert.deepEqual(
     [ok.code, ok.handoff.dispatch, git(s.product, "show", `${cSha}:src/a.js`), git(s.product, "show", `${cSha}:src/extra.js`), ok.handoff.product.outside.includes("src/extra.js")],

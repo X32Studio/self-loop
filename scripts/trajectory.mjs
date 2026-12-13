@@ -12,6 +12,7 @@ import { admit, blockerState, dispositions, FIELDS as LISTS, isKey, isRuling, re
 import { isAncestorFast } from "./lib/dag.mjs";
 import { JUDGE_RECORD } from "./lib/judge-bar.mjs";
 import { checkSsot, defaultShaFor, formatSsotRefusal, ssotDriftAlarms } from "./lib/ssot.mjs";
+import { certificationProblem } from "./lib/provenance.mjs";
 import { tipProblem } from "./lib/tip.mjs";
 
 const SHA = /^[0-9a-f]{40}$/;
@@ -254,6 +255,8 @@ export function closeRow(row, records) {
   const pushed = row.tip ?? row.commit;
   const problem = row.tip && tipProblem(loop.product, row.commit, row.tip);
   if (problem) return problem;
+  const issue = pushed !== "-" && certificationProblem({ records, repo: loop.product, row, target: pushed, converging });
+  if (issue) return issue;
   if (converging && Object.hasOwn(loop, "ssot")) {
     const ssot = checkSsot({ product: loop.product, records, configFile: loop.config, ssot: loop.ssot, sha: pushed, strict: true, runChecks: true });
     if (!ssot.ok) return formatSsotRefusal(ssot);
@@ -327,7 +330,8 @@ const USAGE = [
   "  [--area-rounds 3 --recur 2 --growth-ratio 2 --growth-min 300 --window 4]",
 ].join("\n");
 
-if (process.argv[1] === fileURLToPath(import.meta.url)) cli(() => {
+if (process.argv[1] === fileURLToPath(import.meta.url)) cli(async () => {
+  await Promise.resolve();
   const args = parseArgs(process.argv.slice(2));
   const [command] = args._;
   if (command === "append") {

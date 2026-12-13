@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { json, jsonl, options, output, put, skill, status, world } from "./fixture.mjs";
@@ -350,15 +350,10 @@ const intakePath = "owner/intake.jsonl";
 
 function hookRun(w, entry, args, payload) {
   return spawnSync(process.execPath, [join(skill, "scripts", entry), ...args], {
-    ...options,
-    input: JSON.stringify(payload),
+    ...options, input: JSON.stringify(payload),
     env: {
-      PATH: process.env.PATH,
-      HOME: w.home,
-      TMPDIR: join(w.dir, "tmp"),
-      GIT_CONFIG_NOSYSTEM: "1",
-      GIT_CONFIG_GLOBAL: "/dev/null",
-      LC_ALL: "C",
+      PATH: process.env.PATH, HOME: w.home, TMPDIR: join(w.dir, "tmp"), GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null",
+      GIT_AUTHOR_NAME: "Fixture", GIT_AUTHOR_EMAIL: "fixture@example.invalid", GIT_COMMITTER_NAME: "Fixture", GIT_COMMITTER_EMAIL: "fixture@example.invalid", LC_ALL: "C",
     },
   });
 }
@@ -397,12 +392,8 @@ roundCase("R90-C1-01", "ordered",
     const stopCheck = session => hookRun(w, "word-gate.mjs", ["--records", p.records, "--project", p.path], { session_id: session, cwd: p.path });
     assert.equal(JSON.parse(status(stopCheck("lead-s1"), 0)).decision, "block");
     assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 2)).map(x => x.id), [word.id]);
-    for (const bad of [
-      ["--id", word.id, "--summary", "lead rewrite"],
-      ["--id", word.id, "--proposal", "do X"],
-      ["--id", word.id, "--priority", "high"],
-      ["--id", "W-deadbeef00"],
-    ]) status(wordsCLI("intake", ...bad), 64);
+    for (const bad of [["--id", word.id, "--summary", "lead rewrite"], ["--id", word.id, "--proposal", "do X"], ["--id", word.id, "--priority", "high"], ["--id", "W-deadbeef00"]])
+      status(wordsCLI("intake", ...bad), 64);
     assert.equal(w.git(p.records, "ls-tree", "--name-only", "HEAD", "--", intakePath), "");
     status(wordsCLI("intake", "--id", word.id, "--facts", "P-0001", "--status", "received", "--json"), 0);
     const rows = w.git(p.records, "show", `HEAD:${intakePath}`).trim().split("\n").map(l => JSON.parse(l));
@@ -470,4 +461,35 @@ roundCase("R90-C1-03", "fresh",
     assert.doesNotMatch(after, new RegExp(`owner-words\\.mjs\\s+intake[^\\n]*${word.id}`));
     status(wordsCLI("mark", "--id", word.id, "--as", "routine", "--note", "status check"), 0);
     assert.deepEqual(JSON.parse(status(wordsCLI("open", "--json"), 0)), []);
+  });
+
+roundCase("R93-C9-08", "fresh",
+  "First-ever confirmed owner-words capture in an indexed records repo refreshes INDEX.md in the same commit without consuming unrelated staged files while pending-only stays uncommitted and --staged refuses stray files", "false-verdict", t => {
+    const w = world(t, { clock });
+    const p = w.makeProduct({ name: "first-cap-idx", project: "first-cap-idx", phase: "v1", activityAt: priorCapture });
+    status(check(w, p.records), 0);
+    const prompt = "First captured owner word must keep INDEX clean.";
+    put(p.records, "notes-staged.txt", "keep staged\n");
+    w.git(p.records, "add", "notes-staged.txt");
+    const headBefore = w.git(p.records, "rev-parse", "HEAD"), stagedBlob = w.git(p.records, "rev-parse", ":notes-staged.txt");
+    status(hookRun(w, "owner-words.mjs", ["capture", "--records", p.records, "--project", p.path], { session_id: "lead-s9-pend", cwd: p.path, prompt }), 0);
+    assert.equal(w.git(p.records, "rev-parse", "HEAD"), headBefore);
+    assert.equal(w.git(p.records, "ls-tree", "--name-only", "HEAD", "--", wordsPath), "");
+    const tx = put(w.dir, "lead-s9.jsonl", jsonl({ type: "user", uuid: "turn-1", sessionId: "lead-s9", cwd: p.path, timestamp: clock, message: { role: "user", content: prompt } }));
+    const payload = { session_id: "lead-s9", cwd: p.path, transcript_path: tx, prompt, prompt_id: "turn-1" };
+    status(hookRun(w, "owner-words.mjs", ["capture", "--records", p.records, "--project", p.path], payload), 0);
+    const headAfter = w.git(p.records, "rev-parse", "HEAD");
+    assert.notEqual(headAfter, headBefore);
+    assert.equal(w.git(p.records, "rev-parse", "HEAD^"), headBefore);
+    assert.deepEqual(w.git(p.records, "diff-tree", "--no-commit-id", "--name-only", "-r", "HEAD").split("\n").sort(), ["INDEX.md", wordsPath]);
+    assert.ok(w.git(p.records, "show", `HEAD:${wordsPath}`).includes(prompt));
+    assert.ok(w.git(p.records, "show", "HEAD:INDEX.md").includes(wordsPath));
+    assert.equal(w.git(p.records, "diff", "--cached", "--name-only"), "notes-staged.txt");
+    assert.equal(w.git(p.records, "rev-parse", ":notes-staged.txt"), stagedBlob);
+    status(hookRun(w, "owner-words.mjs", ["capture", "--records", p.records, "--project", p.path], payload), 0);
+    assert.equal(w.git(p.records, "rev-parse", "HEAD"), headAfter);
+    assert.notEqual(check(w, p.records, "--staged").status, 0);
+    w.git(p.records, "reset", "-q", "HEAD", "--", "notes-staged.txt");
+    rmSync(join(p.records, "notes-staged.txt"), { force: true });
+    status(check(w, p.records), 0);
   });

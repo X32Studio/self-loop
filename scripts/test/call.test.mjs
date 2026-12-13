@@ -259,9 +259,11 @@ test("a certain access to a sealed root or the records repository stops the call
 });
 
 test("the actor's changes outside its owned paths and its own commits are not taken; they are reported", async () => {
-  const s = await setup({ actor: [{ write: { "src/b.js": "export const b = 2;\n", "other.txt": "not owned\n" }, git: [["add", "-A"], ["commit", "-qm", "agent commit"]] }] });
+  const s = await setup({ actor: [{ write: { "src/b.js": "export const b = 2;\n", "other.txt": "not owned\n", "ws:out/outside.json": JSON.stringify({ discarded: ["other.txt"], required: [] }) }, git: [["add", "-A"], ["commit", "-qm", "agent commit"]] }] });
+  s.cfg.gates = { suite: "test -e src/b.js && test ! -e other.txt" };
   assert.equal(s.run("actor").code, EXIT.done);
   const [h] = handoffs(s.records);
+  assert.equal(h.product.verification.sha, h.product.commit);
   assert.deepEqual(h.product.outside, ["other.txt"]);
   const tree = git(s.product, "ls-tree", "-r", "--name-only", "loop/s5");
   assert.ok(tree.includes("src/b.js") && !tree.includes("other.txt"));

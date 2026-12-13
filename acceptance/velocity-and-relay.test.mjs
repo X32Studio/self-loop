@@ -239,8 +239,10 @@ test("F-0016 P3: self-loop.mjs patch --diff applies via file and stdin under unw
   git(records, env, "add", "loop.json");
   git(records, env, "commit", "-qm", "loop");
 
+  const scratchDir = makeTmp(t, "vel-lp-scratch-");
   assert.match(refusal({ tool_name: "Edit", cwd: product, tool_input: { file_path: join(product, "src/a.mjs") } }, { product, workspaces: [workDir] }) ?? "", /product code/);
-  assert.equal(refusal({ tool_name: "Write", cwd: product, tool_input: { file_path: join(workDir, "tasks/fix.patch") } }, { product, workspaces: [workDir] }), null);
+  assert.match(refusal({ tool_name: "Write", cwd: product, tool_input: { file_path: join(workDir, "tasks/fix.patch") } }, { product, workspaces: [workDir] }) ?? "", /workspace|tasks/);
+  assert.equal(refusal({ tool_name: "Write", cwd: product, tool_input: { file_path: join(scratchDir, "fix.patch") } }, { product, workspaces: [workDir] }), null);
   assert.equal(refusal({ tool_name: "Bash", cwd: product, tool_input: { command: `node ${join(SCRIPTS_DIR, "self-loop.mjs")} patch --records ${records} --diff - --reason ok --verify true` } }, { product, workspaces: [workDir] }), null);
   assert.match(refusal({ tool_name: "Bash", cwd: product, tool_input: { command: `node ${join(SCRIPTS_DIR, "self-loop.mjs")} patch --diff - && git push` } }, { product, workspaces: [workDir] }) ?? "", /git push/);
 
@@ -254,7 +256,7 @@ test("F-0016 P3: self-loop.mjs patch --diff applies via file and stdin under unw
   };
   const runPatch = (args, input) => runNode(join(SCRIPTS_DIR, "self-loop.mjs"), ["patch", "--records", records, ...args], env, { input });
 
-  const patchFile = join(workDir, "tasks", "one.patch");
+  const patchFile = join(scratchDir, "one.patch");
   mkdirSync(dirname(patchFile), { recursive: true });
   const d1 = mkDiff(sc => writeFileSync(join(sc, "src/a.mjs"), "export const a = 10;\n"));
   writeFileSync(patchFile, d1);
@@ -382,4 +384,54 @@ test("F-0016 P5: GLOSSARY.md, SKILL.md, init.mjs/example owns.actor, and changed
     const body = readFileSync(join(REPO_ROOT, rel), "utf8");
     assert.doesNotMatch(body, leakRe, `D-0069 leak in ${rel}`);
   }
+});
+
+test("R93-C10-01 [ordered] flow: self-loop.mjs patch refuses paths overlapping a live reserved actor writer while allowing disjoint paths | loss: data", t => {
+  const env = makeEnv(t);
+  const product = makeRepo(t, env, { "src/a.mjs": "export const a = 1;\n", "src/b.mjs": "export const b = 2;\n" });
+  git(product, env, "checkout", "-qb", "loop/v1");
+  const workDir = makeTmp(t, "vel-lp-race-work-");
+  const records = makeRepo(t, env, {
+    "README.md": "# rec\n",
+    "records.json": "{}\n",
+    "purpose/P-0001.md": "# P-0001\n\nstatus: active\n",
+    "decisions/D-0072.md": "# D-0072\n\nid: D-0072\nby: owner\nstatus: active\n",
+    "blueprint/F-0027.md": "# F-0027\n\nid: F-0027\nphase: v1\nrequirements: P-0001\n",
+    "rounds/0001-reviewer-frame.md": "# R-0001-reviewer-frame\n\nphase: v1\nrole: reviewer\n",
+    "metrics/handoffs.jsonl": JSON.stringify({ id: "R-0001-reviewer-frame", time: "2026-12-13T00:00:00Z", phase: "v1", round: 1, step: "reviewer-frame", role: "reviewer", attempt: 1, agent: { runner: "claude", model: "m" }, view: "a".repeat(40), product: null, audit: { violations: 0 }, record: "rounds/0001-reviewer-frame.md", files: ["rounds/0001-reviewer-frame.md"] }) + "\n",
+    "plans/PL-0001.md": [
+      "# PL-0001 Race plan", "scope: v1/lp-race", "phase: v1", "",
+      "## pkg-a", "authority: D-0072", "goal: Edit a", "files: src/a.mjs", "interface: F-0027", "needs:", "role: actor", "acceptance: pass", "handoff: R-0002-actor-a", "",
+      "## pkg-c", "authority: D-0072", "goal: Review a", "files: acceptance/a.test.mjs", "interface: F-0027", "needs: pkg-a", "reviews: pkg-a", "role: critic", "acceptance: pass", "handoff: R-0002-critic-a", "",
+    ].join("\n"),
+    "engines/shared.md": "# s\n", "engines/actor.md": "# a\n", "engines/critic.md": "# c\n",
+  });
+  const cfgPath = join(records, "loop.json");
+  writeFileSync(cfgPath, JSON.stringify({
+    product, records: ".", workDir, branch: "loop/v1", phase: "v1", protected: ["main"],
+    owns: { actor: ["src"], critic: ["acceptance"] },
+    briefs: { shared: "engines/shared.md", actor: "engines/actor.md", critic: "engines/critic.md" },
+    agents: { actor: { runner: "paseo", provider: "codex", model: "gpt-5.4" }, critic: { runner: "paseo", provider: "claude", model: "claude-sonnet-4-6" } },
+  }, null, 2) + "\n");
+  runNode(join(SCRIPTS_DIR, "records-check.mjs"), ["--repo", records, "--write"], env);
+  git(records, env, "add", "-A");
+  git(records, env, "commit", "-qm", "seed");
+  const taskFile = join(makeTmp(t, "vel-lp-task-"), "task.md");
+  writeFileSync(taskFile, "features: F-0027\nEdit src/a.mjs\n");
+  const prep = runNode(join(SCRIPTS_DIR, "call.mjs"), [cfgPath, "actor", "--round", "2", "--step", "actor-a", "--plan", "PL-0001", "--package", "pkg-a", "--task", taskFile, "--prepare"], env);
+  assert.equal(prep.status, 0, prep.stderr);
+  const mkDiff = (file, body) => {
+    const sc = makeTmp(t, "vel-lp-d-");
+    git(sc, env, "clone", "-q", product, ".");
+    git(sc, env, "checkout", "-q", "loop/v1");
+    writeFileSync(join(sc, file), body);
+    git(sc, env, "add", "-A");
+    return spawnSync("git", ["-C", sc, "diff", "--cached"], { encoding: "utf8", env }).stdout;
+  };
+  const headBefore = git(product, env, "rev-parse", "HEAD");
+  const conflict = runNode(join(SCRIPTS_DIR, "self-loop.mjs"), ["patch", "--records", records, "--diff", "-", "--reason", "overlap live actor", "--verify", "true"], env, { input: mkDiff("src/a.mjs", "export const a = 99;\n") });
+  assert.equal(conflict.status, 2, conflict.stdout + conflict.stderr);
+  assert.equal(git(product, env, "rev-parse", "HEAD"), headBefore);
+  const disjoint = runNode(join(SCRIPTS_DIR, "self-loop.mjs"), ["patch", "--records", records, "--diff", "-", "--reason", "disjoint file", "--verify", "true", "--json"], env, { input: mkDiff("src/b.mjs", "export const b = 99;\n") });
+  assert.equal(disjoint.status, 0, disjoint.stdout + disjoint.stderr);
 });

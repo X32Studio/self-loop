@@ -321,7 +321,7 @@ const cell = value => String(value).replaceAll("|", "\\|").replace(/\r?\n/g, " "
 const row = (...values) => `| ${values.map(cell).join(" | ")} |`;
 const table = (...headings) => [row(...headings), row(...headings.map(() => "---"))];
 
-export function renderBlueprint({ features, purposes, latest }, alarms, { legacyCount = false } = {}) {
+export function renderBlueprint({ features, purposes, latest }, alarms, { doneOnly = false } = {}) {
   const requirements = new Map([...purposes].map(([id, p]) => [id, { title: p.title, features: new Set() }]));
   const phases = new Map();
   let countsRetired = false;
@@ -339,8 +339,8 @@ export function renderBlueprint({ features, purposes, latest }, alarms, { legacy
     lines.push(row(f.id, f.title, f.phase, status, citations.join("、") || "—", f.depends.join("、") || "—"));
     const phase = phases.get(f.phase) ?? { done: 0, total: 0 };
     phase.total++;
-    if (status === "done" || !legacyCount && status === "retired") phase.done++;
-    if (!legacyCount && status === "retired") countsRetired = true;
+    if (status === "done" || !doneOnly && status === "retired") phase.done++;
+    if (!doneOnly && status === "retired") countsRetired = true;
     phases.set(f.phase, phase);
   }
   lines.push("", "## 按阶段统计", "", ...table("阶段", countsRetired ? "已完成或退役 / 总数" : "已完成 / 总数"));

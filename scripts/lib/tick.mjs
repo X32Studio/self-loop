@@ -2,7 +2,8 @@
 import { existsSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { preparedIn } from "../call.mjs";
-import { idleSteps, integrationTarget, liveStall, nextLines, reconcilePlans, recordsOf, stallState } from "../loop.mjs";
+import { integrationTarget, liveStall, nextLines, recordsOf, stallState } from "../loop.mjs";
+import { dispatchState, idleSteps } from "./next-actions.mjs";
 import { indexOfTree } from "../records-check.mjs";
 import { parseRows, TRAJECTORY } from "../trajectory.mjs";
 import { ALARMS, recordAlarm, stallKey } from "./alarms.mjs";
@@ -158,14 +159,18 @@ export function inspectState(product, { now = Date.now(), hours = null, next = t
   out.threshold = stallThreshold(settings, hours);
   try { out.stall = stallState(cfg, out.state, out.threshold, now); } catch (e) { out.errors.push(`stall failed: ${e.message}`); }
   try { out.alarm = liveStall(cfg, out.state); } catch (e) { out.errors.push(`the alarm ledger ${ALARMS} cannot be read: ${e.message}`); }
-  if (out.state.files.some(path => /^plans\/PL-\d{4}\.md$/.test(path))) try {
-    const reconciled = reconcilePlans(cfg.records, out.state.revision, cfg.phase, { host: hostLoad({ store, cfg }), base: integrationTarget(cfg, out.state) });
+  const onPlans = reconciled => {
+    if (!reconciled) return;
     if (reconciled.problem) out.errors.push(reconciled.problem);
     out.idle = reconciled.idle;
     out.unchecked = reconciled.unchecked;
-    out.plans = (reconciled.plans ?? []).map(p => p.plan);
+    out.plans = reconciled.plans.map(p => p.plan);
+  };
+  if (next) try { out.next = nextLines(cfg, loop, out.state, { store, now, clockMode: "live", onPlans }); }
+  catch (e) { out.errors.push(`next failed: ${e.message}`); }
+  else if (out.state.files.some(path => /^plans\/PL-\d{4}\.md$/.test(path))) try {
+    onPlans(dispatchState(cfg, out.state, { host: hostLoad({ store, cfg }), base: integrationTarget(cfg, out.state), now, summary: true }));
   } catch (e) { out.errors.push(`the plans cannot be reconciled: ${e.message}`); }
-  if (next) try { out.next = nextLines(cfg, loop, out.state, { store }); } catch (e) { out.errors.push(`next failed: ${e.message}`); }
   return out;
 }
 
@@ -253,7 +258,7 @@ export function findingLine(f) {
   if (f.kind === "unchecked-release")
     return `UNCHECKED RELEASE ${who}: phase ${f.phase}, ${f.packages.length} release(s) in words awaiting review (A3, screening): ${f.packages.map(p => `${p.id} (${p.plan}, ${p.handoff}) waits "${p.hold}" until "${p.release}": ${p.review}`).join("; ")}`;
   if (f.kind === "idle")
-    return `IDLE ${who}: phase ${f.phase}, ${f.packages.length} package(s) ready by the plan with no start and no recorded hold (A3, screening): ${f.packages.map(p => `${p.id} (${p.plan}, ${p.handoff})`).join(", ")}; start each, or record its hold and release in a revision of its plan`;
+    return `IDLE ${who}: phase ${f.phase}, ${f.packages.length} package(s) ready by the plan with no start and no recorded hold (A3, screening): ${f.packages.map(p => `${p.id} (${p.plan}, ${p.handoff})`).join(", ")}; start ready packages or request reviewer-plan and independent admission for revised holds`;
   if (f.kind !== "stall") return `${label[f.kind]} ${who}: ${f.detail}`;
   const head = `STALL ${who}: phase ${f.phase}, no recorded activity since ${f.since} (${f.source}), ${f.hours}h ≥ ${f.threshold}h; unfinished ${f.unsettled.join(", ") || "no features"}`;
   if ("raised" in f) return head + (f.raised ? ` · alarm raised ${f.raised} by tick [${ALARMS}] · onStall ${f.onStall}: ${f.action}` : ` · ${f.action}`);

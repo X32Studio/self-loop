@@ -1,12 +1,12 @@
 // D-0032, design/generative-engine-b.md#tests
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import test from "node:test";
 import { UsageError } from "../lib/args.mjs";
 import { advancingAction, cadenceLines, cadenceOf, cadenceState, CADENCE_DEFAULTS, dueReason, isReadOnlyTreeStep, outerLoopState, PLAN_STEP } from "../lib/cadence.mjs";
-import { git, roomyStore, scripts, setup, temp } from "./helpers.mjs";
+import { node } from "../lib/commands.mjs";
+import { commitAll, git, isolatedEnv, roomyStore, scripts, setup, temp, writeFiles } from "./helpers.mjs";
 
 const handoff = (round, step, extra = {}) => ({ id: `R-${String(round).padStart(4, "0")}-${step}`, round, step, role: step.split("-")[0],
   time: `2026-11-2${Math.min(round, 9)}T00:00:00Z`, ...extra });
@@ -128,40 +128,59 @@ test("flow: the advancing round reads where returns fall and lists its calls; lo
   assert.match(action.steps[0], /Hardening.*pauses;.*owner decision.*runs alongside/);
 });
 
-const put = (root, path, data) => {
-  const file = join(root, path);
-  mkdirSync(dirname(file), { recursive: true });
-  writeFileSync(file, data);
-};
 const jsonl = rows => rows.map(row => JSON.stringify(row)).join("\n") + "\n";
 
 test("flow: the lead runs loop.mjs next after three judged rounds; loss: stuck when the advancing round is not listed before the critic and convergence is not withheld, false-verdict when a round not yet due reads as due", async () => {
-  const s = await setup();
-  const head = git(s.product, "rev-parse", "loop/s5");
-  const config = join(s.dir, "loop.json");
-  const host = { SELF_LOOP_LOAD_DIR: temp("self-loop-load-"), SELF_LOOP_OWNER_STORE: roomyStore() };
+  const s = await setup({}, { plans: false });
+  const head = git(s.product, "rev-parse", s.cfg.branch), config = join(s.records, "loop.json");
+  const env = isolatedEnv({ SELF_LOOP_LOAD_DIR: temp("self-loop-load-"), SELF_LOOP_OWNER_STORE: roomyStore() });
   const next = cfg => {
-    writeFileSync(config, JSON.stringify(cfg));
-    return spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", config], { encoding: "utf8", env: { ...process.env, ...host } });
+    if (cfg) writeFiles(s.records, { "loop.json": cfg });
+    return spawnSync(process.execPath, [join(scripts, "loop.mjs"), "next", "--config", config], { encoding: "utf8", env });
   };
+  const dry = command => spawnSync("bash", ["-c", command + " --dry-run"], { encoding: "utf8", env });
   const frameLine = git(s.records, "show", "HEAD:metrics/handoffs.jsonl");
   const commit = (rows, extra = []) => {
-    put(s.records, "metrics/trajectory.jsonl", jsonl(rows));
-    put(s.records, "metrics/handoffs.jsonl", [frameLine, ...extra.map(h => JSON.stringify(h))].join("\n") + "\n");
-    for (const h of extra) put(s.records, h.record, `# ${h.id}\n`);
-    put(s.records, "metrics/blueprint.jsonl", jsonl([{ feature: "F-0001", status: "building", time: "2026-11-20T00:00:00Z", by: "lead", note: "Work started", evidence: {} }]));
-    git(s.records, "add", "-A"); git(s.records, "commit", "-qm", "rounds");
+    writeFiles(s.records, {
+      "loop.json": s.cfg,
+      "metrics/trajectory.jsonl": jsonl(rows),
+      "metrics/handoffs.jsonl": [frameLine, ...extra.map(h => JSON.stringify(h))].join("\n") + "\n",
+      ...Object.fromEntries(extra.map(h => [h.record, "# " + h.id + "\n"])),
+      "metrics/blueprint.jsonl": jsonl([{ feature: "F-0001", status: "building", time: "2026-11-20T00:00:00Z", by: "lead", note: "Work started", evidence: {} }]),
+    });
+    commitAll(s.records, "rounds");
   };
-  const rows = [1, 2, 3].map(round => ({ round, phase: "S5", role: "judge", verdict: "CONTINUE", area: "core", commit: head, time: "2026-11-20T12:00:00Z" }));
+  const rows = [1, 2, 3].map(round => ({ round, phase: "S5", role: "judge", verdict: "CONTINUE", area: round === 3 ? "docs" : "core", commit: head, time: "2026-11-20T12:00:00Z" }));
   commit(rows);
-  const due = next(s.cfg);
+  const unplanned = next();
+  assert.equal(unplanned.status, 0, unplanned.stderr);
+  assert.doesNotMatch(unplanned.stdout, /call\.mjs .* critic --round/);
+  const recovery = node("call.mjs", config, "reviewer", "--round", 4, "--step", "reviewer-plan", "--render-task", "--features", "F-0001", "--base", head);
+  assert.deepEqual(unplanned.stdout.match(/node .*call\.mjs .* --step reviewer-plan .*/g), [recovery]);
+  assert.equal(dry(recovery).status, 0);
+
+  writeFiles(s.records, { "plans/PL-0001.md": [
+    "# PL-0001 Settled work", "scope: core", "phase: S5", "", "## check", "role: critic", "handoff: R-0005-critic",
+    "authority: D-0001", "goal: Test the core", "files: test/**", "interface: F-0001", "acceptance: pass", "needs:", "",
+  ].join("\n") });
+  commitAll(s.records);
+  const task = "tasks/R-0005-critic.md";
+  writeFiles(s.cfg.workDir, { [task]: "features: F-0001\nTest the core.\n" });
+  const due = next();
   assert.equal(due.status, 0, due.stderr);
-  const at = needle => due.stdout.indexOf(needle);
   assert.match(due.stdout, /advancing round due: 3 judged.*R-0001-reviewer-frame.*\(rounds 1, 2, 3\)/);
-  assert.ok(at("- advancing round due") < at("critic --round 5"), "before the critic item");
-  assert.ok(due.stdout.includes(" critic --round 5 "), "the next adversarial round follows the advancing round");
-  for (const step of ["reviewer-frame-blind", "reviewer-frame", "judge-frame"]) assert.ok(due.stdout.includes(`--round 4 --step ${step} `), step);
-  assert.ok(at("--step reviewer-frame-blind") < at("--step reviewer-frame ") && at("--step reviewer-frame ") < at("--step judge-frame"));
+  const advances = ["reviewer-frame-blind", "reviewer-frame", "judge-frame"].map(step =>
+    node("call.mjs", config, step.split("-")[0], "--round", 4, "--step", step, "--render-task", "--base", head));
+  const critic = node("call.mjs", config, "critic", "--round", 5, "--step", "critic", "--plan", "PL-0001", "--package", "check", "--task", join(s.cfg.workDir, task));
+  const calls = due.stdout.split("\n").map(line => line.trim()).filter(line => line.includes("call.mjs") && line.includes("--round"));
+  assert.deepEqual([...new Set(calls)], [...advances, critic]);
+  const building = due.stdout.split("\n\n").find(group => group.startsWith("- building features"));
+  assert.ok(building?.includes(critic), due.stdout);
+  for (const command of [...advances, critic]) {
+    const result = dry(command);
+    assert.equal(result.status, 0, command + "\n" + result.stderr);
+  }
+  assert.equal(dry(critic.replace(" --plan PL-0001 --package check", "")).status, 7);
   assert.match(due.stdout, /convergence.*not met[\s\S]*advancing round due: 3 judged/);
   assert.match(due.stdout, /^ {2}core: round 1 opened 0, closed 0 · round 2/m);
 
@@ -169,7 +188,7 @@ test("flow: the lead runs loop.mjs next after three judged rounds; loss: stuck w
     files: [`rounds/000${round}-${step}.md`], view: "f".repeat(40), time: "2026-11-20T13:00:00Z", attempt: 1, audit: { violations: 0 },
     agent: { runner: "claude" }, product: role === "judge" ? { base: head, commit: head } : null });
   commit(rows, [record(4, "reviewer-frame-blind", "reviewer"), record(4, "judge-frame", "judge")]);
-  const done = next(s.cfg);
+  const done = next();
   assert.equal(done.status, 0, done.stderr);
   assert.doesNotMatch(done.stdout, /advancing round due|trajectory:\s*R-0004-judge-frame/);
   assert.match(done.stdout, /^Cadence: 0 judged.*round 4 \(R-0004-reviewer-frame-blind, R-0004-judge-frame\).*after 3 judged.*3 more/m);

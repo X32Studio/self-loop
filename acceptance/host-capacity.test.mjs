@@ -186,10 +186,23 @@ function assertsCapacity(text, allowed) {
   }
 }
 
+function seedReadyCritic(w, p) {
+  put(p.records, "plans/PL-0001.md", [
+    "# PL-0001 Capacity critic", "scope: v1/capacity", "phase: v1", "",
+    "## critic-cap", "role: critic", "handoff: R-0002-critic-cap", "authority: D-0090",
+    "goal: Check capacity", "files: acceptance/cap.test.mjs", "interface: fixed", "acceptance: pass", "needs:", "",
+  ].join("\n"));
+  put(p.workDir, "tasks/R-0002-critic-cap.md", "Check capacity.\nfeatures: F-0003\n");
+  w.git(p.records, "add", "-A");
+  status(w.run("records-check.mjs", ["--repo", p.records, "--write"]), 0);
+  w.commit(p.records, "Publish capacity critic plan");
+}
+
 for (const [id, label, measurement, allowed] of measurements) {
   test(`R7-B6-${id} next bases heavy work on ${label}`, t => {
     const w = loopWorld(t);
     const p = phase(w);
+    seedReadyCritic(w, p);
     w.register([p]);
     assertsCapacity(launch(w, p, measurement), allowed);
   });
@@ -198,6 +211,7 @@ for (const [id, label, measurement, allowed] of measurements) {
 test("R7-B6-07 a roomy host still suggests heavy work when the live call count exceeds the legacy limit", t => {
   const w = loopWorld(t);
   const current = phase(w, "current");
+  seedReadyCritic(w, current);
   const other = phase(w, "other");
   configure(w, w.owner, [current, other], { heavyBudget: 1 });
   const active = prepare(w, other, "actor");
@@ -214,6 +228,7 @@ test("R7-B6-07 a roomy host still suggests heavy work when the live call count e
 test("R7-B6-08 owner registry thresholds each override the defaults", t => {
   const w = loopWorld(t);
   const p = phase(w);
+  seedReadyCritic(w, p);
   configure(w, w.owner, [p], { maxLoadRatio: 0.5, minAvailableMemoryGB: 8 });
   const scenarios = [
     [{ cores: 8, load: 4, availableGB: 8 }, true],
@@ -239,6 +254,7 @@ test("R7-B6-09 busy host still offers record and live CI while new heavy work wa
 test("R7-B7-01 start and direct next see the same explicit owner store despite a different environment store", t => {
   const w = loopWorld(t);
   const current = phase(w, "current");
+  seedReadyCritic(w, current);
   const other = phase(w, "other");
   w.register([current]);
   const explicit = w.repo(join(w.dir, "alternate-owner"), {

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { symlinkSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
 import { has, jsonOutput, options, put, skill, status, world } from "./fixture.mjs";
 
 function setup(t, files = {}) {
@@ -84,14 +86,14 @@ test("R6-C-G05 the edited checkout's index decides whether an ignored file is tr
   allow(edit(linked, file));
 });
 
-test("R6-C-G06 allow paths and workspace tasks pass while child worktrees deny", t => {
+test("R6-C-G06 explicit --allow paths pass while workspace tasks and child worktrees deny by default", t => {
   const { w, product, workspaces, edit } = setup(t, { "PROJECT.md": "# Project\n" });
   const actor = join(workspaces, "actor", "wt");
   put(workspaces, "tasks/R-0001-actor.md", "Implement accepted changes.\n");
   w.git(product, "worktree", "add", "-q", "--detach", actor);
   allow(edit(product, "guide/new.md", "Write"));
   allow(edit(product, "PROJECT.md"));
-  allow(edit(workspaces, "tasks/R-0001-actor.md", "Write"));
+  deny(edit(workspaces, "tasks/R-0001-actor.md", "Write"), "tasks");
   deny(edit(actor, "src/main.js"), "inside workspace root");
   deny(edit(product, "guide-extra/new.md", "Write"), "guide-extra/new.md");
   deny(edit(product, "src/main.js"), "src/main.js");
@@ -103,4 +105,48 @@ test("R6-C-G07 direct push denial and fail-closed malformed hook input", t => {
   deny(bash("git push origin loop/v1"), "direct git push");
   allow(bash("git status"));
   deny(guard("{truncated"), "malformed hook JSON");
+});
+
+test("R93-C9-09 [ordered] flow: default lead-guard restricts product writes to VERSION only and denies workspace tasks across linked worktrees, symlink aliases, file URLs, and multi-target writes while preserving unrelated scratch | loss: wrong-result", t => {
+  const w = world(t);
+  const product = w.repo(join(w.dir, "product"), {
+    VERSION: "0.9.19\n",
+    "docs/GUIDE.md": "# Guide\n",
+    "README.md": "# Readme\n",
+    "AGENTS.md": "# Agents\n",
+    "CLAUDE.md": "# Claude\n",
+    "src/main.js": "export {};\n",
+  });
+  const linked = join(w.dir, "linked-wt");
+  w.git(product, "worktree", "add", "-q", "--detach", linked);
+  const workspaces = join(w.dir, "roles");
+  put(workspaces, "tasks/R-0093-actor.md", "features: F-0027\n");
+  const alias = join(w.dir, "roles-alias");
+  symlinkSync(workspaces, alias);
+  const env = {
+    PATH: process.env.PATH, HOME: w.home, XDG_CONFIG_HOME: join(w.home, ".config"),
+    GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", LC_ALL: "C",
+  };
+  const guard = (payload, extra = []) => spawnSync(
+    process.execPath, [join(skill, "scripts/lead-guard.mjs"), "--product", product, "--workspaces", workspaces, ...extra],
+    { ...options, env, cwd: w.outside, input: JSON.stringify(payload) },
+  );
+  allow(guard({ cwd: product, tool_name: "Edit", tool_input: { file_path: "VERSION" } }));
+  allow(guard({ cwd: linked, tool_name: "Edit", tool_input: { file_path: "VERSION" } }));
+  allow(guard({ cwd: product, tool_name: "Write", tool_input: { file_path: join(w.outside, "lead-scratch.diff") } }));
+  for (const doc of ["docs/GUIDE.md", "README.md", "AGENTS.md", "CLAUDE.md"]) {
+    deny(guard({ cwd: product, tool_name: "Edit", tool_input: { file_path: doc } }), doc);
+    deny(guard({ cwd: linked, tool_name: "Edit", tool_input: { file_path: doc } }), doc);
+  }
+  for (const [label, payload, extra] of [
+    ["direct-tasks", { cwd: product, tool_name: "Write", tool_input: { file_path: join(workspaces, "tasks/R-0093-actor.md") } }, []],
+    ["alias-tasks", { cwd: product, tool_name: "Write", tool_input: { file_path: join(alias, "tasks/R-0093-actor.md") } }, []],
+    ["relative-tasks", { cwd: workspaces, tool_name: "Write", tool_input: { file_path: "tasks/R-0093-actor.md" } }, []],
+    ["file-url-tasks", { hookEventName: "PreToolUse", conversationId: "lead", cwd: product, toolCall: { name: "write_file", args: { Path: pathToFileURL(join(workspaces, "tasks/R-0093-actor.md")).href } } }, ["--harness", "antigravity"]],
+    ["multi-target-paths", { hookEventName: "PreToolUse", conversationId: "lead", cwd: product, toolCall: { name: "write_file", args: { Path: join(w.outside, "ok.txt"), paths: [join(workspaces, "tasks/R-0093-actor.md")] } } }, ["--harness", "antigravity"]],
+  ]) {
+    const res = guard(payload, extra);
+    assert.equal(res.status, 0, `${label}: ${res.stderr}`);
+    assert.ok(res.stdout.trim().length > 0 && /deny/.test(res.stdout), `${label}: expected deny, got ${res.stdout}`);
+  }
 });

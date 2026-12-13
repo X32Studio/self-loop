@@ -13,6 +13,7 @@ import {
 import { hasCommitFast, isAncestorFast } from "./dag.mjs";
 import { gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, parseHandoffs } from "./handoff.mjs";
+import { deliveryAuthority } from "./patch-coverage.mjs";
 import { evaluateCertifiedWaveCoverage, verifyProvenance } from "./provenance.mjs";
 import { parsePruneManifests, PRUNE_FILE_RE, verifyPruneTombstones } from "./prune-tombstones.mjs";
 import { recordsSnapshot } from "./records-commit.mjs";
@@ -281,7 +282,7 @@ function convergenceLoopConfig(read, cfg) {
     try { fromRecords = JSON.parse(raw); } catch { return { invalid: true }; }
     if (!fromRecords || typeof fromRecords !== "object" || Array.isArray(fromRecords)) return { invalid: true };
   }
-  const merged = fromRecords || cfg ? { ...(fromRecords ?? {}), ...(cfg ?? {}) } : {};
+  const merged = fromRecords?.authorityCut ? fromRecords : { ...(fromRecords ?? {}), ...(cfg ?? {}) };
   const pol = validateJudgeIndependence(merged.judgeIndependence);
   if (!pol.ok) return { invalid: true };
   if (!validateModelVendors(merged.modelVendors).ok) return { invalid: true };
@@ -360,13 +361,17 @@ export function withVerifiedArchivedHistory(records, snap) {
 export function hasConvergence(repo, records, full, cfg = null) {
   const snap = withVerifiedArchivedHistory(records, recordsSnapshot(records));
   const { files, read } = snap;
+  if (!verifyProvenance({ repo, records, sha: full, cfg, mode: "certify" }).ok) return false;
   const handoffs = parseHandoffs(read(HANDOFFS));
   const rows = parseRows(read(TRAJECTORY));
   const loopInfo = convergenceLoopConfig(read, cfg);
+  const strict = loopInfo.cfg?.authorityCut || handoffs.some(h => h.role === "lead-patch");
   const judged = sha => {
     const row = rows.findLast(r => r.role === "judge" && r.commit === sha);
     return row?.verdict === "CONVERGED" && handoffs.some(h => h.role === "judge" && h.product?.base === sha
-      && h.round === row.round && h.phase === row.phase && judgeAccepted(h, { has: path => files.has(path), read }));
+      && h.round === row.round && h.phase === row.phase && judgeAccepted(h, { has: path => files.has(path), read })
+      && (!strict || evaluateCertifiedWaveCoverage({ repo, records, snap, cfg, phase: row.phase, targetCommit: sha,
+        targetRuling: row, judge: h, requireActor: false }).ok));
   };
   const appeals = loopInfo.invalid ? [] : pendingActorAppeals({ handoffs, read, has: path => files.has(path), phase: loopInfo.phase });
   const criticJudged = sha => {
@@ -414,6 +419,18 @@ export function pushCommit({ repo, records, remote = "origin", sha, branch, suit
   catch (e) {
     if (e instanceof DestinationError) return { pushed: false, refused: e.message };
     throw e;
+  }
+  if (records) {
+    try {
+      const { cut, cfg: committed } = deliveryAuthority(repo, recordsSnapshot(records), cfg);
+      if (cut) {
+        protectedBranches = committed.protected ?? [];
+        const checks = committed.gates?.require;
+        require = typeof checks === "string" ? checks.split(",").map(s => s.trim()).filter(Boolean) : checks;
+        if (remote !== (committed.gates?.remote ?? "origin")) return { pushed: false, refused: "push remote differs from committed loop.json" };
+        ssot = committed.ssot;
+      }
+    } catch (e) { return { pushed: false, refused: e.message }; }
   }
   const isProtected = protectedBranches.includes(branch);
   const provCfg = cfg ? { protected: protectedBranches, ...cfg } : (protectedBranches.length ? { protected: protectedBranches } : null);

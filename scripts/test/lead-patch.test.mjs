@@ -319,3 +319,46 @@ test("F-0016 A5: failing --verify, pre-gates (--diff+--files, empty diff, dirty 
   git(fx.product, "checkout", "-q", "--detach", "HEAD");
   assert.match(leadPatch(fx.cfg, { reason: "detached", verify: "true", diffText: d3 }).message, /detached/);
 });
+
+test("F-0027 --diff and --files reject verification-time edits and release their exact claim for retry", () => {
+  for (const diff of [false, true]) {
+    const fx = makeFixture(), path = "src/a.mjs", base = git(fx.product, "rev-parse", "HEAD");
+    const change = wt => writeFileSync(join(wt, path), "export const a = 12;\n");
+    const opts = diff ? { diffText: diffFor(fx.product, change) } : { files: [path] };
+    if (!diff) change(fx.product);
+    const result = leadPatch(fx.cfg, { ...opts, reason: "fix", verify: "echo changed > src/a.mjs" });
+    assert.equal(result.code, 2);
+    assert.match(result.message, /changed during verification/);
+    assert.equal(git(fx.product, "rev-parse", "HEAD"), base);
+    assert.equal(git(fx.records, "show", "HEAD:metrics/handoffs.jsonl"), "");
+    if (!diff) change(fx.product);
+    const retry = leadPatch(fx.cfg, { ...opts, reason: "fix", verify: "true" });
+    assert.equal(retry.code, 0, retry.message);
+    assert.equal(retry.handoff.audit.tree, git(fx.product, "rev-parse", "HEAD^{tree}"));
+  }
+});
+
+test("F-0027 actual --files paths use literal Git pathspecs and preserve unrelated staged changes", () => {
+  const fx = makeFixture({ "src/[a].mjs": "export const value = 1;\n" });
+  writeFileSync(join(fx.product, "src/a.mjs"), "export const a = 42;\n");
+  git(fx.product, "add", "src/a.mjs");
+  writeFileSync(join(fx.product, "src/[a].mjs"), "export const value = 2;\n");
+  const result = leadPatch(fx.cfg, { files: ["src/[a].mjs"], reason: "update", verify: "true" });
+  assert.equal(result.code, 0, result.message);
+  assert.deepEqual(result.handoff.files, ["src/[a].mjs"]);
+  assert.equal(git(fx.product, "diff", "--cached", "--name-only"), "src/a.mjs");
+  assert.equal(git(fx.product, "show", "HEAD:src/a.mjs"), "export const a = 1;");
+});
+
+test("F-0027 first patch after activation publishes the new ledger and regenerated index together", () => {
+  const fx = makeFixture();
+  git(fx.records, "rm", "-q", "metrics/handoffs.jsonl");
+  git(fx.records, "commit", "-qm", "before first call");
+  const activate = spawnSync(process.execPath, [join(scripts, "records-check.mjs"), "--repo", fx.records,
+    "--activate-authority", "--write"], { encoding: "utf8" });
+  assert.equal(activate.status, 0, activate.stderr);
+  writeFileSync(join(fx.product, "src/a.mjs"), "export const a = 77;\n");
+  const result = fx.runCli(["--files", "src/a.mjs", "--reason", "update", "--verify", "true", "--json"]);
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.match(git(fx.records, "show", "HEAD:INDEX.md"), /metrics\/handoffs.jsonl/);
+});

@@ -201,3 +201,120 @@ test("F-0015: commitRecords supports bulk -z remove(path) without ARG_MAX or res
   assert.equal(existsSync(join(records, toRemove[599])), false);
   assert.equal(existsSync(join(records, "evidence/0001/bulk-0000")), false);
 });
+
+import { engineProblems } from "../lib/engine-sync.mjs";
+import { recordsSnapshot } from "../lib/records-commit.mjs";
+import { commitAll, initGitRepo, runNode, writeFiles } from "./helpers.mjs";
+
+function authorityFixture(t, extra = {}) {
+  const product = initGitRepo({ README: "initial" }, { t });
+  const config = { product, branch: "main", phase: "v1", briefs: {}, workDir: join(product, "work"), owns: { actor: ["src"] } };
+  const records = initGitRepo({ "loop.json": config, "records.json": {}, "purpose/P-0001.md": "# P-0001 original", ...extra }, { t });
+  const run = (...args) => runNode("records-check.mjs", ["--repo", records, ...args]);
+  const activate = (...args) => run("--activate-authority", ...args);
+  const head = () => git(records, "rev-parse", "HEAD");
+  return { product, config, records, head, run, activate };
+}
+
+test("activation previews pinned inputs, performs one migration, leaves unrelated staged work and checks actual engines", t => {
+  const { product, records, head, activate, run } = authorityFixture(t);
+  const parent = head(), productHead = git(product, "rev-parse", "HEAD");
+  const preview = activate();
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(head(), parent);
+  const { authorityCut, engines } = JSON.parse(preview.stdout);
+  assert.deepEqual(authorityCut, { schema: "self-loop-authority/v1", records: parent, product: productHead });
+  assert.equal(engines.length, 5);
+  assert.equal(activate("--product", productHead).status, 64);
+  writeFiles(records, { "README.md": "local" });
+  git(records, "add", "README.md");
+  const result = activate("--write");
+  assert.equal(result.status, 0, result.stderr);
+  const activated = head(), pin = recordsSnapshot(records);
+  assert.equal(git(records, "rev-parse", "HEAD^"), parent);
+  assert.equal(git(records, "diff", "--cached", "--name-only"), "README.md");
+  assert.deepEqual(engineProblems(pin), []);
+  assert.equal(activate("--write").status, 0);
+  assert.equal(head(), activated);
+  assert.equal(run("--sync-engines", "--write").status, 0);
+  assert.equal(head(), activated);
+  const engine = engines[0].path;
+  writeFiles(records, { [engine]: "substitution" });
+  git(records, "add", engine);
+  assert.equal(run("--staged").status, 2);
+  commitAll(records);
+  assert.deepEqual(engineProblems(pin), []);
+  assert.match(engineProblems(recordsSnapshot(records))[0].detail, /digest/);
+  assert.equal(activate("--write").status, 2);
+});
+
+test("activation refuses local policy changes, custom engine overwrite, unresolved work and unproven product history", t => {
+  const a = authorityFixture(t);
+  writeFiles(a.records, { "loop.json": { ...a.config, leadPaths: ["src"] } });
+  assert.equal(a.activate("--write").status, 2);
+  const custom = authorityFixture(t, { "engines/actor.md": "preserve this customization" });
+  assert.match(custom.activate("--write").stderr, /admitted migration/);
+  assert.equal(readFileSync(join(custom.records, "engines/actor.md"), "utf8"), "preserve this customization");
+  const open = authorityFixture(t);
+  writeFiles(open.config.workDir, { "attempt/call.json": { version: 2, nonce: "n", round: 1, step: "actor",
+    role: "actor", ws: join(open.config.workDir, "attempt"), phase: "v1", record: "rounds/0001-actor.md" } });
+  assert.match(open.activate().stderr, /preparation/);
+  const unproven = authorityFixture(t);
+  writeFiles(unproven.records, { "loop.json": { ...unproven.config, provenanceBaseline: git(unproven.product, "rev-parse", "HEAD") } });
+  const parent = commitAll(unproven.records);
+  writeFiles(unproven.product, { "src/app": "unattested" });
+  commitAll(unproven.product);
+  assert.match(unproven.activate("--write").stderr, /provenance/);
+  assert.equal(unproven.head(), parent);
+});
+
+test("staged and private-index paths agree on immutable bytes, executable bits, renames, policy and valid runtime changes", t => {
+  const { records, head, activate, run } = authorityFixture(t);
+  assert.equal(activate("--write").status, 0);
+  const cfg = JSON.parse(recordsSnapshot(records).read("loop.json")), before = head();
+  const purpose = "purpose/P-0001.md";
+  const write = (p, bytes) => commitRecords(records, tx => {
+    if (bytes === null) tx.remove(p); else tx.add(p, bytes);
+    return { message: "delta" };
+  });
+  for (const [p, bytes] of [[purpose, null], [purpose, "rewrite"], ["decisions/D-0001.md", "# D-0001\nby: owner\n"],
+    ["records.json", '{"extraKinds":[{"kind":"Plan","path":"plans/"}]}'], ["loop.json", JSON.stringify({ ...cfg, leadPaths: ["src"] })],
+    ["loop.json", JSON.stringify({ ...cfg, authorityCut: undefined })], ["loop.json", JSON.stringify({ ...cfg, owns: { actor: ["*"] } })],
+    ["loop.json", JSON.stringify({ ...cfg, briefs: { ...cfg.briefs, actor: "engines/critic.md" } })]]) {
+    assert.throws(() => write(p, bytes), /authority/);
+    assert.equal(head(), before);
+  }
+  git(records, "update-index", "--chmod=+x", purpose);
+  assert.equal(run("--staged").status, 2);
+  git(records, "reset", "-q", "HEAD", "--", purpose);
+  git(records, "mv", purpose, "purpose/P-0002.md");
+  assert.equal(run("--staged").status, 2);
+  git(records, "mv", "purpose/P-0002.md", purpose);
+  const link = git(records, "rev-parse", "HEAD:" + purpose);
+  git(records, "update-index", "--cacheinfo", "120000," + link + "," + purpose);
+  assert.equal(run("--staged").status, 2);
+  git(records, "reset", "-q", "HEAD", "--", purpose);
+  writeFiles(records, { "loop.json": { ...cfg, phase: "next" } });
+  git(records, "add", "loop.json");
+  writeFiles(records, { "loop.json": { ...cfg, owns: {} } });
+  assert.equal(run("--staged").status, 0);
+  git(records, "restore", "--staged", "--worktree", "loop.json");
+  const result = write("loop.json", JSON.stringify({ ...cfg, phase: "next" }));
+  assert.notEqual(result.commit, before);
+});
+
+test("a CAS retry revalidates the same proposed bytes against the new activation instead of publishing an old draft", t => {
+  const { records, head, activate } = authorityFixture(t);
+  let calls = 0, cut;
+  assert.throws(() => commitRecords(records, tx => {
+    tx.add("decisions/D-0001.md", "# D-0001 unsigned\n");
+    if (++calls === 1) {
+      assert.equal(activate("--write").status, 0);
+      cut = head();
+    }
+    return { message: "concurrent draft" };
+  }), /authority/);
+  assert.equal(calls, 2);
+  assert.equal(head(), cut);
+  assert.equal(recordsSnapshot(records).files.has("decisions/D-0001.md"), false);
+});
