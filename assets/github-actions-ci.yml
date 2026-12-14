@@ -38,5 +38,5 @@ jobs:
           ./bin/self-loop check --repo .
           ./bin/self-loop debt --repo .
 
-      - name: Run full 28-test kernel & 25-ticket benchmark suite
+      - name: Run full 69-test kernel, liveness, arena & 25-ticket benchmark suite
         run: npm test

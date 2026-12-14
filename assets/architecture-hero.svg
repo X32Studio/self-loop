@@ -25,7 +25,7 @@
   </defs>
 
   <style>
-    .title { font: 700 21px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #F8FAFC; letter-spacing: 0.4px; }
+    .title { font: 700 19.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #F8FAFC; letter-spacing: 0.2px; }
     .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #E5B869; letter-spacing: 2.2px; }
     .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #94A3B8; }
     .panel-head-bad { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #FCA5A5; letter-spacing: 1.4px; }
@@ -33,9 +33,9 @@
     .card-title { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #F1F5F9; }
     .card-title-gold { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #FDE68A; }
     .card-desc { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #94A3B8; }
-    .mono-bad { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #FCA5A5; }
-    .mono-good { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6EE7B7; }
-    .mono-gold { font: 600 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F3CE85; }
+    .mono-bad { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #FCA5A5; }
+    .mono-good { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6EE7B7; }
+    .mono-gold { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F3CE85; }
   </style>
 
   <!-- Outer Canvas -->
@@ -48,9 +48,9 @@
   <text x="38" y="86" class="sub">Agents never debate prose or self-report "green". Agents propose git commits &amp; executable probes; only the deterministic Kernel mints Receipts.</text>
 
   <!-- Badge Pill Top Right -->
-  <rect x="852" y="28" width="230" height="32" rx="16" fill="#131720" stroke="#E5B869" stroke-opacity="0.45" stroke-width="1"/>
-  <circle cx="871" cy="44" r="4.5" fill="#34D399"/>
-  <text x="885" y="48" class="mono-gold">0 Deps · SQLite WAL · Git Plumbing</text>
+  <rect x="830" y="26" width="256" height="30" rx="15" fill="#131720" stroke="#E5B869" stroke-opacity="0.45" stroke-width="1"/>
+  <circle cx="848" cy="41" r="4.5" fill="#34D399"/>
+  <text x="862" y="45" class="mono-gold">0 Deps · SQLite WAL · Git Plumbing</text>
 
   <!-- ==================== LEFT PANEL: LEGACY SWARM ==================== -->
   <rect x="34" y="108" width="486" height="402" rx="12" fill="#0F131A" stroke="#3B2328" stroke-width="1.2"/>
@@ -84,7 +84,7 @@
 
   <!-- Left Footer Metric -->
   <rect x="54" y="468" width="446" height="28" rx="6" fill="#1C1418" stroke="#5C2831" stroke-width="1"/>
-  <text x="70" y="486" class="mono-bad">RESULT: ~75+ Agent Calls / 25 Bugs · Prose Drift · Unbounded Review Loops</text>
+  <text x="68" y="486" class="mono-bad">RESULT: ~75+ Calls / 25 Bugs · Prose Drift · Unbounded Loops</text>
 
   <!-- Center Divider Arrow -->
   <circle cx="546" cy="309" r="18" fill="#161B24" stroke="#E5B869" stroke-opacity="0.6" stroke-width="1.2"/>
@@ -116,11 +116,11 @@
 
   <!-- Right Step 4 -->
   <rect x="592" y="392" width="474" height="64" rx="8" fill="#131A24" stroke="#363024" stroke-width="1"/>
-  <text x="608" y="414" class="card-title-gold">4. Dual-Frontier OCC + ddmin Merge Train</text>
-  <text x="608" y="434" class="card-desc">Disjoint read/write sets land onto Candidate Head with 0 re-tests; ddmin surgically</text>
-  <text x="608" y="449" class="card-desc">quarantines single or A+B combinational faults while promoting all healthy fixes.</text>
+  <text x="608" y="414" class="card-title-gold">4. Transactional Train + O(log N) Prefix Bisect &amp; Arena</text>
+  <text x="608" y="434" class="card-desc">Merge-first multi-commit admission; O(log N) journal bisection evicts culprits</text>
+  <text x="608" y="449" class="card-desc">while promoting all healthy fixes; T2 Arena breaks ties via mutation kill rate.</text>
 
   <!-- Right Footer Metric -->
   <rect x="592" y="468" width="474" height="28" rx="6" fill="#0F221D" stroke="#1E5645" stroke-width="1"/>
-  <text x="608" y="486" class="mono-good">MEASURED: &lt;= 11 Calls / 25 Bugs (-85%) · 0-Retest OCC · budget=1 Monotonic Cap</text>
+  <text x="606" y="486" class="mono-good">MEASURED: 10 Calls / 25 Bugs (-86.7%) · Green-Witness Veto · budget=1 Cap</text>
 </svg>
