@@ -2,8 +2,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { antigravityAppDirs, appDirFromTranscriptPath, conversationIdFromPath, extractHookDirs, readConversationSummaries, resolveAuthoritativeTranscript, unwrapAntigravityUserText } from "./antigravity.mjs";
-import { captureOwnerText, childFirstPrompt, handoffMessage, inside, isHumanOrigin, numberWords, ownerPrompt, screenedMail } from "./owner-words-core.mjs";
-import { isPaseoFramed, unwrapPaseoAgentMessage } from "./paseo.mjs";
+import { captureOwnerText, childRequest, handoffMessage, inside, isHumanOrigin, numberWords, ownerPrompt, screenedMail } from "./owner-words-core.mjs";
 
 const TRUNCATED_REASON = "compact transcript has truncated USER_INPUT without transcript_full.jsonl";
 const isChildSummary = summary => Boolean(summary && (summary.parent_conversation_id || summary.nesting_depth > 0));
@@ -56,12 +55,8 @@ function antigravityAgent(rows, summary = null, { parseErrors = 0, workDirs = []
       ? res(false, { unresolved: true, reason: "transcript is missing first USER_INPUT step" })
       : res(false);
   }
-  const unwrapped = unwrapHandoffText(parsed.text.trim()), framed = isPaseoFramed(unwrapped);
-  const body = framed ? unwrapPaseoAgentMessage(unwrapped)?.body ?? null : null;
-  const { child, proof } = framed && body === null ? { child: false, proof: null }
-    : childFirstPrompt(framed ? unwrapHandoffText(body.trim()) : unwrapped, workDirs, session, "antigravity");
-  const agent = isChildSummary(summary) || child;
-  return res(agent, { firstPrompt: agent && framed ? body : parsed.text, proof });
+  const { child, firstPrompt, proof } = childRequest(parsed.text, workDirs, session, "antigravity", unwrapHandoffText);
+  return res(isChildSummary(summary) || child, { firstPrompt, proof });
 }
 
 function lookupConversationSummary(actual, conversationId = null) {
@@ -93,7 +88,10 @@ export function antigravitySessionState(file, { summary = undefined, conversatio
       ? { state: "confirmed-child", ...empty, agent: true }
       : { state: "unresolved", ...empty, unresolved: true, reason: error?.message ?? String(error) };
   }
-  const status = antigravityAgent(read.rows, resolved, { parseErrors: read.parseErrors, workDirs, session: conversationId || conversationIdFromPath(actual) });
+  const native = conversationIdFromPath(actual);
+  const status = antigravityAgent(read.rows, resolved, { parseErrors: read.parseErrors, workDirs, session: native || conversationId });
+  if (status.proof?.matched && native && conversationId && conversationId !== native)
+    return { ...empty, state: "unresolved", unresolved: true, reason: "conversation does not match transcript" };
   return { state: status.agent ? "confirmed-child" : status.unresolved ? "unresolved" : "owner", ...status };
 }
 

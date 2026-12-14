@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
 import { orcaMailEnvelope } from "./orca.mjs";
 import { childIdentity } from "./paseo-child.mjs";
-import { isPaseoSystemEnvelope, stripChatHistorySummary } from "./paseo.mjs";
+import { isPaseoSystemEnvelope, paseoDelivery, paseoRequest, stripChatHistorySummary } from "./paseo.mjs";
 import { canonical } from "./path-canonical.mjs";
 
 export const WORDS = "owner/words.jsonl";
@@ -37,6 +37,13 @@ const isLeadPrompt = text => DELEGATED.test(text.trimStart()) || LEAD_MARKERS.so
 const isDelegationPrompt = text => DELEGATED.test(text.trimStart()) || DELEGATED_NOTICE.test(text.trimStart());
 const isStructuralChildPrompt = (text, harness) => isDelegationPrompt(text) || CALL_HEADER.test(text.trimStart())
   || (LEAD_MARKER_HARNESSES.has(harness) && isLeadPrompt(text));
+
+export function childRequest(text, workDirs, session, harness, unwrap = value => value) {
+  const { firstPrompt, marked } = paseoRequest(text, { unwrap });
+  if (!marked) return { firstPrompt, ...childFirstPrompt(unwrap(firstPrompt), workDirs, session, harness) };
+  const proof = firstPrompt && workDirs.length ? childIdentity(firstPrompt, workDirs, { includeInactive: true, session, delivery: true, harness }) : null;
+  return { child: !!proof?.matched, proof, firstPrompt: proof?.matched ? firstPrompt : null };
+}
 
 export function childFirstPrompt(text, workDirs, session, harness) {
   const prompt = String(text ?? "");
@@ -94,6 +101,8 @@ export function screenedMail(text, { human = false } = {}) {
 
 export function ownerPrompt(text, { claude = false, human = false } = {}) {
   if (typeof text !== "string") return null;
+  const delivery = paseoDelivery(text);
+  if (delivery) return delivery.kind === "user-message" ? { text: delivery.body } : null;
   text = unwrapTransfers(text);
   if (text === null || (!human && orcaMailEnvelope(text))) return null;
   const content = text.trim();
@@ -112,9 +121,8 @@ export function ownerPrompt(text, { claude = false, human = false } = {}) {
 export const ownerPromptText = (text, options) => ownerPrompt(text, options)?.text ?? null;
 
 export function captureOwnerText(text, { human = false } = {}) {
-  if (typeof text !== "string" || HARNESS_ENVELOPE.test(text) || isPaseoSystemEnvelope(text)) return null;
   const owner = ownerPrompt(text, { claude: true, human })?.text ?? null;
-  return owner && !isLeadPrompt(owner) ? owner : null;
+  return owner && (!isLeadPrompt(owner) || text.includes("<paseo-message")) ? owner : null;
 }
 
 export function isSubstantiveOwnerWord(text) {

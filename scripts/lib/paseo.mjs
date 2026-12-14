@@ -54,6 +54,44 @@ export function unescapePaseoXml(text) {
   return text.replace(/&(amp|lt|gt|quot|apos|#39);/g, (_, name) => PASEO_XML_ENTITIES[name]);
 }
 
+const UUID = /^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i;
+const MARKER = /^(?: [a-z-]+="(?:[^"<>&]|&(?:amp|quot|apos|lt|gt|#39);)*")+\/>$/;
+const SEPARATOR = "\n\n<paseo-message";
+
+export function paseoDelivery(text) {
+  const end = typeof text === "string" ? text.lastIndexOf(SEPARATOR) : -1;
+  if (end < 0) return null;
+  const marker = text.slice(end + SEPARATOR.length);
+  if (!MARKER.test(marker)) return null;
+  const entries = [...marker.matchAll(ATTR_RE)].map(([, key, value]) => [key, unescapePaseoXml(value)]);
+  const attrs = Object.fromEntries(entries), kind = attrs.kind, id = attrs["message-id"];
+  if (entries.length !== Object.keys(attrs).length || attrs.length !== String(end)) return null;
+  const body = text.slice(0, end);
+  if (kind === "user-message") return UUID.test(id) && entries.length === 3 ? { kind, body, attrs } : null;
+  const notification = kind === "agent-notification";
+  if (notification) {
+    if (!id?.endsWith(":final") || !UUID.test(id.slice(0, -6)) || !attrs.event?.trim()) return null;
+  } else if (kind !== "agent-message" || !UUID.test(id)) return null;
+  if (!UUID.test(attrs["source-agent-id"]) || !attrs["source-agent-title"]?.trim()) return null;
+  const server = Object.hasOwn(attrs, "source-server-id");
+  if (server && !attrs["source-server-id"].trim()) return null;
+  if (entries.length !== 5 + Number(server) + Number(notification) || body !== body.trimStart()) return null;
+  const previous = body.lastIndexOf(SEPARATOR);
+  if (previous >= 0 && MARKER.test(body.slice(previous + SEPARATOR.length).trimEnd())) return null;
+  return { kind, body, attrs };
+}
+
+export function paseoRequest(text, { allowDelivery = true, unwrap = value => value } = {}) {
+  const delivery = paseoDelivery(text);
+  if (delivery) return { marked: true, firstPrompt: allowDelivery && delivery.kind === "agent-message" ? delivery.body : "" };
+  if (/<paseo-message/i.test(text)) return { marked: true, firstPrompt: text };
+  const plain = unwrap(text);
+  const firstPrompt = isPaseoFramed(plain) ? unwrapPaseoAgentMessage(plain)?.body ?? "" : plain;
+  return { marked: /<paseo-message/i.test(firstPrompt), firstPrompt };
+}
+
+export const holdsPrompt = ({ marked, firstPrompt }, expected) => marked ? firstPrompt === expected : firstPrompt.includes(expected);
+
 export function unwrapPaseoAgentMessage(text) {
   if (typeof text !== "string") return null;
   const trimmed = text.trim();

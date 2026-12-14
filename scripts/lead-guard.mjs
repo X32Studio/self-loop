@@ -186,7 +186,7 @@ function sessionChild(input, format, allWorkspaces) {
   const parent = Boolean(input?.agent_id || input?.agent_transcript_path);
   if (typeof input?.transcript_path !== "string" || !input.transcript_path) return { delegated: parent, scope: null };
   try {
-    const session = claudeSessionState(input.transcript_path, { workDirs: allWorkspaces });
+    const session = claudeSessionState(input.transcript_path, { workDirs: allWorkspaces, session: input.session_id });
     return attestedChild(session, session.agent || Boolean(session.proof?.matched), parent, allWorkspaces);
   } catch { return { delegated: true, scope: null }; }
 }

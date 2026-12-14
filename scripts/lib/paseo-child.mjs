@@ -4,13 +4,13 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, isAbsolute, join, resolve } from "node:path";
-import { antigravityAppDirs, antigravityFirstPrompt, antigravityStatus, appDirFromTranscriptPath, conversationIdFromPath, readConversationSummaries, resolveAuthoritativeTranscript } from "./antigravity.mjs";
+import { antigravityAppDirs, antigravityRequest, antigravityStatus, appDirFromTranscriptPath, conversationIdFromPath, readConversationSummaries, resolveAuthoritativeTranscript } from "./antigravity.mjs";
 import { isReadOnlyTreeStep } from "./cadence.mjs";
 import { eventDirectory, inertMetadata, verifyEnvelopes } from "./codex-envelope.mjs";
 import { git, gitOk } from "./git-plumbing.mjs";
 import { HANDOFFS, recordOf, ROLES } from "./handoff.mjs";
 import { orcaAgySessionDirs } from "./orca.mjs";
-import { isPreparedRunner, resolveAdapter, unwrapPaseoAgentMessage } from "./paseo.mjs";
+import { holdsPrompt, isPreparedRunner, paseoRequest, resolveAdapter, unwrapPaseoAgentMessage } from "./paseo.mjs";
 import { canonical } from "./path-canonical.mjs";
 import { boundSession, persistHistoricalIdentity, promptDigest, reclaimWorkspacePayloads } from "./work-hygiene.mjs";
 
@@ -25,7 +25,7 @@ const commonDir = repo => canonical(git(repo, "rev-parse", "--path-format=absolu
 const hasReviewerWorkspace = ws => ["purpose", "records", "out"].every(d => existsSync(join(ws, d)));
 const codexHome = () => process.env.CODEX_HOME || join(homedir(), ".codex");
 const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || join(homedir(), ".claude");
-const lines = file => readFileSync(file, "utf8").split("\n").filter(Boolean).flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } });
+const lines = text => text.split("\n").filter(Boolean).flatMap(l => { try { return [JSON.parse(l)]; } catch { return []; } });
 const textOf = c => typeof c === "string" ? c : Array.isArray(c) ? c.map(p => p?.text ?? "").join("\n") : "";
 const codexMeta = rows => rows.find(r => r.type === "session_meta")?.payload ?? {};
 const codexSession = rows => codexMeta(rows).id ?? codexMeta(rows).session_id ?? null;
@@ -56,7 +56,7 @@ function codexFirstPrompt(rows) {
 
 const claudePrompt = r => r.type === "user" && !r.toolUseResult && !r.isMeta && !r.isCompactSummary && !r.isSidechain && r.promptSource !== "system"
   && (typeof r.message?.content === "string" || (Array.isArray(r.message?.content) && r.message.content.some(p => p?.type === "text")));
-const claudeFirstPrompt = rows => textOf(rows.find(claudePrompt)?.message?.content);
+export const claudeFirstPrompt = rows => textOf(rows.find(claudePrompt)?.message?.content);
 
 const mtimeOf = path => { try { return statSync(path).mtimeMs; } catch { return -Infinity; } };
 const SESSION_SEGMENT = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
@@ -112,11 +112,14 @@ function candidateFiles(runnerOrAgent, since, session = null, options = {}) {
 export function findTranscripts(runnerOrAgent, nonce, since, session = null, options = {}) {
   const provider = providerNameOf(runnerOrAgent), kind = resolveAdapter(runnerOrAgent);
   if (!kind || kind === "generic") return [];
-  const first = kind === "codex" ? codexFirstPrompt : kind === "antigravity" ? antigravityFirstPrompt : claudeFirstPrompt;
+  const first = kind === "antigravity" ? antigravityRequest
+    : kind === "claude" ? rows => paseoRequest(claudeFirstPrompt(rows)) : rows => ({ firstPrompt: codexFirstPrompt(rows) });
   const identity = kind === "codex" ? codexSession : kind === "antigravity" ? ((_r, f) => conversationIdFromPath(f)) : claudeSession;
   return [...new Set(candidateFiles(kind, since, session || null, options ?? {}))].flatMap(file => {
-    const rows = lines(file), nativeId = identity(rows, file);
-    return (!session || session === nativeId) && first(rows).includes(nonce) ? [{ runner: provider, adapter: kind, file, session: nativeId }] : [];
+    const rows = lines(readFileSync(file, "utf8")), nativeId = identity(rows, file);
+    const request = first(rows);
+    if (!session && kind !== "codex" && options?.expected !== undefined && !holdsPrompt(request, options.expected)) return [];
+    return (!session || session === nativeId) && request.firstPrompt.includes(nonce) ? [{ runner: provider, adapter: kind, file, session: nativeId }] : [];
   });
 }
 
@@ -249,28 +252,28 @@ function genericStatus(rows, text) {
   return complete || !sawPending ? "complete" : "pending";
 }
 
-export function transcriptEvents(id, { runner, file, adapter = null, session: explicitSession = null, shellReadAudit = false }) {
+export function transcriptEvents(id, { runner, file, adapter = null, session: explicitSession = null, shellReadAudit = false, allowDelivery = true }) {
   const kind = adapter ? resolveAdapter({ adapter }) : resolveAdapter(runner);
   const actualFile = kind === "antigravity" ? resolveAuthoritativeTranscript(file) : file;
-  const text = readFileSync(actualFile, "utf8"), rows = lines(actualFile);
+  const text = readFileSync(actualFile, "utf8"), rows = lines(text);
   const times = rows.map(r => Date.parse(r.timestamp ?? r.created_at ?? "")).filter(Number.isFinite);
   const seconds = times.length ? Math.round((Math.max(...times) - Math.min(...times)) / 100) / 10 : null;
   if (kind === "antigravity") {
     const session = conversationIdFromPath(actualFile), nonAuthoritative = basename(actualFile) !== "transcript_full.jsonl";
-    const truncated = rows.some(r => Array.isArray(r.truncated_fields) && r.truncated_fields.length > 0);
+    const truncated = rows.length !== text.split("\n").filter(line => line.trim()).length || rows.some(r => Array.isArray(r.truncated_fields) && r.truncated_fields.length > 0);
     if (nonAuthoritative || truncated) return { nonAuthoritative, truncated, refusalReason: "Antigravity child record requires an untruncated transcript_full.jsonl",
       events: [], session, forked: false, status: "failed", firstPrompt: "", observedModel: null, observedModels: [], seconds, cwd: null, text };
     const appDir = appDirFromTranscriptPath(actualFile), db = appDir ? readConversationSummaries(appDir) : { state: "unavailable" };
-    const summary = db.state === "ok" && session ? (db.rows.get(session) ?? null) : null, firstPrompt = antigravityFirstPrompt(rows);
-    const forked = Boolean(summary?.parent_conversation_id) || (summary?.nesting_depth ?? 0) > 0 || /^Context handoff \([a-z_]+\):/.test(firstPrompt.trimStart());
+    const summary = db.state === "ok" && session ? (db.rows.get(session) ?? null) : null, request = antigravityRequest(rows, { allowDelivery });
+    const forked = Boolean(summary?.parent_conversation_id) || (summary?.nesting_depth ?? 0) > 0 || /^Context handoff \([a-z_]+\):/.test(request.firstPrompt.trimStart());
     const observedModels = distinctModels(rows.map(r => (r?.type === "PLANNER_RESPONSE" ? r.model : null)));
     return { events: rows.map(event => ({ id, event })), session, forked, status: antigravityStatus(rows, summary),
-      firstPrompt, observedModel: observedModels[0] ?? null, observedModels, seconds, cwd: summary?.workspaces?.[0] ?? null, text };
+      ...request, observedModel: observedModels[0] ?? null, observedModels, seconds, cwd: summary?.workspaces?.[0] ?? null, text };
   }
   if (kind === "claude") {
     const session = claudeSession(rows), observedModels = distinctModels(rows.map(r => (r?.type === "assistant" ? r.message?.model : r?.type === "system" ? r.model : null)));
     return { events: rows.filter(r => r.type === "assistant" || r.type === "user").map(event => ({ id, event })), session,
-      forked: rows.some(r => r.sessionId && r.sessionId !== session), status: claudeStatus(rows), firstPrompt: claudeFirstPrompt(rows),
+      forked: rows.some(r => r.sessionId && r.sessionId !== session), status: claudeStatus(rows), ...paseoRequest(claudeFirstPrompt(rows), { allowDelivery }),
       observedModel: observedModels[0] ?? null, ...(observedModels.length ? { observedModels } : {}), seconds, cwd: rows.find(r => typeof r.cwd === "string")?.cwd ?? null, text };
   }
   if (kind === "codex") {
@@ -340,15 +343,23 @@ function preparedCalls(workDirs, id, nonce, includeInactive) {
   return [...seen.values()];
 }
 
-function provenBody(call, slice, includeInactive) {
+function paseoAdapter(agent) {
+  const adapter = agent?.runner === "paseo" && resolveAdapter(agent);
+  return ["antigravity", "claude"].includes(adapter) ? adapter : null;
+}
+
+function provenBody(call, slice, includeInactive, exact) {
   const live = call.ctx.recorded !== true && call.ctx.cancelled !== true && call.ctx.settled !== true;
   if (!live && !includeInactive) return { ok: false, reason: "inactive-call" };
+  if (exact && live && !samePath(call.ctx.ws, call.ws)) return { ok: false, reason: "workspace-mismatch" };
   const raw = readText(join(call.ws, "child-prompt.md"));
   if (raw !== null) {
     if (call.snapshot?.prompt && call.snapshot.prompt !== digest(raw)) return { ok: false, reason: "prompt-not-attested" };
-    return normalizePrompt(raw) === normalizePrompt(slice) ? { ok: true, live } : { ok: false, reason: "body-mismatch" };
+    const matches = exact ? raw === slice : normalizePrompt(raw) === normalizePrompt(slice);
+    return matches ? { ok: true, live } : { ok: false, reason: "body-mismatch" };
   }
   if (live) return { ok: false, reason: "prompt-missing" };
+  if (exact) return digest(slice) === (call.snapshot?.prompt ?? call.ctx.promptSha256) ? { ok: true, live } : { ok: false, reason: "body-mismatch" };
   const held = [call.ctx.promptSha256, call.snapshot?.prompt].filter(d => typeof d === "string" && /^[0-9a-f]{64}$/.test(d));
   if (!held.length) return { ok: false, reason: "prompt-unverifiable" };
   const lf = String(slice).replace(/\r\n/g, "\n"), offered = new Set([promptDigest(slice), digest(lf), digest(`${lf.trimEnd()}\n`)]);
@@ -356,18 +367,22 @@ function provenBody(call, slice, includeInactive) {
 }
 
 const ORCA_CLAUDE_PASTE = /^Please carry out this task from my Orca coordinator by following the brief I pasted below\.[ \t]*\n\n<pasted_content id="([^"\s]+)">\n([\s\S]*?)\n<\/pasted_content(?: id="\1")?>[ \t]*\n?$/;
-const unwrapOrcaPaste = text => ORCA_CLAUDE_PASTE.exec(text)?.[2] ?? text;
+const unwrapOrcaPaste = text => ORCA_CLAUDE_PASTE.exec(text.replace(/\r\n/g, "\n"))?.[2] ?? text;
 
-export function childIdentity(firstUserText, workDirs, { includeInactive = false, session = null } = {}) {
-  const text = unwrapOrcaPaste(String(firstUserText ?? "").replace(/\r\n/g, "\n")), header = CHILD_HEADER.exec(text);
+export function childIdentity(firstUserText, workDirs, { includeInactive = false, session = null, delivery = false, harness = null } = {}) {
+  const text = delivery ? firstUserText : unwrapOrcaPaste(String(firstUserText ?? "")), header = CHILD_HEADER.exec(text);
   const miss = reason => ({ matched: false, active: false, reason });
   if (!header) return miss("no-line-initial-header");
   const [, id, nonce] = header, slice = text.slice(header.index), calls = preparedCalls(workDirs, id, nonce, includeInactive);
   if (!calls.length) return miss("unknown-call");
   if (calls.length > 1) return miss("ambiguous-call");
-  const [call] = calls, proof = provenBody(call, slice, includeInactive);
+  const [call] = calls;
+  const adapter = paseoAdapter(call.ctx.agent), exact = delivery || !!adapter;
+  if (delivery && !call.ctx.settled && (!adapter || adapter !== harness)) return miss("wrong-runner");
+  if (delivery && header.index) return miss("body-mismatch");
+  const proof = provenBody(call, slice, includeInactive, exact);
   if (!proof.ok) return miss(proof.reason);
-  const known = proof.live ? null : boundSession(call.ws, call.ctx);
+  const known = proof.live && !exact ? null : boundSession(call.ws, call.ctx);
   if (known && !(typeof session === "string" && session === known)) return miss("historical-session-mismatch");
   return { matched: true, active: proof.live, reason: null, id, nonce, ws: call.ws, wt: call.ctx.wt ?? null, role: call.ctx.role ?? null, runner: call.ctx.agent?.runner ?? null,
     step: call.ctx.step ?? null, round: call.ctx.round ?? null, prefix: text.slice(0, header.index) };
@@ -375,7 +390,8 @@ export function childIdentity(firstUserText, workDirs, { includeInactive = false
 
 export function settlePreparedManifest(ws, fields) {
   const manifest = join(ws, "call.json"), saved = JSON.parse(readFileSync(manifest, "utf8")), prompt = readText(join(ws, "child-prompt.md"));
-  const merged = { ...saved, ...(prompt !== null && !saved.promptSha256 ? { promptSha256: promptDigest(prompt) } : {}), ...fields };
+  const hash = paseoAdapter(saved.agent) ? digest : promptDigest;
+  const merged = { ...saved, ...(prompt !== null && !saved.promptSha256 ? { promptSha256: hash(prompt) } : {}), ...fields };
   const settled = merged.recorded === true || merged.cancelled === true, session = settled ? boundSession(ws, merged) : null;
   const updated = { ...merged, ...(settled ? { session } : {}) };
   writeFileSync(manifest, `${JSON.stringify(updated, null, 1)}\n`);

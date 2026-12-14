@@ -389,6 +389,8 @@ test("D-0066 & D-0068: Paseo better-paseo-antigravity and arbitrary generic prov
     const prep = s.run("actor", { round: 1, prepare: true });
     assert.deepEqual([prep.code, prep.prepared.target.provider], [EXIT.done, "better-paseo-antigravity"]);
     assert.match(prep.prepared.prompt, /Paseo child agent/);
+    assert.match(prep.prepared.paseoHint, /create_agent in the current Paseo workspace.*Omit workspaceId.*Do not call create_workspace/);
+    assert.equal(prep.prepared.launch, undefined);
     put(prep.prepared.ws, "out/report.md", "# R-0001-actor\n\nDone via Paseo.\n");
     put(prep.prepared.wt, "src/paseo.js", "export const ok = true;\n");
     writePaseoTx("conv-paseo-actor-1", prep.prepared.prompt, "gemini-2.5-flash", prep.prepared.ws);
@@ -412,6 +414,8 @@ test("D-0066 & D-0068: Paseo better-paseo-antigravity and arbitrary generic prov
     const pw = prepareWave({ cfg: s.cfg, state: st, plan: pl, host: { admits: true, over: [], calls: [] } });
     assert.deepEqual([pw.ok, pw.prepared.length], [true, 1]);
     assert.match(pw.prepared[0].prompt, /Paseo child agent/);
+    assert.equal(pw.prepared[0].paseoHint, prep.prepared.paseoHint);
+    assert.notEqual(pw.prepared[0].ws, prep.prepared.ws);
     put(pw.prepared[0].ws, "out/report.md", "# R-0002-actor-paseo\n\nWave done.\n");
     put(pw.prepared[0].wt, "src/wave.js", "export const wave = 1;\n");
     writePaseoTx("conv-paseo-wave-2", pw.prepared[0].prompt, "gemini-2.5-flash", pw.prepared[0].ws);

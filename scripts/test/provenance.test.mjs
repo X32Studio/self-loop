@@ -482,10 +482,17 @@ test("F-0027 a code ruling cannot substitute for a post-patch critic, even on a 
   assert.equal(vp(w, patch, null, { mode: "base" }).ok, true);
   assert.deepEqual([...gatesOk(w, patch), hasConvergence(w.product, w.records, patch)], [false, false, false]);
   assert.match(cov(w, patch, { judge, allHandoffs: [], critics: [] }).problem, /LP-0001/);
+  const later = { phase: "v2", evaluateJudge: false };
+  assert.match(cov(w, patch, later).problem, /LP-0001/);
   w.rec(3, "critic", "critic-after", patch, patch, CODEX);
   assert.deepEqual([...gatesOk(w, patch), hasConvergence(w.product, w.records, patch)], [true, true, true]);
   const next = commitFile(w.product, "VERSION", "0.0.3\n");
   assert.equal(vp(w, next, "main").ok, true);
+  const replay = cov(w, next, later);
+  assert.equal(replay.problem, null);
+  assert.equal(replay.patchWave, false);
+  assert.deepEqual(replay.priorConverged, []);
+  assert.deepEqual(vp(w, next, "main", { cfg: { phase: "v2" } }).waveGate.missing, ["critic", "judge"]);
   const log = "metrics/handoffs.jsonl";
   commitFile(w.records, log, recordsSnapshot(w.records).read(log).replace('"files":["VERSION"]', '"files":["README.md"]'));
   assert.match(vp(w, patch, "main").reasons.join(), /actual paths/);

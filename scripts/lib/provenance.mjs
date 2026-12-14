@@ -184,7 +184,8 @@ function coverage({
   const fullHandoffs = allHandoffs ?? (fileSet.has(HANDOFFS) ? parseHandoffs(readFile(HANDOFFS)) : []);
   const fullRows = allRows ?? (fileSet.has(TRAJECTORY) ? parseRows(readFile(TRAJECTORY)) : []);
   const scopedJudges = judges ?? fullHandoffs.filter(h => (!effPhase || h.phase === effPhase) && h.role === "judge" && !JUDGE_FRAME_STEP.test(h.step) && fileSet.has(h.record));
-  const scopedCritics = critics ?? fullHandoffs.filter(h => (!effPhase || h.phase === effPhase) && h.role === "critic" && fileSet.has(h.record) && (!baseline || hasValidPlan(h, fileSet, proof)));
+  const patchCritics = fullHandoffs.filter(h => h.role === "critic" && fileSet.has(h.record) && (!baseline || hasValidPlan(h, fileSet, proof)));
+  const scopedCritics = critics ?? patchCritics.filter(h => !effPhase || h.phase === effPhase);
   const scopedActors = actors ?? fullHandoffs.filter(h => (!effPhase || h.phase === effPhase) && h.role === "actor" && h.product?.commit && fileSet.has(h.record));
   const scopedRows = rows ?? (effPhase ? fullRows.filter(r => r.phase === effPhase) : fullRows);
   const accept = j => judgeAccepted(j, { has: p => fileSet.has(p), read: readFile });
@@ -194,7 +195,7 @@ function coverage({
     appeals: appeals ??= pendingActorAppeals({ handoffs: fullHandoffs, read: readFile, has: p => fileSet.has(p), phase: effPhase }) });
   const stopCommits = new Set([
     ...fullHandoffs.filter(h => (!effPhase || h.phase === effPhase) && (h.role === "actor" || h.role === "critic") && h.product?.commit && h.product.commit !== h.product.base && (!fileSet.size || fileSet.has(h.record))).map(h => h.product.commit),
-    ...fullHandoffs.filter(h => (!effPhase || h.phase === effPhase) && isAttestedLeadPatch(h)).map(h => h.product.commit),
+    ...fullHandoffs.filter(isAttestedLeadPatch).map(h => h.product.commit),
     ...scopedActors.filter(a => a.product?.commit && a.product.commit !== a.product.base).map(a => a.product.commit),
     ...scopedJudges.filter(accept).map(j => j.product?.commit ?? j.product?.base).filter(Boolean),
     ...scopedCritics.filter(acceptCritic).map(c => c.product?.commit ?? c.product?.base).filter(Boolean),
@@ -216,7 +217,7 @@ function coverage({
       ? [{ round: jh.round, role: "judge", verdict: "CONVERGED", commit: c, suite: "1/0", preTrajectory: true }] : [];
   })] : scopedRows;
   const priorAccepted = (pj, pr, priors) => {
-    if (proof?.review(scopedCritics, pr.commit, priors)) return false;
+    if (proof?.review(patchCritics, pr.commit, priors)) return false;
     if (pr.criticCertId) {
       if (pj.role !== "critic" || pj.id !== pr.criticCertId || !convergedCritic(pj)) return false;
       const waveActors = unjudgedCoveringActors({ actors: scopedActors, targetCommit: pr.commit, priorConvergedCommits: priors, isAncestor: isAnc, baseline });
@@ -232,11 +233,11 @@ function coverage({
     judgeAccepted: priorAccepted,
     rulingPolicies: (pr, pj) => resolvePolicies(pr?.preTrajectory || pr?.criticCertId ? null : pr, pj),
   });
-  const patchWave = proof?.patches.some(h => !priorConverged.some(c => isAnc(h.product.commit, c)));
+  const patchWave = proof?.patches.some(h => (!effPhase || h.phase === effPhase) && !priorConverged.some(c => isAnc(h.product.commit, c)));
   const rawCovering = unjudgedCoveringActors({ actors: scopedActors, targetCommit: judgedCommit, priorConvergedCommits: priorConverged, isAncestor: isAnc, baseline });
   const covering = patchWave && priorConverged.length && rawCovering.every(a => priorConverged.some(c => isAnc(a.product.commit, c))) ? [] : rawCovering;
   const shared = evaluateJudge ? sharedSessionActor(judge, covering) : null;
-  const patchProblem = proof?.review(scopedCritics, judgedCommit, priorConverged);
+  const patchProblem = proof?.review(patchCritics, judgedCommit, priorConverged);
   proof?.use(priorConverged, judge);
   const problem = patchProblem || (!evaluateJudge ? null
     : proof && judge && judge.product?.commit !== judgedCommit ? "certifier does not cover the effective commit"

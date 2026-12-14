@@ -8,6 +8,7 @@ import { git } from "./git-plumbing.mjs";
 import {
   captureOwnerText,
   childFirstPrompt,
+  childRequest,
   codexAgentSession,
   inside,
   isHumanOrigin,
@@ -26,6 +27,7 @@ import {
   WORDS,
 } from "./owner-words-core.mjs";
 import { appendWords, parseWords } from "./owner-capture.mjs";
+import { claudeFirstPrompt } from "./paseo-child.mjs";
 import { recordsSnapshot } from "./records-commit.mjs";
 
 export {
@@ -58,16 +60,18 @@ export const claudeOwnerText = row => claudeOwnerPrompt(row)?.text ?? null;
 
 const claudeNativeSession = (rows, file) => rows.find(r => r.type === "user" && r.sessionId)?.sessionId ?? basename(file, ".jsonl");
 const claudeState = (rows, workDirs, session) => {
-  const firstPrompt = rows.map(claudeOwnerText).find(text => text !== null) ?? null;
-  const { child, proof } = childFirstPrompt(firstPrompt ?? "", workDirs, session, "claude");
+  const { child, proof, firstPrompt } = childRequest(claudeFirstPrompt(rows), workDirs, session, "claude");
   return { agent: rows.some(row => row.type === "session_meta" && row.source?.subagent) || child, firstPrompt, proof };
 };
 const claudeAgent = (rows, workDirs, session) => claudeState(rows, workDirs, session).agent;
 
-export function claudeSessionState(file, { workDirs = [] } = {}) {
+export function claudeSessionState(file, { workDirs = [], session = null } = {}) {
   if (!existsSync(file)) return { agent: false, firstPrompt: null, proof: null };
   const rows = rowsOf(file);
-  return claudeState(rows, workDirs, claudeNativeSession(rows, file));
+  const native = claudeNativeSession(rows, file);
+  if ((session && session !== native) || rows.some(r => r.sessionId && r.sessionId !== native))
+    return { agent: false, firstPrompt: null, proof: null };
+  return claudeState(rows, workDirs, native);
 }
 export const claudeAgentSession = (file, opts) => claudeSessionState(file, opts).agent;
 

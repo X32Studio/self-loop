@@ -27,7 +27,7 @@ import { blobs, git, gitOk, regularFiles, writeFiles } from "./lib/git-plumbing.
 import { HANDOFFS, hasPhaseFrame, idOf, parseHandoffs, recordOf, ROLES } from "./lib/handoff.mjs";
 import { orcaLaunchArgv } from "./lib/orca.mjs";
 import { readAttestedLaunch, runOrcaLaunch, scopeDigest } from "./lib/orca-launch.mjs";
-import { holdCancelClaim, isPreparedRunner, PREPARED_RUNNERS, resolveAdapter, runnerArgv } from "./lib/paseo.mjs";
+import { holdsPrompt, holdCancelClaim, isPreparedRunner, PREPARED_RUNNERS, resolveAdapter, runnerArgv } from "./lib/paseo.mjs";
 import { snapshot as planSnapshot } from "./lib/plan.mjs";
 import { DISPLAY_SHA_LEN, renderSsotStatusMarkdown } from "./lib/ssot.mjs";
 import { cancelPreparedCall, childPrompt, preparationFile, preparationScope, preparedIn, readPreparation, resolveChildSession, shellReviewer, transcriptEvents } from "./lib/paseo-child.mjs";
@@ -37,13 +37,11 @@ import { classify, DEFAULT_LAYOUT, inspect, isPublicKind, parseLayout, renderInd
 import { stageSuiteWorkspace } from "./suite-green.mjs";
 
 export { archBaselineFacts, viewHandoffs, EXIT, Stop };
-
 export const HEAVY_ROLES = ["critic", "actor", "judge"];
 export const LOAD_ENV = "SELF_LOOP_LOAD_DIR";
 export const loadDir = (env = process.env, home = homedir()) => env[LOAD_ENV] ? resolve(env[LOAD_ENV]) : join(home, ".self-loop", "load");
 export { PUBLIC_KINDS } from "./records-check.mjs";
 export { preparedIn } from "./lib/paseo-child.mjs";
-
 const isMetaJudge = (role, step) => role === "judge" && isMetaJudgeStep(step);
 const requiresPlan = (role, step) => role !== "reviewer" && !isMetaJudge(role, step);
 const pad = n => String(n).padStart(4, "0");
@@ -135,6 +133,7 @@ function prompt({ binding, shellReadAudit, role, step = role, round, phase, ws, 
   ].filter(Boolean).join("\n");
 }
 
+const paseoHint = "Use create_agent in the current Paseo workspace with child-prompt.md verbatim as initialPrompt. Omit workspaceId on this host. Do not call create_workspace. ws is the isolated role directory.";
 export function call(cfg, role, opts, { log = () => {}, now = () => new Date() } = {}) {
   return guarded(() => callInner(cfg, role, opts, { log, now }));
 }
@@ -154,7 +153,7 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
   if (role === "reviewer" && !shellReadAudit && isPreparedRunner(agent.runner) && resolveAdapter(agent) === "codex")
     throw new Stop(EXIT.usage, `the frame reviewer cannot run on ${agent.runner}:codex: Codex transcripts use shell command_execution rather than structured file-only tools and cannot be strictly file-confined`);
   if (isPreparedRunner(agent.runner) !== Boolean(prepare) && !dry) throw new Stop(EXIT.usage, isPreparedRunner(agent.runner)
-    ? `agents.${role} runs as ${agent.runner === "orca" ? "an Orca child agent: prepare it with --prepare, start it with `launch --ws`" : "a Paseo child agent: prepare it with --prepare, start the child with the printed prompt"}, then \`record --ws\``
+    ? `agents.${role} runs as ${agent.runner === "orca" ? "an Orca child agent: prepare it with --prepare, start it with `launch --ws`" : "a Paseo child agent: prepare it with --prepare. " + paseoHint}, then \`record --ws\``
     : `--prepare is only for a role whose runner is ${PREPARED_RUNNERS.join(" or ")}`);
   const id = idOf(round, step);
   const record = recordOf(round, step);
@@ -302,9 +301,10 @@ function callInner(cfg, role, { round, step = role, task, view: viewRev = "HEAD"
       exposeCall(cfg, ctx);
       keep = true;
       const launch = agent.runner === "orca" ? { ...orcaLaunchArgv(ctx, { worktree: "current" }), cwd: process.cwd() } : null;
+      if (!launch) log(paseoHint);
       return { code: EXIT.done, message: launch ? `${id} prepared for an Orca child in ${ws}; from your registered Orca workspace run: call.mjs <config> launch --ws ${ws}, then: call.mjs <config> record --ws ${ws}`
-        : `${id} prepared for a Paseo child in ${ws}; start it with child-prompt.md, then: call.mjs <config> record --ws ${ws}`,
-        prepared: { id, ws, wt, nonce, prompt: renderedPrompt, target: { provider: agent.provider, model: agent.model ?? null, effort: agent.effort ?? null, ...(agent.adapter ? { adapter: agent.adapter } : {}) }, ...(launch ? { launch } : {}), ...(suiteReceipt ? { suiteReceipt } : {}) } };
+        : `${id} prepared in ${ws}; after the Paseo child finishes: call.mjs <config> record --ws ${ws}`,
+        prepared: { id, ws, wt, nonce, prompt: renderedPrompt, target: { provider: agent.provider, model: agent.model ?? null, effort: agent.effort ?? null, ...(agent.adapter ? { adapter: agent.adapter } : {}) }, ...(launch ? { launch } : { paseoHint }), ...(suiteReceipt ? { suiteReceipt } : {}) } };
     }
     const confined = role === "reviewer";
     const cwd = confined ? ws : wt;
@@ -408,8 +408,7 @@ export function cancelCall(cfg, wsDir, { reason, now = () => new Date() } = {}) 
 
 export function recordCall(cfg, wsDir, { transcript = null, session = null, log = () => {}, now = () => new Date() } = {}) {
   return guarded(() => settleOnce(cfg, resolve(wsDir), () => {
-    const ws = resolve(wsDir);
-    const manifest = join(ws, "call.json"), snapshot = preparationFile(cfg, ws);
+    const ws = resolve(wsDir), manifest = join(ws, "call.json"), snapshot = preparationFile(cfg, ws);
     const saved = existsSync(snapshot) ? JSON.parse(readFileSync(snapshot, "utf8")) : null;
     if (saved?.workspace && !lstatSync(manifest, { throwIfNoEntry: false })?.isFile()) refuseReviewer("changed call.json");
     if (existsSync(manifest)) {
@@ -438,17 +437,17 @@ export function recordCall(cfg, wsDir, { transcript = null, session = null, log 
     }
     if (!isPreparedRunner(ctx.agent?.runner))
       throw new Stop(EXIT.usage, `unknown runner ${ctx.agent?.runner} (claude, codex, paseo or cmd)`);
-    const runner = ctx.agent.provider;
-    const adapter = resolveAdapter(ctx.agent);
+    const runner = ctx.agent.provider, adapter = resolveAdapter(ctx.agent);
     const bound = existsSync(binding) ? readFileSync(binding, "utf8") : null;
     if (bound && session && bound !== session) throw new Stop(EXIT.records, "the call is already bound to a different provider session");
     session ??= bound;
     const orca = ctx.agent.runner === "orca" ? orcaRecordable(cfg, ctx, attested, { session, transcript }) : null;
-    const match = orca?.match ?? resolveChildSession(ctx.agent, ctx.nonce, ctx.preparedAt, session, transcript);
-    const t = transcriptEvents(ctx.id, { ...match, adapter, session, shellReadAudit });
+    const match = orca?.match ?? resolveChildSession(ctx.agent, ctx.nonce, ctx.preparedAt, session, transcript, { expected });
+    const t = transcriptEvents(ctx.id, { ...match, adapter, session, shellReadAudit, allowDelivery: !orca });
     if (t.nonAuthoritative || t.truncated)
       throw new Stop(EXIT.records, t.refusalReason ?? `the transcript is not authoritative (${match.file})`);
-    if (!t.firstPrompt.includes(expected)) throw new Stop(EXIT.records, `the child's first prompt does not hold child-prompt.md verbatim: start the child with exactly that text (${match.file})`);
+    const verbatim = holdsPrompt(t, expected);
+    if (!verbatim) throw new Stop(EXIT.records, `the child's first prompt does not hold child-prompt.md verbatim: start the child with exactly that text (${match.file})`);
     if (!t.session || t.forked || (session && session !== t.session))
       throw new Stop(EXIT.records, `the transcript is not from the prepared ${runner} child session (${match.file})`);
     const resolvedSession = session ?? match.session ?? t.session;

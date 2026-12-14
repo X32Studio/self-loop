@@ -5,7 +5,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { orcaAgySessionDirs } from "./orca.mjs";
-import { isPaseoFramed, PASEO_MCP_TOOL_PREFIX, unwrapPaseoAgentMessage } from "./paseo.mjs";
+import { paseoRequest, PASEO_MCP_TOOL_PREFIX } from "./paseo.mjs";
 import { canonical } from "./path-canonical.mjs";
 
 export const VERIFIED_ANTIGRAVITY_LS_VERSION = "cli-1.5.14";
@@ -254,14 +254,13 @@ export function unwrapAntigravityUserText(raw) {
   return s.replace(/^\r?\n/, "").replace(/\r?\n$/, "");
 }
 
-export function antigravityFirstPrompt(rows) {
-  const first = rows.find(r => r?.type === "USER_INPUT" && r.source === "USER_EXPLICIT" && typeof r.content === "string");
-  if (!first) return "";
-  const unwrapped = unwrapAntigravityUserText(first.content);
-  if (unwrapped === null) return "";
-  if (isPaseoFramed(unwrapped)) return unwrapPaseoAgentMessage(unwrapped)?.body ?? "";
-  return unwrapped;
+export function antigravityRequest(rows, options) {
+  const first = rows.find(r => r?.type === "USER_INPUT" && r.source === "USER_EXPLICIT");
+  const valid = first && !first.truncated_fields?.includes("content") && !(first.step_index > 0 && !rows.some(r => r?.step_index === 0));
+  return paseoRequest(valid ? unwrapAntigravityUserText(first.content) ?? "" : "", options);
 }
+
+export const antigravityFirstPrompt = (rows, options) => antigravityRequest(rows, options).firstPrompt;
 
 // F-0009, design/antigravity-harness.md#status
 export function antigravityStatus(rows, summary = null) {
