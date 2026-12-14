@@ -17,7 +17,7 @@ Progressive-disclosure architecture map (`<= 120` lines). Strict forward-only de
 
 ### Layer 0 · Foundation (`src/schema.mjs`, `src/store.mjs`) — Zero internal imports
 - `src/schema.mjs`: `canonicalJson(v)`, `sha256(s)`, `computeEvidenceKey({probeId,command,inputClosureHash,envHash})`, `computeIssueKey({claimId,rootCauseCluster})`, `normalizeDecision(d)`, `normalizeContract(c)`, `normalizeProbe(p)`, `normalizeClaim(c)`, `normalizeChange(ch)`, `normalizeReceipt(r)`, `normalizeChallenge(c)`.
-- `src/store.mjs`: `openStore(rootDir)` backed by `node:sqlite` WAL + `events.jsonl` mirror. Exports `tx`, frontier CAS (`getFrontier`, `setCandidateHead`, `setVerifiedHead`), CRUD for `Decision/Contract/Probe/Claim/Change/Receipt/Challenge`, monotonic `transitionClaim`, crash-safe `acquireLease/releaseLease/reapExpiredLeases`, `recordTokenUsage`, `recordDuplicateSaved`, `statusSnapshot`.
+- `src/store.mjs`: `openStore(rootDir)` backed by `node:sqlite` WAL (`busy_timeout = 5000`) + post-COMMIT `events.jsonl` outbox. Exports `tx`, frontier CAS (`getFrontier`, `setCandidateHead`, `setVerifiedHead`), transactional `admissions` journal (`recordAdmission`, `listAdmissions`, `replaceAdmissionsAfter`), CRUD for `Decision/Contract/Probe/Claim/Change/Receipt/Challenge`, monotonic `transitionClaim` (with `{ spendBudget, cause }` and `CONTESTED` state), non-ABA monotonic `acquireLease/releaseLease/reapExpiredLeases/reapOrphanedRacingClaims`, honest `recordTokenUsage` (`NULL` when unmeasured), `recordDuplicateSaved`, `statusSnapshot`.
 
 ### Layer 1 · Graph, Intent, Context & Risk (`src/graph.mjs`, `src/intent.mjs`, `src/pack.mjs`, `src/risk.mjs`) — Imports L0 only
 - `src/graph.mjs`:
@@ -66,4 +66,4 @@ Progressive-disclosure architecture map (`<= 120` lines). Strict forward-only de
 - `src/scheduler.mjs`:
   - `runKernelTick({ store, repoDir, runner, workPool, config }) -> TickSummary`
   - `runUntilIdle({ store, repoDir, runner, workPool, config, maxTicks? }) -> RunReport`
-- `src/cli.mjs`: `self-loop` / `warp` (`init | intent | fix | matrix | pack | verify | challenge | admit | promote | run | check | debt | status`)
+- `src/cli.mjs`: `self-loop` / `warp` (`init | intent | fix | matrix | pack | selfcheck | strength | twin | verify | challenge | admit | promote | run | check | debt | status`)

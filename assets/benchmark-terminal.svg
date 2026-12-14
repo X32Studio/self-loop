@@ -86,16 +86,16 @@
 
   <g class="line l6">
     <text x="28" y="208" class="ok">✔</text>
-    <text x="48" y="208" class="txt">test/cli-combat.test.mjs</text>
-    <text x="340" y="208" class="dim">init (.git/info/exclude) -&gt; fix -&gt; matrix -&gt; pack -&gt; challenge -&gt; admit -&gt; promote</text>
-    <text x="1010" y="208" class="ok">1/1 PASS</text>
+    <text x="48" y="208" class="txt">test/v31-oracle-cli.test.mjs + cli</text>
+    <text x="340" y="208" class="dim">Deps Stat · Private .git · selfcheck · strength · twin · Exact-Tip CAS Promote</text>
+    <text x="994" y="208" class="ok">18/18 PASS</text>
   </g>
 
   <g class="line l7">
     <text x="28" y="234" class="ok">✔</text>
-    <text x="48" y="234" class="txt">test/e2e-replay-benchmark.test.mjs</text>
-    <text x="340" y="234" class="dim">25-Ticket Batch Replay (MOOT + Root-Cause Sweep + Nitpick NOTE + ddmin)</text>
-    <text x="1010" y="234" class="ok">1/1 PASS</text>
+    <text x="48" y="234" class="txt">test/v31-train-liveness + replay</text>
+    <text x="340" y="234" class="dim">40-Writer WAL · Admissions Journal · O(log N) Bisect · Green-Witness · T2 Mutants</text>
+    <text x="994" y="234" class="ok">25/25 PASS</text>
   </g>
 
   <!-- Benchmark Box -->
@@ -118,6 +118,6 @@
     <text x="195" y="428" class="dim">|</text>
     <text x="214" y="428" class="ok">SHORTCUT LEDGER: 0 deliberate shortcuts</text>
     <text x="562" y="428" class="dim">|</text>
-    <text x="582" y="428" class="gold">28/28 tests passed in ~2.3s (Node &gt;= 22.5 · 0 npm deps)</text>
+    <text x="582" y="428" class="gold">69/69 tests passed · 25-ticket replay in ~2.3s (Node &gt;= 22.5 · 0 deps)</text>
   </g>
 </svg>

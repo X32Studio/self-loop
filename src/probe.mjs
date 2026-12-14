@@ -127,32 +127,86 @@ async function gitClosureHash(repo, commit, reads) {
   return sha256({ v: 1, files: [...files].sort((a, b) => (a[0] < b[0] ? -1 : 1)), missing });
 }
 
-async function materializeCommit(repo, sha) {
+// Only link dependencies into directories present in the commit. A tracked
+// dependency or symlink must never be replaced by a host directory.
+const dependencyPaths = new WeakMap();
+async function dependencies(repo, sha) {
+  const tree = await listTree(repo, sha);
+  let paths = dependencyPaths.get(tree);
+  if (!paths) {
+    const candidates = new Set(['node_modules', '.venv']);
+    const tracked = new Set();
+    for (const entry of tree) {
+      const parts = entry.path.split('/', 4);
+      for (let i = 0; i < Math.min(3, parts.length); i++) {
+        const prefix = parts.slice(0, i + 1).join('/');
+        if (parts[i] === 'node_modules' || parts[i] === '.venv') {
+          tracked.add(prefix);
+          break;
+        }
+        if (i < 2 && parts.length > i + 1) candidates.add(prefix + '/node_modules');
+      }
+    }
+    paths = [...candidates].filter(rel => !tracked.has(rel)).sort();
+    dependencyPaths.set(tree, paths);
+  }
+  const roots = [];
+  for (const rel of paths) {
+    const absRoot = path.join(repo, rel);
+    const stat = fs.statSync(absRoot, { throwIfNoEntry: false });
+    if (!stat?.isDirectory()) continue;
+    let fileCount = 0;
+    let totalSize = 0;
+    let maxMtime = stat.mtimeMs;
+    let maxCtime = stat.ctimeMs;
+    const stack = [absRoot];
+    while (stack.length > 0 && fileCount < 8192) {
+      const cur = stack.pop();
+      let entries;
+      try {
+        entries = fs.readdirSync(cur, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const ent of entries) {
+        if (ent.name === '.cache') continue;
+        const full = path.join(cur, ent.name);
+        const st = fs.lstatSync(full, { throwIfNoEntry: false });
+        if (!st) continue;
+        fileCount++;
+        totalSize += st.size;
+        if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
+        if (st.ctimeMs > maxCtime) maxCtime = st.ctimeMs;
+        if (st.isDirectory() && !st.isSymbolicLink() && fileCount < 8192) stack.push(full);
+      }
+    }
+    roots.push([rel, stat.size, fileCount, totalSize, maxMtime, maxCtime]);
+  }
+  return { roots, digest: roots.length ? sha256(roots) : 'none' };
+}
+
+export async function materializeCommit(repo, sha, deps = null) {
+  repo = path.resolve(repo);
+  sha = (await resolveCommit(repo, sha)).sha;
+  deps ??= await dependencies(repo, sha);
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'warp-probe-'));
   const treeDir = path.join(root, 'tree');
   try {
+    const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+    const gitDir = path.join(root, 'gitdir');
     await fs.promises.mkdir(treeDir);
-    // Private throwaway index: the repository's own index and working tree are never read or written.
-    const env = { GIT_INDEX_FILE: path.join(root, 'index') };
-    await git(repo, ['read-tree', sha], env);
-    await git(repo, ['checkout-index', '--all', '--force', `--prefix=${treeDir}${path.sep}`], env);
-    for (const depDir of ['node_modules', '.venv']) {
-      const srcDep = path.join(repo, depDir);
-      const dstDep = path.join(treeDir, depDir);
-      if (fs.existsSync(srcDep) && !fs.existsSync(dstDep)) {
-        await fs.promises.symlink(srcDep, dstDep, 'dir');
-      }
+    await fs.promises.mkdir(gitDir);
+    for (const name of ['objects', 'refs']) {
+      await fs.promises.symlink(path.join(common, name), path.join(gitDir, name), 'dir');
     }
-    const pkgsDir = path.join(repo, 'packages');
-    if (fs.existsSync(pkgsDir) && fs.existsSync(path.join(treeDir, 'packages'))) {
-      for (const ent of fs.readdirSync(pkgsDir, { withFileTypes: true })) {
-        if (!ent.isDirectory()) continue;
-        const subSrc = path.join(pkgsDir, ent.name, 'node_modules');
-        const subDst = path.join(treeDir, 'packages', ent.name, 'node_modules');
-        if (fs.existsSync(subSrc) && fs.existsSync(path.dirname(subDst)) && !fs.existsSync(subDst)) {
-          await fs.promises.symlink(subSrc, subDst, 'dir');
-        }
-      }
+    if (sha.length === 64) {
+      await fs.promises.writeFile(path.join(gitDir, 'config'), '[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n');
+    }
+    await fs.promises.writeFile(path.join(gitDir, 'HEAD'), sha + '\n');
+    await fs.promises.writeFile(path.join(treeDir, '.git'), 'gitdir: ' + gitDir + '\n');
+    await git(treeDir, ['read-tree', '--reset', '-u', sha]);
+    for (const [rel] of deps.roots) {
+      await fs.promises.symlink(path.join(repo, rel), path.join(treeDir, rel), 'dir');
     }
     return { root, treeDir };
   } catch (err) {
@@ -179,12 +233,34 @@ function killGroup(child) {
   }
 }
 
+// Retain both ends of each stream with bounded memory, even for a noisy child.
+function witnessStream() {
+  const limit = 4096;
+  let head = Buffer.alloc(0);
+  let tail = Buffer.alloc(0);
+  let size = 0;
+  return {
+    write(data) {
+      const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
+      size += chunk.length;
+      const n = Math.min(chunk.length, limit - head.length);
+      if (n) head = Buffer.concat([head, chunk.subarray(0, n)]);
+      if (n < chunk.length) tail = Buffer.concat([tail, chunk.subarray(n)]).subarray(-limit);
+    },
+    text() {
+      if (size <= 2 * limit) return Buffer.concat([head, tail]).toString();
+      return head.toString() + '\n…[truncated]…\n' + tail.toString();
+    },
+  };
+}
+
 /** Runs a shell command in its own process group; the whole group is killed on timeout and on exit. */
 export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) {
   return new Promise((resolve) => {
     const startedAt = performance.now();
     const digest = crypto.createHash('sha256');
-    let stderr = '';
+    const stdout = witnessStream();
+    const stderr = witnessStream();
     let timedOut = false;
     let settled = false;
     let timer = null;
@@ -200,7 +276,8 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
         timedOut,
         durationMs: Math.round(performance.now() - startedAt),
         stdoutDigest: digest.digest('hex'),
-        stderr,
+        stdout: stdout.text(),
+        stderr: stderr.text(),
       });
     };
 
@@ -208,7 +285,7 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
     try {
       child = spawn(command, { cwd, env: sanitizedEnv(env), shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
     } catch (err) {
-      stderr = `spawn failed: ${err.message}`;
+      stderr.write(`spawn failed: ${err.message}`);
       finish(127);
       return;
     }
@@ -220,12 +297,13 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
     };
     let exitCode = null;
 
-    child.stdout.on('data', (chunk) => digest.update(chunk));
-    child.stderr.on('data', (chunk) => {
-      stderr = (stderr + chunk.toString('utf8')).slice(-8192);
+    child.stdout.on('data', chunk => {
+      digest.update(chunk);
+      stdout.write(chunk);
     });
+    child.stderr.on('data', stderr.write);
     child.on('error', (err) => {
-      stderr += `spawn failed: ${err.message}`;
+      stderr.write(`spawn failed: ${err.message}`);
       finish(127);
     });
     child.on('exit', (code, signal) => {
@@ -244,7 +322,7 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
     });
     timer = setTimeout(() => {
       timedOut = true;
-      stderr += `\n[kernel] probe timed out after ${timeoutMs}ms`;
+      stderr.write(`\n[kernel] probe timed out after ${timeoutMs}ms`);
       killGroup(child);
     }, timeoutMs);
   });
@@ -272,8 +350,9 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
   const repo = path.resolve(repoDir);
   const commit = await resolveCommit(repo, commitSha);
 
+  const deps = await dependencies(repo, commit.sha);
   let checkout = null;
-  const ensureCheckout = async () => (checkout ??= await materializeCommit(repo, commit.sha));
+  const ensureCheckout = async () => (checkout ??= await materializeCommit(repo, commit.sha, deps));
 
   try {
     let inputClosureHash;
@@ -291,8 +370,16 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
       }
     }
 
-    const envHash = Object.keys(env).length > 0 ? sha256(env) : 'default';
-    const evidenceKey = computeEvidenceKey({ probeId: p.id, command: p.command, inputClosureHash, envHash });
+    let envHash = Object.keys(env).length > 0 ? sha256(env) : 'default';
+    if (p.twinCassette) {
+      const cassette = path.resolve(repo, p.twinCassette);
+      env = { ...env, WARP_TWIN_CASSETTE: cassette };
+      envHash = sha256({ env, cassetteHash: sha256(await fs.promises.readFile(cassette)) });
+    }
+    const evidenceKey = computeEvidenceKey({
+      probeId: p.id, command: p.command, inputClosureHash, envHash,
+      cwd: p.cwd, timeoutMs: p.timeoutMs, dependencyDigest: deps.digest,
+    });
     // The store is the authority on quarantine: a stale probe object must not revive a flaky cache.
     const knownFlaky = p.flaky || store.getProbe(p.id)?.flaky === true;
     const cacheable = p.pure !== false && !knownFlaky;
@@ -322,14 +409,29 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
         store.markProbeFlaky(p.id, FLAKY_REASON);
         flakyQuarantined = true;
       }
+      // macOS may resolve /var to /private/var in diagnostics.
+      const realRoot = fs.realpathSync(root);
+      const paths = [treeDir, root, path.join(realRoot, 'tree'), realRoot].sort((a, b) => b.length - a.length);
+      const scrub = text => paths.reduce((s, dir) => s.replaceAll(dir, '<checkout>'), text);
+      const stderr = scrub(run.stderr);
+      const id = 'rcpt-' + crypto.randomUUID();
+      let witnessPath = null;
+      if (store.rootDir && (!passed || run.stdout || stderr)) {
+        witnessPath = path.resolve(store.rootDir, 'witness', id + '.log');
+        fs.mkdirSync(path.dirname(witnessPath), { recursive: true });
+        fs.writeFileSync(witnessPath, `[stdout]\n${scrub(run.stdout)}\n[stderr]\n${stderr}\n`, { mode: 0o600 });
+      }
       const receipt = store.mintAndStoreReceipt({
+        id,
+        witnessPath,
+        dependencyDigest: deps.digest,
         evidenceKey,
         commitSha: commit.sha,
         probeId: p.id,
         exitCode: run.exitCode,
         durationMs: run.durationMs,
         stdoutDigest: run.stdoutDigest,
-        stderrPreview: stderrPreview(run.stderr),
+        stderrPreview: stderrPreview(stderr),
         inputClosureHash,
         envHash,
       });
@@ -351,51 +453,75 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
  * Observe every required probe of a claim. Fail-closed: a required probe missing from the store,
  * or a claim that produced no receipt at all, is never green.
  */
-export async function evaluateClaimProbes({ store, repoDir, commitSha, claim, includeHoldout = true, computeClosureHashFn, env = {} }) {
+export async function evaluateClaimProbes({
+  store, repoDir, commitSha, claim, includeHoldout = true, requireComplete = false,
+  computeClosureHashFn, env = {}, jobs = 1, forceRun = false,
+}) {
   const missingProbeIds = [];
   const skippedFlakyIds = [];
   const visible = [];
   const holdout = [];
+  let hasHoldouts = false;
   for (const id of claim?.requiredProbeIds ?? []) {
     const probe = store.getProbe(id);
+    if (probe?.holdout) {
+      if (!includeHoldout) continue;
+      hasHoldouts = true;
+    }
     if (!probe) missingProbeIds.push(id);
-    else if (probe.flaky === true) skippedFlakyIds.push(id);
+    else if (probe.flaky) skippedFlakyIds.push(id);
     else (probe.holdout ? holdout : visible).push(probe);
   }
+
+  const probes = [...visible, ...holdout];
+  const results = [];
+  let next = 0;
+  async function worker() {
+    while (next < probes.length) {
+      const i = next++;
+      results[i] = await evaluateProbe({ store, repoDir, commitSha, probe: probes[i], computeClosureHashFn, env, forceRun });
+    }
+  }
+  const count = Math.min(probes.length, Math.max(1, Math.floor(jobs) || 1));
+  // Drain all active observations before the caller can close the store.
+  const workers = await Promise.allSettled(Array.from({ length: count }, worker));
+  const error = workers.find(w => w.status === 'rejected');
+  if (error) throw error.reason;
 
   const receipts = [];
   const failedProbeIds = [];
   let cacheHits = 0;
-  const runSet = async (probes) => {
-    let allPassed = true;
-    for (const probe of probes) {
-      const result = await evaluateProbe({ store, repoDir, commitSha, probe, computeClosureHashFn, env });
-      if (result.flakyQuarantined) {
-        // Quarantined during this very evaluation: its outcome is noise, neither green nor red.
-        skippedFlakyIds.push(probe.id);
-        continue;
-      }
-      receipts.push(result.receipt);
-      if (result.cacheHit) cacheHits++;
-      if (!result.receipt.passed) {
-        allPassed = false;
-        failedProbeIds.push(probe.id);
-      }
+  let holdoutCount = 0;
+  let visibleRed = false;
+  let holdoutRed = false;
+  for (const [i, { receipt, cacheHit, flakyQuarantined }] of results.entries()) {
+    const probe = probes[i];
+    if (flakyQuarantined) {
+      skippedFlakyIds.push(probe.id);
+      continue;
     }
-    return allPassed;
-  };
-
-  const visibleGreen = await runSet(visible);
-  const holdoutGreen = includeHoldout ? await runSet(holdout) : false;
-
-  const visiblePassed = visibleGreen && missingProbeIds.length === 0 && receipts.length > 0;
-  const holdoutPassed = includeHoldout && holdoutGreen;
+    receipts.push(receipt);
+    if (cacheHit) cacheHits++;
+    if (probe.holdout) holdoutCount++;
+    if (!receipt.passed) {
+      failedProbeIds.push(probe.id);
+      if (probe.holdout) holdoutRed = true;
+      else visibleRed = true;
+    }
+  }
+  const complete = !missingProbeIds.length && !skippedFlakyIds.length && receipts.length > 0;
+  const unknown = missingProbeIds.length || !receipts.length || (hasHoldouts && !holdoutCount)
+    || (requireComplete && !complete);
+  const outcome = unknown ? 'UNKNOWN' : failedProbeIds.length ? 'FAIL' : 'PASS';
+  const visiblePassed = !visibleRed && !missingProbeIds.length && receipts.length > 0;
   return {
-    passed: visiblePassed && (!includeHoldout || holdoutPassed),
+    passed: outcome === 'PASS',
+    complete,
+    outcome,
     visiblePassed,
-    holdoutPassed,
+    holdoutPassed: includeHoldout && !holdoutRed && (!hasHoldouts || holdoutCount > 0),
     holdoutEvaluated: includeHoldout,
-    overfitDetected: visiblePassed && includeHoldout && !holdoutPassed,
+    overfitDetected: visiblePassed && holdoutRed,
     receipts,
     cacheHits,
     failedProbeIds,
@@ -412,7 +538,8 @@ function dedupKey(probe) {
  * Zero Prose Veto: a challenge blocks only through an executable probe that is reproducibly red on
  * the candidate commit. Everything else is recorded as a NOTE (or DEDUP) and never stops a claim.
  */
-export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSha, challenge, computeClosureHashFn }) {
+export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSha, challenge,
+  siblingCandidateShas = [], computeClosureHashFn, requireGreenWitness = false }) {
   let norm;
   try {
     norm = normalizeChallenge(challenge);
@@ -427,11 +554,13 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
     return { disposition: 'NOTE', reason: 'prose-only-no-executable-probe' };
   }
 
+  candidateSha = (await resolveCommit(path.resolve(repoDir), candidateSha)).sha;
+  norm.candidateSha = candidateSha;
   const key = dedupKey(norm.probe);
   // Only a challenge that actually ran the command counts; a DEDUP record never executed anything.
   const duplicate = store
     .listChallenges(norm.claimId)
-    .find((c) => c.id !== norm.id && c.disposition !== 'DEDUP' && c.probe && dedupKey(c.probe) === key);
+    .find((c) => c.candidateSha === candidateSha && c.id !== norm.id && c.disposition !== 'DEDUP' && c.probe && dedupKey(c.probe) === key);
   if (duplicate) {
     store.putChallenge(norm, 'DEDUP');
     return { disposition: 'DEDUP', reason: 'duplicate-probe-command', duplicateOf: duplicate.id };
@@ -478,14 +607,27 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
     return { disposition: 'NOTE', receipt, reason: 'probe-passes-on-candidate' };
   }
 
-  if (!registered) store.putProbe(probe);
-  store.putChallenge(norm, 'BLOCK');
   const verdict = { disposition: 'BLOCK', receipt, reason: 'reproducible-red-probe-on-candidate', probeId: probe.id };
   if (baseSha) {
-    // Informational only: tells the repairer whether the candidate broke this or never satisfied it.
     const base = await evaluateProbe({ store, repoDir, commitSha: baseSha, probe, computeClosureHashFn });
-    verdict.basePassed = base.receipt.passed;
-    verdict.regression = base.receipt.passed === true;
+    verdict.basePassed = base.receipt.passed && !base.flakyQuarantined;
+    verdict.regression = verdict.basePassed;
   }
+  verdict.siblingPassed = false;
+  for (const commitSha of new Set(siblingCandidateShas)) {
+    if (commitSha === candidateSha) continue;
+    const sibling = await evaluateProbe({ store, repoDir, commitSha, probe, computeClosureHashFn });
+    if (sibling.receipt.passed && !sibling.flakyQuarantined) {
+      verdict.siblingPassed = true;
+      break;
+    }
+  }
+  verdict.greenWitness = Boolean(verdict.basePassed || verdict.siblingPassed);
+  if (requireGreenWitness && !verdict.greenWitness) {
+    store.putChallenge(norm, 'NOTE');
+    return { ...verdict, disposition: 'NOTE', reason: 'unwitnessed-red-probe' };
+  }
+  if (!registered) store.putProbe(probe);
+  store.putChallenge(norm, 'BLOCK');
   return verdict;
 }

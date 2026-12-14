@@ -42,16 +42,16 @@ self-loop matrix --json
 
 ### Step 4A · Mode 1 — Coordinator + Parallel Subagents (Paseo / Claude Code / Codex / Antigravity)
 For each cluster representative (in isolated `git worktree`s off `HEAD`):
-1. Generate the prompt-cacheable context pack (automatically hides holdout probes from builders):
+1. Generate the prompt-cacheable context pack (automatically hides holdout probes and optionally writes `.warp-selfcheck.json` manifest):
    ```bash
-   self-loop pack --claim BUG-01 --role builder
+   self-loop pack --claim BUG-01 --role builder --manifest
    ```
-2. Have the builder subagent fix the root cause in its isolated detached worktree and commit (`<fixSha>`).
-3. Admit into the **Candidate Train** (runs clean-checkout verification, `0`-retest OCC fast-merge onto `refs/warp/candidate`, and **automatically sweeps & closes collateral sibling bugs** fixed by the same root cause):
+2. Have the builder subagent fix the root cause in its isolated detached worktree, run dirty-tree verification (`self-loop selfcheck --claim BUG-01` — snapshots edits via a private Git index without mutating `.git/index` or exposing holdouts), and commit (`<fixSha>`).
+3. Admit into the **Candidate Train** (merge-first `baseCommit..headCommit` multi-commit integration, clean-checkout verification, transactional `admissions` journal, and cluster collateral sweep — textual rebase conflicts never deduct semantic `repairBudgetRemaining`):
    ```bash
-   self-loop admit --claim BUG-01 --commit <fixSha> --json
+   self-loop admit --claim BUG-01 --base <baseSha> --commit <fixSha> --json
    ```
-4. Promote all proven changes to **`Verified Head`** and update your target branch (`ddmin` automatically isolates any single culprit or `A+B` combinational conflict without stalling healthy fixes):
+4. Certify all standing `MOOT + PROVEN + LANDED` obligations at the exact `candidateHead` SHA and promote to **`Verified Head`** ($O(\log N)$ ordered journal prefix bisection automatically evicts any regressed change and reconciles `refs/warp/candidate` while promoting healthy survivors via CAS):
    ```bash
    self-loop promote --verify-cmd "<full-build-or-e2e-cmd>" --target dev --json
    ```
@@ -62,7 +62,10 @@ When `codex` or `claude` CLI is authenticated on the host, let the kernel manage
 self-loop run --concurrency 6 --target dev
 ```
 
-## 3. Fast Diagnostics & Hygiene
-- `self-loop status` — Live scoreboard (`Verified/Candidate Heads`, `Tokens/Claim`, `Collateral Tasks Saved`, `Quarantined`).
+## 3. Fast Diagnostics, Mutation Strength & Boundary Twins
+- `self-loop selfcheck --claim <ID>` — Run visible probes against uncommitted worktree edits via a private Git index.
+- `self-loop strength --claim <ID> [--max-mutants 12]` — Measure changed-cone JS/TS mutation kill rate and zero-rent probes.
+- `self-loop twin <record|replay|drift> --cassette <path> ...` — Record, replay, and drift-check process/HTTP boundary twins.
+- `self-loop status` — Live scoreboard (`Verified (LANDED)` vs `Candidate (PROVEN)`, `Tokens/Claim`, `Collateral Tasks Saved`, `Contested/Quarantined`).
 - `self-loop check` — `< 50ms` forward-layer architectural DAG check with 1-line fix hints.
 - `self-loop debt` — `< 15ms` whole-repo harvester for `shortcut:` and `lubricate:` tags.

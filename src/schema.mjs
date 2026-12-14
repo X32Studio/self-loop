@@ -4,7 +4,7 @@ export const DECISION_KINDS = new Set(['goal', 'non-goal', 'invariant', 'journey
 export const DECISION_TIERS = new Set(['owner_directive', 'approved_principle', 'derived_policy', 'hypothesis']);
 export const DECISION_STATUSES = new Set(['live', 'assumed', 'superseded']);
 export const PROBE_SURFACES = new Set(['cli', 'http', 'ui', 'lib', 'corpus', 'static']);
-export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT']);
+export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT', 'CONTESTED']);
 export const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
 export const KERNEL_MINT = Symbol.for('self-loop-v3.kernel-mint');
 
@@ -20,11 +20,13 @@ export function sha256(input) {
   return crypto.createHash('sha256').update(buf).digest('hex');
 }
 
-export function computeEvidenceKey({ probeId, command, inputClosureHash, envHash = 'default' }) {
+export function computeEvidenceKey({
+  probeId, command, inputClosureHash, envHash = 'default', cwd = '.', timeoutMs = 30_000, dependencyDigest = 'none',
+}) {
   assertNonEmpty(probeId, 'probeId');
   assertNonEmpty(command, 'command');
   assertNonEmpty(inputClosureHash, 'inputClosureHash');
-  return sha256({ v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash });
+  return sha256({ v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash, cwd, timeoutMs, dependencyDigest });
 }
 
 export function computeIssueKey({ claimId, rootCauseCluster }) {
@@ -107,6 +109,7 @@ export function normalizeProbe(input) {
     holdout: Boolean(input.holdout),
     flaky: Boolean(input.flaky),
     timeoutMs,
+    twinCassette: input.twinCassette ? String(input.twinCassette).trim() : null,
   };
 }
 
@@ -128,6 +131,9 @@ export function normalizeClaim(input) {
     requiredProbeIds: cleanArray(input.requiredProbeIds),
     scope: cleanArray(input.scope),
     risk,
+    declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
+    lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,
+    lastFailureSummary: typeof input.lastFailureSummary === 'string' ? input.lastFailureSummary.slice(0, 2000) : null,
     riskBreakdown: input.riskBreakdown && typeof input.riskBreakdown === 'object' ? { ...input.riskBreakdown } : {},
     state,
     rootCauseCluster: input.rootCauseCluster ? String(input.rootCauseCluster).trim() : null,
@@ -189,6 +195,8 @@ export function normalizeReceipt(input, mintToken) {
     stderrPreview: typeof input.stderrPreview === 'string' ? input.stderrPreview.slice(0, 500) : '',
     inputClosureHash: assertNonEmpty(input.inputClosureHash ?? 'untracked', 'receipt.inputClosureHash'),
     envHash: input.envHash ? String(input.envHash).trim() : 'default',
+    witnessPath: input.witnessPath ? String(input.witnessPath).trim() : null,
+    dependencyDigest: input.dependencyDigest ? String(input.dependencyDigest).trim() : 'none',
     observedAt: input.observedAt ?? new Date().toISOString(),
   };
 }
@@ -209,6 +217,7 @@ export function normalizeChallenge(input) {
     claimId,
     proberVendor,
     proberModel,
+    candidateSha: input.candidateSha ?? null,
     probe,
     notes: typeof input.notes === 'string' ? input.notes.trim().slice(0, 2000) : '',
     createdAt: input.createdAt ?? new Date().toISOString(),

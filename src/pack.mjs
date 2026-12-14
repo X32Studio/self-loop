@@ -13,6 +13,15 @@ const TIER_RANK = { owner_directive: 0, approved_principle: 1, derived_policy: 2
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const MAX_CONE_FILES = 200;
 const MIN_SNIPPET_CHARS = 120;
+const WITNESS_HEAD_CHARS = 800;
+const WITNESS_TAIL_CHARS = 1600;
+const HOLDOUT_WITNESS_NOTICE = 'A hidden holdout probe of this behavior is red while the visible probes are green. '
+  + 'Its output is withheld: implement the behavior, not the visible cases.';
+
+// How the kernel itself words a holdout verdict (scheduler and CLI); such a summary is never shown as is.
+const HOLDOUT_VERDICT = /^\s*(?:OVERFIT_DETECTED\b|Holdout failed\b)/i;
+
+export const SELFCHECK_MANIFEST_FILENAME = '.warp-selfcheck.json';
 
 export function estimateTokens(text) {
   return Math.ceil(String(text).length / 4);
@@ -141,7 +150,75 @@ function renderSnippets(repoDir, files, charBudget) {
   return { blocks, coneFiles, omittedFiles };
 }
 
-export function compileContextPack({ store, repoDir, claim, role = 'builder', tokenBudget = 3000, coneFiles = null }) {
+function clipWitness(text) {
+  const body = String(text).replace(/\r\n/g, '\n').trim();
+  if (body.length <= WITNESS_HEAD_CHARS + WITNESS_TAIL_CHARS) return body;
+  const omitted = body.length - WITNESS_HEAD_CHARS - WITNESS_TAIL_CHARS;
+  return `${body.slice(0, WITNESS_HEAD_CHARS)}\n... [${omitted} characters omitted] ...\n${body.slice(-WITNESS_TAIL_CHARS)}`;
+}
+
+// A witness file is read only from inside the kernel state directory, never from a path a claim invents.
+function readWitnessFile(store, repoDir, witnessPath) {
+  const root = store?.rootDir ? path.resolve(store.rootDir) : null;
+  if (!root || !witnessPath) return '';
+  const candidates = path.isAbsolute(witnessPath)
+    ? [witnessPath]
+    : [path.resolve(root, witnessPath), path.resolve(root, '..', witnessPath), path.resolve(repoDir ?? '.', witnessPath)];
+  for (const file of candidates) {
+    const rel = path.relative(root, file);
+    if (rel === '' || rel.startsWith('..') || path.isAbsolute(rel)) continue;
+    try {
+      return fs.readFileSync(file, 'utf8');
+    } catch {
+      // try the next base directory
+    }
+  }
+  return '';
+}
+
+/**
+ * The newest failure a builder should repair against. An explicit `failureWitness` wins; otherwise
+ * the claim's own record (`lastFailureSummary`, `lastWitnessPath`) is used. A role that may not see
+ * holdouts never gets a text that names a holdout probe (by id or command) or reports a holdout
+ * verdict: the whole text is replaced by a fixed notice, because its output describes the hidden case.
+ */
+function resolveFailureWitness({ store, repoDir, claim, failureWitness, holdoutCleared }) {
+  const parts = typeof failureWitness === 'string' && failureWitness.trim() !== ''
+    ? [failureWitness]
+    : [claim.lastFailureSummary, readWitnessFile(store, repoDir, claim.lastWitnessPath)];
+  const texts = parts.filter((part) => typeof part === 'string' && part.trim() !== '');
+  if (texts.length === 0) return '';
+  if (holdoutCleared) return clipWitness(texts.join('\n'));
+
+  const holdouts = (claim.requiredProbeIds ?? []).map((id) => store.getProbe(id)).filter((probe) => probe?.holdout);
+  const namesHoldout = (text) => HOLDOUT_VERDICT.test(text) || holdouts.some((probe) =>
+    text.includes(probe.command)
+    || new RegExp(`(?<![\\w.-])${probe.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w.-])`).test(text));
+  const shown = texts.filter((text) => !namesHoldout(text));
+  if (shown.length < texts.length) shown.unshift(HOLDOUT_WITNESS_NOTICE);
+  return clipWitness(shown.join('\n'));
+}
+
+/**
+ * Writes the probes a builder may run itself into its worktree, so `self-loop selfcheck` works
+ * there without the kernel store. Holdout and flaky probes are dropped here as well as by callers.
+ */
+export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [] } = {}) {
+  if (!claim || typeof claim.id !== 'string') throw new TypeError('writeSelfcheckManifest requires a claim');
+  const probes = visibleProbes.filter((p) => p && p.holdout !== true && p.flaky !== true);
+  const manifest = {
+    v: 1,
+    kind: 'warp-selfcheck',
+    claimId: claim.id,
+    claim: { id: claim.id, title: claim.title ?? claim.id, requiredProbeIds: probes.map((p) => p.id) },
+    visibleProbes: probes,
+  };
+  const file = path.join(wtDir, SELFCHECK_MANIFEST_FILENAME);
+  fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return file;
+}
+
+export function compileContextPack({ store, repoDir, claim, role = 'builder', tokenBudget = 3000, coneFiles = null, failureWitness = null }) {
   if (!claim || typeof claim.id !== 'string') throw new TypeError('compileContextPack requires a claim');
   const claimScope = [...new Set((claim.scope ?? []).map(String))];
   const unscoped = claimScope.length === 0;
@@ -180,10 +257,15 @@ export function compileContextPack({ store, repoDir, claim, role = 'builder', to
   if (!holdoutCleared) {
     head.push('The Kernel may also run hidden holdout probes of the same behavior: implement the behavior, not these literal cases.');
   }
+  const witness = resolveFailureWitness({ store, repoDir, claim, failureWitness, holdoutCleared });
+  if (witness) {
+    head.push('', '## Latest Failure Witness', 'The last attempt at this claim was rejected with:', '```', witness, '```');
+  }
   const foot = [
     '',
     '## Self-check',
-    `Run \`warp check --claim ${claim.id}\` before you report done. Only Kernel receipts from a clean checkout of your commit count as green.`,
+    `Run \`self-loop selfcheck --claim ${claim.id}\` before you report done: it runs the probes listed above on your working tree. Only Kernel receipts from a clean checkout of your commit count as green.`,
+    `(This replaces the v3.0 instruction \`warp check --claim ${claim.id}\`, which only checked import layers and never ran a probe.)`,
     '',
   ];
 
@@ -215,5 +297,6 @@ export function compileContextPack({ store, repoDir, claim, role = 'builder', to
     role: roleName,
     coneFiles: included,
     omittedFiles,
+    failureWitness: witness,
   };
 }

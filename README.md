@@ -3,15 +3,15 @@
 **Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering**
 
 [![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-28%2F28%20passing%20(2.3s)-34D399.svg)](./test)
+[![Tests](https://img.shields.io/badge/Tests-69%2F69%20passing-34D399.svg)](./test)
 [![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
-[![Kernel LOC](https://img.shields.io/badge/kernel-4%2C100%20LOC-0D1117.svg)](./src)
+[![Kernel LOC](https://img.shields.io/badge/kernel-5%2C739%20LOC-0D1117.svg)](./src)
 
 Most multi-agent coding frameworks automate **human bureaucracy** — stage gates, role handoffs, markdown plans, and prose review loops. Once code generation drops near zero cost, throughput and reliability are governed by **verification bandwidth**, **root-cause deduplication**, and **semantic merge safety**, not by how many reviewers argue over a diff.
 
-**Self-Loop v3 (Warp Kernel)** replaces ceremonial agent pipelines with a **4,100-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**.
+**Self-Loop v3.1 (Warp Kernel)** replaces ceremonial agent pipelines with a **5,739-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**.
 
 <p align="center">
   <img src="./assets/architecture-hero.svg" alt="Self-Loop v3 (Warp Kernel) vs Traditional Multi-Agent Swarm" width="100%" />
@@ -28,8 +28,8 @@ Requires **Node.js >= 22.5** (uses built-in `node:sqlite` and `node:test`) and *
 ```bash
 git clone https://github.com/X32Studio/self-loop.git
 cd self-loop
-npm test            # Runs all 28 kernel & 25-ticket replay tests (~2.3s)
-npm run benchmark   # Replays the 25-ticket Failure Matrix + OCC + ddmin suite
+npm test            # Runs all 69 kernel, liveness, arena & replay tests (~5.5s)
+npm run benchmark   # Replays the 25-ticket Failure Matrix + OCC + Merge Train suite (~2.3s)
 ./bin/self-loop check --repo .
 ```
 
@@ -40,12 +40,12 @@ Installs to `~/.warp-loop`, symlinks `self-loop` (and alias `warp`) into `~/.loc
 **Trust guarantee:** By default, `install.sh` **never** modifies `~/.claude/settings.json` or `~/.gemini/config/hooks.json`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.0.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.1.0/install.sh | bash
 ```
 
 > **Upgrading from Self-Loop `v0.9.x`?** Pass `--migrate-v09` to back up (`.v09.bak`) and disarm legacy `v0.9` blocking hooks (`lead-guard.mjs` / `word-gate.mjs`):
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.0.0/install.sh | bash -s -- --migrate-v09
+> curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.1.0/install.sh | bash -s -- --migrate-v09
 > ```
 > Looking for legacy `v0.9.21`? It remains archived on branch [`v0.9`](https://github.com/X32Studio/self-loop/tree/v0.9).
 
@@ -55,20 +55,20 @@ curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.0.0/install.
 
 ---
 
-## Measured `v0.9.21` vs. `v3.0.0` Comparison (Zero Hype, 100% Reproducible)
+## Measured `v0.9.21` vs. `v3.1.0` Comparison (Zero Hype, 100% Reproducible)
 
-Every figure below can be verified locally in `< 5 seconds`:
+Every figure below can be verified locally in `< 6 seconds`:
 
-| Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.0.0` (Warp Kernel) | How to Verify Locally |
+| Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.1.0` (Warp Kernel) | How to Verify Locally |
 | :--- | :--- | :--- | :--- |
-| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`4,100` LOC** (`4,080` in `15` `src/*.mjs` + `20` in `bin/*`) — **`87.5%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
+| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`5,739` LOC** (`5,719` in `15` `src/*.mjs` + `20` in `bin/*`) — **`82.5%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
 | **Runtime Dependencies** | `0` npm deps + global JSONL hook chain | **`0` npm deps** (`node:sqlite` WAL + Git plumbing) | `cat package.json` |
 | **Agent Calls (25-Ticket Batch)** | `~75+` serial stage calls (`Frame -> Actor -> Critic -> Judge`) | **`10` agent calls (`-86.7%`)** via `MOOT` skip + root-cause clustering | `npm run benchmark` |
 | **Redundant Symptom Builds** | `25` separate loops for `25` bug tickets | **`4` `MOOT` (`0` tokens) + `15 -> 3` clusters (`12` redundant builds canceled)** | `npm run benchmark` |
-| **Disjoint Parallel Merge** | Full wave re-test / serial rebase | **`0`-retest OCC fast-land** when read/write cones do not intersect | `node --test test/execution-train.test.mjs` |
-| **Cross-File `A+B` Conflict** | Stalls entire wave behind manual bisect | **`ddmin` isolates `{24, 25}` to `QUARANTINE`; promotes all `19` healthy fixes** | `npm run benchmark` |
-| **Prose Review Nitpicking** | Multi-round text Critic / Judge loop | **`0` prose blocks** (no free-text blocker field; `budget = 1` monotonic cap) | `node --test test/oracle-intent.test.mjs` |
-| **Full Verification Suite** | Multi-minute JSONL + shell suite | **`~2.3s` for `28/28` kernel & replay tests** | `npm test` |
+| **Parallel Merge & Multi-Commit** | Historical write locks + serial rebase | **Merge-first `base..head` admission; textual conflicts cost `0` repair budget** | `node --test test/v31-train-liveness-arena.test.mjs` |
+| **Stacked Train Fault Isolation** | Manual bisect stalls entire wave | **$O(\log N)$ ordered journal prefix bisection + `ddmin` (`8` runs on 38-commit stacked chain)** | `node --test test/v31-train-liveness-arena.test.mjs` |
+| **Adversarial Veto & Arena** | Multi-round text Critic / Judge loop | **Green-witness falsifiable veto (`0` hallucinated `exit 1` blocks) + `T2` mutation kill-rate tie-break** | `node --test test/v31-train-liveness-arena.test.mjs` |
+| **Full Verification Suite** | Multi-minute JSONL + shell suite | **`~2.3s` (25-ticket benchmark) · `~5.5s` (`69/69` full kernel & liveness suite)** | `npm test` |
 
 ---
 
@@ -132,7 +132,7 @@ self-loop run --concurrency 6 --target main
 
 ---
 
-## Strict 4-Layer Architecture (`4,100` LOC · `WARP CHECK: CLEAN`)
+## Strict 4-Layer Architecture (`5,739` LOC · `WARP CHECK: CLEAN`)
 
 Enforced in `< 50ms` via `./bin/self-loop check --repo .` (strict forward-only DAG `L0 -> L1 -> L2 -> L3`, zero circular or upward imports):
 

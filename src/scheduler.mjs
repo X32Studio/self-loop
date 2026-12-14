@@ -1,7 +1,21 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { sha256, computeEvidenceKey } from './schema.mjs';
+import { sha256 } from './schema.mjs';
 import { scoreRisk } from './risk.mjs';
+import { measureMutationStrength } from './strength.mjs';
+import { admitToCandidateTrain, advanceVerifiedTrain } from './train.mjs';
 import { selectWinningCandidate } from './runners.mjs';
+
+const DEFAULT_LEASE_TTL_MS = 45 * 60_000;
+const DEFAULT_FREE_RETRIES = 3;
+const MUTABLE_SOURCE = /\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/;
+const TEST_SOURCE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/;
+const WORKER_ID = /^warp:(.+):(\d+):[0-9a-z]+$/;
+const OVERFIT_WITNESS = 'OVERFIT_DETECTED: a hidden holdout probe is red while every visible probe is green';
+
+const processWorkerId = `warp:${os.hostname()}:${process.pid}:${Math.random().toString(36).slice(2, 8)}`;
 
 function resolveHeadSha(repoDir, store) {
   const frontier = store.getFrontier();
@@ -29,6 +43,115 @@ function fallbackCompilePack({ store, claim, role }) {
   };
 }
 
+function processAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err.code === 'EPERM';
+  }
+}
+
+/**
+ * Crash recovery, run before anything is scheduled. A worker that died on this host can neither
+ * renew nor release its leases, so they are released now instead of after their TTL; then expired
+ * leases are reaped and every claim left RACING with nobody working on it goes back to ARMED.
+ */
+function recoverCrashedWork(store, nowMs = Date.now()) {
+  for (const lease of store.listActiveLeases(nowMs)) {
+    const match = WORKER_ID.exec(lease.workerId);
+    if (!match || match[1] !== os.hostname() || Number(match[2]) === process.pid) continue;
+    if (!processAlive(Number(match[2]))) store.releaseLease(lease.resourceId, lease.workerId, lease.generation);
+  }
+  store.reapExpiredLeases(nowMs);
+  return store.reapOrphanedRacingClaims(nowMs);
+}
+
+async function mapLimit(items, limit, fn) {
+  const results = new Array(items.length);
+  let next = 0;
+  const worker = async () => {
+    for (let i = next++; i < items.length; i = next++) results[i] = await fn(items[i], i);
+  };
+  await Promise.all(Array.from({ length: Math.max(1, Math.min(Number(limit) || 1, items.length)) }, worker));
+  return results;
+}
+
+const failedIdsOf = (ev) => ev?.failedProbeIds ?? (ev?.receipts ?? []).filter((r) => r && r.passed === false).map((r) => r.probeId);
+// A three-valued oracle may answer UNKNOWN (missing or flaky probe): that is not a red probe.
+const isUnknown = (ev) => ev?.outcome === 'UNKNOWN';
+
+/** What the next builder is told. A holdout probe is never named and its output never quoted. */
+function describeFailure(store, ev) {
+  const failed = (ev?.receipts ?? []).filter((r) => r && r.passed === false);
+  const visible = failed.find((r) => !store.getProbe(r.probeId)?.holdout);
+  if (!visible) {
+    return failed.length > 0 || ev?.overfitDetected
+      ? { summary: OVERFIT_WITNESS, witnessPath: null }
+      : { summary: 'Candidate did not pass the required probes', witnessPath: null };
+  }
+  return {
+    summary: `Probe ${visible.probeId ?? 'unknown'} failed (exit ${visible.exitCode}): ${visible.stderrPreview ?? ''}`,
+    witnessPath: visible.witnessPath ?? null,
+  };
+}
+
+function changedLinesOf(repoDir, baseSha, headSha, file) {
+  const diff = execFileSync('git', ['diff', '-U0', '--no-renames', baseSha, headSha, '--', file], { cwd: repoDir, encoding: 'utf8' });
+  const lines = [];
+  for (const hunk of diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const start = Number(hunk[1]);
+    const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
+    for (let line = start; line < start + count; line++) lines.push(line);
+  }
+  return lines;
+}
+
+/**
+ * Arena tie-break: how much of the code a candidate wrote do the claim's probes actually pin down?
+ * Each passing candidate is exported to a scratch directory and single-site mutants of the lines
+ * it changed are run against the probes. Returns Map(changeId -> killRate), or an empty map when
+ * any candidate cannot be measured (a rate is only comparable if every candidate has one).
+ */
+async function measureArenaKillRates({ repoDir, store, claim, candidates, maxMutants, runShellCommandFn }) {
+  const probes = claim.requiredProbeIds.map((id) => store.getProbe(id)).filter((p) => p && p.flaky !== true);
+  const rates = new Map();
+  if (probes.length === 0) return rates;
+  // Probes run the way the Kernel runs them (same shell runner, same boundary twin) when it is wired in.
+  const runProbeCmdFn = runShellCommandFn
+    ? ({ probe, cwd, timeoutMs }) => runShellCommandFn({
+        command: probe.command,
+        cwd,
+        timeoutMs,
+        env: probe.twinCassette ? { WARP_TWIN_CASSETTE: path.resolve(repoDir, probe.twinCassette) } : {},
+      })
+    : undefined;
+  for (const cand of candidates) {
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-arena-'));
+    try {
+      execFileSync('sh', ['-c', 'git archive "$1" | tar -x -C "$2"', 'sh', cand.headCommit, workDir], { cwd: repoDir, stdio: 'ignore' });
+      for (const dep of ['node_modules', '.venv']) {
+        const src = path.join(repoDir, dep);
+        const dst = path.join(workDir, dep);
+        if (fs.existsSync(src) && !fs.existsSync(dst)) fs.symlinkSync(src, dst, 'dir');
+      }
+      const targetFiles = (cand.writes ?? [])
+        .filter((file) => MUTABLE_SOURCE.test(file) && !TEST_SOURCE.test(file) && fs.existsSync(path.join(workDir, file)));
+      if (targetFiles.length === 0) return new Map();
+      const changedLines = Object.fromEntries(targetFiles.map((file) => [file, changedLinesOf(repoDir, cand.baseCommit, cand.headCommit, file)]));
+      const run = (lines) => measureMutationStrength({ workDir, targetFiles, probes, runProbeCmdFn, maxMutants, changedLines: lines, computeZeroRent: false });
+      let strength = await run(changedLines);
+      // Nothing mutable on the changed lines (a deletion, a constant): price the whole files instead.
+      if (strength.total === 0) strength = await run(null);
+      if (strength.total === 0) return new Map();
+      rates.set(cand.id, strength.killRate);
+    } finally {
+      fs.rmSync(workDir, { recursive: true, force: true });
+    }
+  }
+  return rates;
+}
+
 export async function runKernelTick({
   store,
   repoDir,
@@ -37,33 +160,56 @@ export async function runKernelTick({
   hooks = {},
   config = {},
 }) {
-  const baseSha = resolveHeadSha(repoDir, store);
   const evaluateProbeFn = hooks.evaluateProbe;
   const evaluateClaimProbesFn = hooks.evaluateClaimProbes;
   const adjudicateChallengeFn = hooks.adjudicateChallenge;
   const compileContextPackFn = hooks.compileContextPack ?? fallbackCompilePack;
   const buildFailureMatrixFn = hooks.buildFailureMatrix;
   const sweepCollateralFixesFn = hooks.sweepCollateralFixes;
-  const admitToCandidateTrainFn = hooks.admitToCandidateTrain;
-  const advanceVerifiedTrainFn = hooks.advanceVerifiedTrain;
+  const checkClaimSatisfiedFn = hooks.checkClaimSatisfied;
+  const admitToCandidateTrainFn = hooks.admitToCandidateTrain ?? admitToCandidateTrain;
+  const advanceVerifiedTrainFn = hooks.advanceVerifiedTrain ?? advanceVerifiedTrain;
+
+  const workerId = config.workerId ?? processWorkerId;
+  const leaseTtlMs = config.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
+  const jobs = config.jobs ?? 1;
+  const failureWitnessMap = config.failureWitnessMap ?? new Map();
+  // Per-run memory: how many free (rebase / infra) retries a claim has had, which claims are parked
+  // for this run, and the candidate head at which a claim was last seen red.
+  const run = config.runState ?? { freeRetries: new Map(), parked: new Set(), redAt: new Map() };
+  const maxFreeRetries = config.maxFreeRetries ?? DEFAULT_FREE_RETRIES;
+
+  const reaped = recoverCrashedWork(store);
+  const baseSha = resolveHeadSha(repoDir, store);
 
   const summary = {
     baseSha,
+    reaped,
     mooted: [],
     clustered: 0,
+    satisfiedBeforeDispatch: [],
     executed: [],
     proven: [],
     collateralSaved: [],
     repairScheduled: [],
     quarantined: [],
+    contested: [],
+    infraRetried: [],
+    rebaseRetried: [],
+    parked: [],
+    arena: [],
     promotedToVerified: [],
+    deferredRebase: [],
   };
+
+  const observe = (claim, commitSha) => evaluateClaimProbesFn({ store, repoDir, commitSha, claim, includeHoldout: true });
 
   // Phase 1: Observe OPEN claims on baseSha -> MOOT already-satisfied claims (0 LLM tokens!) & cluster failures
   const openClaims = store.listClaims({ state: 'OPEN' });
+  const armedThisTick = new Set(openClaims.map((c) => c.id));
   if (openClaims.length > 0) {
     if (buildFailureMatrixFn && evaluateProbeFn) {
-      const fm = await buildFailureMatrixFn({ store, repoDir, baseSha, claims: openClaims, evaluateProbeFn });
+      const fm = await buildFailureMatrixFn({ store, repoDir, baseSha, claims: openClaims, evaluateProbeFn, jobs });
       summary.mooted.push(...(fm.alreadySatisfiedClaimIds ?? []));
       summary.clustered = fm.clusters?.length ?? 0;
       for (const c of openClaims) {
@@ -72,7 +218,7 @@ export async function runKernelTick({
       }
     } else if (evaluateClaimProbesFn) {
       for (const c of openClaims) {
-        const pre = await evaluateClaimProbesFn({ store, repoDir, commitSha: baseSha, claim: c, includeHoldout: true });
+        const pre = await observe(c, baseSha);
         if (pre.passed) {
           store.transitionClaim(c.id, 'MOOT');
           summary.mooted.push(c.id);
@@ -85,275 +231,494 @@ export async function runKernelTick({
     }
   }
 
-  // Phase 2: Select ready ARMED / REPAIR claims (at most 1 representative per rootCauseCluster to eliminate duplicate work!)
-  const actionable = [
+  const listActionable = () => [
     ...store.listClaims({ state: 'REPAIR' }),
     ...store.listClaims({ state: 'ARMED' }),
-  ];
+  ].filter((c) => !run.parked.has(c.id));
+
+  // Phase 1b: Check before dispatch. A claim carried over from an earlier tick may already be green on
+  // the current candidate head because another claim's change fixed it: prove it with 0 agent calls.
+  if (checkClaimSatisfiedFn ? evaluateProbeFn : evaluateClaimProbesFn) {
+    const carried = listActionable().filter((c) => !armedThisTick.has(c.id) && run.redAt.get(c.id) !== baseSha && c.requiredProbeIds.length > 0);
+    const lastAdmission = store.listAdmissions().at(-1);
+    await mapLimit(carried, jobs, async (claim) => {
+      const green = checkClaimSatisfiedFn
+        ? await checkClaimSatisfiedFn({ store, repoDir, candidateSha: baseSha, claim, evaluateProbeFn })
+        : (await observe(claim, baseSha)).passed === true;
+      if (!green) {
+        run.redAt.set(claim.id, baseSha);
+        return;
+      }
+      const fresh = store.getClaim(claim.id);
+      if (!fresh || !['ARMED', 'REPAIR'].includes(fresh.state)) return;
+      // Credit the change that did the work: the cluster's own fix if there is one, else the newest admission.
+      const sibling = fresh.rootCauseCluster
+        ? store.listClaims({ cluster: fresh.rootCauseCluster }).flatMap((c) => store.listChangesForClaim(c.id)).at(-1)
+        : null;
+      const savedBy = sibling ?? (lastAdmission ? store.getChange(lastAdmission.changeId) : null);
+      store.tx(() => {
+        store.transitionClaim(claim.id, 'PROVEN');
+        store.recordDuplicateSaved(claim.id, savedBy?.id ?? 'candidate-head', savedBy?.tokensUsed ?? 0);
+      });
+      summary.satisfiedBeforeDispatch.push(claim.id);
+      summary.collateralSaved.push(claim.id);
+    });
+  }
+
+  // Phase 2: Select ready ARMED / REPAIR claims (at most 1 representative per rootCauseCluster to eliminate duplicate work!)
   const seenClusters = new Set();
   const maxConcurrency = config.maxConcurrency ?? 6;
   const selected = [];
-  for (const c of actionable) {
+  for (const c of listActionable()) {
     if (selected.length >= maxConcurrency) break;
     if (c.rootCauseCluster) {
       if (seenClusters.has(c.rootCauseCluster)) continue;
       seenClusters.add(c.rootCauseCluster);
     }
-    selected.push(c);
+    // One worker per claim: a second coordinator on the same store skips what this one holds.
+    const lease = store.acquireLease({ resourceId: `claim:${c.id}`, workerId, ttlMs: leaseTtlMs });
+    if (!lease) continue;
+    selected.push({ claim: c, lease });
   }
 
   const newlyAdmittedChanges = [];
-  const failureWitnessMap = config.failureWitnessMap ?? new Map();
+  const releaseLease = (lease) => store.releaseLease(lease.resourceId, lease.workerId, lease.generation);
+  const holdsLease = (lease) => {
+    const current = store.getLease(lease.resourceId);
+    return Boolean(current) && current.workerId === lease.workerId && current.generation === lease.generation && current.expiresAt > Date.now();
+  };
 
-  // Phase 3: Execute selected claims in parallel (Risk-priced 1-shot OR Builder || Blind Prober OR K-way Arena)
-  const claimJobs = selected.map(async (claim) => {
-    const priorFailures = claim.state === 'REPAIR' ? 1 : 0;
-    const plan = scoreRisk({
-      coneSize: Math.max(1, claim.scope.length),
-      irreversibility: claim.riskBreakdown?.irreversibility ?? claim.risk,
-      probeStrength: claim.riskBreakdown?.probeStrength ?? 0.8,
-      ambiguity: claim.riskBreakdown?.ambiguity ?? 0,
-      priorFailures,
-    });
+  try {
+    // Phase 3: Execute selected claims in parallel (Risk-priced 1-shot OR Builder || Blind Prober OR K-way Arena)
+    const claimJobs = selected.map(async ({ claim }) => {
+      const priorFailures = claim.state === 'REPAIR' ? 1 : 0;
+      // The declared risk and its breakdown belong to the claim's author; they are read, never rewritten.
+      const breakdown = claim.riskBreakdown ?? {};
+      const declaredRisk = claim.declaredRisk ?? claim.risk;
+      const plan = scoreRisk({
+        coneSize: Math.max(1, claim.scope.length),
+        irreversibility: breakdown.irreversibility ?? declaredRisk,
+        probeStrength: breakdown.probeStrength ?? 0.8,
+        ambiguity: breakdown.ambiguity ?? 0,
+        priorFailures,
+        declaredRisk,
+      });
 
-    if (claim.state === 'ARMED') {
-      store.transitionClaim(claim.id, 'RACING', { risk: plan.risk, riskBreakdown: plan.breakdown });
-    }
-    summary.executed.push({ id: claim.id, tier: plan.tier, kCandidates: plan.kCandidates });
+      if (claim.state === 'ARMED') store.transitionClaim(claim.id, 'RACING');
+      summary.executed.push({ id: claim.id, tier: plan.tier, kCandidates: plan.kCandidates });
 
-    const builderPack = compileContextPackFn({ store, repoDir, claim, role: 'builder' });
-    const proberPack = compileContextPackFn({ store, repoDir, claim, role: 'prober' });
-    const strategies = plan.kCandidates >= 2
-      ? ['arena_primary', plan.includeSubtractionCandidate ? 'arena_lubricate' : 'arena_primary']
-      : [priorFailures > 0 ? 'repair' : 'direct'];
+      const failureWitness = failureWitnessMap.get(claim.id) ?? '';
+      const builderPack = compileContextPackFn({ store, repoDir, claim, role: 'builder', failureWitness: failureWitness || null });
+      const strategies = plan.kCandidates >= 2
+        ? ['arena_primary', plan.includeSubtractionCandidate ? 'arena_lubricate' : 'arena_primary']
+        : [priorFailures > 0 ? 'repair' : 'direct'];
 
-    // Launch K builders AND (when risk-priced) 1 cross-vendor Blind Prober concurrently!
-    const builderPromises = strategies.map(async (strategy, idx) => {
-      const wt = workPool.acquire(`${claim.id}-${strategy}-${idx}`, baseSha);
-      try {
-        const runRes = await runner.runBuilder({
-          claim,
-          strategy,
-          modelTier: plan.modelTier,
-          candidateIndex: idx,
-          wtDir: wt.wtDir,
-          contextPack: builderPack,
-          failureWitness: failureWitnessMap.get(claim.id) ?? '',
-        });
+      // Launch K builders AND (when risk-priced) 1 cross-vendor Blind Prober concurrently!
+      const builderPromises = strategies.map(async (strategy, idx) => {
+        const spec = runner.selectBuilderSpec(plan.modelTier, idx);
+        const wt = workPool.acquire(`${claim.id}-${strategy}-${idx}`, baseSha);
+        try {
+          let runRes;
+          try {
+            runRes = await runner.runBuilder({
+              claim,
+              strategy,
+              modelTier: plan.modelTier,
+              candidateIndex: idx,
+              wtDir: wt.wtDir,
+              contextPack: builderPack,
+              failureWitness,
+            });
+          } catch (err) {
+            // The call happened and was billed; its usage is unknown, not zero.
+            store.recordTokenUsage({ claimId: claim.id, role: 'builder', vendor: spec?.vendor ?? 'unknown', model: spec?.model ?? 'unknown', tokens: null });
+            throw err;
+          }
+          store.recordTokenUsage({
+            claimId: claim.id,
+            role: 'builder',
+            vendor: runRes.vendor,
+            model: runRes.model,
+            tokens: runRes.tokensUsed,
+            cacheHitTokens: runRes.cacheHitTokens,
+            durationMs: runRes.durationMs,
+          });
+          const diff = workPool.extractDiff(wt, `warp(${claim.id}): ${strategy}`);
+          if (!diff.changed) {
+            // An agent that died without touching anything is an outage, not an answer.
+            if (Number.isInteger(runRes.exitCode) && runRes.exitCode !== 0) throw new Error(`Agent exited ${runRes.exitCode} without a diff`);
+            return null;
+          }
+          return {
+            ...store.putChange({
+              id: `chg-${claim.id}-${Date.now()}-${idx}`,
+              claimId: claim.id,
+              strategy,
+              baseCommit: diff.baseCommit,
+              headCommit: diff.headCommit,
+              diffSha256: diff.diffSha256,
+              diffLinesAdded: diff.diffLinesAdded,
+              diffLinesDeleted: diff.diffLinesDeleted,
+              publicSymbolsDelta: diff.publicSymbolsDelta,
+              reads: runRes.reads ?? claim.scope,
+              writes: diff.writes,
+              model: runRes.model,
+              vendor: runRes.vendor,
+              tokensUsed: runRes.tokensUsed ?? 0,
+              durationMs: runRes.durationMs,
+            }),
+            newDependenciesDelta: diff.newDependenciesDelta ?? 0,
+          };
+        } finally {
+          workPool.release(wt);
+        }
+      });
+
+      // The prober pack is only compiled for claims that are priced for a prober.
+      const proberPromise = plan.runBlindProber
+        ? (async () => runner.runBlindProber({
+            claim,
+            primaryVendor: runner.selectBuilderSpec(plan.modelTier, 0).vendor,
+            baseSha,
+            repoDir,
+            contextPack: compileContextPackFn({ store, repoDir, claim, role: 'prober' }),
+          }))()
+        : Promise.resolve(null);
+
+      // allSettled: one builder timing out must not discard a sibling that finished.
+      const [builderResults, proberResult] = await Promise.all([Promise.allSettled(builderPromises), Promise.allSettled([proberPromise])]);
+      const candidates = builderResults.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
+      const builderErrors = builderResults.filter((r) => r.status === 'rejected').map((r) => String(r.reason?.message ?? r.reason));
+      const proberOut = proberResult[0].status === 'fulfilled' ? proberResult[0].value : null;
+
+      if (proberOut && !proberOut.skipped) {
         store.recordTokenUsage({
           claimId: claim.id,
-          role: 'builder',
-          vendor: runRes.vendor,
-          model: runRes.model,
-          tokens: runRes.tokensUsed,
-          cacheHitTokens: runRes.cacheHitTokens,
-          durationMs: runRes.durationMs,
+          role: 'prober',
+          vendor: proberOut.vendor,
+          model: proberOut.model,
+          tokens: proberOut.tokensUsed,
+          cacheHitTokens: proberOut.cacheHitTokens,
+          durationMs: proberOut.durationMs,
         });
-        const diff = workPool.extractDiff(wt, `warp(${claim.id}): ${strategy}`);
-        if (!diff.changed) return null;
-        return store.putChange({
-          id: `chg-${claim.id}-${Date.now()}-${idx}`,
-          claimId: claim.id,
-          strategy,
-          baseCommit: diff.baseCommit,
-          headCommit: diff.headCommit,
-          diffSha256: diff.diffSha256,
-          diffLinesAdded: diff.diffLinesAdded,
-          diffLinesDeleted: diff.diffLinesDeleted,
-          publicSymbolsDelta: diff.publicSymbolsDelta,
-          reads: runRes.reads ?? claim.scope,
-          writes: diff.writes,
-          model: runRes.model,
-          vendor: runRes.vendor,
-          tokensUsed: runRes.tokensUsed,
-          durationMs: runRes.durationMs,
-        });
-      } finally {
-        workPool.release(wt);
       }
-    });
 
-    const proberPromise = plan.runBlindProber
-      ? runner.runBlindProber({
-          claim,
-          primaryVendor: runner.selectBuilderSpec(plan.modelTier, 0).vendor,
-          baseSha,
-          repoDir,
-          contextPack: proberPack,
-        })
-      : Promise.resolve(null);
+      if (candidates.length === 0) {
+        if (builderErrors.length === builderResults.length) return { claim, kind: 'infra', detail: builderErrors.join('; ') };
+        // A builder that changed nothing may simply be right: the claim can already be green.
+        const standing = evaluateClaimProbesFn ? await observe(store.getClaim(claim.id), baseSha) : { passed: false };
+        if (standing.passed === true) return { claim, kind: 'satisfied' };
+        if (isUnknown(standing)) return { claim, kind: 'infra', detail: 'probe outcome UNKNOWN' };
+        return { claim, kind: 'fail', evaluation: standing, witness: { summary: 'Builder produced no diff and the probes are still red', witnessPath: null } };
+      }
 
-    const [rawCandidates, proberOut] = await Promise.all([Promise.all(builderPromises), proberPromise]);
-    const candidates = rawCandidates.filter(Boolean);
-
-    if (proberOut && proberOut.tokensUsed > 0) {
-      store.recordTokenUsage({
-        claimId: claim.id,
-        role: 'prober',
-        vendor: proberOut.vendor,
-        model: proberOut.model,
-        tokens: proberOut.tokensUsed,
-        cacheHitTokens: proberOut.cacheHitTokens,
-        durationMs: proberOut.durationMs,
-      });
-    }
-
-    // Adjudicate blind challenges against each candidate (zero prose veto!)
-    if (proberOut?.challenges?.length > 0 && adjudicateChallengeFn && candidates.length > 0) {
-      for (const chal of proberOut.challenges) {
-        const adj = await adjudicateChallengeFn({
-          store,
-          repoDir,
-          candidateSha: candidates[0].headCommit,
-          baseSha,
-          challenge: { ...chal, claimId: claim.id, proberVendor: proberOut.vendor, proberModel: proberOut.model },
-        });
-        if (adj.disposition === 'BLOCK' && chal.probe?.id) {
-          const cur = store.getClaim(claim.id);
-          if (!cur.requiredProbeIds.includes(chal.probe.id)) {
-            store.putClaim({ ...cur, requiredProbeIds: [...cur.requiredProbeIds, chal.probe.id] });
+      // Adjudicate blind challenges against EVERY candidate (zero prose veto!). A red probe binds only
+      // with a green witness: green on the base, or green on a sibling candidate that itself satisfies
+      // the claim. Without one, nothing shows the probe can pass at all, and it stays a note.
+      if (proberOut?.challenges?.length > 0 && adjudicateChallengeFn) {
+        const asked = store.getClaim(claim.id);
+        const satisfying = [];
+        for (const cand of candidates) {
+          if (candidates.length > 1 && evaluateClaimProbesFn && (await observe(asked, cand.headCommit)).passed === true) satisfying.push(cand);
+        }
+        for (const chal of proberOut.challenges) {
+          const challenge = { ...chal, claimId: claim.id, proberVendor: proberOut.vendor, proberModel: proberOut.model };
+          const priorRecorded = store.listChallenges(claim.id).find((c) => c.id === challenge.id);
+          if (priorRecorded?.disposition === 'BLOCK' || priorRecorded?.disposition === 'CONTESTED') continue;
+          let witnessedProbeId = null;
+          let adjudicated = false;
+          for (const cand of candidates) {
+            const siblingCandidateShas = satisfying.filter((other) => other !== cand).map((other) => other.headCommit);
+            const adj = await adjudicateChallengeFn({
+              store,
+              repoDir,
+              candidateSha: cand.headCommit,
+              baseSha,
+              siblingCandidateShas,
+              challenge,
+              requireGreenWitness: true,
+            });
+            adjudicated = true;
+            if (adj.disposition !== 'BLOCK') continue;
+            const probeId = adj.probeId ?? chal.probe?.id;
+            let witnessed = adj.greenWitness;
+            if (witnessed === undefined) {
+              // An adjudicator that predates green witnesses reports the base only; look for one here.
+              witnessed = adj.basePassed === true;
+              const probe = probeId ? store.getProbe(probeId) : null;
+              for (const sha of siblingCandidateShas) {
+                if (witnessed || !probe || !evaluateProbeFn) break;
+                witnessed = (await evaluateProbeFn({ store, repoDir, commitSha: sha, probe })).receipt.passed === true;
+              }
+            }
+            if (witnessed && probeId) witnessedProbeId = probeId;
+          }
+          if (witnessedProbeId) {
+            const cur = store.getClaim(claim.id);
+            if (!cur.requiredProbeIds.includes(witnessedProbeId)) {
+              store.putClaim({ ...cur, requiredProbeIds: [...cur.requiredProbeIds, witnessedProbeId] });
+            }
+          }
+          // One record per challenge: BLOCK only if it was witnessed on some candidate, else a NOTE.
+          if (adjudicated) {
+            try {
+              const recorded = store.listChallenges(claim.id).find((c) => c.id === challenge.id);
+              const wanted = witnessedProbeId ? 'BLOCK' : (recorded?.disposition === 'DEDUP' ? 'DEDUP' : 'NOTE');
+              if (recorded && recorded.disposition !== wanted) store.putChallenge(recorded, wanted);
+            } catch {
+              // an unparseable challenge was already recorded as a NOTE by the adjudicator
+            }
           }
         }
       }
-    }
 
-    // Kernel-only observation of all candidates (visible + holdout probes)
-    const refreshedClaim = store.getClaim(claim.id);
-    const evalMap = new Map();
-    let lastFailWitness = 'Candidate produced no passing diff';
-    for (const cand of candidates) {
-      const ev = evaluateClaimProbesFn
-        ? await evaluateClaimProbesFn({ store, repoDir, commitSha: cand.headCommit, claim: refreshedClaim, includeHoldout: true })
-        : { passed: true, receipts: [] };
-      evalMap.set(cand.id, ev);
-      if (!ev.passed) {
-        const failedRcpt = (ev.receipts ?? []).find((r) => !r.passed);
-        lastFailWitness = ev.overfitDetected
-          ? `OVERFIT_DETECTED on holdout probe (${failedRcpt?.probeId ?? 'holdout'})`
-          : `Probe ${failedRcpt?.probeId ?? 'unknown'} failed (exit ${failedRcpt?.exitCode}): ${failedRcpt?.stderrPreview ?? ''}`;
+      // Kernel-only observation of all candidates (visible + holdout probes)
+      const refreshedClaim = store.getClaim(claim.id);
+      const evalMap = new Map();
+      for (const cand of candidates) {
+        const ev = evaluateClaimProbesFn ? await observe(refreshedClaim, cand.headCommit) : { passed: true, receipts: [] };
+        evalMap.set(cand.id, { ...ev });
       }
-    }
 
-    const { winner } = selectWinningCandidate(candidates, evalMap);
-    return { claim: refreshedClaim, winner, lastFailWitness };
-  });
+      // T2 arena: when more than one candidate is green, the one whose code the probes pin down best wins.
+      const passing = candidates.filter((cand) => evalMap.get(cand.id).passed === true);
+      if (plan.runConeMutation && passing.length > 1 && config.enableConeMutation !== false) {
+        try {
+          const rates = await measureArenaKillRates({
+            repoDir,
+            store,
+            claim: refreshedClaim,
+            candidates: passing,
+            maxMutants: config.maxMutants ?? 8,
+            runShellCommandFn: hooks.runShellCommand,
+          });
+          for (const [candId, killRate] of rates) evalMap.get(candId).mutationKillRate = killRate;
+          if (rates.size > 0) summary.arena.push({ claimId: claim.id, mutationKillRates: Object.fromEntries(rates) });
+        } catch {
+          // Measuring is optional: a failed measurement leaves the cheaper tie-breaks in charge.
+        }
+      }
 
-  const outcomes = await Promise.all(claimJobs);
+      const { winner } = selectWinningCandidate(candidates, evalMap);
+      if (winner) return { claim: refreshedClaim, kind: 'winner', winner };
+      const evaluations = candidates.map((cand) => evalMap.get(cand.id));
+      if (evaluations.every(isUnknown)) return { claim: refreshedClaim, kind: 'infra', detail: 'probe outcome UNKNOWN' };
+      // Repair against the candidate that came closest.
+      const closest = evaluations.filter((ev) => !isUnknown(ev)).sort((a, b) => failedIdsOf(a).length - failedIdsOf(b).length)[0];
+      return { claim: refreshedClaim, kind: 'fail', evaluation: closest, witness: describeFailure(store, closest) };
+    });
 
-  // Phase 4: Serialized OCC Train Admission + Collateral Fix Sweep + Monotonic Dispute Transition
-  const trunkChanges = [];
-  for (const { claim, winner, lastFailWitness } of outcomes) {
-    if (winner) {
-      let admittedSha = winner.headCommit;
-      let admittedOk = true;
-      if (admitToCandidateTrainFn) {
-        const adm = await admitToCandidateTrainFn({
-          store,
-          repoDir,
-          change: winner,
-          trunkChanges,
-          verifyRebasedFn: async ({ commitSha }) => {
-            if (!evaluateClaimProbesFn) return true;
-            const re = await evaluateClaimProbesFn({ store, repoDir, commitSha, claim, includeHoldout: true });
-            return re.passed;
-          },
+    const settled = await Promise.allSettled(claimJobs);
+    const outcomes = settled.map((result, index) => (result.status === 'fulfilled'
+      ? result.value
+      : { claim: selected[index].claim, kind: 'infra', detail: String(result.reason?.message ?? result.reason) }));
+
+    // A retry that is nobody's fault is free, but not unlimited within one run.
+    const freeRetry = (claim, cause, bucket) => {
+      const latest = store.getClaim(claim.id);
+      const used = (run.freeRetries.get(claim.id) ?? 0) + 1;
+      run.freeRetries.set(claim.id, used);
+      // A repair attempt stays a repair attempt; anything else goes back to ARMED.
+      store.transitionClaim(claim.id, latest.state === 'REPAIR' ? 'REPAIR' : 'ARMED', {}, { spendBudget: false, cause });
+      bucket.push(claim.id);
+      if (used >= maxFreeRetries) {
+        run.parked.add(claim.id);
+        summary.parked.push(claim.id);
+      }
+    };
+
+    // Only a red probe spends the single dispute budget (1 -> 0 -> QUARANTINE).
+    const disputeFailure = (claim, evaluation, witness) => {
+      const latest = store.getClaim(claim.id);
+      const patch = { lastFailureSummary: witness.summary, lastWitnessPath: witness.witnessPath };
+      if (latest.repairBudgetRemaining > 0) {
+        store.transitionClaim(claim.id, 'REPAIR', patch);
+        failureWitnessMap.set(claim.id, witness.summary);
+        summary.repairScheduled.push(claim.id);
+        return;
+      }
+      // The repair is spent. If everything the claim itself asked for is green and only witnessed
+      // challenge probes are red, the requirement and the old behavior disagree: that is a ruling for
+      // the coordinator, not a defect to quarantine.
+      const witnessed = store.listChallenges(claim.id).filter((c) => c.disposition === 'BLOCK' && c.probe?.id);
+      const witnessedIds = new Set(witnessed.map((c) => c.probe.id));
+      const failedIds = failedIdsOf(evaluation);
+      if (failedIds.length > 0 && failedIds.every((id) => witnessedIds.has(id))) {
+        store.tx(() => {
+          store.transitionClaim(claim.id, 'CONTESTED', patch);
+          for (const c of witnessed.filter((c) => failedIds.includes(c.probe.id))) store.putChallenge(c, 'CONTESTED');
         });
-        admittedOk = adm.admitted;
-        if (adm.newCandidateHead) admittedSha = adm.newCandidateHead;
-      } else {
-        const curFront = store.getFrontier();
-        store.setCandidateHead(winner.headCommit, curFront.candidateHead);
+        summary.contested.push(claim.id);
+        return;
       }
+      store.transitionClaim(claim.id, 'QUARANTINE', patch);
+      summary.quarantined.push(claim.id);
+    };
 
-      if (admittedOk) {
-        trunkChanges.push(winner);
-        newlyAdmittedChanges.push(winner);
-        store.transitionClaim(claim.id, 'PROVEN');
-        summary.proven.push(claim.id);
+    // Phase 4: Serialized Train Admission + Monotonic Dispute Transition. Winners are admitted first, so
+    // a claim that failed on the old base is judged against everything this tick actually achieved.
+    const trunkChanges = [];
+    for (const outcome of [...outcomes.filter((o) => o.kind === 'winner'), ...outcomes.filter((o) => o.kind !== 'winner')]) {
+      const { claim } = outcome;
+      const { lease } = selected.find((entry) => entry.claim.id === claim.id);
+      try {
+        // Fencing: if the lease lapsed and someone else took the claim, this result is void.
+        if (!holdsLease(lease)) continue;
 
-        if (sweepCollateralFixesFn && evaluateProbeFn) {
-          const sweep = await sweepCollateralFixesFn({
+        if (outcome.kind === 'winner') {
+          const { winner } = outcome;
+          const adm = await admitToCandidateTrainFn({
             store,
             repoDir,
-            candidateSha: admittedSha,
-            primaryClaimId: claim.id,
-            changeId: winner.id,
-            evaluateProbeFn,
+            change: winner,
+            trunkChanges,
+            // Every real merge is observed on the merged tree before it becomes the candidate head.
+            alwaysVerifyMerge: true,
+            recordJournal: true,
+            verifyRebasedFn: async ({ commitSha }) => {
+              if (!evaluateClaimProbesFn) return true;
+              return (await observe(claim, commitSha)).passed === true;
+            },
           });
-          summary.collateralSaved.push(...(sweep.satisfiedClaimIds ?? []));
+          if (adm.admitted) {
+            trunkChanges.push(winner);
+            newlyAdmittedChanges.push(winner);
+            store.transitionClaim(claim.id, 'PROVEN');
+            summary.proven.push(claim.id);
+            failureWitnessMap.delete(claim.id);
+            if (config.eagerCollateralSweep !== false && sweepCollateralFixesFn && evaluateProbeFn) {
+              const sweep = await sweepCollateralFixesFn({
+                store,
+                repoDir,
+                candidateSha: adm.newCandidateHead ?? winner.headCommit,
+                primaryClaimId: claim.id,
+                changeId: winner.id,
+                evaluateProbeFn,
+                // A saving is priced at what the fixing call measurably cost, never at a guess.
+                estimatedTokensPerClaim: winner.tokensUsed ?? 0,
+              });
+              summary.collateralSaved.push(...(sweep.satisfiedClaimIds ?? []));
+            }
+          } else if (adm.reason === 'write-conflict') {
+            // Git could not merge it onto the moved head: rebuild on the new head, at no cost.
+            freeRetry(claim, 'rebase', summary.rebaseRetried);
+          } else {
+            disputeFailure(claim, null, { summary: 'The change is green on its own base but red once merged onto the candidate head', witnessPath: null });
+          }
+        } else if (outcome.kind === 'satisfied') {
+          store.transitionClaim(claim.id, 'PROVEN');
+          summary.proven.push(claim.id);
+        } else if (outcome.kind === 'infra') {
+          freeRetry(claim, 'infra', summary.infraRetried);
+        } else {
+          // Check before blame: a change admitted a moment ago may already have made this claim green.
+          const head = store.getFrontier().candidateHead;
+          const savedBy = newlyAdmittedChanges.at(-1);
+          if (savedBy && head && head !== baseSha && evaluateClaimProbesFn && (await observe(store.getClaim(claim.id), head)).passed === true) {
+            store.tx(() => {
+              store.transitionClaim(claim.id, 'PROVEN');
+              store.recordDuplicateSaved(claim.id, savedBy.id, savedBy.tokensUsed ?? 0);
+            });
+            summary.proven.push(claim.id);
+            summary.collateralSaved.push(claim.id);
+            failureWitnessMap.delete(claim.id);
+          } else {
+            disputeFailure(claim, outcome.evaluation, outcome.witness);
+          }
         }
-        continue;
+      } catch (err) {
+        // e.g. a concurrent admission moved the candidate head under this one: retry on the next tick.
+        try { freeRetry(claim, 'infra', summary.infraRetried); } catch { /* the claim was moved on by someone else */ }
+        summary.errors = [...(summary.errors ?? []), `${claim.id}: ${err.message}`];
+      } finally {
+        releaseLease(lease);
       }
     }
-
-    // Failed or OCC write-conflicted: strictly monotonic repair budget (1 -> 0 -> QUARANTINE)
-    const latest = store.getClaim(claim.id);
-    if (latest.repairBudgetRemaining > 0) {
-      store.transitionClaim(claim.id, 'REPAIR');
-      failureWitnessMap.set(claim.id, lastFailWitness);
-      summary.repairScheduled.push(claim.id);
-    } else {
-      store.transitionClaim(claim.id, 'QUARANTINE');
-      summary.quarantined.push(claim.id);
-    }
+  } finally {
+    // Nothing this tick still holds a claim, whatever happened above.
+    for (const { lease } of selected) releaseLease(lease);
   }
 
-  // Phase 5: Advance Verified Frontier (with ddmin causal isolation if batch verifier provided)
-  if (newlyAdmittedChanges.length > 0) {
-    if (advanceVerifiedTrainFn) {
+  // Phase 5: Advance Verified Frontier. The admissions journal, not this tick's memory, says what is
+  // pending, so admissions stranded by an earlier crash are promoted too.
+  const journal = store.listAdmissions({ unpromotedOnly: true });
+  const journaled = journal.map((row) => store.getChange(row.changeId)).filter(Boolean);
+  const pendingChanges = journaled.length === journal.length && journaled.length > 0 ? journaled : newlyAdmittedChanges;
+  if (pendingChanges.length > 0) {
+    try {
       const adv = await advanceVerifiedTrainFn({
         store,
         repoDir,
-        pendingChanges: newlyAdmittedChanges,
+        pendingChanges,
+        isolationMode: config.isolationMode ?? 'ddmin',
+        // Evicted changes leave the candidate head too, so the next builder starts from a clean base.
+        syncCandidate: pendingChanges === journaled,
         batchVerifierFn: config.batchVerifierFn ?? (async (_changes, sha) => {
           if (!evaluateClaimProbesFn) return true;
           for (const ch of _changes) {
             const cl = store.getClaim(ch.claimId);
-            const res = await evaluateClaimProbesFn({ store, repoDir, commitSha: sha, claim: cl, includeHoldout: true });
+            const res = await observe(cl, sha);
             if (!res.passed) return false;
           }
           return true;
         }),
       });
       summary.promotedToVerified.push(...(adv.promotedIds ?? []));
-      summary.quarantined.push(...(adv.quarantinedIds ?? []));
-      if (adv.advancedTo && evaluateClaimProbesFn) {
-        for (const pc of store.listClaims({ state: 'PROVEN' })) {
-          const ok = await evaluateClaimProbesFn({ store, repoDir, commitSha: adv.advancedTo, claim: pc, includeHoldout: true });
-          if (ok.passed) {
-            store.transitionClaim(pc.id, 'LANDED');
-            summary.promotedToVerified.push(pc.id);
-          }
+      summary.quarantined.push(...(adv.quarantinedIds ?? []).map((changeId) => store.getChange(changeId)?.claimId ?? changeId));
+      for (const changeId of adv.deferredRebaseIds ?? []) {
+        // Handed back for a rebase: free, but counted like every other free retry of this run.
+        const claimId = store.getChange(changeId)?.claimId;
+        summary.deferredRebase.push(claimId ?? changeId);
+        if (!claimId) continue;
+        const used = (run.freeRetries.get(claimId) ?? 0) + 1;
+        run.freeRetries.set(claimId, used);
+        if (used >= maxFreeRetries && !run.parked.has(claimId)) {
+          run.parked.add(claimId);
+          summary.parked.push(claimId);
         }
       }
-    } else {
-      const front = store.getFrontier();
-      const tip = newlyAdmittedChanges[newlyAdmittedChanges.length - 1].headCommit;
-      store.setVerifiedHead(tip, front.verifiedHead);
-      for (const ch of newlyAdmittedChanges) {
-        const cl = store.getClaim(ch.claimId);
-        if (cl && cl.state === 'PROVEN') {
-          store.transitionClaim(cl.id, 'LANDED');
-          summary.promotedToVerified.push(cl.id);
-        }
+    } catch (err) {
+      // The journal still holds everything; the next tick promotes again.
+      summary.promotionError = err.message;
+    }
+  }
+
+  // Claims proven without a change of their own (collateral fixes, already-green no-diff runs) land
+  // once they are observed green on the verified head itself.
+  const frontier = store.getFrontier();
+  if (evaluateClaimProbesFn && frontier.verifiedHead) {
+    const stillPending = new Set(store.listAdmissions({ unpromotedOnly: true }).map((row) => row.claimId));
+    for (const pc of store.listClaims({ state: 'PROVEN' })) {
+      if (stillPending.has(pc.id)) continue;
+      const ok = await observe(pc, frontier.verifiedHead);
+      if (ok.passed) {
+        store.transitionClaim(pc.id, 'LANDED');
+        summary.promotedToVerified.push(pc.id);
+      } else if (!isUnknown(ok) && frontier.candidateHead === frontier.verifiedHead) {
+        // Its proof left the train with an evicted change: back to work, at no cost.
+        store.transitionClaim(pc.id, 'ARMED', {}, { spendBudget: false, cause: 'rebase' });
+        summary.deferredRebase.push(pc.id);
       }
     }
   }
 
+  summary.progress = summary.reaped.length + summary.mooted.length + summary.satisfiedBeforeDispatch.length
+    + summary.executed.length + summary.promotedToVerified.length > 0;
   return summary;
 }
 
 export async function runUntilIdle({ store, repoDir, runner, workPool, hooks = {}, config = {}, maxTicks = 20 }) {
   const ticks = [];
-  const witnessMap = new Map();
-  const mergedConfig = { ...config, failureWitnessMap: witnessMap };
+  const runState = { freeRetries: new Map(), parked: new Set(), redAt: new Map() };
+  const mergedConfig = { ...config, failureWitnessMap: config.failureWitnessMap ?? new Map(), runState };
 
   for (let i = 0; i < maxTicks; i++) {
-    const active = store.listClaims().filter((c) => ['OPEN', 'ARMED', 'REPAIR'].includes(c.state));
-    if (active.length === 0) break;
+    // A crashed run leaves claims RACING; they are work for the next tick to recover, not an idle store.
+    const active = store.listClaims().filter((c) => ['OPEN', 'ARMED', 'REPAIR', 'RACING'].includes(c.state) && !runState.parked.has(c.id));
+    if (active.length === 0 && store.listAdmissions({ unpromotedOnly: true }).length === 0) break;
     const t = await runKernelTick({ store, repoDir, runner, workPool, hooks, config: mergedConfig });
     ticks.push(t);
-    if (t.executed.length === 0 && t.mooted.length === 0) break;
+    if (!t.progress) break;
   }
 
   return {

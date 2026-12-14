@@ -4,9 +4,16 @@ import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
 import { sha256 } from './schema.mjs';
 import { PONYTAIL_LADDER_PROMPT, countManifestDependencyDelta } from './debt.mjs';
+import { SELFCHECK_MANIFEST_FILENAME, writeSelfcheckManifest } from './pack.mjs';
+
+const DEFAULT_AGENT_TIMEOUT_MS = 900_000;
+
+function gitRaw(cwd, args) {
+  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024 });
+}
 
 function git(cwd, args) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  return gitRaw(cwd, args).trim();
 }
 
 function hasBinary(bin) {
@@ -32,16 +39,23 @@ function countExportDelta(diffText) {
 export function inspectCommitDiff(repoDir, baseCommit, headCommit) {
   const fullBase = git(repoDir, ['rev-parse', `${baseCommit}^{commit}`]);
   const fullHead = git(repoDir, ['rev-parse', `${headCommit}^{commit}`]);
-  const rawDiff = git(repoDir, ['diff', fullBase, fullHead]);
-  const numstat = git(repoDir, ['diff', '--numstat', fullBase, fullHead]);
+  const rawDiff = git(repoDir, ['diff', '--no-renames', fullBase, fullHead]);
+  // `-z` keeps a path byte-exact (no quoting of spaces, tabs, quotes or non-ASCII names) and
+  // `--no-renames` keeps every record in the one shape "added<TAB>deleted<TAB>path<NUL>".
+  const numstat = gitRaw(repoDir, ['diff', '--numstat', '-z', '--no-renames', fullBase, fullHead]);
   const writes = [];
   let diffLinesAdded = 0;
   let diffLinesDeleted = 0;
-  for (const row of numstat.split('\n').filter(Boolean)) {
-    const [a, d, file] = row.split('\t');
-    if (file) writes.push(file.trim());
-    if (a !== '-') diffLinesAdded += Number(a) || 0;
-    if (d !== '-') diffLinesDeleted += Number(d) || 0;
+  for (const row of numstat.split('\0')) {
+    const first = row.indexOf('\t');
+    const second = row.indexOf('\t', first + 1);
+    if (first < 0 || second < 0) continue;
+    const added = row.slice(0, first);
+    const deleted = row.slice(first + 1, second);
+    const file = row.slice(second + 1);
+    if (file) writes.push(file);
+    if (added !== '-') diffLinesAdded += Number(added) || 0;
+    if (deleted !== '-') diffLinesDeleted += Number(deleted) || 0;
   }
   return {
     changed: fullHead !== fullBase && writes.length > 0,
@@ -56,6 +70,15 @@ export function inspectCommitDiff(repoDir, baseCommit, headCommit) {
   };
 }
 
+function isTracked(cwd, commit, file) {
+  try {
+    execFileSync('git', ['cat-file', '-e', `${commit}:${file}`], { cwd, stdio: 'ignore' });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 export function createWorktreePool(repoDir, workRoot) {
   fs.mkdirSync(workRoot, { recursive: true });
 
@@ -67,6 +90,9 @@ export function createWorktreePool(repoDir, workRoot) {
   }
 
   function extractDiff(wt, commitMessage = 'warp: candidate patch') {
+    // The self-check manifest is kernel scaffolding; it is never part of a candidate.
+    const manifest = path.join(wt.wtDir, SELFCHECK_MANIFEST_FILENAME);
+    if (fs.existsSync(manifest) && !isTracked(wt.wtDir, wt.baseSha, SELFCHECK_MANIFEST_FILENAME)) fs.rmSync(manifest, { force: true });
     const status = git(wt.wtDir, ['status', '--porcelain']);
     if (status) {
       git(wt.wtDir, ['add', '-A']);
@@ -142,18 +168,20 @@ export function selectWinningCandidate(candidates, resultsByCandidate) {
   };
 }
 
-function runShellProcess(cmd, args, { cwd, input, timeoutMs = 900_000, env = {} }) {
+// The agent runs in its own process group so a timeout takes its whole process tree with it.
+function runShellProcess(cmd, args, { cwd, input, timeoutMs = DEFAULT_AGENT_TIMEOUT_MS, env = {} }) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const child = spawn(cmd, args, {
       cwd,
       env: { ...process.env, ...env },
       stdio: ['pipe', 'pipe', 'pipe'],
+      detached: true,
     });
     let stdout = '';
     let stderr = '';
     const timer = setTimeout(() => {
-      child.kill('SIGKILL');
+      try { process.kill(-child.pid, 'SIGKILL'); } catch { child.kill('SIGKILL'); }
       reject(new Error(`Agent process timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     child.stdout.on('data', (d) => { stdout += d.toString(); });
@@ -163,6 +191,8 @@ function runShellProcess(cmd, args, { cwd, input, timeoutMs = 900_000, env = {} 
       clearTimeout(timer);
       resolve({ exitCode: code ?? 1, stdout, stderr, durationMs: Date.now() - started });
     });
+    // An agent that exits before reading its prompt must not crash the kernel with EPIPE.
+    child.stdin.on('error', () => {});
     if (input) child.stdin.write(input);
     child.stdin.end();
   });
@@ -210,27 +240,113 @@ function parseChallengesJson(stdout) {
   }
 }
 
-async function invokeLiveAdapter(spec, prompt, cwd) {
+function sumTokens(parts) {
+  const counted = parts.filter((n) => Number.isFinite(n) && n >= 0);
+  return counted.length > 0 ? counted.reduce((total, n) => total + n, 0) : null;
+}
+
+/**
+ * Reads what an agent CLI reported about itself. Understands the single result document of
+ * `claude -p --output-format json` and the JSONL event stream of `codex exec --json`.
+ * `tokensUsed` is every token the call was billed for (input incl. cache reads and writes, plus
+ * output); it is `null` when the output carries no usage, never an estimate.
+ * `text` is the agent's final message (the raw output when no structure is recognised).
+ */
+export function parseAgentOutput(stdout) {
+  const raw = String(stdout ?? '');
+  const trimmed = raw.trim();
+  let docs = [];
+  if (trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    try {
+      const doc = JSON.parse(trimmed);
+      docs = Array.isArray(doc) ? doc : [doc];
+    } catch {
+      docs = [];
+    }
+  }
+  if (docs.length === 0) {
+    for (const line of raw.split('\n')) {
+      const row = line.trim();
+      if (!row.startsWith('{')) continue;
+      try { docs.push(JSON.parse(row)); } catch { /* not an event line */ }
+    }
+  }
+  docs = docs.filter((doc) => doc && typeof doc === 'object');
+
+  let tokensUsed = null;
+  let cacheHitTokens = null;
+  let text = null;
+
+  // claude: { type: "result", result, usage: {...}, modelUsage: { <model>: {...} } }
+  const result = docs.findLast((doc) => doc.type === 'result');
+  if (result) {
+    if (typeof result.result === 'string') text = result.result;
+    // modelUsage also covers helper models and subagents; `usage` is the main loop only.
+    const models = result.modelUsage && typeof result.modelUsage === 'object' ? Object.values(result.modelUsage) : [];
+    tokensUsed = sumTokens(models.flatMap((m) => [m?.inputTokens, m?.outputTokens, m?.cacheReadInputTokens, m?.cacheCreationInputTokens]));
+    cacheHitTokens = sumTokens(models.map((m) => m?.cacheReadInputTokens));
+    if (tokensUsed === null && result.usage) {
+      const u = result.usage;
+      tokensUsed = sumTokens([u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens]);
+      cacheHitTokens = sumTokens([u.cache_read_input_tokens]);
+    }
+  }
+
+  // codex: {"type":"turn.completed","usage":{input_tokens (cached included), cached_input_tokens, output_tokens}}
+  if (tokensUsed === null) {
+    const turns = docs.filter((doc) => doc.type === 'turn.completed' && doc.usage && typeof doc.usage === 'object');
+    tokensUsed = sumTokens(turns.flatMap((turn) => [turn.usage.input_tokens, turn.usage.output_tokens]));
+    cacheHitTokens = sumTokens(turns.map((turn) => turn.usage.cached_input_tokens));
+  }
+  if (text === null) {
+    const messages = docs.filter((doc) => doc.type === 'item.completed' && doc.item?.type === 'agent_message' && typeof doc.item.text === 'string');
+    if (messages.length > 0) text = messages.at(-1).item.text;
+  }
+
+  return {
+    tokensUsed,
+    cacheHitTokens: tokensUsed === null ? null : (cacheHitTokens ?? 0),
+    text: text ?? raw,
+  };
+}
+
+// `codex exec --full-auto` was removed from newer CLIs in favour of an explicit sandbox mode.
+let codexAutoFlags = null;
+function codexExecAutoFlags() {
+  if (codexAutoFlags) return codexAutoFlags;
+  let help = '';
+  try {
+    help = execFileSync('codex', ['exec', '--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+  } catch {
+    help = '';
+  }
+  codexAutoFlags = /--full-auto\b/.test(help) ? ['--full-auto'] : ['--sandbox', 'workspace-write'];
+  return codexAutoFlags;
+}
+
+async function invokeLiveAdapter(spec, prompt, cwd, timeoutMs) {
   if (process.env.WARP_AGENT_CMD || spec.command) {
     const tpl = spec.command || process.env.WARP_AGENT_CMD;
-    return runShellProcess('sh', ['-c', tpl], { cwd, input: prompt });
+    return runShellProcess('sh', ['-c', tpl], { cwd, input: prompt, timeoutMs });
   }
   if (spec.adapter === 'codex') {
-    const args = ['exec', '--full-auto'];
+    // The blind prober runs in an exported snapshot, which is not a git repository.
+    const args = ['exec', ...codexExecAutoFlags(), '--skip-git-repo-check', '--json'];
     if (spec.model && spec.model !== 'default') args.push('-m', spec.model);
     args.push('-');
-    return runShellProcess('codex', args, { cwd, input: prompt });
+    return runShellProcess('codex', args, { cwd, input: prompt, timeoutMs });
   }
   if (spec.adapter === 'claude') {
-    const args = ['-p', '--dangerously-skip-permissions'];
+    const args = ['-p', '--dangerously-skip-permissions', '--output-format', 'json'];
     if (spec.model && spec.model !== 'default') args.push('--model', spec.model);
-    return runShellProcess('claude', args, { cwd, input: prompt });
+    return runShellProcess('claude', args, { cwd, input: prompt, timeoutMs });
   }
   throw new Error(`No installed CLI or command configured for adapter '${spec.adapter}'. Install codex/claude or set WARP_AGENT_CMD.`);
 }
 
 export function createAgentRunner(config = {}) {
   const modelPool = config.models ?? detectDefaultModelPool();
+  const agentTimeoutMs = Number.isFinite(config.agentTimeoutMs) && config.agentTimeoutMs > 0 ? config.agentTimeoutMs : DEFAULT_AGENT_TIMEOUT_MS;
 
   function selectBuilderSpec(modelTier, index = 0) {
     const matching = modelPool.filter((m) => m.tier === modelTier);
@@ -238,9 +354,22 @@ export function createAgentRunner(config = {}) {
     return list[index % list.length];
   }
 
+  // Lets the builder run `self-loop selfcheck` inside its worktree. Best effort: a builder without
+  // the manifest loses a convenience, not correctness.
+  function placeSelfcheckManifest(wtDir, claim, visibleProbes) {
+    try {
+      if (!wtDir || !fs.existsSync(wtDir) || fs.existsSync(path.join(wtDir, SELFCHECK_MANIFEST_FILENAME))) return null;
+      return writeSelfcheckManifest(wtDir, { claim, visibleProbes: visibleProbes ?? [] });
+    } catch {
+      return null;
+    }
+  }
+
   async function runBuilder({ claim, strategy = 'direct', modelTier = 'strong', candidateIndex = 0, wtDir, contextPack, failureWitness = '' }) {
     const spec = selectBuilderSpec(modelTier, candidateIndex);
     const started = Date.now();
+    // A pack compiled with the witness already carries it; do not say it twice.
+    const witnessInPack = String(contextPack.dynamicTask).includes('## Latest Failure Witness');
     const prompt = [
       contextPack.stablePrefix,
       PONYTAIL_LADDER_PROMPT,
@@ -249,70 +378,82 @@ export function createAgentRunner(config = {}) {
       strategy === 'arena_lubricate'
         ? '\nSTRATEGY: Prefer product-side lubrication, input boundary narrowing, or code subtraction with minimal diff.'
         : '\nSTRATEGY: Reproduce root cause, implement the cleanest minimal fix in this worktree, and verify probes pass before finishing. Do not commit; leave edits in the working tree.',
-      failureWitness ? `\nPRIOR_FAILING_WITNESS:\n${failureWitness}` : '',
+      failureWitness && !witnessInPack ? `\nPRIOR_FAILING_WITNESS:\n${failureWitness}` : '',
     ].filter(Boolean).join('\n');
 
-    if (typeof config.scriptedBuilder === 'function') {
-      const res = await config.scriptedBuilder({ claim, strategy, modelTier, candidateIndex, wtDir, contextPack, failureWitness, spec });
-      return {
-        vendor: res?.vendor ?? spec.vendor,
-        model: res?.model ?? spec.model,
-        tokensUsed: res?.tokensUsed ?? contextPack.totalEstimatedTokens + 350,
-        cacheHitTokens: res?.cacheHitTokens ?? Math.floor(contextPack.stablePrefix.length / 4),
-        durationMs: res?.durationMs ?? (Date.now() - started),
-        reads: res?.reads ?? claim.scope,
-      };
-    }
+    const manifest = placeSelfcheckManifest(wtDir, claim, contextPack.visibleProbes);
+    try {
+      if (typeof config.scriptedBuilder === 'function') {
+        const res = await config.scriptedBuilder({ claim, strategy, modelTier, candidateIndex, wtDir, contextPack, failureWitness, spec, prompt });
+        return {
+          vendor: res?.vendor ?? spec.vendor,
+          model: res?.model ?? spec.model,
+          tokensUsed: Number.isFinite(res?.tokensUsed) ? res.tokensUsed : null,
+          cacheHitTokens: Number.isFinite(res?.cacheHitTokens) ? res.cacheHitTokens : 0,
+          durationMs: res?.durationMs ?? (Date.now() - started),
+          reads: res?.reads ?? claim.scope,
+          exitCode: 0,
+        };
+      }
 
-    const out = await invokeLiveAdapter(spec, prompt, wtDir);
-    return {
-      vendor: spec.vendor,
-      model: spec.model,
-      tokensUsed: contextPack.totalEstimatedTokens + Math.ceil(out.stdout.length / 4),
-      cacheHitTokens: Math.floor(contextPack.stablePrefix.length / 4),
-      durationMs: out.durationMs,
-      reads: claim.scope,
-    };
+      const out = await invokeLiveAdapter(spec, prompt, wtDir, agentTimeoutMs);
+      const usage = parseAgentOutput(out.stdout);
+      return {
+        vendor: spec.vendor,
+        model: spec.model,
+        tokensUsed: usage.tokensUsed,
+        cacheHitTokens: usage.cacheHitTokens ?? 0,
+        durationMs: out.durationMs,
+        reads: claim.scope,
+        exitCode: out.exitCode,
+      };
+    } finally {
+      if (manifest) fs.rmSync(manifest, { force: true });
+    }
   }
 
   async function runBlindProber({ claim, primaryVendor, baseSha, repoDir, contextPack }) {
     const proberSpec = pickIndependentVendor(primaryVendor, modelPool);
     const started = Date.now();
     if (typeof config.scriptedProber === 'function') {
-      const challenges = await config.scriptedProber({ claim, proberSpec, baseSha, repoDir, contextPack });
+      const out = await config.scriptedProber({ claim, proberSpec, baseSha, repoDir, contextPack });
+      const challenges = Array.isArray(out) ? out : out?.challenges;
       return {
         vendor: proberSpec.vendor,
         model: proberSpec.model,
         challenges: Array.isArray(challenges) ? challenges : [],
-        tokensUsed: Math.floor(contextPack.totalEstimatedTokens * 0.6) + 200,
-        cacheHitTokens: Math.floor(contextPack.stablePrefix.length / 4),
+        tokensUsed: Number.isFinite(out?.tokensUsed) ? out.tokensUsed : null,
+        cacheHitTokens: Number.isFinite(out?.cacheHitTokens) ? out.cacheHitTokens : 0,
         durationMs: Date.now() - started,
       };
     }
 
     if (typeof config.scriptedBuilder === 'function' || proberSpec.adapter === 'scripted' || (!hasBinary('codex') && !hasBinary('claude') && !process.env.WARP_AGENT_CMD)) {
-      return { vendor: proberSpec.vendor, model: proberSpec.model, challenges: [], tokensUsed: 0, cacheHitTokens: 0, durationMs: 0 };
+      return { vendor: proberSpec.vendor, model: proberSpec.model, challenges: [], tokensUsed: null, cacheHitTokens: 0, durationMs: 0, skipped: true };
     }
 
     const snapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-blind-prober-'));
     try {
-      execFileSync('sh', ['-c', `git archive ${baseSha} | tar -x -C "${snapDir}"`], { cwd: repoDir });
+      execFileSync('sh', ['-c', 'git archive "$1" | tar -x -C "$2"', 'sh', baseSha, snapDir], { cwd: repoDir });
       const proberPrompt = [
         contextPack.stablePrefix,
         '---',
         contextPack.dynamicTask,
         'ROLE: Blind Adversarial Prober. You CANNOT block with prose opinions. Output ONLY JSON:',
         '{"challenges":[{"id":"ch-1","probe":{"id":"p-edge-1","surface":"cli","command":"<public-entrypoint-command-exiting-nonzero-on-bug>","holdout":true},"notes":"optional"}]}',
-        'Emit at most 2 high-impact public-surface probes catching real crashes, data corruption, or broken invariants. Do not edit files.',
+        'Emit at most 2 high-impact public-surface probes catching real crashes, data corruption, or broken invariants.',
+        'A probe only binds if it is green on the current baseline or on another correct implementation: assert behavior the contract requires, not behavior you would prefer. Do not edit files.',
       ].join('\n');
-      const out = await invokeLiveAdapter(proberSpec, proberPrompt, snapDir);
+      const out = await invokeLiveAdapter(proberSpec, proberPrompt, snapDir, agentTimeoutMs);
+      const usage = parseAgentOutput(out.stdout);
       return {
         vendor: proberSpec.vendor,
         model: proberSpec.model,
-        challenges: parseChallengesJson(out.stdout),
-        tokensUsed: contextPack.totalEstimatedTokens + Math.ceil(out.stdout.length / 4),
-        cacheHitTokens: Math.floor(contextPack.stablePrefix.length / 4),
+        challenges: parseChallengesJson(usage.text),
+        tokensUsed: usage.tokensUsed,
+        cacheHitTokens: usage.cacheHitTokens ?? 0,
         durationMs: out.durationMs,
+        exitCode: out.exitCode,
       };
     } finally {
       fs.rmSync(snapDir, { recursive: true, force: true });

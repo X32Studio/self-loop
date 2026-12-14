@@ -13,53 +13,118 @@ export function checkOccCompatibility({ trunkChanges, candidateChange }) {
   return { fastPath, readConflicts, writeConflicts, contractConflicts };
 }
 
-function git(repoDir, ...args) {
-  const env = {
-    GIT_AUTHOR_NAME: 'Warp Kernel',
-    GIT_AUTHOR_EMAIL: 'warp@local',
-    GIT_COMMITTER_NAME: 'Warp Kernel',
-    GIT_COMMITTER_EMAIL: 'warp@local',
-    ...process.env,
-  };
-  return execFileSync('git', ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', ...args], { cwd: repoDir, env, encoding: 'utf8', stdio: 'pipe' }).trim();
+const KERNEL_IDENTITY = {
+  GIT_AUTHOR_NAME: 'Warp Kernel',
+  GIT_AUTHOR_EMAIL: 'warp@local',
+  GIT_COMMITTER_NAME: 'Warp Kernel',
+  GIT_COMMITTER_EMAIL: 'warp@local',
+};
+// Set by a hook or a wrapping git command; any of them would point these calls at another repository.
+const LEAKY_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
+  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'];
+
+function git(repoDir, args, extraEnv = {}) {
+  const env = { ...KERNEL_IDENTITY, ...process.env, ...extraEnv };
+  for (const key of LEAKY_ENV) delete env[key];
+  return execFileSync('git', ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', ...args],
+    { cwd: repoDir, env, encoding: 'utf8', stdio: 'pipe' }).trim();
 }
 
-// A cherry-pick is a three-way merge with the picked commit's parent as base.
-// Only objects are written, even for a conflicting or abandoned trial.
+function isAncestor(repoDir, ancestor, descendant) {
+  try {
+    git(repoDir, ['merge-base', '--is-ancestor', ancestor, descendant]);
+    return true;
+  } catch (error) {
+    if (error.status === 1) return false;
+    throw error;
+  }
+}
+
+function treesOf(repoDir, shas) {
+  return shas.length ? git(repoDir, ['rev-parse', ...shas.map(sha => sha + '^{tree}')]).split('\n') : [];
+}
+
+// A change is the whole range baseCommit..headCommit, never just its last commit.
+const resolved = new Map();
+function resolveChange(repoDir, change) {
+  const head = String(change.headCommit ?? '');
+  const base = change.baseCommit ? String(change.baseCommit) : head + '^1';
+  if (!head || head.startsWith('-') || base.startsWith('-')) throw new RangeError('Invalid commit in change ' + change.id);
+  const key = [repoDir, base, head].join('\0');
+  if (!resolved.has(key)) {
+    const [baseSha, headSha] = git(repoDir, ['rev-parse', base + '^{commit}', head + '^{commit}']).split('\n');
+    if (!isAncestor(repoDir, baseSha, headSha)) {
+      throw new RangeError('Change ' + change.id + ': baseCommit ' + baseSha + ' is not an ancestor of headCommit ' + headSha);
+    }
+    if (resolved.size >= 4096) resolved.clear();
+    resolved.set(key, { baseSha, headSha });
+  }
+  return resolved.get(key);
+}
+
+// Apply the range base..head on top of `tip`. Only objects are written, even for a conflicting or
+// abandoned trial. A merge commit takes its dates from `head`, so the same integration always
+// yields the same SHA: a rebuilt chain is byte-identical to the chain that was admitted.
+function applyRange(repoDir, tip, base, head, label) {
+  if (base === tip) return head; // fast-forward: every commit of the range is kept as is
+  let tree;
+  try {
+    tree = git(repoDir, ['merge-tree', '--write-tree', '--no-messages', '--merge-base=' + base, '--', tip, head]).split('\n')[0];
+  } catch (error) {
+    if (error.status === 1) return null; // textual conflict
+    throw error;
+  }
+  const [authorDate, committerDate] = git(repoDir, ['show', '-s', '--format=%ad%n%cd', '--date=raw', head]).split('\n');
+  return git(repoDir, ['commit-tree', tree, '-p', tip, '-m', 'Integrate ' + label],
+    { ...KERNEL_IDENTITY, GIT_AUTHOR_DATE: authorDate, GIT_COMMITTER_DATE: committerDate });
+}
+
+function integrateChange(repoDir, tip, change) {
+  const { baseSha, headSha } = resolveChange(repoDir, change);
+  return applyRange(repoDir, tip, baseSha, headSha, change.id);
+}
+
 function integrate(repoDir, base, changes) {
   let tip = base;
-  for (const { headCommit, id } of changes) {
-    const parent = git(repoDir, 'rev-parse', '--verify', '--end-of-options', headCommit + '^1');
-    if (parent === tip) {
-      tip = headCommit;
-      continue;
-    }
-    let tree;
-    try {
-      tree = git(repoDir, 'merge-tree', '--write-tree', '--no-messages', '--merge-base=' + parent,
-        '--', tip, headCommit).split('\n')[0];
-    } catch (error) {
-      if (error.status === 1) return null;
-      throw error;
-    }
-    tip = git(repoDir, 'commit-tree', tree, '-p', tip, '-m', 'Integrate ' + id);
+  for (const change of changes) {
+    tip = integrateChange(repoDir, tip, change);
+    if (!tip) return null;
   }
   return tip;
 }
 
-export async function admitToCandidateTrain({ store, repoDir, change, trunkChanges = [], verifyRebasedFn }) {
+/**
+ * Merge first, judge second. Overlapping declared write sets are only a hint: the change is refused
+ * as `write-conflict` when git cannot merge it, and re-verified when the hint (or `alwaysVerifyMerge`
+ * on any real merge) says the merged tree was never observed.
+ */
+export async function admitToCandidateTrain({
+  store, repoDir, change, trunkChanges = [], verifyRebasedFn, alwaysVerifyMerge = false, recordJournal = false,
+}) {
   const reject = reason => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason });
   const occ = checkOccCompatibility({ trunkChanges, candidateChange: change });
-  if (occ.writeConflicts.length) return reject('write-conflict');
   const { candidateHead } = store.getFrontier();
-  const commitSha = integrate(repoDir, candidateHead ?? change.baseCommit, [change]);
+  const { baseSha, headSha } = resolveChange(repoDir, change);
+  const parentSha = candidateHead ?? baseSha;
+  const commitSha = applyRange(repoDir, parentSha, baseSha, headSha, change.id);
   if (!commitSha) return reject('write-conflict');
-  if (!occ.fastPath) {
-    const conflicts = [...occ.readConflicts, ...occ.contractConflicts];
+  const mustVerify = !occ.fastPath || (alwaysVerifyMerge && commitSha !== headSha);
+  if (mustVerify) {
+    const conflicts = [...new Set([...occ.readConflicts, ...occ.writeConflicts, ...occ.contractConflicts])].sort();
     if (await verifyRebasedFn({ commitSha, change, conflicts }) !== true) return reject('verification-failed');
   }
-  store.setCandidateHead(commitSha, candidateHead);
-  return { admitted: true, newCandidateHead: commitSha, zeroRetest: occ.fastPath };
+  const journal = recordJournal && typeof store.recordAdmission === 'function';
+  const treeSha = journal ? treesOf(repoDir, [commitSha])[0] : null;
+  // The head and its journal row move together or not at all.
+  store.tx(() => {
+    store.setCandidateHead(commitSha, candidateHead);
+    if (journal) {
+      store.recordAdmission({
+        changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha,
+      });
+    }
+  });
+  return { admitted: true, newCandidateHead: commitSha, zeroRetest: !mustVerify };
 }
 
 // Preserve input order. Support maps keyed by item or id, and id-keyed records.
@@ -113,12 +178,66 @@ export async function ddminFaults(items, testBatchFn, dependsMap = {}) {
   return current;
 }
 
-export async function advanceVerifiedTrain({ store, repoDir, pendingChanges, batchVerifierFn }) {
-  const { verifiedHead } = store.getFrontier();
-  const base = verifiedHead ?? pendingChanges[0]?.baseCommit;
-  const conflicts = [];
+// One transaction settles the frontier, every claim and (optionally) the candidate chain.
+function settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, deferred, sync }) {
   const quarantinedIds = [];
+  const candidateHead = advancedTo ?? base;
+  let survivors = null;
+  if (sync) {
+    const rows = store.listAdmissions({ unpromotedOnly: true });
+    const upToDate = frontier.candidateHead === candidateHead && rows.length === chain.length && rows.every((row, index) =>
+      row.changeId === chain[index].change.id && row.parentSha === chain[index].parentSha && row.integratedSha === chain[index].sha);
+    if (!upToDate) {
+      const trees = treesOf(repoDir, chain.map(entry => entry.sha));
+      survivors = chain.map((entry, index) => ({
+        changeId: entry.change.id,
+        claimId: entry.change.claimId,
+        baseSha: resolveChange(repoDir, entry.change).baseSha,
+        parentSha: entry.parentSha,
+        integratedSha: entry.sha,
+        treeSha: trees[index],
+      }));
+    }
+  }
+  const unsettled = new Set([...culprits, ...deferred].map(change => change.claimId));
+  store.tx(() => {
+    if (advancedTo) store.setVerifiedHead(advancedTo, frontier.verifiedHead);
+    else if (store.getFrontier().verifiedHead !== frontier.verifiedHead) throw new Error('Stale verified head');
+    for (const change of culprits) {
+      const claim = store.getClaim(change.claimId);
+      if (!claim) continue;
+      const state = claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE';
+      store.transitionClaim(claim.id, state);
+      if (state === 'QUARANTINE') quarantinedIds.push(change.id);
+    }
+    for (const change of deferred) {
+      // Not this change's fault: it only lost the code it was stacked on. No budget is spent.
+      const claim = store.getClaim(change.claimId);
+      if (!claim || claim.state === 'QUARANTINE') continue;
+      store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'rebase' });
+    }
+    for (const { change } of chain) {
+      if (!unsettled.has(change.claimId)) store.transitionClaim(change.claimId, 'LANDED');
+    }
+    if (survivors) {
+      // A rejected change must not stay in the base the next builder starts from.
+      store.replaceAdmissionsAfter({
+        verifiedHead: frontier.verifiedHead,
+        survivors,
+        newCandidateHead: candidateHead,
+        expectedCandidateHead: frontier.candidateHead,
+      });
+    }
+  });
+  return quarantinedIds;
+}
+
+async function advanceByDdmin({ store, repoDir, pendingChanges, batchVerifierFn, syncCandidate }) {
+  const frontier = store.getFrontier();
+  const base = frontier.verifiedHead ?? (pendingChanges.length ? resolveChange(repoDir, pendingChanges[0]).baseSha : null);
+  const conflicts = [];
   const rejected = [];
+  const deferred = [];
   const trials = new Map();
 
   // Memoize the SHA with the verdict so promotion always uses the exact tested object.
@@ -141,22 +260,183 @@ export async function advanceVerifiedTrain({ store, repoDir, pendingChanges, bat
       break;
     }
     const faults = await ddminFaults(remaining, async batch => (await evaluate(batch)).passed);
-    const reason = (await evaluate(faults)).sha ? 'verification-failed' : 'write-conflict';
-    conflicts.push({ changeIds: faults.map(change => change.id), reason });
-    rejected.push(...faults);
+    // A set git cannot even merge was never run: nothing was observed red, so nobody is blamed.
+    const merges = (await evaluate(faults)).sha !== null;
+    conflicts.push({ changeIds: faults.map(change => change.id), reason: merges ? 'verification-failed' : 'write-conflict' });
+    (merges ? rejected : deferred).push(...faults);
     remaining = remaining.filter(change => !faults.includes(change));
   }
 
-  store.tx(() => {
-    if (advancedTo) store.setVerifiedHead(advancedTo, verifiedHead);
-    else if (store.getFrontier().verifiedHead !== verifiedHead) throw new Error('Stale verified head');
-    for (const change of rejected) {
-      const claim = store.getClaim(change.claimId);
-      const state = claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE';
-      store.transitionClaim(claim.id, state);
-      if (state === 'QUARANTINE') quarantinedIds.push(change.id);
+  const sync = syncCandidate && pendingChanges.length > 0;
+  const chain = [];
+  if (sync) {
+    let tip = base;
+    for (const change of remaining) {
+      const sha = integrateChange(repoDir, tip, change);
+      chain.push({ change, parentSha: tip, sha });
+      tip = sha;
     }
-    for (const change of remaining) store.transitionClaim(change.claimId, 'LANDED');
-  });
-  return { advancedTo, promotedIds: remaining.map(change => change.id), quarantinedIds, conflicts };
+  } else {
+    for (const change of remaining) chain.push({ change });
+  }
+  const quarantinedIds = settle({ store, repoDir, frontier, base, advancedTo, chain, culprits: rejected, deferred, sync });
+  return {
+    advancedTo,
+    promotedIds: remaining.map(change => change.id),
+    quarantinedIds,
+    deferredRebaseIds: deferred.map(change => change.id),
+    conflicts,
+  };
+}
+
+// The admissions journal already holds the SHA of every prefix; use it when it describes exactly
+// the pending changes, in admission order, from the verified head up to the candidate head.
+function journaledChain(store, frontier, pendingChanges) {
+  if (typeof store.listAdmissions !== 'function') return null;
+  const rows = store.listAdmissions({ unpromotedOnly: true });
+  const byId = new Map(pendingChanges.map(change => [change.id, change]));
+  if (rows.length === 0 || rows.length !== pendingChanges.length || byId.size !== rows.length) return null;
+  let parent = frontier.verifiedHead ?? rows[0].parentSha;
+  const chain = [];
+  for (const row of rows) {
+    const change = byId.get(row.changeId);
+    if (!change || row.parentSha !== parent) return null;
+    chain.push({ change, parentSha: row.parentSha, sha: row.integratedSha });
+    parent = row.integratedSha;
+  }
+  return parent === frontier.candidateHead ? chain : null;
+}
+
+/**
+ * Ordered prefix bisection. Every prefix of the admission order is a state the candidate head
+ * really went through, so it always integrates and contains whatever a later change was stacked
+ * on. One red train costs about log2(N) verifier runs and evicts one change: the first whose
+ * arrival turns a green prefix red. Changes that only stop applying because of an eviction are
+ * handed back for a rebase without blame, and a train with no green prefix at all blames nobody.
+ */
+async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifierFn, syncCandidate }) {
+  const frontier = store.getFrontier();
+  const conflicts = [];
+  const culprits = [];
+  const deferred = [];
+  const removed = []; // { id, sha }: every entry taken out of the chain, with the SHA it had there
+
+  let chain = journaledChain(store, frontier, pendingChanges);
+  const base = frontier.verifiedHead ?? chain?.[0].parentSha
+    ?? (pendingChanges.length ? resolveChange(repoDir, pendingChanges[0]).baseSha : null);
+  if (!chain) {
+    chain = [];
+    let tip = base;
+    for (const change of pendingChanges) {
+      const sha = integrateChange(repoDir, tip, change);
+      if (sha === null) {
+        deferred.push(change);
+        conflicts.push({ changeIds: [change.id], reason: 'rebase' });
+        continue;
+      }
+      chain.push({ change, parentSha: tip, sha });
+      tip = sha;
+    }
+  }
+
+  // A prefix SHA fixes both the tree and the changes in it, so a verdict is reusable across rounds.
+  const verdicts = new Map();
+  async function green(length) {
+    if (length === 0) return true; // the verified head itself
+    const sha = chain[length - 1].sha;
+    if (!verdicts.has(sha)) {
+      verdicts.set(sha, await batchVerifierFn(chain.slice(0, length).map(entry => entry.change), sha) === true);
+    }
+    return verdicts.get(sha);
+  }
+
+  let known = 0; // chain[0, known) is green
+  let baseObserved = false;
+  while (chain.length > known) {
+    if (await green(chain.length)) break; // the first check is the candidate head itself
+    let lo = known;
+    let hi = chain.length;
+    while (hi - lo > 1) {
+      const mid = (lo + hi) >> 1;
+      if (await green(mid)) lo = mid;
+      else hi = mid;
+    }
+    if (lo === 0 && !baseObserved) {
+      // Blaming the first change says "the verified head is green and this change turned it red".
+      // Observe the first half of that sentence before acting on the second.
+      baseObserved = true;
+      if (await batchVerifierFn([], base) !== true) {
+        // The verifier wants something the verified head does not have, so its verdicts are not
+        // ordered along the chain. The newest prefix that is green on its own is still a witness:
+        // the change right after it turned a green tree red.
+        lo = -1;
+        for (let length = chain.length - 1; length > 0 && lo < 0; length--) {
+          if (await green(length)) lo = length;
+        }
+        if (lo < 0) {
+          // Nothing was ever green: there is no witness against anyone. Touch nothing.
+          return {
+            advancedTo: null,
+            promotedIds: [],
+            quarantinedIds: [],
+            deferredRebaseIds: [],
+            conflicts: [...conflicts, { changeIds: [], reason: 'base-red' }],
+          };
+        }
+        hi = lo + 1;
+      }
+    }
+    known = lo;
+    const culprit = chain[hi - 1];
+    // A change built on top of something already taken out cannot be judged on what is left of it.
+    const lostBase = removed.find(gone => isAncestor(repoDir, gone.sha, resolveChange(repoDir, culprit.change).baseSha));
+    if (lostBase) {
+      deferred.push(culprit.change);
+      conflicts.push({ changeIds: [culprit.change.id], reason: 'rebase', dependsOn: lostBase.id });
+    } else {
+      culprits.push(culprit.change);
+      conflicts.push({ changeIds: [culprit.change.id], reason: 'verification-failed' });
+    }
+    removed.push({ id: culprit.change.id, sha: culprit.sha });
+
+    // Replay what came after it; a change that no longer applies was textually stacked on it.
+    let tip = lo === 0 ? base : chain[lo - 1].sha;
+    const kept = [];
+    for (const entry of chain.slice(hi)) {
+      const sha = applyRange(repoDir, tip, entry.parentSha, entry.sha, entry.change.id);
+      if (sha === null) {
+        deferred.push(entry.change);
+        conflicts.push({ changeIds: [entry.change.id], reason: 'rebase', dependsOn: culprit.change.id });
+        removed.push({ id: entry.change.id, sha: entry.sha });
+        continue;
+      }
+      kept.push({ change: entry.change, parentSha: tip, sha });
+      tip = sha;
+    }
+    chain = [...chain.slice(0, lo), ...kept];
+  }
+
+  const advancedTo = chain.length ? chain.at(-1).sha : null;
+  const sync = syncCandidate && pendingChanges.length > 0;
+  const quarantinedIds = settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, deferred, sync });
+  return {
+    advancedTo,
+    promotedIds: chain.map(entry => entry.change.id),
+    quarantinedIds,
+    deferredRebaseIds: deferred.map(change => change.id),
+    conflicts,
+  };
+}
+
+/**
+ * `isolationMode: 'ddmin'` (default) minimises a failing subset and rejects all of it.
+ * `isolationMode: 'bisect'` walks the admission order instead (see advanceByBisection).
+ * `syncCandidate` also moves the candidate head and the admissions journal onto the surviving chain.
+ */
+export async function advanceVerifiedTrain({
+  store, repoDir, pendingChanges, batchVerifierFn, isolationMode = 'ddmin', syncCandidate = false,
+}) {
+  if (isolationMode === 'bisect') return advanceByBisection({ store, repoDir, pendingChanges, batchVerifierFn, syncCandidate });
+  if (isolationMode !== 'ddmin') throw new RangeError('Unsupported isolationMode: ' + isolationMode);
+  return advanceByDdmin({ store, repoDir, pendingChanges, batchVerifierFn, syncCandidate });
 }

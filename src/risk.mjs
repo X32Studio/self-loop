@@ -1,3 +1,21 @@
+const T1_THRESHOLD = 0.35;
+const T2_THRESHOLD = 0.68;
+
+function unit(value, fallback) {
+  const n = Number(value);
+  return Number.isFinite(n) ? Math.min(1, Math.max(0, n)) : fallback;
+}
+
+/**
+ * Prices one attempt at a claim.
+ *
+ * The weighted composite can only raise the price: what the author declared (`declaredRisk`, or the
+ * `irreversibility` it is usually passed as) is a floor, so a claim declared at 0.85 is arena-priced
+ * on its first attempt no matter how small its cone is. A failed attempt adds its penalty on top.
+ *
+ * `breakdown` echoes the inputs under the names they came in by, so a caller may store it and pass
+ * it back unchanged.
+ */
 export function scoreRisk({
   coneSize = 1,
   maxRepoFiles = 100,
@@ -5,25 +23,30 @@ export function scoreRisk({
   probeStrength = 0.85,
   ambiguity = 0.0,
   priorFailures = 0,
+  declaredRisk = null,
 } = {}) {
   const safeCone = Math.max(1, Number(coneSize) || 1);
   const safeMax = Math.max(10, Number(maxRepoFiles) || 100);
   const blast = Math.min(1, Math.log2(1 + safeCone) / Math.log2(1 + safeMax));
-  const irrev = Math.min(1, Math.max(0, Number(irreversibility) || 0));
-  const oracleGap = 1 - Math.min(1, Math.max(0, Number(probeStrength) ?? 0.85));
-  const ambig = Math.min(1, Math.max(0, Number(ambiguity) || 0));
-  const failurePenalty = Math.min(0.60, Math.max(0, Number(priorFailures) || 0) * 0.32);
+  const irrev = unit(irreversibility, 0);
+  const strength = unit(probeStrength, 0.85);
+  const oracleGap = 1 - strength;
+  const ambig = unit(ambiguity, 0);
+  const failures = Math.max(0, Number(priorFailures) || 0);
+  const failurePenalty = Math.min(0.60, failures * 0.32);
+  const declaredFloor = Math.max(irrev, unit(declaredRisk, 0));
 
-  const rawRisk = 0.30 * blast + 0.25 * irrev + 0.25 * oracleGap + 0.20 * ambig + failurePenalty;
-  const risk = Number(Math.min(1, Math.max(0, rawRisk)).toFixed(4));
+  const composite = 0.30 * blast + 0.25 * irrev + 0.25 * oracleGap + 0.20 * ambig;
+  const risk = Number(Math.min(1, Math.max(composite, declaredFloor) + failurePenalty).toFixed(4));
+  const breakdown = { blast, irreversibility: irrev, probeStrength: strength, oracleGap, ambiguity: ambig, failurePenalty };
 
   // Token-Optimal Graduated Escalation (W-ebefe66c61 + W-f771d50ed6):
   // Low risk -> T0 (1-shot, 0-Critic). Low-risk repair or medium risk -> T1 (1 strong builder + blind prober).
   // High risk or medium-risk repair -> T2 (K=2 Arena including subtraction/lubrication candidate).
-  if (risk < 0.35 && priorFailures === 0) {
+  if (risk < T1_THRESHOLD && failures === 0) {
     return {
       risk,
-      breakdown: { blast, irrev, oracleGap, ambig, failurePenalty },
+      breakdown,
       tier: 'T0_DIRECT',
       kCandidates: 1,
       runBlindProber: false,
@@ -34,10 +57,10 @@ export function scoreRisk({
     };
   }
 
-  if (risk < 0.68) {
+  if (risk < T2_THRESHOLD) {
     return {
       risk,
-      breakdown: { blast, irrev, oracleGap, ambig, failurePenalty },
+      breakdown,
       tier: 'T1_BLIND_PROBE',
       kCandidates: 1,
       runBlindProber: true,
@@ -50,7 +73,7 @@ export function scoreRisk({
 
   return {
     risk,
-    breakdown: { blast, irrev, oracleGap, ambig, failurePenalty },
+    breakdown,
     tier: 'T2_CONTRACT_ARENA',
     kCandidates: 2,
     runBlindProber: true,
