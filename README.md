@@ -1,249 +1,152 @@
-<div align="center">
+# Self-Loop v3 (Warp Kernel)
 
-<img src="assets/social-preview.jpg" alt="self-loop — Deterministic Delivery Control Plane for Coding-Agent Swarms" width="100%" />
+**Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering**
 
-# self-loop
+[![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
+[![Tests](https://img.shields.io/badge/Tests-28%2F28%20passing%20(2.3s)-34D399.svg)](./test)
+[![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-34D399.svg)](./package.json)
+[![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
+[![Kernel LOC](https://img.shields.io/badge/kernel-4%2C100%20LOC-0D1117.svg)](./src)
 
-### The deterministic delivery control plane for coding-agent swarms.
+Most multi-agent coding frameworks automate **human bureaucracy** — stage gates, role handoffs, markdown plans, and prose review loops. Once code generation drops near zero cost, throughput and reliability are governed by **verification bandwidth**, **root-cause deduplication**, and **semantic merge safety**, not by how many reviewers argue over a diff.
 
-**AI coding doesn't fail on intelligence — it fails on verification, organization, and long-horizon entropy.**
-`self-loop` turns any coding agent (Claude Code, Codex, Antigravity, Orca, Paseo) into a parallel, self-verifying delivery organization backed by zero-dependency Git & CLI truth gates — spending human attention only on decisions only a human can make.
+**Self-Loop v3 (Warp Kernel)** replaces ceremonial agent pipelines with a **4,100-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**.
 
-<p>
-  <b>English</b> · <a href="README.zh-CN.md">中文</a> · <a href="#3-minute-quick-start">Getting Started</a> · <a href="docs/MONO.md">Architecture</a> · <a href="docs/METHODOLOGY.md">Methodology</a> · <a href="SKILL.md">Skill Spec</a>
+<p align="center">
+  <img src="./assets/architecture-hero.svg" alt="Self-Loop v3 (Warp Kernel) vs Traditional Multi-Agent Swarm" width="100%" />
 </p>
 
-<sub>By <a href="https://x32studio.com">X32 Studio</a> · MIT Licensed · Zero Dependencies (Node.js &gt;= 22 + Git) · v0.9.21</sub>
-
-</div>
-
 ---
 
-## The Problem: Why Long-Horizon Agent Loops Collapse
+## Quick Start (Zero-Intrusion First)
 
-Running a coding agent for 3 turns is easy. Running a swarm of agents for **50–80 rounds** on a real codebase fails in five predictable ways:
+### 1. Local Tryout & Reproducible Benchmark (Touches zero global config files)
 
-1. **Self-grading & silent shortcuts** — an agent that reviews its own diff optimizes for turning tests green, not satisfying the requirement.
-2. **Patching on a broken premise** — when two attempts fail in the same module, naive retry loops stack patch #3, #4, and #5 instead of questioning the assumption.
-3. **Serial bottlenecks & weaponized ceremony** — orthogonal tracks sit idle waiting on Track 1, or heavy multi-agent workflows waste tokens running redundant review layers on trivial, undisputed changes.
-4. **Attention burn** — agents constantly interrupt the human owner for facts that code, Git history, or first-principles reasoning can already answer.
-5. **Round-80 operational entropy** — by round 50+, unmanaged loops choke on their own exhaust: multi-megabyte audit logs, thousands of stale evidence artifacts, drifting indexes, stray untracked drafts, and minute-long startup stalls.
-
-**`self-loop` treats human attention per verified task as the primary engineering metric.** Instead of another black-box prompt wrapper, it is a **zero-dependency control plane** that isolates roles, enforces factual claims in code, and lets any model/harness do the thinking.
-
----
-
-## Core Thesis: Four Pillars of `self-loop`
-
-### 1. Attention-Budget Engineering (Generation-Engine-First)
-Human attention is the scarcest resource in AI engineering. Before escalating a single question to the owner, `self-loop` distills verbatim owner intent into `purpose/P-NNNN.md` and runs a **Frame Reviewer + independent derivation review** against the codebase and Git history. Only genuine owner-only strategic trade-offs reach the human — batched with concrete options and a recommendation (`decisions.mjs`).
-
-### 2. Parallel-First Delivery Without Weaponized Ceremony
-- **Parallel Actor Waves (`plan.mjs`, `dispatch.mjs`)**: Decoupled features split automatically into file-disjoint parallel Actor packages reconciled across all active plans (`admitAcrossPlans`), with conflict-free wave integration.
-- **Dual-Five Zeroing (`SKILL.md`)**: Every fix pinpoints root cause, reproduces deterministically, verifies cleanly, and performs a mandatory **whole-repo horizontal grep sweep** so sibling consumers and state machines sharing the same bug are fixed in the same wave — then feeds management lessons back into briefs and gates.
-- **Zero-Waste Convergence**: When an independent Critic passes with zero open defects, zero disputes, and zero audit violations, the wave **converges directly without a redundant Judge**. The cross-vendor/cross-model **Judge** is reserved for real disputes, held-out `sealed/` verification, and derivation rulings.
-- **Multi-Core Parallel Suites, Per-File `--relay` Watchdog/LPT & `codeTree` Reuse (`suite-green.mjs`)**: Runs test files concurrently across CPU cores with Longest-Processing-Time-First (LPT) scheduling, per-file watchdog timeouts + POSIX process-group & parent-fenced cleanup (eliminating 60-minute single-file hangs and orphan checkpoints), content-hashed per-file checkpoints (`17s` relay reruns; `2m 36s` cold Linux CI), and exact `(codeTree, runtime)` receipt reuse across `VERSION`-only release tips (`12–14s` dual-platform CI).
-- **Atomic Isolated-Worktree Lead Patches (`self-loop.mjs patch --diff`) & Hook-Minted `/force` Owner Escape Hatch (`scripts/lib/force-lease.mjs`)**: Bounded Lead micro-fixes (`<= 20` lines, `<= 3` files) apply unified diffs in a clean temporary worktree with mandatory `--verify`. When the human owner explicitly authorizes direct Lead execution, prompts starting with `/force` (default single-turn auto-revoked on `Stop`, optional `/force <1..60>m`, `/force off`) mint a structurally non-forgeable, session-bound, audited bypass lease via host capture hooks — unlocking product edits while keeping direct `git push`, child-session isolation, and lease-dir anti-tampering hard-enforced.
-
-### 3. Code Gates Over Prompt Obedience (The 5-Rung Enforcement Ladder)
-Prompts decay under context load. Every rule in `self-loop` lives on the highest mechanical rung it can earn — and **scripts never substitute for engineering judgment** (see [Lesson `L-0002`](#empirical-lessons-from-production-loops)):
-
-1. **Prevention by construction** — Roles execute in detached Git worktrees with allow-listed read-only record views exported from a single commit. Non-judges physically cannot see `sealed/` held-out cases or private judge rulings.
-2. **Hard gates** — Deterministic scripts refuse invalid transitions (exit `2`, `6`, `7`) using `git --no-replace-objects`: exact-tree `suite-green`, live destination `ci-green` (GitHub Actions or AWS CodeBuild), commit-graph provenance (`gated-push`), SemVer `VERSION`/tag atomicity (`version-gate`), deterministic 15-language zero-prose-comment lexing, and SSOT authority checks (`ssot-check`).
-3. **Screening & alarms** — Non-blocking supervision (`area-rounds`, `blocker-recurring`, `ci-not-green`, `arch-facts` anti-rot, host capacity bounds) triggers mandatory premise-testing diagnosis before stacking blind patches.
-4. **Model judgment** — Tool-using agents (Lead, Frame Reviewer, Critic, Actor, Judge) make every real design and engineering call from verified gate outputs.
-5. **Prose debt (`DEBT.md`)** — Any rule still relying on prose is tracked explicitly as debt and mechanized only when proven with two-way evidence (red on real defects, zero false kills on legitimate history).
-
-### 4. Built for Round 80, Not Just Round 1 (Operational Self-Hygiene)
-Forged across 55–80+ round production loops on real multi-repo codebases:
-- **Bounded Audits (`<= 1 MiB`)**: Per-command deduplication and preview truncation prevent quadratic audit JSON blowups while preserving all Tier-0 security flags.
-- **Self-Healing Cleanup & Cryptographic Tombstones (`self-loop.mjs clean` / `records gc`)**: Reclaims finished worktrees, prunes LRU suite caches, compacts oversized logs/audits, and prunes uncited historical evidence while recording SHA-256 + origin-commit tombstones (`prune/PR-NNNN.md`) that keep citation integrity verifiable.
-- **Shared In-Memory Commit DAG & Single-Pass Git History Scans (`scripts/lib/dag.mjs`)**: Loads commit ancestry once per repo (zero `merge-base --is-ancestor` outside `dag.mjs`, mechanically enforced) and replaces per-commit `ls-tree`/`snapshot` loops with single-pass `git log --raw` timelines, slashing `loop.mjs next` and hourly `tick` on 1,100+ commit ledgers from `>6m` hangs down to `4–9s`.
-- **Persistent Engineering Experience, Rung-2 Technical Option Blacklist & Whole-Repo Anti-Rot Hard Ratchet (`EXPERIENCE.md`, `scripts/lib/anti-rot-gate.mjs`)**: Codifies recurring low-level failure classes (`TB-01`–`TB-13`, Forbidden Naive Option → Mandatory Better Option → Enforcement Rung) into `SKILL.md`, role briefs, and automated Rung-2 static guards (`experience-guard.test.mjs` + `anti-rot-gate.mjs`), blocking whole-repo `commentBloat`, `>= 500`L library breaches, hardcoded literals, and test rot per release instead of deferring indefinitely to phase close.
-- **Portable Records `pre-commit` Guard & Hook-Protected `/force` Lease (`scripts/lib/force-lease.mjs`)**: `self-loop.mjs init` and `hooks install --records` install a secret-free `.githooks/pre-commit` that blocks undeclared stray files and `INDEX.md`/`BLUEPRINT.md` drift before commit, while `force-lease.mjs` keeps owner-authorized `/force` overrides session-bound and tamper-proof.
-- **Zero Model or Harness Lock-In**: Configure any `runner` (`orca`, `paseo`, `claude`, `codex`), `provider` (`better-paseo-antigravity`, `antigravity`, `claude`, `codex`, `cursor`, `opencode`, `pi`, or custom plugins), `adapter`, router-prefixed models, and independence policy (`vendor` | `model` | `session`) in `loop.json`.
-
----
-
-## Architecture
-
-```mermaid
-flowchart TD
-    O["Owner Verbatim Words & Purpose<br/>(owner/words.jsonl → purpose/P-NNNN.md)"] --> GE["Generation Engine<br/>Frame Reviewer + Independent Judge Frame<br/>(First principles · Arch Facts · Plans PL-NNNN)"]
-    GE -->|"Genuine Strategic Trade-Off Only"| OB["Batched Owner Decisions<br/>(Options + Recommendation)"]
-    OB --> GE
-    GE -->|"Approved Blueprint (F-NNNN) & Plans"| DP["Dispatch & Integration Engine<br/>(plan.mjs · dispatch.mjs · admitAcrossPlans)"]
-    DP --> W["Parallel File-Disjoint Actor Waves<br/>(Detached worktrees · Dual-Five Zeroing · Horizontal Sweep)"]
-    W --> CR["Independent Critic<br/>(Living domain acceptance suites · 0 prose)"]
-    CR -->|"Clean Pass (0 defects, 0 disputes)"| GT["Deterministic Landing Gates<br/>codeTree suite-green → ssot-check → ci-green → gated-push"]
-    CR -->|"Dispute / Open Defect / Sealed Cases"| JG["Cross-Vendor / Cross-Model Judge<br/>(Sealed rulings · GENERAL vs HACK)"]
-    JG -->|"CONVERGED"| GT
-    JG -->|"CONTINUE"| TR["Trajectory & Supervision Alarms<br/>(trajectory.mjs)"]
-    TR -->|"Premise Alarm"| DG["Diagnosis Gate<br/>(Blocks new patches until premise tested)"]
-    DG --> GE
-    GT --> HY["Operational Self-Hygiene<br/>(clean · records gc · tombstones · pre-commit)"]
-```
-
-### How It Compares
-
-| Dimension | Naive Retry / Prompt Loops | Heavy Black-Box Frameworks | `self-loop` |
-|---|---|---|---|
-| **Who makes decisions?** | Unchecked single loop | Hard-coded state-machine orchestrator | **Tool-using LLM roles** reading deterministic Git/CLI gate outputs |
-| **Parallelism** | Serial one-task-at-a-time | Ad-hoc sub-agents with merge conflicts | **File-disjoint Actor waves** reconciled across plans + deterministic integration |
-| **Verification** | Self-graded ("tests look good") | Prompt-based self-review | **Independent Critic (direct pass on zero disputes)** + **Cross-vendor/model Judge** on disputes |
-| **Repeated failures** | Patch #3, #4, #5 blindly | Retry until max-iter timeout | **Premise Gate** mechanically blocks new patches until `reviewer-diagnosis` tests the assumption |
-| **Long-horizon hygiene** | Context & repo bloat over time | Logs pile up untracked | **Bounded `<= 1 MiB` audits, tombstone GC, portable `.githooks/pre-commit`** |
-| **Dependencies & lock-in** | Heavy SDKs / single vendor | Proprietary runtime | **Zero `npm` dependencies** (Node.js >= 22 + Git); any runner, model, or GitHub/CodeBuild forge |
-
----
-
-## Empirical Lessons from Production Loops
-
-We build in the open and document what broke — not just what worked:
-
-- **Why we deleted our own v0.2 orchestrator (Lesson `L-0002`)**: `v0.2` included an 865-line autonomous state-machine orchestrator that tried to decide convergence and close rounds automatically. Independent reviews uncovered subtle false verdicts inside the orchestrator itself, and every patch worsened complexity (`550 → 865` lines). In `v0.3`, we deleted the entire deciding orchestrator: **scripts enforce isolation and factual gates; judgment belongs to tool-equipped models and humans.**
-- **Blind backtest on 12 real project pivots**: A trajectory-reading Frame Reviewer caught **~90% of real engineering issues** (twice spotting needed direction shifts earlier than the owner), yet replicated only **~1/6 of human strategic reframes**. That is why `self-loop` never pretends humans are obsolete — it protects human attention strictly for high-leverage calls.
-- **Complementary to craft skills**: Lightweight coding skills (such as seam-first TDD, deep-module design, and domain glossaries) teach agents *how to write clean code inside a task*; `self-loop` governs *multi-agent boundaries, independent verification, and Git-backed delivery truth across dozens of rounds*.
-
----
-
-## Quick Start (3 Minutes)
-
-### 1. Prerequisites
-- **Node.js `>= 22`** (`>= 22.13` for built-in `node:sqlite`; CI verified on Node 24) and **Git** — **zero `npm install` required**.
-- Optional: `gh` (GitHub Actions), `aws` (AWS CodeCommit + CodeBuild), and your preferred agent harness (`orca`, `paseo`, `antigravity`, `claude`, or `codex`).
-
-### 2. Clone & Run the 5-Second Mechanical Gate Demo
-No API keys or network calls needed — watch records validation, trajectory alarm refusal (`exit 7`), exact-tree suite receipts, and protected push gating (`exit 2`) live:
+Requires **Node.js >= 22.5** (uses built-in `node:sqlite` and `node:test`) and **Git**:
 
 ```bash
-git clone https://github.com/X32Studio/self-loop.git ~/tools/self-loop
-cd ~/tools/self-loop
-git checkout v0.9.21
-npm run demo
+git clone https://github.com/X32Studio/self-loop.git
+cd self-loop
+npm test            # Runs all 28 kernel & 25-ticket replay tests (~2.3s)
+npm run benchmark   # Replays the 25-ticket Failure Matrix + OCC + ddmin suite
+./bin/self-loop check --repo .
 ```
 
-### 3. Initialize a Loop in Your Project
-`self-loop` defaults to a nested, Git-ignored `.self-loop/` records repo inside your project (with automatic portable `.githooks/pre-commit` protection):
+### 2. Install CLI & Agent Skills (`self-loop` / `warp`)
+
+Installs to `~/.warp-loop`, symlinks `self-loop` (and alias `warp`) into `~/.local/bin`, and links `SKILL.md` into existing agent skill directories (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.agents/skills`).
+
+**Trust guarantee:** By default, `install.sh` **never** modifies `~/.claude/settings.json` or `~/.gemini/config/hooks.json`.
 
 ```bash
-cd /path/to/your-project
-
-# Standard setup (creates .self-loop/, updates .gitignore, registers in ~/.self-loop/owner-store)
-node ~/tools/self-loop/scripts/self-loop.mjs init --register
-
-# Parameterized multi-harness / model setup (e.g. Paseo + model independence)
-node ~/tools/self-loop/scripts/self-loop.mjs init --register \
-  --harness paseo --runner paseo --provider better-paseo-antigravity \
-  --independence model
-
-# Zero-diff option (writes .self-loop/ to .git/info/exclude instead of tracked .gitignore)
-node ~/tools/self-loop/scripts/self-loop.mjs init --local-exclude --register
+curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.0.0/install.sh | bash
 ```
 
-### 4. Install as a Coding-Agent Skill & Enable Harness Hooks
+> **Upgrading from Self-Loop `v0.9.x`?** Pass `--migrate-v09` to back up (`.v09.bak`) and disarm legacy `v0.9` blocking hooks (`lead-guard.mjs` / `word-gate.mjs`):
+> ```bash
+> curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.0.0/install.sh | bash -s -- --migrate-v09
+> ```
+> Looking for legacy `v0.9.21`? It remains archived on branch [`v0.9`](https://github.com/X32Studio/self-loop/tree/v0.9).
+
+<p align="center">
+  <img src="./assets/benchmark-terminal.svg" alt="Self-Loop v3 25-Ticket Benchmark Terminal" width="100%" />
+</p>
+
+---
+
+## Measured `v0.9.21` vs. `v3.0.0` Comparison (Zero Hype, 100% Reproducible)
+
+Every figure below can be verified locally in `< 5 seconds`:
+
+| Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.0.0` (Warp Kernel) | How to Verify Locally |
+| :--- | :--- | :--- | :--- |
+| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`4,100` LOC** (`4,080` in `15` `src/*.mjs` + `20` in `bin/*`) — **`87.5%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
+| **Runtime Dependencies** | `0` npm deps + global JSONL hook chain | **`0` npm deps** (`node:sqlite` WAL + Git plumbing) | `cat package.json` |
+| **Agent Calls (25-Ticket Batch)** | `~75+` serial stage calls (`Frame -> Actor -> Critic -> Judge`) | **`10` agent calls (`-86.7%`)** via `MOOT` skip + root-cause clustering | `npm run benchmark` |
+| **Redundant Symptom Builds** | `25` separate loops for `25` bug tickets | **`4` `MOOT` (`0` tokens) + `15 -> 3` clusters (`12` redundant builds canceled)** | `npm run benchmark` |
+| **Disjoint Parallel Merge** | Full wave re-test / serial rebase | **`0`-retest OCC fast-land** when read/write cones do not intersect | `node --test test/execution-train.test.mjs` |
+| **Cross-File `A+B` Conflict** | Stalls entire wave behind manual bisect | **`ddmin` isolates `{24, 25}` to `QUARANTINE`; promotes all `19` healthy fixes** | `npm run benchmark` |
+| **Prose Review Nitpicking** | Multi-round text Critic / Judge loop | **`0` prose blocks** (no free-text blocker field; `budget = 1` monotonic cap) | `node --test test/oracle-intent.test.mjs` |
+| **Full Verification Suite** | Multi-minute JSONL + shell suite | **`~2.3s` for `28/28` kernel & replay tests** | `npm test` |
+
+---
+
+## Five Core Kernel Mechanisms
+
+### 1. Kernel-Minted Clean-Index Receipts (`src/probe.mjs`)
+Agents cannot self-report `"tests passed"`, and dirty untracked workspace files cannot spoof a passing check. When evaluating a commit, the kernel materializes the exact Git tree via a throwaway temporary index (`git read-tree` + `checkout-index`), executes the public-surface probe in its own process group, and caches the `Receipt` under a **content-addressed input-closure SHA-256** (`sub-millisecond` cache hit whenever a probe's read cone is unchanged). Probes that flip outcome on identical input closures are automatically quarantined as flaky.
+
+### 2. Failure Matrix & Collateral Root-Cause Sweep (`src/cluster.mjs`)
+Before spawning any coding agent, `self-loop matrix` runs registered reproduction probes against `HEAD`:
+- **Already green on `HEAD` -> `MOOT` (`0` LLM tokens spent).**
+- **Shared failure signature + overlapping dependency cone -> 1 Root-Cause Cluster.** Only one builder is dispatched for the cluster representative; when its patch is admitted (`self-loop admit`), the kernel sweeps sibling probes and closes collateral tickets automatically.
+
+### 3. Zero-Prose-Veto, 70/30 Holdout Probes & Risk Pricing (`src/schema.mjs`, `src/pack.mjs`, `src/risk.mjs`)
+- **Nitpicking is unrepresentable:** The `Challenge` schema contains no prose veto field. An adversarial reviewer (`self-loop challenge`) can `BLOCK` a candidate **only** by submitting an executable public-surface probe that fails on the candidate commit (confirmed on immediate re-run). Text-only style preferences are recorded as non-blocking `NOTE`s.
+- **70/30 Holdout Blindness:** Probes marked `holdout: true` are mechanically stripped from `builder` context packs (`self-loop pack --role builder`) and evaluated only by the kernel, catching hardcoded special-casing (`overfitDetected`).
+- **0-LLM Risk Router & Monotonic `budget = 1`:** `risk = cone × irreversibility × (1 − strength) × ambiguity` routes low-risk claims to **`T0_DIRECT`** (1-shot builder, 0 Critic calls), medium-risk to **`T1_BLIND_PROBE`**, and high-risk or failed claims to **`T2_ARENA`** (multi-candidate race including a subtraction/lubrication candidate). Every claim has `repairBudgetRemaining <= 1` — endless fix-critic-fix ping-pong cannot occur in the state machine.
+
+### 4. Dual-Frontier `OCC + ddmin` Merge Train (`src/train.mjs`)
+The kernel maintains two Git pointers (`refs/warp/candidate` and `refs/warp/verified`):
+- **Optimistic Concurrency Control (`OCC`):** Each change records its `baseSha`, `reads[]`, `writes[]`, and `contractTouches[]`. If `Candidate Head` advanced since `baseSha` without intersecting `(reads ∪ writes ∪ contracts)`, the kernel performs an in-memory `git merge-tree --write-tree` and fast-lands the commit with **zero re-testing**.
+- **Delta-Debugging Promotion (`ddmin`):** When promoting a batch to `Verified Head`, if two file-disjoint commits break a global wire-format or integration invariant together (`A+B` semantic collision), Zeller's `ddmin` isolates the minimal conflicting subset to `QUARANTINE` and promotes all remaining healthy changes in a single verified tree.
+
+### 5. Rigid Physics vs. Flexible Model Judgment (`src/intent.mjs`, `src/debt.mjs`)
+- **Rigid where `100%` invariant:** Clean-checkout receipt minting, zero-prose-veto challenges, monotonic repair budgets, CAS frontier updates, and Owner provenance filtering (`isAuthenticOwnerInput`, rejecting subagent envelopes with `0%` false refusal on authentic user directives).
+- **Flexible where context-dependent:** Zero `<500`-line file-size blocks or `0`-comment bans that induce brittle code-golfing. Guided instead by the **Ponytail 6-Rung Minimalism Ladder** (`YAGNI -> Reuse repo -> Runtime stdlib -> Native OS -> Existing deps -> Smallest safe diff`) and `< 15ms` whole-repo debt harvesting (`self-loop debt` scans `// shortcut:` and `// lubricate:` tags).
+
+---
+
+## 60-Second CLI Workflow (`self-loop` or `warp`)
+
+Works seamlessly either with **parallel subagents** (Claude Code, Codex, Gemini/Antigravity, Paseo, Cursor) or as a **standalone autonomous runner**:
 
 ```bash
-# Link into your agent skills directory (Antigravity / Claude Code / Codex / Paseo)
-ln -s ~/tools/self-loop ~/.agents/skills/self-loop
-# or: cp -r ~/tools/self-loop ~/.claude/skills/self-loop
+# 1. Initialize per-repo SQLite WAL store (.warp/ is added to .git/info/exclude; git status stays clean)
+self-loop init --repo .
+self-loop intent add --id D-GOAL --word W-01 --kind goal --text "Stabilize preview retry and auth refresh"
 
-# Optional: install Antigravity PreToolUse / owner-word / Stop hooks
-node ~/tools/self-loop/scripts/self-loop.mjs hooks install --harness antigravity
-node ~/tools/self-loop/scripts/self-loop.mjs hooks check --harness antigravity
-```
+# 2. Register behavioral claims with executable reproduction commands
+self-loop fix --id BUG-01 --title "Login token crash" \
+  --probe "npm test -- test/auth-login.test.mjs" \
+  --holdout-probe "npm test -- test/auth-empty-token.test.mjs" \
+  --scope "src/auth.mjs" --risk 0.2
 
-Then write your phase purpose in `.self-loop/purpose/P-0001.md` and run:
+self-loop fix --id BUG-02 --title "Refresh token crash" \
+  --probe "npm test -- test/auth-refresh.test.mjs" \
+  --scope "src/auth.mjs" --risk 0.2
 
-```bash
-node ~/tools/self-loop/scripts/self-loop.mjs start
-```
+# 3. Run Failure Matrix FIRST (moots already-fixed bugs; clusters shared root causes)
+self-loop matrix --json
 
-### 5. Keep Long-Running Loops Clean
+# 4A. Subagent / Coordinator Mode: compile context pack, admit fix commit via OCC, and promote branch
+self-loop pack --claim BUG-01 --role builder
+# ... builder commits fix <fixSha> in an isolated git worktree ...
+self-loop admit --claim BUG-01 --commit <fixSha> --json     # Auto-sweeps & closes sibling BUG-02!
+self-loop promote --verify-cmd "npm test" --target main --json
 
-```bash
-# Preview and reclaim finished worktrees, stale suite caches, oversized audits, and uncited old evidence
-node ~/tools/self-loop/scripts/self-loop.mjs clean --config .self-loop/loop.json --dry-run
-node ~/tools/self-loop/scripts/self-loop.mjs clean --config .self-loop/loop.json --apply
+# 4B. Or run the autonomous multi-worktree scheduler directly
+self-loop run --concurrency 6 --target main
 ```
 
 ---
 
-## When to Use `self-loop` — and When Not To
+## Strict 4-Layer Architecture (`4,100` LOC · `WARP CHECK: CLEAN`)
 
-- **Use `self-loop` when**:
-  - You are shipping a multi-day or multi-week codebase with parallel feature tracks and real invariants.
-  - You want cryptographic/Git proof that every protected-branch merge was tested on its exact commit tree and verified independently.
-  - You run coding agents across 10–80+ rounds and want zero document rot, zero self-grading, and minimal human babysitting.
-- **Do NOT use `self-loop` for**:
-  - One-off Q&A, throwaway scripts, or quick exploratory prototypes that need no durable records or adversarial verification.
+Enforced in `< 50ms` via `./bin/self-loop check --repo .` (strict forward-only DAG `L0 -> L1 -> L2 -> L3`, zero circular or upward imports):
 
----
+| Layer | Modules | Responsibility |
+| :--- | :--- | :--- |
+| **`L0` Foundation** | `src/schema.mjs`, `src/store.mjs` | Canonical SHA-256 evidence keys, zero-veto types, `node:sqlite` WAL store, CAS frontiers, monotonic `budget = 1` FSM, crash-safe leases |
+| **`L1` Graph & Intent** | `src/graph.mjs`, `src/intent.mjs`, `src/pack.mjs`, `src/risk.mjs`, `src/debt.mjs` | Multi-language import/export dependency cones, Owner-origin envelope filter, differential A/B reconciliation, 70/30 holdout context packs, 0-LLM risk router, shortcut harvester |
+| **`L2` Oracle & Matrix** | `src/probe.mjs`, `src/twin.mjs`, `src/strength.mjs`, `src/cluster.mjs` | Clean-index Git probe observer, content-addressed receipt cache, boundary twin recorder/replayer, cone mutation kill-rate scorer, `Failure Matrix` root-cause clustering & collateral sweep |
+| **`L3` Train & CLI** | `src/train.mjs`, `src/runners.mjs`, `src/scheduler.mjs`, `src/cli.mjs` | Read/write-set `OCC` fast admission, `ddmin` fault-isolating `Verified Head` train, detached `git worktree` pool, K-way Arena selector, `self-loop` / `warp` CLI |
 
-## Documentation & Contracts
-
-| Document | Purpose |
-|---|---|
-| [`SKILL.md`](SKILL.md) | Executable operating protocol for the Lead agent (Steps 0–5, Dual-Five Zeroing, Pre-Idle Anti-Serial Check, Before-You-Claim Gate Table) |
-| [`assets/reference-cli-and-gates.md`](assets/reference-cli-and-gates.md) | Complete CLI flag reference, JSON schemas, dispatch gates, and adapter protocols |
-| [`README.md`](#3-minute-quick-start) | Step-by-step walkthrough from `init` to protected-branch promotion |
-| [`docs/MONO.md`](docs/MONO.md) | The 5-rung Enforcement Ladder, isolated role views, `sealed/` confinement, and zero-dependency design |
-| [`docs/harnesses.md`](docs/harnesses.md) | Orca (visible child sessions), Paseo, Antigravity, Claude Code, and Codex integration, hooks, and transcript-verified independence |
-| [`docs/forges-and-ci.md`](docs/forges-and-ci.md) | GitHub Actions, AWS CodeCommit + CodeBuild, and generic Git host integration |
-| [`docs/MONO.md`](docs/MONO.md) & [`docs/architecture.drawio`](docs/architecture.drawio) | Machine-verified SSOT architecture contract, draw.io parity, SemVer tips, and Hygiene Engine 3.0 (`self-loop.mjs hygiene audit` + `window.mjs retire`) |
-| [`RECORDS.md`](RECORDS.md) | Records layout (`purpose`, `decisions`, `blueprint`, `plans`, `rounds`, `evidence`, `prune`, `sealed`) |
-| [`docs/METHODOLOGY.md`](docs/METHODOLOGY.md) | Deep dive into the engines, Enforcement Ladder, and Lesson `L-0002` |
-| [`EXPERIENCE.md`](EXPERIENCE.md) | Persistent engineering experience & Technical Option Blacklist (`TB-01`–`TB-10`) enforced across Actors, Critics, and Frame Reviewers |
-| [`GLOSSARY.md`](GLOSSARY.md) | Canonical domain glossary preventing terminology drift across briefs, records, and gates |
-| [`RECORDS.md`](RECORDS.md) / [`REQUIREMENTS.md`](REQUIREMENTS.md) / [`DEBT.md`](DEBT.md) | Normative runtime contracts parsed by gates and explicit mechanization debt ledger |
+Full module signatures and seam contracts are documented in [`ARCHITECTURE.md`](./ARCHITECTURE.md) and agent skill instructions in [`SKILL.md`](./SKILL.md).
 
 ---
 
-## Repository Layout
+## License
 
-```text
-self-loop/
-├── SKILL.md                 # Lead agent operating procedure
-├── EXPERIENCE.md            # Persistent engineering experience & Technical Option Blacklist (TB-01..TB-10)
-├── GLOSSARY.md              # Canonical domain glossary
-├── RECORDS.md               # Normative records schema (parsed by records-check.mjs)
-├── REQUIREMENTS.md          # First-principles requirements & rationale
-├── DEBT.md                  # Explicit ledger of prose rules yet to be mechanized
-├── docs/                    # Architecture, Getting Started, Harnesses, Forges/CI, Releases & Methodology
-├── assets/                  # Role brief templates, CLI reference, hook templates & example configs
-├── examples/minimal-loop/   # Runnable 5-second zero-API demo of deterministic gates
-├── scripts/
-│   ├── self-loop.mjs        # Unified entry: init, start, next, stall, tick, clean, prune, records, dispatch, patch, ssot, window, hooks, registry, heartbeat
-│   ├── call.mjs             # Isolated worktree/view runner, access audit (<= 1 MiB), comment gate & atomic hand-off
-│   ├── dispatch.mjs         # Coupling analysis, parallel Actor/Critic waves & wave integration
-│   ├── plan.mjs             # Multi-plan validation, cross-plan admission & time-budget readiness
-│   ├── lead-patch.mjs       # Bounded Lead micro-patches (--diff in isolated worktree, <= 20 lines, <= 3 files, mandatory --verify)
-│   ├── suite-green.mjs      # Clean-worktree, parallel per-file --relay & exact-codeTree cached full-suite receipts
-│   ├── ci-green.mjs         # Live GitHub Actions & AWS CodeBuild check verification
-│   ├── gated-push.mjs       # Protected branch push gate (suite + provenance + independent convergence + live CI)
-│   ├── version-gate.mjs     # SemVer tips, pre-commit/pre-push hooks & atomic branch+tag release
-│   ├── ssot-check.mjs       # Bound authority-doc anchors & drift gates
-│   ├── bench-gate.mjs       # Paired clean-worktree statistical latency gate
-│   ├── trajectory.mjs       # Append-only trajectory ledger & premise-testing alarms
-│   ├── records-check.mjs    # Records integrity, --staged pre-commit check, --prune tombstones & INDEX/BLUEPRINT sync
-│   ├── decisions.mjs        # Generation-Engine-first batched owner decisions & verbatim answers
-│   ├── owner-words.mjs      # Verbatim owner directive capture, envelope filtering, batch mark & settlement
-│   └── test/                # Deterministic unit & gate tests
-└── acceptance/              # End-to-end process, hygiene & regression acceptance suites
-```
-
----
-
-## Running Tests
-
-```bash
-npm test                 # Unit & gate suite
-npm run test:acceptance  # End-to-end acceptance suite
-npm run test:all         # Full suite
-```
-
----
-
-## Credits & License
-
-Built by **[X32 Studio](https://x32studio.com)** · Released under the [MIT License](LICENSE).
+Released under the [MIT License](./LICENSE).

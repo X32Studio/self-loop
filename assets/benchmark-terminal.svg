@@ -1,0 +1,123 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 468" width="100%" height="100%" role="img" aria-label="Self-Loop v3 Reproducible 25-Ticket Benchmark Terminal">
+  <defs>
+    <linearGradient id="termBg" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#0B0E14"/>
+      <stop offset="100%" stop-color="#080A0F"/>
+    </linearGradient>
+    <linearGradient id="barBg" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#141923"/>
+      <stop offset="100%" stop-color="#10151E"/>
+    </linearGradient>
+  </defs>
+
+  <style>
+    .hdr { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94A3B8; }
+    .cmd { font: 600 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F8FAFC; }
+    .prompt { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #E5B869; }
+    .dim { font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #64748B; }
+    .txt { font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #CBD5E1; }
+    .ok { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #34D399; }
+    .gold { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F3CE85; }
+    .line { opacity: 0; animation: reveal 0.25s ease-out forwards; }
+    .l1 { animation-delay: 0.05s; }
+    .l2 { animation-delay: 0.25s; }
+    .l3 { animation-delay: 0.45s; }
+    .l4 { animation-delay: 0.65s; }
+    .l5 { animation-delay: 0.85s; }
+    .l6 { animation-delay: 1.05s; }
+    .l7 { animation-delay: 1.25s; }
+    .l8 { animation-delay: 1.45s; }
+    .l9 { animation-delay: 1.70s; }
+    .l10 { animation-delay: 1.95s; }
+    @keyframes reveal {
+      from { opacity: 0; transform: translateY(3px); }
+      to   { opacity: 1; transform: translateY(0); }
+    }
+    @media (prefers-reduced-motion: reduce) {
+      .line { opacity: 1; animation: none; }
+    }
+  </style>
+
+  <!-- Terminal Window -->
+  <rect x="2" y="2" width="1116" height="464" rx="14" fill="url(#termBg)" stroke="#2A303D" stroke-width="1.5"/>
+  <path d="M2 16 Q2 2 16 2 H1104 Q1118 2 1118 16 V42 H2 Z" fill="url(#barBg)"/>
+  <line x1="2" y1="42" x2="1118" y2="42" stroke="#222834" stroke-width="1"/>
+
+  <!-- Window Controls -->
+  <circle cx="24" cy="22" r="5.5" fill="#EF4444" fill-opacity="0.85"/>
+  <circle cx="44" cy="22" r="5.5" fill="#F59E0B" fill-opacity="0.85"/>
+  <circle cx="64" cy="22" r="5.5" fill="#10B981" fill-opacity="0.85"/>
+  <text x="560" y="26" text-anchor="middle" class="hdr">self-loop — Zero-Intrusion Local Verification &amp; 25-Ticket Batch Replay</text>
+
+  <!-- Command 1 -->
+  <g class="line l1">
+    <text x="28" y="74" class="prompt">$</text>
+    <text x="46" y="74" class="cmd">git clone https://github.com/X32Studio/self-loop.git &amp;&amp; cd self-loop &amp;&amp; npm test</text>
+  </g>
+
+  <!-- Suite Lines -->
+  <g class="line l2">
+    <text x="28" y="104" class="ok">✔</text>
+    <text x="48" y="104" class="txt">test/foundation.test.mjs</text>
+    <text x="340" y="104" class="dim">SQLite WAL · Frontier CAS · Monotonic budget=1 FSM · Risk Pricing · Debt Scan</text>
+    <text x="1010" y="104" class="ok">1/1 PASS</text>
+  </g>
+
+  <g class="line l3">
+    <text x="28" y="130" class="ok">✔</text>
+    <text x="48" y="130" class="txt">test/oracle-intent.test.mjs</text>
+    <text x="340" y="130" class="dim">Clean-Index Receipt · 70/30 Holdout · Zero-Veto Challenge · 0% False Refusal</text>
+    <text x="994" y="130" class="ok">12/12 PASS</text>
+  </g>
+
+  <g class="line l4">
+    <text x="28" y="156" class="ok">✔</text>
+    <text x="48" y="156" class="txt">test/execution-train.test.mjs</text>
+    <text x="340" y="156" class="dim">Module Cone · Failure Matrix Clustering · OCC 0-Retest · ddmin A+B Isolation</text>
+    <text x="994" y="156" class="ok">11/11 PASS</text>
+  </g>
+
+  <g class="line l5">
+    <text x="28" y="182" class="ok">✔</text>
+    <text x="48" y="182" class="txt">test/kernel-scheduler.test.mjs</text>
+    <text x="340" y="182" class="dim">Worktree Pool · T0/T1/T2 Escalation · K-Way Arena · Monotonic Quarantine</text>
+    <text x="1010" y="182" class="ok">2/2 PASS</text>
+  </g>
+
+  <g class="line l6">
+    <text x="28" y="208" class="ok">✔</text>
+    <text x="48" y="208" class="txt">test/cli-combat.test.mjs</text>
+    <text x="340" y="208" class="dim">init (.git/info/exclude) -&gt; fix -&gt; matrix -&gt; pack -&gt; challenge -&gt; admit -&gt; promote</text>
+    <text x="1010" y="208" class="ok">1/1 PASS</text>
+  </g>
+
+  <g class="line l7">
+    <text x="28" y="234" class="ok">✔</text>
+    <text x="48" y="234" class="txt">test/e2e-replay-benchmark.test.mjs</text>
+    <text x="340" y="234" class="dim">25-Ticket Batch Replay (MOOT + Root-Cause Sweep + Nitpick NOTE + ddmin)</text>
+    <text x="1010" y="234" class="ok">1/1 PASS</text>
+  </g>
+
+  <!-- Benchmark Box -->
+  <g class="line l8">
+    <rect x="28" y="256" width="1064" height="114" rx="9" fill="#111722" stroke="#E5B869" stroke-opacity="0.45" stroke-width="1"/>
+    <text x="46" y="280" class="gold">[25-Ticket Batch Replay Telemetry — npm run benchmark]</text>
+    <text x="46" y="304" class="txt">• Work Eliminated Upfront : 4 pre-fixed claims -&gt; MOOT (0 tokens)  |  15 symptom bugs -&gt; 3 root-cause clusters (12 tasks saved)</text>
+    <text x="46" y="326" class="txt">• Anti-Nitpick &amp; Holdout  : 0% holdout leakage to builders         |  Prose-only style nitpicks -&gt; non-blocking NOTE (0 stalls)</text>
+    <text x="46" y="348" class="txt">• Merge Train &amp; ddmin     : 19/19 healthy claims promoted to HEAD  |  2 cross-file wire-format conflicts surgically quarantined</text>
+  </g>
+
+  <!-- Command 2: Architecture DAG check -->
+  <g class="line l9">
+    <text x="28" y="400" class="prompt">$</text>
+    <text x="46" y="400" class="cmd">./bin/self-loop check --repo . &amp;&amp; ./bin/self-loop debt --repo .</text>
+  </g>
+
+  <g class="line l10">
+    <text x="28" y="428" class="ok">WARP CHECK: CLEAN</text>
+    <text x="195" y="428" class="dim">|</text>
+    <text x="214" y="428" class="ok">SHORTCUT LEDGER: 0 deliberate shortcuts</text>
+    <text x="562" y="428" class="dim">|</text>
+    <text x="582" y="428" class="gold">28/28 tests passed in ~2.3s (Node &gt;= 22.5 · 0 npm deps)</text>
+  </g>
+</svg>

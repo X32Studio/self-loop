@@ -1,0 +1,224 @@
+// Layer 1 · Intent ledger: strict owner-origin filter, deterministic NORTH_STAR.md and
+// differential compilation of multi-vendor interpretations into decision cards.
+import { DECISION_KINDS, sha256 } from './schema.mjs';
+
+// Envelopes that only machines produce. Each one was observed verbatim in recorded "owner" words
+// that were in fact agent-to-agent traffic.
+const ENVELOPE_RULES = [
+  ['paseo-agent-envelope', /<paseo-(?:message|system)\b/i],
+  ['system-message-envelope', /<SYSTEM_MESSAGE>/],
+  ['orca-worker-prompt', /You are working inside Orca, a multi-agent IDE\.\s+You are a dispatched worker/],
+  ['orca-terminal-mail', /^\s*─{2,} From: TERM_[0-9A-Fa-f-]+ \(term_/m],
+  ['self-loop-child-prompt', /self-loop call R-[\w.-]+\s*·\s*nonce\b/],
+];
+
+export function isAuthenticOwnerInput(rawText, meta = {}) {
+  const text = typeof rawText === 'string' ? rawText : '';
+  // Harness-injected reminder blocks are not the owner's words; drop them from the clean text.
+  const cleanText = text.replace(/\r\n?/g, '\n').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
+  if (meta?.isSubagent === true) return { ok: false, reason: 'subagent-origin', cleanText };
+  for (const [reason, pattern] of ENVELOPE_RULES) {
+    if (pattern.test(text)) return { ok: false, reason, cleanText };
+  }
+  if (cleanText === '') return { ok: false, reason: 'empty-input', cleanText };
+  return { ok: true, cleanText };
+}
+
+export function ingestOwnerDirective(store, { id, wordId, rawText, scope = ['*'], kind = 'goal', probeIds = [], supersedes = null, meta = {} }) {
+  const verdict = isAuthenticOwnerInput(rawText, meta);
+  if (!verdict.ok) {
+    throw new Error(`Rejected owner directive ${wordId ?? id ?? '(no id)'}: not authentic owner input (${verdict.reason})`);
+  }
+  return store.putDecision(
+    {
+      id: id ?? `D-${sha256({ wordId, text: verdict.cleanText }).slice(0, 10)}`,
+      kind,
+      tier: 'owner_directive',
+      status: 'live',
+      text: verdict.cleanText,
+      sourceWordId: wordId,
+      sourceSha256: sha256(rawText),
+      scope,
+      probeIds,
+      supersedes,
+    },
+    { caller: 'owner' },
+  );
+}
+
+const NORTH_STAR_SECTIONS = [
+  ['Goals', ['goal']],
+  ['Hard Invariants', ['invariant']],
+  ['Explicit Non-Goals', ['non-goal']],
+  ['Core User Journeys', ['journey']],
+  ['Preferences & Threat Model', ['preference', 'threat']],
+];
+const TIER_RANK = { owner_directive: 0, approved_principle: 1, derived_policy: 2, hypothesis: 3 };
+
+function byCodeUnit(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+export function compareDecisions(a, b) {
+  return (TIER_RANK[a.tier] ?? 9) - (TIER_RANK[b.tier] ?? 9) || byCodeUnit(a.id, b.id);
+}
+
+function oneLine(text) {
+  return String(text).replace(/\s+/g, ' ').trim();
+}
+
+/** Pure function of the decision set: no clock, no input-order dependence. */
+export function renderNorthStar(decisions) {
+  const active = (decisions ?? []).filter((d) => d && (d.status === 'live' || d.status === 'assumed'));
+  const lines = [
+    '# NORTH STAR',
+    '',
+    '> Rendered deterministically from live and assumed decision cards. Do not edit by hand.',
+  ];
+  for (const [title, kinds] of NORTH_STAR_SECTIONS) {
+    lines.push('', `## ${title}`);
+    const cards = active.filter((d) => kinds.includes(d.kind)).sort(compareDecisions);
+    if (cards.length === 0) {
+      lines.push('- _none recorded_');
+      continue;
+    }
+    for (const d of cards) {
+      const tags = [d.tier];
+      if (kinds.length > 1) tags.unshift(d.kind);
+      if (d.status === 'assumed') tags.push('ASSUMED, pending owner confirmation');
+      const probes = (d.probeIds ?? []).length > 0 ? `probes: ${[...d.probeIds].sort(byCodeUnit).join(', ')}` : 'unchecked';
+      lines.push(`- **${d.id}** ${oneLine(d.text)} [${d.sourceWordId ?? 'no-source-word'}] _(${tags.join(' · ')} · ${probes})_`);
+    }
+  }
+  const live = active.filter((d) => d.status === 'live');
+  const unchecked = live.filter((d) => (d.probeIds ?? []).length === 0).length;
+  const percent = live.length > 0 ? Math.round((unchecked / live.length) * 100) : 0;
+  lines.push('', '---', `Unchecked Intent Ratio: ${unchecked}/${live.length} (${percent}%)`, '');
+  return lines.join('\n');
+}
+
+const POLARITY_ALIASES = new Map([
+  ['+', '+'], ['positive', '+'], ['affirm', '+'], ['require', '+'], ['must', '+'], ['yes', '+'], ['allow', '+'], ['for', '+'],
+  ['-', '-'], ['negative', '-'], ['forbid', '-'], ['deny', '-'], ['must-not', '-'], ['no', '-'], ['against', '-'],
+]);
+
+function normalizeToken(value) {
+  return String(value).normalize('NFKC').toLowerCase().replace(/[\s\p{P}\p{S}]+/gu, ' ').trim();
+}
+
+function hasStance(card) {
+  return (card.polarity !== undefined && card.polarity !== null && String(card.polarity).trim() !== '')
+    || (card.option !== undefined && card.option !== null);
+}
+
+function stanceOf(card, explicit) {
+  if (!explicit) return `text|${normalizeToken(card.text)}`;
+  const raw = card.polarity === undefined || card.polarity === null ? '' : String(card.polarity).trim().toLowerCase();
+  const polarity = raw === '' ? '+' : POLARITY_ALIASES.get(raw) ?? raw;
+  return `${polarity}|${card.option === undefined || card.option === null ? '' : normalizeToken(card.option)}`;
+}
+
+function optionLabel(position, explicit) {
+  const text = oneLine(position.card.text);
+  return explicit && hasStance(position.card) && position.card.polarity ? `(${String(position.card.polarity).trim()}) ${text}` : text;
+}
+
+/**
+ * Differential intent compilation. For every `(kind, key)`:
+ *   - one stance shared by >= 2 distinct vendors            -> live `derived_policy` (admitted)
+ *   - vendors hold different stances                        -> the majority/first stance is stored as an
+ *     `assumed` hypothesis so execution continues, and one concrete A/B question is raised
+ *   - a single vendor alone                                 -> `assumed` hypothesis, no question
+ * A stance is the card's polarity (and optional `option`) when any card of the group declares one,
+ * otherwise its normalized text. Questions are ranked by `impactScore = divergence * blastRadius`.
+ */
+export function reconcileInterpretations(store, { wordId, rawText, interpretations }) {
+  const origin = isAuthenticOwnerInput(rawText);
+  if (!origin.ok) {
+    throw new Error(`Refusing to derive policy from ${wordId ?? 'input'}: not authentic owner input (${origin.reason})`);
+  }
+  if (typeof wordId !== 'string' || wordId.trim() === '') throw new TypeError('reconcileInterpretations requires wordId');
+
+  const groups = new Map();
+  const rejected = [];
+  for (const interpretation of interpretations ?? []) {
+    const vendor = String(interpretation?.vendor ?? '').trim();
+    for (const card of interpretation?.cards ?? []) {
+      const kind = String(card?.kind ?? '').trim();
+      const key = String(card?.key ?? '').trim();
+      const text = typeof card?.text === 'string' ? card.text.trim() : '';
+      if (!vendor || !key || !text || !DECISION_KINDS.has(kind)) {
+        rejected.push({ vendor, card, reason: !vendor ? 'missing-vendor' : !key ? 'missing-key' : !text ? 'missing-text' : 'unsupported-kind' });
+        continue;
+      }
+      const groupKey = `${kind}\0${key}`;
+      if (!groups.has(groupKey)) groups.set(groupKey, { kind, key, byVendor: new Map() });
+      const group = groups.get(groupKey);
+      if (!group.byVendor.has(vendor)) group.byVendor.set(vendor, { ...card, kind, key, text });
+    }
+  }
+
+  const sourceSha256 = sha256(rawText);
+  const plans = [];
+  const questions = [];
+  for (const group of groups.values()) {
+    const cards = [...group.byVendor.entries()];
+    const explicit = cards.some(([, card]) => hasStance(card));
+    const positions = [];
+    for (const [vendor, card] of cards) {
+      const stance = stanceOf(card, explicit);
+      let position = positions.find((p) => p.stance === stance);
+      if (!position) positions.push((position = { stance, card, vendors: [], order: positions.length }));
+      position.vendors.push(vendor);
+    }
+    positions.sort((a, b) => b.vendors.length - a.vendors.length || a.order - b.order);
+    const top = positions[0];
+    const conflict = positions.length > 1;
+    const id = `D-${sha256({ wordId, kind: group.kind, key: group.key }).slice(0, 10)}`;
+    const scope = [...new Set(top.vendors.flatMap((v) => group.byVendor.get(v).scope ?? []))].map(String).sort(byCodeUnit);
+    const admit = !conflict && top.vendors.length >= 2;
+    plans.push({
+      admit,
+      decision: {
+        id,
+        kind: group.kind,
+        tier: admit ? 'derived_policy' : 'hypothesis',
+        status: admit ? 'live' : 'assumed',
+        text: top.card.text,
+        sourceWordId: wordId,
+        sourceSha256,
+        scope: scope.length > 0 ? scope : ['*'],
+        probeIds: [],
+      },
+    });
+    if (conflict) {
+      const blastRadius = Math.max(...cards.map(([, card]) => (Number.isFinite(card.blastRadius) && card.blastRadius > 0 ? Number(card.blastRadius) : 1)));
+      const divergence = 1 - top.vendors.length / cards.length;
+      const runnerUp = positions[1];
+      questions.push({
+        id: `Q-${sha256({ wordId, kind: group.kind, key: group.key }).slice(0, 10)}`,
+        question: `[${wordId}] "${group.key}" (${group.kind}): interpreters disagree. Which did you mean, A or B?`,
+        optionA: optionLabel(top, explicit),
+        optionB: optionLabel(runnerUp, explicit),
+        impactScore: Number((divergence * blastRadius).toFixed(4)),
+        key: group.key,
+        kind: group.kind,
+        wordId,
+        assumedDecisionId: id,
+        vendorsA: [...top.vendors],
+        vendorsB: [...runnerUp.vendors],
+      });
+    }
+  }
+  questions.sort((a, b) => b.impactScore - a.impactScore || byCodeUnit(a.id, b.id));
+
+  const admitted = [];
+  const assumed = [];
+  store.tx(() => {
+    for (const plan of plans) {
+      const stored = store.putDecision(plan.decision, { caller: 'agent' });
+      (plan.admit ? admitted : assumed).push(stored);
+    }
+  });
+  return { admitted, assumed, questions, rejected };
+}

@@ -1,34 +1,23 @@
 {
   "name": "self-loop",
-  "version": "0.9.21",
-  "description": "The deterministic delivery control plane for coding-agent swarms: Generation-Engine-first framing, parallel file-disjoint waves, Dual-Five Zeroing, zero-waste Critic/Judge verification, and Round-80 operational self-hygiene.",
+  "version": "3.0.0",
   "license": "MIT",
-  "author": "Ruiyuan Kang <kang@x32studio.com>",
-  "homepage": "https://github.com/X32Studio/self-loop",
   "repository": {
     "type": "git",
     "url": "https://github.com/X32Studio/self-loop.git"
   },
-  "keywords": [
-    "coding-agents",
-    "claude-code",
-    "codex",
-    "antigravity",
-    "orca",
-    "paseo",
-    "multi-agent",
-    "agent-skills",
-    "adversarial-testing",
-    "autonomous-delivery",
-    "software-engineering"
-  ],
-  "engines": {
-    "node": ">=22"
+  "description": "Self-Loop v3 (Warp Kernel): Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering",
+  "type": "module",
+  "bin": {
+    "self-loop": "./bin/self-loop",
+    "warp": "./bin/warp"
   },
   "scripts": {
-    "test": "node --test scripts/test/*.test.mjs",
-    "test:acceptance": "node --test acceptance/*.test.mjs acceptance/time-budget/*.test.mjs",
-    "test:all": "node scripts/suite-green.mjs --repo . --sha HEAD --command \"node --test scripts/test acceptance\" --format node-test --relay",
-    "demo": "node examples/minimal-loop/demo.mjs"
+    "test": "node --no-warnings --test test/*.test.mjs",
+    "benchmark": "node --no-warnings --test test/e2e-replay-benchmark.test.mjs",
+    "check": "node --no-warnings src/cli.mjs check --repo ."
+  },
+  "engines": {
+    "node": ">=22.5.0"
   }
 }

@@ -1,0 +1,216 @@
+import crypto from 'node:crypto';
+
+export const DECISION_KINDS = new Set(['goal', 'non-goal', 'invariant', 'journey', 'preference', 'threat']);
+export const DECISION_TIERS = new Set(['owner_directive', 'approved_principle', 'derived_policy', 'hypothesis']);
+export const DECISION_STATUSES = new Set(['live', 'assumed', 'superseded']);
+export const PROBE_SURFACES = new Set(['cli', 'http', 'ui', 'lib', 'corpus', 'static']);
+export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT']);
+export const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
+export const KERNEL_MINT = Symbol.for('self-loop-v3.kernel-mint');
+
+export function canonicalJson(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map((item) => canonicalJson(item ?? null)).join(',') + ']';
+  const keys = Object.keys(value).filter((k) => value[k] !== undefined).sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(value[k])).join(',') + '}';
+}
+
+export function sha256(input) {
+  const buf = typeof input === 'string' || Buffer.isBuffer(input) ? input : canonicalJson(input);
+  return crypto.createHash('sha256').update(buf).digest('hex');
+}
+
+export function computeEvidenceKey({ probeId, command, inputClosureHash, envHash = 'default' }) {
+  assertNonEmpty(probeId, 'probeId');
+  assertNonEmpty(command, 'command');
+  assertNonEmpty(inputClosureHash, 'inputClosureHash');
+  return sha256({ v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash });
+}
+
+export function computeIssueKey({ claimId, rootCauseCluster }) {
+  assertNonEmpty(claimId, 'claimId');
+  return sha256({ v: 3, claimId: String(claimId).trim(), rootCauseCluster: rootCauseCluster ? String(rootCauseCluster).trim() : null });
+}
+
+function assertNonEmpty(val, name) {
+  if (typeof val !== 'string' || val.trim().length === 0) {
+    throw new TypeError(`Invalid ${name}: expected non-empty string`);
+  }
+  return val.trim();
+}
+
+function cleanArray(arr) {
+  if (!arr) return [];
+  if (!Array.isArray(arr)) throw new TypeError('Expected array');
+  return [...new Set(arr.map((x) => String(x).trim()).filter(Boolean))];
+}
+
+export function normalizeDecision(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('Decision must be an object');
+  const id = assertNonEmpty(input.id, 'decision.id');
+  const kind = assertNonEmpty(input.kind ?? 'goal', 'decision.kind');
+  if (!DECISION_KINDS.has(kind)) throw new RangeError(`Unsupported decision.kind: ${kind}`);
+  const tier = assertNonEmpty(input.tier ?? 'derived_policy', 'decision.tier');
+  if (!DECISION_TIERS.has(tier)) throw new RangeError(`Unsupported decision.tier: ${tier}`);
+  const status = assertNonEmpty(input.status ?? 'live', 'decision.status');
+  if (!DECISION_STATUSES.has(status)) throw new RangeError(`Unsupported decision.status: ${status}`);
+  const text = assertNonEmpty(input.text, 'decision.text');
+  if ((tier === 'owner_directive' || tier === 'approved_principle') && !input.sourceWordId) {
+    throw new TypeError(`Decision tier ${tier} requires sourceWordId`);
+  }
+  return {
+    id,
+    kind,
+    tier,
+    text,
+    sourceWordId: input.sourceWordId ? String(input.sourceWordId).trim() : null,
+    sourceSha256: input.sourceSha256 ? String(input.sourceSha256).trim() : sha256(text),
+    scope: cleanArray(input.scope),
+    probeIds: cleanArray(input.probeIds),
+    supersedes: input.supersedes ? String(input.supersedes).trim() : null,
+    status,
+    createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+}
+
+export function normalizeContract(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('Contract must be an object');
+  const id = assertNonEmpty(input.id, 'contract.id');
+  const owns = cleanArray(input.owns);
+  const exportsList = cleanArray(input.exports);
+  const depends = cleanArray(input.depends);
+  const clauses = (input.clauses ?? []).map((c, idx) => ({
+    id: assertNonEmpty(c.id ?? `${id}-clause-${idx + 1}`, 'clause.id'),
+    text: assertNonEmpty(c.text, 'clause.text'),
+    severity: c.severity === 'soft' ? 'soft' : 'hard',
+  }));
+  const hash = input.hash ?? sha256({ id, owns, exports: exportsList, clauses, depends });
+  return { id, owns, exports: exportsList, clauses, depends, hash };
+}
+
+export function normalizeProbe(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('Probe must be an object');
+  const id = assertNonEmpty(input.id, 'probe.id');
+  const surface = assertNonEmpty(input.surface ?? 'cli', 'probe.surface');
+  if (!PROBE_SURFACES.has(surface)) throw new RangeError(`Unsupported probe.surface: ${surface}`);
+  const command = assertNonEmpty(input.command, 'probe.command');
+  const timeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? Math.floor(input.timeoutMs) : 30_000;
+  return {
+    id,
+    clauseId: input.clauseId ? String(input.clauseId).trim() : null,
+    decisionId: input.decisionId ? String(input.decisionId).trim() : null,
+    surface,
+    command,
+    cwd: input.cwd ? String(input.cwd).trim() : '.',
+    reads: cleanArray(input.reads),
+    pure: input.pure !== false,
+    holdout: Boolean(input.holdout),
+    flaky: Boolean(input.flaky),
+    timeoutMs,
+  };
+}
+
+export function normalizeClaim(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('Claim must be an object');
+  const id = assertNonEmpty(input.id, 'claim.id');
+  const title = assertNonEmpty(input.title ?? id, 'claim.title');
+  const state = assertNonEmpty(input.state ?? 'OPEN', 'claim.state');
+  if (!CLAIM_STATES.has(state)) throw new RangeError(`Unsupported claim.state: ${state}`);
+  const repairBudget = input.repairBudgetRemaining ?? 1;
+  if (!Number.isInteger(repairBudget) || repairBudget < 0 || repairBudget > 1) {
+    throw new RangeError(`Monotonic repairBudgetRemaining must be 0 or 1, got ${repairBudget}`);
+  }
+  const risk = Number.isFinite(input.risk) ? Math.min(1, Math.max(0, Number(input.risk))) : 0.2;
+  return {
+    id,
+    title,
+    goalDecisionIds: cleanArray(input.goalDecisionIds),
+    requiredProbeIds: cleanArray(input.requiredProbeIds),
+    scope: cleanArray(input.scope),
+    risk,
+    riskBreakdown: input.riskBreakdown && typeof input.riskBreakdown === 'object' ? { ...input.riskBreakdown } : {},
+    state,
+    rootCauseCluster: input.rootCauseCluster ? String(input.rootCauseCluster).trim() : null,
+    repairBudgetRemaining: repairBudget,
+    tokenBudget: Number.isFinite(input.tokenBudget) && input.tokenBudget > 0 ? Math.floor(input.tokenBudget) : 80_000,
+    tokensUsed: Number.isFinite(input.tokensUsed) && input.tokensUsed >= 0 ? Math.floor(input.tokensUsed) : 0,
+    handoffsUsed: Number.isFinite(input.handoffsUsed) && input.handoffsUsed >= 0 ? Math.floor(input.handoffsUsed) : 0,
+    createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+}
+
+export function normalizeChange(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('Change must be an object');
+  const id = assertNonEmpty(input.id, 'change.id');
+  const claimId = assertNonEmpty(input.claimId, 'change.claimId');
+  const strategy = assertNonEmpty(input.strategy ?? 'direct', 'change.strategy');
+  if (!CHANGE_STRATEGIES.has(strategy)) throw new RangeError(`Unsupported change.strategy: ${strategy}`);
+  const baseCommit = assertNonEmpty(input.baseCommit, 'change.baseCommit');
+  const headCommit = assertNonEmpty(input.headCommit, 'change.headCommit');
+  return {
+    id,
+    claimId,
+    strategy,
+    baseCommit,
+    headCommit,
+    diffSha256: input.diffSha256 ? String(input.diffSha256).trim() : sha256(`${baseCommit}..${headCommit}`),
+    diffLinesAdded: Math.max(0, Math.floor(input.diffLinesAdded ?? 0)),
+    diffLinesDeleted: Math.max(0, Math.floor(input.diffLinesDeleted ?? 0)),
+    publicSymbolsDelta: Math.floor(input.publicSymbolsDelta ?? 0),
+    reads: cleanArray(input.reads),
+    writes: cleanArray(input.writes),
+    contractHashes: input.contractHashes && typeof input.contractHashes === 'object' ? { ...input.contractHashes } : {},
+    model: input.model ? String(input.model).trim() : 'unknown',
+    vendor: input.vendor ? String(input.vendor).trim() : 'unknown',
+    tokensUsed: Math.max(0, Math.floor(input.tokensUsed ?? 0)),
+    durationMs: Math.max(0, Math.floor(input.durationMs ?? 0)),
+    createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+}
+
+export function normalizeReceipt(input, mintToken) {
+  if (mintToken !== KERNEL_MINT) {
+    throw new Error('Security invariant violation: only the deterministic Kernel may mint Receipt objects');
+  }
+  const id = assertNonEmpty(input.id ?? `rcpt-${sha256(input).slice(0, 12)}`, 'receipt.id');
+  const evidenceKey = assertNonEmpty(input.evidenceKey, 'receipt.evidenceKey');
+  const commitSha = assertNonEmpty(input.commitSha, 'receipt.commitSha');
+  const probeId = assertNonEmpty(input.probeId, 'receipt.probeId');
+  const exitCode = Number.isInteger(input.exitCode) ? input.exitCode : 1;
+  return {
+    id,
+    evidenceKey,
+    commitSha,
+    probeId,
+    exitCode,
+    passed: exitCode === 0 && input.passed !== false,
+    durationMs: Math.max(0, Math.floor(input.durationMs ?? 0)),
+    stdoutDigest: input.stdoutDigest ? String(input.stdoutDigest) : sha256(''),
+    stderrPreview: typeof input.stderrPreview === 'string' ? input.stderrPreview.slice(0, 500) : '',
+    inputClosureHash: assertNonEmpty(input.inputClosureHash ?? 'untracked', 'receipt.inputClosureHash'),
+    envHash: input.envHash ? String(input.envHash).trim() : 'default',
+    observedAt: input.observedAt ?? new Date().toISOString(),
+  };
+}
+
+export function normalizeChallenge(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('Challenge must be an object');
+  // Constitutional Law: Nitpicking is unrepresentable. Any free-text blocker/verdict fields supplied by an LLM are stripped.
+  const id = assertNonEmpty(input.id, 'challenge.id');
+  const claimId = assertNonEmpty(input.claimId, 'challenge.claimId');
+  const proberVendor = assertNonEmpty(input.proberVendor ?? 'unknown', 'challenge.proberVendor');
+  const proberModel = assertNonEmpty(input.proberModel ?? 'unknown', 'challenge.proberModel');
+  let probe = null;
+  if (input.probe && typeof input.probe === 'object') {
+    probe = normalizeProbe(input.probe);
+  }
+  return {
+    id,
+    claimId,
+    proberVendor,
+    proberModel,
+    probe,
+    notes: typeof input.notes === 'string' ? input.notes.trim().slice(0, 2000) : '',
+    createdAt: input.createdAt ?? new Date().toISOString(),
+  };
+}

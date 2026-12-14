@@ -1,7 +1,0 @@
-#!/bin/sh
-# D-0004, D-0060, design/mandatory-control-plane.md#1
-set -e
-root="$(git rev-parse --show-toplevel)"
-updates="$(cat)"
-printf '%s\n' "$updates" | node "$root/scripts/gated-push.mjs" --verify-only --repo "$root"
-printf '%s\n' "$updates" | exec node "$root/scripts/version-gate.mjs" pre-push "$@"

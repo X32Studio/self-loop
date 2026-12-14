@@ -1,0 +1,42 @@
+name: CI
+
+on:
+  push:
+    branches: [main, v3]
+    tags: ['v*']
+  pull_request:
+    branches: [main, v3]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Kernel Suite (Node ${{ matrix.node }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        node: ['22.14.0', '24.x']
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ matrix.node }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Configure Git identity for clean-worktree fixtures
+        run: |
+          git config --global user.name "Self-Loop CI"
+          git config --global user.email "ci@self-loop.local"
+
+      - name: Verify zero runtime dependencies & architecture layer DAG
+        run: |
+          node -e "const p=JSON.parse(require('fs').readFileSync('package.json','utf8')); if(p.dependencies||p.devDependencies) process.exit(1);"
+          ./bin/self-loop check --repo .
+          ./bin/self-loop debt --repo .
+
+      - name: Run full 28-test kernel & 25-ticket benchmark suite
+        run: npm test
