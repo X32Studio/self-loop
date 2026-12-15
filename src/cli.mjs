@@ -4,7 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { cleanGitEnv } from './schema.mjs';
+import { cleanGitEnv, sha256 } from './schema.mjs';
 import { measureMutationStrength } from './strength.mjs';
 import { createTwinReplayer, detectTwinDrift, recordTwinInteraction } from './twin.mjs';
 import { openStore } from './store.mjs';
@@ -66,11 +66,13 @@ const CLAIM_FLAGS = {
   'id <id>': 'Claim id', 'title "<t>"': 'One-line statement of the behavior', 'scope <f,..>': 'Files/dirs the work is expected in (context cone; not a fence)',
   'write-scope <f,..>': 'Strict allow-list: a change writing outside it is refused at admit',
   'after <id,..>': 'Claims this one builds on: dispatch waits until they are admitted',
+  'depends-on <id,..>': 'Alias of --after',
   'decisions <D,..>': 'Decision cards served; their probes become obligations of this claim', 'risk <0..1>': 'Declared risk (routes T0/T1/T2)',
   'allow-oracle-update': 'The change may edit pinned oracle files', 'allow-amend': 'Re-open a LANDED / QUARANTINE / RETIRED claim',
 };
 export const CLI_COMMANDS = [
-  { cmd: 'init', usage: 'self-loop init [--repo <dir>]', summary: 'Initialize .warp store & auto-detect agent CLIs', flags: { 'concurrency <k>': 'Default builder concurrency' } },
+  { cmd: 'init', usage: 'self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>]', summary: 'Initialize .warp store & auto-detect agent CLIs',
+    flags: { 'concurrency <k>': 'Default builder concurrency', 'timeout-ms <n>': 'Default probe timeout in .warp/config.json', 'git-refs <glob,..>': 'Default private Git ref patterns (default: refs/tags/*)' } },
   { cmd: 'fix', usage: 'self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle]', summary: 'Register bug/feature claim + probe in one step',
     flags: { ...CLAIM_FLAGS, 'probe "<cmd>"': 'Acceptance command: RED before the change, GREEN after', 'holdout-probe "<cmd>"': 'Hidden probe of the same behavior (never shown to builders)',
       'probe-id <id>': 'Probe id (default P-<claim id>)', 'pin-oracle': 'Pin --reads (or --pin-paths) to the verified head', ...PROBE_FLAGS } },
@@ -85,16 +87,16 @@ export const CLI_COMMANDS = [
   { cmd: 'matrix', usage: 'self-loop matrix [--base <sha>] [--json]', summary: 'Run Failure Matrix: moot fixed bugs & cluster root causes', flags: { 'base <sha>': 'Commit to observe (default: candidate head)', 'jobs <n>': 'Parallel probes' } },
   { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), claims (fix flags + after), probe profile',
     flags: { 'file <plan.json>': '{ "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "claims": [{id, title, probe, after, writeScope, ..}] }' } },
-  { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
-    flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget' } },
+  { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
+    flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly' } },
   { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack (hides holdouts)',
     flags: { 'claim <id>': 'Claim', 'role <r>': 'builder | prober', 'base <sha>': 'Snapshot commit', 'page <n>': 'Decision card page', 'budget <tokens>': 'Token budget', 'worktree': 'Read the working tree instead of a commit', 'manifest [path]': 'Also write the selfcheck manifest' } },
   { cmd: 'selfcheck', usage: 'self-loop selfcheck --claim <id> [--manifest <path>]', summary: 'Run visible probes on the current worktree via private Git index', flags: { 'claim <id>': 'Claim', 'manifest <path>': 'Manifest written by pack/dispatch', 'jobs <n>': 'Parallel probes' } },
   { cmd: 'strength', usage: 'self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]', summary: 'Measure diff-targeted JS/TS mutation strength', flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Commit to mutate', 'base <sha>': 'Diff base', 'max-mutants <n>': 'Mutant budget' } },
   { cmd: 'twin', usage: 'self-loop twin record|replay|drift --cassette <path> ...', summary: 'Record, replay, and drift-check boundary twins',
     flags: { 'cassette <path>': 'Cassette file', 'boundary <name>': 'Boundary name', 'request <json>': 'Request', 'response <json>': 'Response to record', 'metadata <json>': 'Metadata', 'strict': 'Miss is an error', 'live-cmd "<cmd>"': 'Live boundary for drift', 'cmd "<cmd>"': 'Alias of --live-cmd' } },
-  { cmd: 'watch', usage: 'self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] -- <cmd>', summary: 'Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound',
-    flags: { 'max-gap-ms <n>': 'Longest silence allowed between two output lines (and before the first)', 'for-ms <n>': 'Observe this long, then stop the command (default 4x the gap)', 'min-events <n>': 'Fewest lines that must arrive (default 2)' } },
+  { cmd: 'watch', usage: 'self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] [--require-full-window] -- <cmd>', summary: 'Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound',
+    flags: { 'max-gap-ms <n>': 'Longest silence allowed between output lines, before first line, and before exit', 'for-ms <n>': 'Observe this long, then stop the command (default 4x the gap)', 'min-events <n>': 'Fewest lines that must arrive (default 2)', 'require-full-window': 'Fail if the command exits before --for-ms elapses' } },
   { cmd: 'verify', usage: 'self-loop verify --claim <id> [--commit <sha>] [--json]', summary: 'Clean-checkout Kernel observation + holdout check', flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Commit (default HEAD)', 'no-holdout': 'Skip holdout probes', 'jobs <n>': 'Parallel probes', 'require-complete': 'UNKNOWN is not green' } },
   { cmd: 'challenge', usage: 'self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]', summary: 'Zero-veto adversarial challenge adjudication',
     flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Candidate commit', 'cmd "<cmd>"': 'Red probe that proves the objection', 'id <id>': 'Challenge id', 'base <sha>': 'Green-witness base', 'vendor <v>': 'Prober vendor', 'model <m>': 'Prober model',
@@ -297,8 +299,12 @@ const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.jso
 
 function msFlag(flags, name, fallback) {
   if (flags[name] === undefined) return fallback;
-  const ms = Number(flags[name]);
-  if (!Number.isFinite(ms) || ms <= 0) throw new Error(`Invalid --${name}: ${flags[name]}`);
+  const raw = String(flags[name]).trim();
+  if (!/^[1-9]\d*$/.test(raw)) throw new Error(`Invalid --${name}: ${flags[name]} (expected positive integer ms)`);
+  const ms = Number(raw);
+  if (!Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) {
+    throw new Error(`Invalid --${name}: ${flags[name]} (out of range 1..2147483647)`);
+  }
   return ms;
 }
 
@@ -313,7 +319,21 @@ const decisionProbes = (store, decisionIds) => decisionIds
   .flatMap((id) => store.getDecision(id)?.probeIds ?? []).filter((id) => store.getProbe(id));
 
 const UNFINISHED = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN'];
-const ticketFile = (stateDir, claimId) => path.join(stateDir, 'dispatch', String(claimId).replace(/[^\w.-]/g, '_') + '.json');
+const ticketStem = (claimId) => {
+  const raw = String(claimId);
+  return /^[A-Za-z0-9.-]+$/.test(raw) ? raw : `${raw.replace(/[^\w.-]/g, '_')}-${sha256(raw).slice(0, 8)}`;
+};
+const ticketFile = (stateDir, claimId) => path.join(stateDir, 'dispatch', `${ticketStem(claimId)}.json`);
+function removeTicketFiles(stateDir, claimId, ticket = null) {
+  const stem = ticketStem(claimId);
+  const dir = path.join(stateDir, 'dispatch');
+  if (ticket?.packFile) fs.rmSync(ticket.packFile, { force: true });
+  if (fs.existsSync(dir)) {
+    for (const name of fs.readdirSync(dir)) {
+      if (name === `${stem}.json` || name.startsWith(`${stem}.`)) fs.rmSync(path.join(dir, name), { force: true });
+    }
+  }
+}
 function readTicket(stateDir, claimId) {
   try { return JSON.parse(fs.readFileSync(ticketFile(stateDir, claimId), 'utf8')); } catch { return null; }
 }
@@ -326,7 +346,8 @@ function reapTickets(store, repoDir, stateDir) {
     try { ticket = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { /* unreadable: remove */ }
     if ((ticket?.wave ?? [ticket?.claimId]).some((id) => ['OPEN', 'ARMED', 'RACING', 'REPAIR'].includes(store.getClaim(id)?.state))) continue;
     if (ticket?.wtDir) createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).release(ticket);
-    for (const file of [path.join(dir, name), ticket?.packFile]) if (file) fs.rmSync(file, { force: true });
+    if (ticket?.claimId) removeTicketFiles(stateDir, ticket.claimId, ticket);
+    fs.rmSync(path.join(dir, name), { force: true });
   }
 }
 
@@ -357,32 +378,53 @@ async function watch(flags) {
   if (!command || !maxGap) throw new Error('watch requires --max-gap-ms <n> -- <cmd>');
   const forMs = msFlag(flags, 'for-ms', maxGap * 4);
   const minEvents = Number(flags['min-events'] ?? 2);
+  if (!Number.isInteger(minEvents) || minEvents < 1) throw new Error(`Invalid --min-events: ${flags['min-events']}`);
+  const requireFullWindow = Boolean(flags['require-full-window']);
   const child = spawn(command, { shell: true, detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
   const started = performance.now();
   let last = started;
   let worst = 0;
   let events = 0;
   let pending = '';
+  const recordLines = (lines, now) => {
+    const nonEmpty = lines.filter((line) => line.trim());
+    if (!nonEmpty.length) return;
+    worst = Math.max(worst, now - last);
+    last = now;
+    events += nonEmpty.length;
+  };
   child.stdout.on('data', (chunk) => {
     const lines = (pending + chunk).split('\n');
     pending = lines.pop();
-    if (!lines.some((line) => line.trim())) return;
-    const now = performance.now();
-    worst = Math.max(worst, now - last);
-    last = now;
-    events += lines.filter((line) => line.trim()).length;
+    recordLines(lines, performance.now());
   });
+  let timer = null;
   const ended = await Promise.race([
-    new Promise((resolve) => child.on('close', () => resolve('exit'))),
-    new Promise((resolve) => setTimeout(resolve, forMs, 'window')),
+    new Promise((resolve) => child.on('close', (code, signal) => resolve({ kind: 'exit', code, signal }))),
+    new Promise((resolve) => { timer = setTimeout(resolve, forMs, { kind: 'window', code: 0, signal: null }); }),
   ]);
-  // Still running at the end of the window: the silence since the last line counts too.
-  if (ended === 'window') worst = Math.max(worst, performance.now() - last);
+  if (timer) clearTimeout(timer);
+  const endedAt = performance.now();
+  if (pending.trim()) {
+    recordLines([pending], endedAt);
+    pending = '';
+  }
+  // Always charge trailing silence up to window completion or early process exit.
+  worst = Math.max(worst, endedAt - last);
   try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
-  const ok = events >= minEvents && worst <= maxGap;
-  const out = { ok, events, longestSilenceMs: Math.round(worst), maxGapMs: maxGap, observedMs: Math.round(performance.now() - started) };
+  const exitOk = ended.kind === 'window' ? true : (!requireFullWindow && ended.code === 0 && !ended.signal);
+  const ok = exitOk && events >= minEvents && worst <= maxGap;
+  const out = {
+    ok,
+    events,
+    longestSilenceMs: Math.round(worst),
+    maxGapMs: maxGap,
+    observedMs: Math.round(endedAt - started),
+    endedBy: ended.kind,
+    exitCode: ended.kind === 'exit' ? (ended.code ?? 1) : 0,
+  };
   console.log(flags.json ? JSON.stringify(out, null, 2)
-    : `WATCH ${ok ? 'OK' : 'FAILED'}: ${events} event(s), longest silence ${out.longestSilenceMs}ms (bound ${maxGap}ms) over ${out.observedMs}ms`);
+    : `WATCH ${ok ? 'OK' : 'FAILED'}: ${events} event(s), longest silence ${out.longestSilenceMs}ms (bound ${maxGap}ms) over ${out.observedMs}ms${ended.kind === 'exit' && !exitOk ? ` [exit=${ended.code ?? ended.signal}]` : ''}`);
   return ok ? 0 : 1;
 }
 
@@ -801,8 +843,11 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cmd === 'init') {
       const cfgPath = path.join(stateDir, 'config.json');
       const models = cfg.models ?? detectDefaultModelPool();
+      const probeCfg = { gitRefs: ['refs/tags/*'], ...cfg.probe };
+      if (flags['timeout-ms'] !== undefined) probeCfg.timeoutMs = msFlag(flags, 'timeout-ms');
+      if (flags['git-refs'] !== undefined) probeCfg.gitRefs = String(flags['git-refs']).split(',').map((s) => s.trim()).filter(Boolean);
       // Tags of the commit's own history are visible to probes of a repository set up here (git describe).
-      const written = { ...cfg, models, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6), probe: { gitRefs: ['refs/tags/*'], ...cfg.probe } };
+      const written = { ...cfg, models, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6), probe: probeCfg };
       fs.writeFileSync(cfgPath, JSON.stringify(written, null, 2) + '\n', 'utf8');
       try {
         const head = gitSha(repoDir, 'HEAD');
@@ -866,6 +911,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         requiredProbeIds: [...(flags.probes ? String(flags.probes).split(',') : []), ...decisionProbes(store, goalDecisionIds)],
         scope: flags.scope ? String(flags.scope).split(',') : [],
         writeScope: flags['write-scope'] ? String(flags['write-scope']).split(',') : [],
+        after: (flags.after ?? flags['depends-on']) ? String(flags.after ?? flags['depends-on']).split(',') : [],
         risk: flags.risk ? Number(flags.risk) : 0.2,
         allowOracleUpdate: Boolean(flags['allow-oracle-update']),
       }, { allowAmend: Boolean(flags['allow-amend']) });
@@ -929,7 +975,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           requiredProbeIds,
           scope,
           writeScope: flags['write-scope'] ? String(flags['write-scope']).split(',') : [],
-          after: flags.after ? String(flags.after).split(',') : [],
+          after: (flags.after ?? flags['depends-on']) ? String(flags.after ?? flags['depends-on']).split(',') : [],
           risk: flags.risk ? Number(flags.risk) : 0.2,
           allowOracleUpdate: Boolean(flags['allow-oracle-update']),
         }, { allowAmend });
@@ -992,9 +1038,15 @@ export async function runCli(argv = process.argv.slice(2)) {
 
     if (cmd === 'wave') {
       const plan = JSON.parse(fs.readFileSync(path.resolve(String(flags.file)), 'utf8'));
-      const claims = plan.claims ?? [];
+      const rawClaims = plan.claims ?? plan.steps ?? [];
+      const claims = rawClaims.map((c) => {
+        const copy = { ...c };
+        if (copy.dependsOn !== undefined && copy.after === undefined) copy.after = copy.dependsOn;
+        delete copy.dependsOn;
+        return copy;
+      });
       // Levels of the slice DAG. A cycle or an unknown prerequisite is refused before anything is registered.
-      const left = new Map(claims.map((c) => [c.id, c.after ?? []]));
+      const left = new Map(claims.map((c) => [c.id, Array.isArray(c.after) ? c.after : (c.after ? String(c.after).split(',') : [])]));
       if (left.size !== claims.length) throw new Error('wave: duplicate claim id');
       const levels = [];
       while (left.size) {
@@ -1003,8 +1055,18 @@ export async function runCli(argv = process.argv.slice(2)) {
         ready.forEach((id) => left.delete(id));
         levels.push(ready);
       }
+      const decisions = [...(plan.decisions ?? [])];
+      if (plan.denyWrites && !decisions.some((d) => d.id === 'D-WAVE-FENCE')) {
+        decisions.unshift({
+          id: 'D-WAVE-FENCE',
+          kind: 'non-goal',
+          word: plan.word ?? 'W-wave',
+          denyWrites: plan.denyWrites,
+          text: `Wave write fence: do not write ${Array.isArray(plan.denyWrites) ? plan.denyWrites.join(', ') : plan.denyWrites}`,
+        });
+      }
       const kebab = (key) => key.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
-      const argv = (entry) => Object.entries(entry).flatMap(([key, value]) => (value === false || (Array.isArray(value) && !value.length) ? []
+      const argv = (entry) => Object.entries(entry).flatMap(([key, value]) => (value === false || value === undefined || value === null || (Array.isArray(value) && !value.length) ? []
         : value === true ? ['--' + kebab(key)] : ['--' + kebab(key), Array.isArray(value) ? value.join(',') : String(value)]));
       if (plan.probe) fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ ...cfg, probe: { ...cfg.probe, ...plan.probe } }, null, 2) + '\n');
       const say = console.log;
@@ -1012,12 +1074,13 @@ export async function runCli(argv = process.argv.slice(2)) {
       try {
         // Every entry is the flags of the command it stands for: a probe is `probe add`, a decision is `intent add`, a claim is `fix`.
         for (const p of plan.probes ?? []) if (await runCli(['probe', 'add', '--repo', repoDir, '--state', stateDir, ...argv(p)]) !== 0) throw new Error(`wave: probe ${p.id} was refused`);
-        for (const d of plan.decisions ?? []) if (await runCli(['intent', 'add', '--repo', repoDir, '--state', stateDir, ...argv(d)]) !== 0) throw new Error(`wave: decision ${d.id} was refused`);
+        for (const d of decisions) if (await runCli(['intent', 'add', '--repo', repoDir, '--state', stateDir, ...argv(d)]) !== 0) throw new Error(`wave: decision ${d.id} was refused`);
         for (const c of claims) if (await runCli(['fix', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: claim ${c.id} was refused`);
       } finally { console.log = say; }
       fs.mkdirSync(path.join(stateDir, 'dispatch'), { recursive: true });
       fs.writeFileSync(path.join(stateDir, 'dispatch', 'wave.json'), JSON.stringify({ wave: claims.map((c) => c.id) }));
-      const out = { levels, next: levels[0].map((id) => `self-loop dispatch --claim ${id}`) };
+      const next = (levels[0] ?? []).map((id) => `self-loop dispatch --claim ${id}`);
+      const out = { levels, next };
       console.log(flags.json ? JSON.stringify(out, null, 2) : [`WAVE: ${claims.length} claim(s) in ${levels.length} level(s)`,
         ...levels.map((ids, i) => `  ${i + 1}. ${ids.join(' | ')}`), ...out.next.map((line) => `  next: ${line}`)].join('\n'));
       return 0;
@@ -1027,6 +1090,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
       const role = flags.role ?? 'builder';
+      if (!['builder', 'prober'].includes(role)) throw new Error(`Invalid --role: ${role} (expected builder or prober)`);
       reapTickets(store, repoDir, stateDir);
       const pending = (claim.after ?? []).filter((id) => !['PROVEN', 'LANDED', 'MOOT'].includes(store.getClaim(id)?.state));
       if (pending.length) {
@@ -1034,18 +1098,31 @@ export async function runCli(argv = process.argv.slice(2)) {
         console.log(flags.json ? JSON.stringify({ dispatched: false, reason: 'prerequisite-pending', pending, hint }, null, 2) : `DISPATCH REFUSED (prerequisite-pending): ${hint}`);
         return 1;
       }
+      const prior = readTicket(stateDir, claim.id);
+      const workPool = createWorktreePool(repoDir, path.join(stateDir, 'worktrees'));
+      if (prior && !flags.reset && prior.wtDir && fs.existsSync(prior.wtDir)) {
+        const wtDirty = git(prior.wtDir, ['status', '--porcelain']).split('\n')
+          .filter(Boolean).some((row) => row.slice(3).trim() !== manifestName);
+        const wtHead = gitSha(prior.wtDir, 'HEAD');
+        if (wtDirty || wtHead !== prior.baseSha) {
+          const hint = `${claim.id} already has active unharvested edits in ${prior.wtDir}. Run 'self-loop admit --claim ${claim.id}' to harvest them, or pass '--reset' to discard and re-dispatch.`;
+          console.log(flags.json ? JSON.stringify({ dispatched: false, reason: 'already-dispatched', worktree: prior.wtDir, hint }, null, 2) : `DISPATCH REFUSED (already-dispatched): ${hint}`);
+          return 1;
+        }
+      }
+      if (prior) {
+        workPool.release(prior);
+        removeTicketFiles(stateDir, claim.id, prior);
+      }
       const front = store.getFrontier();
       const baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
       const green = role === 'builder' && (await probeMod.evaluateClaimProbes({ store, repoDir, commitSha: baseSha, claim, includeHoldout: false })).verdict === 'PASS';
-      const wt = createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).acquire(claim.id, baseSha);
+      const wt = workPool.acquire(claim.id, baseSha);
       const pack = packMod.compileContextPack({ store, repoDir, claim, role, baseSha, tokenBudget: flags.budget ? Number(flags.budget) : 3000 });
       const packFile = ticketFile(stateDir, claim.id).replace(/\.json$/, `.${role}.md`);
       fs.mkdirSync(path.dirname(packFile), { recursive: true });
       fs.writeFileSync(packFile, `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
       writeManifest(path.join(wt.wtDir, manifestName), claim, pack.visibleProbes, stateDir);
-      // One ticket per claim: a second dispatch replaces the worktree the first one left behind.
-      const prior = readTicket(stateDir, claim.id);
-      if (prior) createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).release(prior);
       fs.writeFileSync(ticketFile(stateDir, claim.id), JSON.stringify({ claimId: claim.id, role, wtDir: wt.wtDir, baseSha, packFile }));
       const out = {
         claimId: claim.id, role, worktree: wt.wtDir, baseSha, packFile,
@@ -1122,9 +1199,21 @@ export async function runCli(argv = process.argv.slice(2)) {
       const ticket = readTicket(stateDir, claim.id);
       const workPool = ticket ? createWorktreePool(repoDir, path.join(stateDir, 'worktrees')) : null;
       if (!flags.commit && !ticket) return refuse('no-commit', { hint: 'pass --commit <sha>, or hand the claim to a builder first: self-loop dispatch --claim ' + claim.id });
+      if (ticket && ticket.role && ticket.role !== 'builder') {
+        return refuse('non-builder-ticket', { role: ticket.role, hint: `${claim.id} was dispatched with --role ${ticket.role}; only builder worktrees can be admitted as product changes.` });
+      }
+      if (ticket && flags.commit && !flags.solo) {
+        return refuse('active-dispatch-ticket', {
+          worktree: ticket.wtDir,
+          hint: `${claim.id} has an active dispatched builder worktree (${ticket.wtDir}). Omit --commit to admit that worktree, or pass --solo to override without destroying the builder worktree.`,
+        });
+      }
       const headSha = flags.commit ? gitSha(repoDir, flags.commit)
         : workPool.extractDiff({ wtDir: ticket.wtDir, baseSha: ticket.baseSha }, `warp(${claim.id}): ${ticket.role}`).headCommit;
       const baseSha = flags.base ? gitSha(repoDir, flags.base) : (!flags.commit && ticket ? ticket.baseSha : gitSha(repoDir, `${headSha}^1`));
+      if (!flags.commit && ticket && headSha === baseSha) {
+        return refuse('empty-dispatch-diff', { worktree: ticket.wtDir, hint: `dispatched builder made zero file changes in ${ticket.wtDir}` });
+      }
       // Lead guard. A commit that already sits on the orchestrator's own HEAD was written in the
       // orchestrator's checkout. With one claim in flight that is a small solo task; with several
       // it is the lead doing the builders' work in the shared tree, and it has to say so.
@@ -1233,15 +1322,18 @@ export async function runCli(argv = process.argv.slice(2)) {
           changeId: change.id,
           evaluateProbeFn: probeMod.evaluateProbe,
         });
-      // A cluster is a hypothesis. Siblings this fix did not turn green are not its symptoms:
-      // they leave the cluster, so nothing keeps waiting for a fix that already landed.
-      const clusterRefuted = claim.rootCauseCluster
-        ? store.listClaims({ cluster: claim.rootCauseCluster }).filter((c) => c.id !== claim.id && ['OPEN', 'ARMED'].includes(c.state)) : [];
-      for (const sibling of clusterRefuted) store.putClaim({ ...store.getClaim(sibling.id), rootCauseCluster: null });
-      if (ticket) {
+      // A cluster is a hypothesis. Siblings this fix observed as deterministic FAIL leave the cluster;
+      // UNKNOWN/timed-out siblings stay deferred instead of being falsely refuted.
+      const refutedIds = Array.isArray(sweep.refutedClaimIds)
+        ? sweep.refutedClaimIds
+        : (claim.rootCauseCluster
+          ? store.listClaims({ cluster: claim.rootCauseCluster }).filter((c) => c.id !== claim.id && ['OPEN', 'ARMED'].includes(c.state)).map((c) => c.id)
+          : []);
+      const clusterRefuted = refutedIds.map((id) => store.getClaim(id)).filter(Boolean);
+      for (const sibling of clusterRefuted) store.putClaim({ ...sibling, rootCauseCluster: null });
+      if (ticket && !flags.commit) {
         workPool.release(ticket);
-        fs.rmSync(ticketFile(stateDir, claim.id), { force: true });
-        fs.rmSync(ticket.packFile, { force: true });
+        removeTicketFiles(stateDir, claim.id, ticket);
       }
       // Never a veto, never silent: what this green does not show.
       const attention = [];

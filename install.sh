@@ -104,8 +104,9 @@ for base in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.codex/skills" 
   if [ -d "$(dirname "$base")" ]; then
     for name in self-loop warp; do
       mkdir -p "$base/$name"
-      rm -f "$base/$name/SKILL.md"
-      install -m 0644 "$INSTALL_DIR/SKILL.md" "$base/$name/SKILL.md"
+      tmp="$base/$name/.SKILL.md.tmp.$$"
+      install -m 0644 "$INSTALL_DIR/SKILL.md" "$tmp"
+      mv -f "$tmp" "$base/$name/SKILL.md"
     done
   fi
 done

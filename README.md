@@ -11,7 +11,7 @@
 
 Most multi-agent coding frameworks automate **human bureaucracy** — stage gates, role handoffs, markdown plans, and prose review loops. Once code generation drops near zero cost, throughput and reliability are governed by **verification bandwidth**, **root-cause deduplication**, **semantic merge safety**, and **asymptotic `O(1)` steady-state hygiene across 20,000+ rounds**.
 
-**Self-Loop v3.2 (Warp Kernel)** replaces ceremonial agent pipelines with a **7,321-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` / `alternates` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**.
+**Self-Loop v3.3 (Warp Kernel)** replaces ceremonial agent pipelines with an **~8,300-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` / `alternates` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**.
 
 <p align="center">
   <img src="./assets/architecture-hero.svg" alt="Self-Loop v3 (Warp Kernel) vs Traditional Multi-Agent Swarm" width="100%" />
@@ -35,17 +35,17 @@ npm run benchmark   # Replays the 25-ticket Failure Matrix + OCC + Merge Train s
 
 ### 2. Install CLI & Agent Skills (`self-loop` / `warp`)
 
-Installs to `~/.warp-loop`, symlinks `self-loop` (and alias `warp`) into `~/.local/bin`, and links `SKILL.md` into existing agent skill directories (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.agents/skills`).
+Installs to `~/.warp-loop`, symlinks `self-loop` (and alias `warp`) into `~/.local/bin`, and installs `SKILL.md` as a sandbox-safe regular file across existing agent skill directories (`~/.claude/skills`, `~/.codex/skills`, `~/.gemini/config/skills`, `~/.agents/skills`).
 
 **Trust guarantee:** By default, `install.sh` **never** modifies `~/.claude/settings.json` or `~/.gemini/config/hooks.json`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.2.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.3.0/install.sh | bash
 ```
 
 > **Upgrading from Self-Loop `v0.9.x`?** Pass `--migrate-v09` to back up (`.v09.bak`) and disarm legacy `v0.9` blocking hooks (`lead-guard.mjs` / `word-gate.mjs`):
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.2.0/install.sh | bash -s -- --migrate-v09
+> curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.3.0/install.sh | bash -s -- --migrate-v09
 > ```
 > Looking for legacy `v0.9.21`? It remains archived on branch [`v0.9`](https://github.com/X32Studio/self-loop/tree/v0.9).
 
@@ -55,20 +55,20 @@ curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.2.0/install.
 
 ---
 
-## Measured `v0.9.21` vs. `v3.2.0` Comparison (Zero Hype, 100% Reproducible)
+## Measured `v0.9.21` vs. `v3.3.0` Comparison (Zero Hype, 100% Reproducible)
 
 Every figure below can be verified locally via `npm test`:
 
-| Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.2.0` (Warp Kernel) | How to Verify Locally |
+| Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.3.0` (Warp Kernel) | How to Verify Locally |
 | :--- | :--- | :--- | :--- |
-| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`7,321` LOC** (`7,301` in `15` `src/*.mjs` + `20` in `bin/*`) — **`77.7%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
+| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`~8,300` LOC** across `15` `src/*.mjs` + `bin/*` — **`~75%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
 | **Runtime Dependencies** | `0` npm deps + global JSONL hook chain | **`0` npm deps** (`node:sqlite` WAL + Git plumbing) | `cat package.json` |
-| **Agent Calls (25-Ticket Batch)** | `~75+` serial stage calls (`Frame -> Actor -> Critic -> Judge`) | **`10` agent calls (`-86.7%`)** via `MOOT` skip + root-cause clustering | `npm run benchmark` |
-| **20,000-Round Storage & WAL** | Linear `O(N)` JSONL & log explosion | **`O(1)` bounded history** (red-only witness ring, 2-segment gzip log rotation, watermark + promotion GC & WAL `TRUNCATE`) | `node --test test/v32-track-b-store-pack-scheduler.test.mjs` |
-| **20,000-Round Context & Prefix** | Unbounded history starves code prompt | **Commit-pinned `O(B)` pack (`30%` paged prefix at `99.8%` stability + symbol outline + TF-IDF spans)** | `node --test test/v32-track-b-store-pack-scheduler.test.mjs` |
+| **Agent Calls (25-Ticket Batch)** | `~75+` serial stage calls (`Frame -> Actor -> Critic -> Judge`) | **`10` agent calls (`-86.7%`)** via `MOOT` skip + anchored root-cause clustering | `npm run benchmark` |
+| **Monorepo Warm Setup & Deps** | Dirty working-tree leaks or per-probe cold `npm ci` | **Per-entry shadow `node_modules` (zero host `dist/` leak) + projected-`reads` bounded `setup` cache + cold `promote` rebuild** | `node --test test/v33-s3r1-fable.test.mjs` |
+| **20,000-Round Storage & WAL** | Linear `O(N)` JSONL & log explosion | **`O(1)` bounded history** (red-only witness ring, `K=4` fixed-head receipt cap, 2-segment gzip log rotation & WAL `TRUNCATE`) | `node --test test/v32-track-b-store-pack-scheduler.test.mjs` |
+| **20,000-Round Context & Lead Guard** | Unbounded history; Lead solo-edits `main` | **Commit-pinned `O(B)` file-backed `dispatch` pack (`0` builder tokens in Lead stdout) + zero-SHA `admit` + `denyWrites` fences** | `node --test test/v33-s3r1-fable.test.mjs` |
 | **No-Progress Token Breaker** | Per-process memory resets on restart | **Persistent SQLite progress-epoch breaker (`19,996/20,000` oscillating retries suppressed at `0` tokens)** | `node --test test/v32-track-b-store-pack-scheduler.test.mjs` |
-| **Architecture & Doc Sync** | Hardcoded self-check; manual docs drift | **20,000-node iterative Kosaraju SCC + rename-aware cycle ratchet + `docs --check` 0-byte drift gate** | `npm run check` |
-| **Probe Isolation & 3-Valued Train** | Shared `.git` refs; timeouts burn budget | **Private `refs` + `objects/info/alternates` sandbox, 3-valued `PASS/FAIL/UNKNOWN`, oracle pinning & red-first bisect** | `node --test test/v32-track-a-oracle-train.test.mjs` |
+| **Architecture, Liveness & Docs** | Hardcoded self-check; manual docs drift | **20,000-node iterative Kosaraju SCC + standing `Decision` ratchet + `watch --max-gap-ms` + `docs --check` 0-byte drift** | `npm run check` |
 
 ---
 
@@ -120,10 +120,10 @@ self-loop fix --id BUG-02 --title "Refresh token crash" \
 # 3. Run Failure Matrix FIRST (moots already-fixed bugs; clusters shared root causes)
 self-loop matrix --json
 
-# 4A. Subagent / Coordinator Mode: compile context pack, admit fix commit via OCC, and promote branch
-self-loop pack --claim BUG-01 --role builder
-# ... builder commits fix <fixSha> in an isolated git worktree ...
-self-loop admit --claim BUG-01 --commit <fixSha> --json     # Auto-sweeps & closes sibling BUG-02!
+# 4A. Subagent / Coordinator Mode: dispatch isolated worktree + file-backed pack, zero-SHA admit, and promote
+self-loop dispatch --claim BUG-01
+# ... builder subagent edits in the dispatched worktree and runs `self-loop selfcheck --claim BUG-01` ...
+self-loop admit --claim BUG-01 --json                       # Harvests worktree commit & auto-sweeps sibling BUG-02!
 self-loop promote --verify-cmd "npm test" --target main --json
 
 # 4B. Or run the autonomous multi-worktree scheduler directly
@@ -132,7 +132,7 @@ self-loop run --concurrency 6 --target main
 
 ---
 
-## Strict Forward-Only Architecture (`7,321` LOC · `WARP CHECK: CLEAN`)
+## Strict Forward-Only Architecture (`WARP CHECK: CLEAN`)
 
 Enforced in `< 50ms` via `./bin/self-loop check --repo . --docs` (6 execution groups `L0..L5` organized into 4 conceptual tiers, zero circular or upward imports, 0-byte generated contract drift):
 
