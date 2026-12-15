@@ -3,15 +3,15 @@
 **Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering**
 
 [![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-164%2F164%20passing-34D399.svg)](./test)
+[![Tests](https://img.shields.io/badge/Tests-192%2F192%20passing-34D399.svg)](./test)
 [![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
-[![Kernel LOC](https://img.shields.io/badge/kernel-8%2C797%20LOC-0D1117.svg)](./src)
+[![Kernel LOC](https://img.shields.io/badge/kernel-9%2C493%20LOC-0D1117.svg)](./src)
 
 Most multi-agent coding frameworks automate **human bureaucracy** — stage gates, role handoffs, markdown plans, and prose review loops. Once code generation drops near zero cost, throughput and reliability are governed by **verification bandwidth**, **root-cause deduplication**, **semantic merge safety**, and **asymptotic `O(1)` steady-state hygiene across 20,000+ rounds**.
 
-**Self-Loop v3.3 (Warp Kernel)** replaces ceremonial agent pipelines with an **8,797-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` / `alternates` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**.
+**Self-Loop v3.4 (Warp Kernel)** replaces ceremonial agent pipelines with a **9,493-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` / `alternates` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**. `v3.4` measures and optimizes the three quantities that remain once writing code is free: **verification throughput**, **intent channel bitrate**, and **contract graph width** (`self-loop metrics`).
 
 <p align="center">
   <img src="./assets/architecture-hero.svg" alt="Self-Loop v3 (Warp Kernel) vs Traditional Multi-Agent Swarm" width="100%" />
@@ -28,7 +28,7 @@ Requires **Node.js >= 22.5** (uses built-in `node:sqlite` and `node:test`) and *
 ```bash
 git clone https://github.com/X32Studio/self-loop.git
 cd self-loop
-npm test            # Runs all 164 kernel, monorepo isolation, 20k-round steady-state, fence & replay tests
+npm test            # Runs all 192 kernel, monorepo isolation, 20k-round steady-state, fence, contract & replay tests
 npm run benchmark   # Replays the 25-ticket Failure Matrix + OCC + Merge Train suite (~3.6s)
 ./bin/self-loop check --repo . --docs
 ```
@@ -40,12 +40,12 @@ Installs to `~/.warp-loop`, symlinks `self-loop` (and alias `warp`) into `~/.loc
 **Trust guarantee:** By default, `install.sh` **never** modifies `~/.claude/settings.json` or `~/.gemini/config/hooks.json`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.3.0/install.sh | bash
+curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.4.0/install.sh | bash
 ```
 
 > **Upgrading from Self-Loop `v0.9.x`?** Pass `--migrate-v09` to back up (`.v09.bak`) and disarm legacy `v0.9` blocking hooks (`lead-guard.mjs` / `word-gate.mjs`):
 > ```bash
-> curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.3.0/install.sh | bash -s -- --migrate-v09
+> curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.4.0/install.sh | bash -s -- --migrate-v09
 > ```
 > Looking for legacy `v0.9.21`? It remains archived on branch [`v0.9`](https://github.com/X32Studio/self-loop/tree/v0.9).
 
@@ -55,13 +55,13 @@ curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/v3.3.0/install.
 
 ---
 
-## Measured `v0.9.21` vs. `v3.3.0` Comparison (Zero Hype, 100% Reproducible)
+## Measured `v0.9.21` vs. `v3.4.0` Comparison (Zero Hype, 100% Reproducible)
 
 Every figure below can be verified locally via `npm test`:
 
-| Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.3.0` (Warp Kernel) | How to Verify Locally |
+| Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.4.0` (Warp Kernel) | How to Verify Locally |
 | :--- | :--- | :--- | :--- |
-| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`8,797` LOC** (`8,777` in `15` `src/*.mjs` + `20` in `bin/*`) — **`73.2%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
+| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`9,493` LOC** (`9,473` in `15` `src/*.mjs` + `20` in `bin/*`) — **`71.1%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
 | **Runtime Dependencies** | `0` npm deps + global JSONL hook chain | **`0` npm deps** (`node:sqlite` WAL + Git plumbing) | `cat package.json` |
 | **Agent Calls (25-Ticket Batch)** | `~75+` serial stage calls (`Frame -> Actor -> Critic -> Judge`) | **`10` agent calls (`-86.7%`)** via `MOOT` skip + anchored root-cause clustering | `npm run benchmark` |
 | **Monorepo Warm Setup & Deps** | Dirty working-tree leaks or per-probe cold `npm ci` | **Per-entry shadow `node_modules` (zero host `dist/` leak) + projected-`reads` bounded `setup` cache + cold `promote` rebuild** | `node --test test/v33-monorepo-fences-dispatch.test.mjs` |
@@ -69,6 +69,7 @@ Every figure below can be verified locally via `npm test`:
 | **20,000-Round Context & Lead Guard** | Unbounded history; Lead solo-edits `main` | **Commit-pinned `O(B)` file-backed `dispatch` pack (`0` builder tokens in Lead stdout) + zero-SHA `admit` + `denyWrites` fences** | `node --test test/v33-monorepo-fences-dispatch.test.mjs` |
 | **No-Progress Token Breaker** | Per-process memory resets on restart | **Persistent SQLite progress-epoch breaker (`19,996/20,000` oscillating retries suppressed at `0` tokens)** | `node --test test/v32-track-b-store-pack-scheduler.test.mjs` |
 | **Architecture, Liveness & Docs** | Hardcoded self-check; manual docs drift | **20,000-node iterative Kosaraju SCC + standing `Decision` ratchet + `watch --max-gap-ms` + `docs --check` 0-byte drift** | `npm run check` |
+| **Three Physical Limits, Measured** | Not measured; every stage re-verifies from scratch | **`self-loop metrics`: lifetime receipt / OCC zero-retest counters, executable-intent ratio & contract antichain width; one certification session per `promote`; frozen `contract` surfaces enforced at `admit`** | `node --test test/v34-q4-cli-three-quantities.test.mjs` |
 
 ---
 
@@ -95,6 +96,27 @@ The kernel maintains two Git pointers (`refs/warp/candidate` and `refs/warp/veri
 ### 5. Rigid Physics vs. Flexible Model Judgment (`src/intent.mjs`, `src/debt.mjs`)
 - **Rigid where `100%` invariant:** Clean-checkout receipt minting, zero-prose-veto challenges, monotonic repair budgets, CAS frontier updates, and Owner provenance filtering (`isAuthenticOwnerInput`, rejecting subagent envelopes with `0%` false refusal on authentic user directives).
 - **Flexible where context-dependent:** Zero `<500`-line file-size blocks or `0`-comment bans that induce brittle code-golfing. Guided instead by the **Ponytail 6-Rung Minimalism Ladder** (`YAGNI -> Reuse repo -> Runtime stdlib -> Native OS -> Existing deps -> Smallest safe diff`) and `< 15ms` whole-repo debt harvesting (`self-loop debt` scans `// shortcut:` and `// lubricate:` tags).
+
+---
+
+## The Three Quantities `v3.4` Measures (`self-loop metrics`)
+
+When a builder's code costs nothing, three physical quantities bound how fast correct software lands. The kernel measures each from its own store and has one mechanism that moves it:
+
+| Quantity | What bounds it | Mechanism | CLI |
+| :--- | :--- | :--- | :--- |
+| **1. Verification Throughput** | Probe-seconds per verdict; how often a merge must be re-observed | One **certification session** per `promote`: evidence observed cold once answers every later bisection trial whose probes read the same content (`certificationStats.sessionCacheHits`). Receipts (a SQLite trigger), admissions and `OCC` zero-retests are lifetime counters, so retention never erases them | `self-loop promote --json`, `self-loop metrics` |
+| **2. Intent Channel Bitrate** | Owner attention: how much of what the owner decided is enforced by something that runs | `intent reconcile` turns disagreeing interpretations into **one ranked A/B question** while work continues on an `assumed` card; `intent resolve --choice A\|B\|reject` takes **one owner bit**, binds it to probes / `denyWrites` fences and retires the claims built only on the rejected reading | `self-loop intent reconcile`, `self-loop intent resolve` |
+| **3. Contract Graph Width** | The widest antichain of the claim DAG: how many slices can build at once | `contract freeze` pins a commit's exported surface so consumers stop waiting for the provider (`after` edges become `contracts`). `admit` refuses an unauthorized change of a frozen surface as `contract-drift` (**before any probe runs** while the candidate head is the builder's base, else on the merged tree); the provider (`--allow-contract-update`) re-pins it and concurrent consumers are re-verified | `self-loop contract freeze\|verify\|list`, `self-loop wave` |
+
+```bash
+self-loop contract freeze --id C-WIRE --owns packages/contracts/src     # pin the exported surface of the candidate head
+self-loop fix --id WORK-OPS  --probe "npm test -w @acme/ops"  --contracts C-WIRE   # builds in parallel with ...
+self-loop fix --id WORK-VARA --probe "npm test -w @acme/vara" --contracts C-WIRE   # ... this one: width 2, not a chain
+self-loop intent reconcile --word W-12 --text "<owner's words>" --file interpretations.json   # -> one A/B question
+self-loop intent resolve --id D-<assumed> --word W-13 --text "<owner's answer>" --choice B --probes P-RETRY
+self-loop metrics --json   # { verificationThroughput, intentBitrate, contractGraphWidth }
+```
 
 ---
 
@@ -132,7 +154,7 @@ self-loop run --concurrency 6 --target main
 
 ---
 
-## Strict Forward-Only Architecture (`8,797` LOC · `WARP CHECK: CLEAN`)
+## Strict Forward-Only Architecture (`9,493` LOC · `WARP CHECK: CLEAN`)
 
 Enforced in `< 50ms` via `./bin/self-loop check --repo . --docs` (6 execution groups `L0..L5` organized into 4 conceptual tiers, zero circular or upward imports, 0-byte generated contract drift):
 

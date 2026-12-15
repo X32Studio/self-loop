@@ -25,6 +25,7 @@ const hooks = {
   ...packMod,
   ...intentMod,
   ...graphMod,
+  admitToCandidateTrain: admitTracked,
 };
 
 function parseArgs(argv) {
@@ -69,6 +70,8 @@ const CLAIM_FLAGS = {
   'depends-on <id,..>': 'Alias of --after',
   'decisions <D,..>': 'Decision cards served; their probes become obligations of this claim', 'risk <0..1>': 'Declared risk (routes T0/T1/T2)',
   'allow-oracle-update': 'The change may edit pinned oracle files', 'allow-amend': 'Re-open a LANDED / QUARANTINE / RETIRED claim',
+  'contracts <C,..>': 'Frozen contracts the work builds against: pinned in its pack, and a provider update re-verifies it at admit',
+  'allow-contract-update': 'This claim is the provider: it may change a frozen exported surface, which admit then re-pins',
 };
 export const CLI_COMMANDS = [
   { cmd: 'init', usage: 'self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>]', summary: 'Initialize .warp store & auto-detect agent CLIs',
@@ -80,13 +83,20 @@ export const CLI_COMMANDS = [
     flags: { ...CLAIM_FLAGS, 'probes <P,..>': 'Required probe ids' } },
   { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout]', summary: 'Register an executable probe',
     flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache its receipts', ...PROBE_FLAGS } },
-  { cmd: 'intent', usage: 'self-loop intent [add|show] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>]', summary: 'Record authentic Owner decision cards & render NORTH_STAR.md',
-    flags: { 'id <D>': 'Decision id', 'word <W>': 'Owner word id this card quotes', 'text "<t>"': 'The decision, in the owner\'s words', 'kind <k>': 'goal | non-goal | invariant | journey | preference | threat',
+  { cmd: 'intent', usage: 'self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]',
+    summary: 'Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md',
+    flags: { 'id <D>': 'Decision id (resolve: the assumed decision the answer is about)', 'word <W>': 'Owner word id this card quotes', 'text "<t>"': 'The decision, in the owner\'s words', 'kind <k>': 'goal | non-goal | invariant | journey | preference | threat',
       'scope <f,..>': 'Where the card applies (default *)', 'probes <P,..>': 'Probes that check it; inherited by every claim that serves it',
-      'deny-writes <glob,..>': 'Write fence: no admitted change may touch these paths while the card is live', 'supersedes <D>': 'Retire an earlier card' } },
+      'deny-writes <glob,..>': 'Write fence: no admitted change may touch these paths while the card is live', 'supersedes <D>': 'Retire an earlier card',
+      'file <interpretations.json>': 'reconcile: [{ "vendor", "cards": [{ "kind", "key", "text", "polarity", "option", "scope", "blastRadius" }] }]',
+      'choice <c>': 'resolve: A | confirm (keep the assumed card), B | override (replace it), reject (not wanted at all); default confirm',
+      'option-text "<t>"': 'resolve: text of the card that replaces the assumed one (default: the owner\'s words)' } },
   { cmd: 'matrix', usage: 'self-loop matrix [--base <sha>] [--json]', summary: 'Run Failure Matrix: moot fixed bugs & cluster root causes', flags: { 'base <sha>': 'Commit to observe (default: candidate head)', 'jobs <n>': 'Parallel probes' } },
-  { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), claims (fix flags + after), probe profile',
-    flags: { 'file <plan.json>': '{ "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "claims": [{id, title, probe, after, writeScope, ..}] }' } },
+  { cmd: 'contract', usage: 'self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]', summary: 'Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel',
+    flags: { 'id <C>': 'Contract id (verify: only this one)', 'owns <f,..>': 'Files/dirs whose exported symbols are the contract', 'depends <C,..>': 'Contracts this one builds on',
+      'commit <sha>': 'Commit the surface is read from (default: candidate head, else verified head, else HEAD)', 'unfrozen': 'Pin the surface for OCC without refusing a change to it' } },
+  { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile',
+    flags: { 'file <plan.json>': '{ "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
     flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly' } },
   { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack (hides holdouts)',
@@ -112,6 +122,7 @@ export const CLI_COMMANDS = [
   { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks', flags: { 'check': 'Exit 1 on drift', 'sync': 'Rewrite the generated blocks' } },
   { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
   { cmd: 'debt', usage: 'self-loop debt [--json]', summary: 'Harvest deliberate shortcut: and lubricate: tags', flags: {} },
+  { cmd: 'metrics', usage: 'self-loop metrics [--json]', summary: 'Measure the three first-principles quantities: verification throughput, intent bitrate & contract graph width', flags: {} },
   { cmd: 'status', usage: 'self-loop status [--json]', summary: 'Display live kernel frontier, claim states & honest token ledger', flags: {} },
   { cmd: 'help', usage: 'self-loop help [<command>]', summary: 'Show CLI command reference', flags: {} },
 ];
@@ -317,6 +328,91 @@ const probeEnv = (flags, cfg) => ({
 // A claim that serves a decision owes that decision's probes: an invariant with a probe is never prose.
 const decisionProbes = (store, decisionIds) => decisionIds
   .flatMap((id) => store.getDecision(id)?.probeIds ?? []).filter((id) => store.getProbe(id));
+
+const listFlag = (value) => (value === undefined || value === null || value === true ? [] : String(value).split(',').map((s) => s.trim()).filter(Boolean));
+
+// A claim may only name a contract that exists: a typo would silently pin nothing.
+function claimContracts(store, flags) {
+  const ids = listFlag(flags.contracts);
+  const unknown = ids.filter((id) => !store.getContract(id));
+  if (unknown.length) throw new Error(`Unknown contract(s): ${unknown.join(', ')}. Freeze first: self-loop contract freeze --id <C> --owns <f,..>`);
+  return ids;
+}
+
+// The scheduler's wording, so a builder reads one format whichever path refused its change.
+function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [] }) {
+  const changes = [];
+  if (removedExports.length) changes.push(`removed ${removedExports.join(', ')}`);
+  if (addedExports.length) changes.push(`added ${addedExports.join(', ')}`);
+  return `Contract drift on ${contractId} (${owns.join(', ')}): ${changes.join(', ') || 'exported files changed'}`;
+}
+
+const flatSurface = (surface) => Object.entries(surface ?? {}).flatMap(([file, names]) => names.map((name) => `${file}:${name}`)).sort();
+
+/** A contract's pinned surface against the same files at `commitSha`: what `admit` would hold a change to. */
+function contractDrift(repoDir, contract, commitSha) {
+  const actual = graphMod.extractCommitContractSurface(repoDir, commitSha, contract.owns);
+  const pinned = contract.surfaceExports ?? (contract.pinnedSha ? graphMod.extractCommitContractSurface(repoDir, contract.pinnedSha, contract.owns).exports : null);
+  const before = flatSurface(pinned);
+  const expectedHash = pinned ? sha256(pinned) : null;
+  return {
+    contractId: contract.id, owns: contract.owns, frozen: contract.frozen !== false, pinnedSha: contract.pinnedSha, pinned: Boolean(pinned),
+    expectedHash, actualHash: actual.hash, drifted: Boolean(pinned) && expectedHash !== actual.hash,
+    removedExports: before.filter((name) => !actual.flatExports.includes(name)),
+    addedExports: pinned ? actual.flatExports.filter((name) => !before.includes(name)) : [],
+  };
+}
+
+/**
+ * The three quantities that bound the work once writing code costs nothing, read from the store:
+ * how fast the oracle verifies, how much of the owner's intent something executable enforces, and
+ * how wide the frozen contracts let the claim graph run in parallel.
+ */
+function threeQuantities(store) {
+  const o = store.oracleMetrics();
+  const ratio = (n, d, digits = 4) => (d > 0 ? Number((n / d).toFixed(digits)) : 0);
+  return {
+    verificationThroughput: {
+      totalReceipts: o.totalReceipts, passReceipts: o.passReceipts, failReceipts: o.failReceipts, unknownReceipts: o.unknownReceipts,
+      flakyProbes: o.flakyProbes, medianProbeMs: o.medianProbeMs, totalProbeMs: o.totalProbeMs,
+      // Receipts per second of probe time: independent of how many probes ran side by side.
+      probesPerSec: ratio(o.totalReceipts * 1000, o.totalProbeMs, 2),
+      totalAdmissions: o.totalAdmissions, occZeroRetestAdmissions: o.zeroRetestAdmissions,
+      occZeroRetestRate: ratio(o.zeroRetestAdmissions, o.totalAdmissions),
+    },
+    intentBitrate: { ...intentMod.measureIntentBitrate(store), promptCacheHitRate: store.statusSnapshot().promptCacheHitRate },
+    contractGraphWidth: graphMod.analyzeWorkGraphWidth(store.listClaims(), store.listContracts()),
+  };
+}
+
+const percent = (r) => `${(r * 100).toFixed(1)}%`;
+function renderThreeQuantities({ verificationThroughput: v, intentBitrate: i, contractGraphWidth: w }) {
+  return [
+    '=== Self-Loop v3.4 (Warp Kernel) · Three First-Principles Quantities ===',
+    `1. Verification Throughput : ${v.totalReceipts} receipt(s) (${v.passReceipts} pass | ${v.failReceipts} fail | ${v.unknownReceipts} unknown) | median ${v.medianProbeMs}ms | ${v.probesPerSec} probes/s | ${v.flakyProbes} flaky probe(s) | OCC zero-retest ${v.occZeroRetestAdmissions}/${v.totalAdmissions} (${percent(v.occZeroRetestRate)})`,
+    `2. Intent Channel Bitrate  : ${i.executableDecisions}/${i.liveDecisions} live decision(s) executable (${percent(i.executableIntentRatio)}) | ${i.probeBackedDecisions} probe-backed | ${i.fenceBackedDecisions} fenced | ${i.uncheckedDecisions} unchecked (${i.uncheckedHardDecisions} hard) | ${i.assumedDecisions} assumed, awaiting one owner bit | prompt cache ${percent(i.promptCacheHitRate)}`,
+    `3. Contract Graph Width    : max width ${w.maxParallelWidth} | depth ${w.criticalPathDepth} | parallelism ${w.parallelismRatio} | ready now: ${w.readyNowIds.join(', ') || '-'} | ${i.frozenContracts} frozen contract(s), coverage ${percent(w.contractCoverageRatio)} | ${w.serialBottlenecks.length} serial bottleneck(s)${w.hasCycle ? ' | CYCLE' : ''}`,
+    ...w.serialBottlenecks.map((b) => `   WIDEN: ${b.claimId} holds back ${b.dependentsCount} claim(s); freeze its surface: self-loop contract freeze --id <C> --owns ${b.suggestedContractScope.join(',') || '<f,..>'}`),
+    ...(w.blockedIds.length ? [`   BLOCKED: ${w.blockedIds.join(', ')}`] : []),
+  ].join('\n');
+}
+
+/** Every admission of this CLI (`admit` and `run`) goes through here, so the OCC fast path is counted where the train decides it. */
+async function admitTracked(options) {
+  const { store, change } = options;
+  const adm = await trainMod.admitToCandidateTrain(options);
+  if (!adm.admitted) return adm;
+  if (adm.zeroRetest) store.recordZeroRetest?.();
+  // A provider's admission re-pins the surface it changed. The flat export list that packs and
+  // `contract list` show is the one `contract freeze` wrote: keep it the list of the new pin.
+  if (store.getClaim(change.claimId)?.allowContractUpdate) {
+    for (const c of store.listContracts()) {
+      const exports = flatSurface(c.surfaceExports);
+      if (c.pinnedSha === adm.newCandidateHead && exports.join() !== c.exports.join()) store.putContract({ ...c, exports });
+    }
+  }
+  return adm;
+}
 
 const UNFINISHED = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN'];
 const ticketStem = (claimId) => {
@@ -596,7 +692,7 @@ function trunkSince(store, repoDir, base, tip) {
 
 async function admitChange(store, repoDir, change, verifyRebasedFn, onAdmitTx) {
   const tip = store.getFrontier().candidateHead;
-  return trainMod.admitToCandidateTrain({
+  return admitTracked({
     store, repoDir, change, verifyRebasedFn,
     trunkChanges: trunkSince(store, repoDir, change.baseCommit, tip),
     alwaysVerifyMerge: true, recordJournal: true,
@@ -646,10 +742,13 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     return change;
   });
 
+  // One session for the tip and every bisection prefix: evidence observed cold once in this
+  // promotion answers each later trial whose probes read the same content.
+  const session = probeMod.createCertificationSession();
   const runCertify = (batch, commitSha, context = {}) => {
     const isPrefix = batch.length < pendingChanges.length;
     return probeMod.certifyStanding({
-      store, repoDir, commitSha, claims: standing,
+      session, store, repoDir, commitSha, claims: standing,
       pendingChanges,
       includedChangeIds: isPrefix ? new Set(batch.map(ch => ch.id)) : null,
       verifyCmd: flags['verify-cmd'] || null,
@@ -666,6 +765,7 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     const result = {
       advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
       infraBlocked: true, conflicts: [{ changeIds: [], reason: 'verification-unknown', unknownClaimIds: tipEval.unknownClaimIds }],
+      certificationStats: session.stats,
     };
     console.log(flags.json ? JSON.stringify(result, null, 2) : 'PROMOTION DEFERRED (UNKNOWN / INFRA)');
     return 1;
@@ -715,6 +815,7 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   }
   result.regressedDecisions = tipEval.failedClaimIds.filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
   result.attention = unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`);
+  result.certificationStats = session.stats;
   const status = result.advancedTo ? 'PROMOTED ' + result.advancedTo : 'PROMOTION REFUSED';
   console.log(flags.json ? JSON.stringify(result, null, 2) : [status + (result.syncDeferred ? ' | target deferred: ' + result.reason : ''),
     ...result.regressedDecisions.map((id) => `  REGRESSED: decision ${id} was green on Verified Head and is red on the candidate`),
@@ -746,7 +847,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (cmd === 'help' || flags.help) {
     console.log([
-      'Self-Loop v3.3 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine',
+      'Self-Loop v3.4 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine',
       'Commands (`self-loop` or `warp`); `self-loop <command> --help` lists every flag:',
       ...CLI_COMMANDS.map((c) => `  ${c.usage.padEnd(76)} ${c.summary}`),
     ].join('\n'));
@@ -878,8 +979,75 @@ export async function runCli(argv = process.argv.slice(2)) {
         console.log(flags.json ? JSON.stringify(d, null, 2) : `Recorded Decision ${d.id}`);
         return 0;
       }
+      if (sub === 'reconcile') {
+        if (!flags.file || flags.file === true) throw new Error('intent reconcile requires --word <W> --text "<t>" --file <interpretations.json>');
+        const doc = JSON.parse(fs.readFileSync(path.resolve(String(flags.file)), 'utf8'));
+        const res = intentMod.reconcileInterpretations(store, { wordId: flags.word, rawText: flags.text, interpretations: Array.isArray(doc) ? doc : doc.interpretations });
+        intentMod.syncNorthStarFile(store, stateDir);
+        console.log(flags.json ? JSON.stringify(res, null, 2) : [
+          `RECONCILED ${flags.word}: ${res.admitted.length} admitted | ${res.assumed.length} assumed | ${res.questions.length} question(s) | ${res.rejected.length} rejected card(s)`,
+          ...res.questions.flatMap((q) => [`  ${q.id} (impact ${q.impactScore}) ${q.question}`, `    A: ${q.optionA}`, `    B: ${q.optionB}`,
+            `    answer: self-loop intent resolve --id ${q.assumedDecisionId} --word <W> --text "<owner's words>" --choice A|B|reject`]),
+        ].join('\n'));
+        return 0;
+      }
+      if (sub === 'resolve') {
+        const retired = () => new Set(store.listClaims({ states: ['RETIRED'] }).map((c) => c.id));
+        const before = retired();
+        const res = intentMod.resolveIntentQuestion(store, {
+          decisionId: flags.id === true ? undefined : flags.id, wordId: flags.word, rawText: flags.text,
+          choice: flags.choice === undefined || flags.choice === true ? 'confirm' : flags.choice,
+          optionText: typeof flags['option-text'] === 'string' ? flags['option-text'] : null,
+          probeIds: (flags.probes ?? flags.probe) ? listFlag(flags.probes ?? flags.probe) : undefined,
+          denyWrites: flags['deny-writes'] ? listFlag(flags['deny-writes']) : undefined,
+        });
+        intentMod.syncNorthStarFile(store, stateDir);
+        // What the answer ended: the claims whose every goal it superseded.
+        const out = { ...res, retiredClaimIds: [...retired()].filter((id) => !before.has(id)) };
+        console.log(flags.json ? JSON.stringify(out, null, 2)
+          : `RESOLVED ${flags.id} -> ${res.resolvedDecision.id} (${res.resolvedDecision.kind})${res.supersededId ? ` | superseded ${res.supersededId}` : ''}${out.retiredClaimIds.length ? ` | retired ${out.retiredClaimIds.join(', ')}` : ''}`);
+        return 0;
+      }
       intentMod.syncNorthStarFile(store, stateDir);
       console.log(intentMod.renderNorthStar(store.listDecisions(), { probeLookup: (id) => store.getProbe(id) }));
+      return 0;
+    }
+
+    if (cmd === 'contract') {
+      const front = store.getFrontier();
+      const at = () => gitSha(repoDir, flags.commit ?? front.candidateHead ?? front.verifiedHead ?? 'HEAD');
+      if (sub === 'freeze') {
+        const prior = flags.id && flags.id !== true ? store.getContract(String(flags.id)) : null;
+        const owns = flags.owns ? listFlag(flags.owns) : (prior?.owns ?? []);
+        if (!flags.id || flags.id === true || !owns.length) throw new Error('contract freeze requires --id <C> --owns <f,..>');
+        const commitSha = at();
+        const surf = graphMod.extractCommitContractSurface(repoDir, commitSha, owns);
+        const c = store.putContract({
+          ...prior, id: String(flags.id), owns, exports: surf.flatExports, surfaceExports: surf.exports, hash: surf.hash,
+          depends: flags.depends ? listFlag(flags.depends) : (prior?.depends ?? []), frozen: !flags.unfrozen, pinnedSha: commitSha,
+        });
+        const attention = surf.flatExports.length ? [] : [`no exported symbol under ${owns.join(', ')} at ${commitSha.slice(0, 10)}: the pinned surface is empty, so only a claim with --allow-contract-update can add to it`];
+        console.log(flags.json ? JSON.stringify({ ...c, attention }, null, 2) : [`${c.frozen ? 'FROZE' : 'PINNED (unfrozen)'} ${c.id} @ ${commitSha.slice(0, 10)}: ${c.exports.length} export(s) in ${Object.keys(surf.exports).length} file(s) [${c.hash.slice(0, 12)}]`,
+          ...attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
+        return 0;
+      }
+      if (sub === 'verify') {
+        const only = flags.id && flags.id !== true ? store.getContract(String(flags.id)) : null;
+        if (flags.id && !only) throw new Error(`Unknown contract: ${flags.id}`);
+        const commitSha = at();
+        const contracts = (only ? [only] : store.listContracts()).map((c) => contractDrift(repoDir, c, commitSha));
+        // Only a frozen surface binds; an unfrozen one is reported as it is.
+        const drifted = contracts.filter((c) => c.frozen && c.drifted);
+        const out = { ok: drifted.length === 0, commitSha, checked: contracts.length, driftedIds: drifted.map((c) => c.contractId), contracts };
+        console.log(flags.json ? JSON.stringify(out, null, 2) : out.ok
+          ? `CONTRACTS VERIFIED @ ${commitSha.slice(0, 10)}: ${contracts.filter((c) => c.frozen).length} frozen surface(s) intact`
+          : [`CONTRACT DRIFT @ ${commitSha.slice(0, 10)}:`, ...drifted.map((c) => `  ${describeContractDrift(c)}`)].join('\n'));
+        return out.ok ? 0 : 1;
+      }
+      if (sub !== undefined && sub !== 'list') throw new Error(`Expected contract freeze, verify or list, got: ${sub}`);
+      const contracts = store.listContracts();
+      console.log(flags.json ? JSON.stringify({ count: contracts.length, contracts }, null, 2) : contracts.length === 0 ? 'CONTRACTS: none frozen'
+        : contracts.map((c) => `${c.id}  ${c.frozen !== false ? 'frozen  ' : 'unfrozen'}  @ ${(c.pinnedSha ?? '-').slice(0, 10)}  ${c.owns.join(',')}  (${c.exports.length} export(s)${c.depends.length ? `, depends ${c.depends.join(',')}` : ''})`).join('\n'));
       return 0;
     }
 
@@ -914,6 +1082,8 @@ export async function runCli(argv = process.argv.slice(2)) {
         after: (flags.after ?? flags['depends-on']) ? String(flags.after ?? flags['depends-on']).split(',') : [],
         risk: flags.risk ? Number(flags.risk) : 0.2,
         allowOracleUpdate: Boolean(flags['allow-oracle-update']),
+        contracts: claimContracts(store, flags),
+        allowContractUpdate: Boolean(flags['allow-contract-update']),
       }, { allowAmend: Boolean(flags['allow-amend']) });
       console.log(flags.json ? JSON.stringify(c, null, 2) : `Registered Claim ${c.id}`);
       return 0;
@@ -938,6 +1108,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       if (flags['holdout-probe']) requiredProbeIds.push(`${probeId}-holdout`);
       requiredProbeIds.push(...decisionProbes(store, goalDecisionIds));
       const env = probeEnv(flags, cfg);
+      const contracts = claimContracts(store, flags);
       let c;
       store.tx(() => {
         store.putProbe({
@@ -978,6 +1149,8 @@ export async function runCli(argv = process.argv.slice(2)) {
           after: (flags.after ?? flags['depends-on']) ? String(flags.after ?? flags['depends-on']).split(',') : [],
           risk: flags.risk ? Number(flags.risk) : 0.2,
           allowOracleUpdate: Boolean(flags['allow-oracle-update']),
+          contracts,
+          allowContractUpdate: Boolean(flags['allow-contract-update']),
         }, { allowAmend });
       });
       console.log(flags.json ? JSON.stringify({ claim: c, requiredProbeIds }, null, 2) : `Registered Claim ${c.id} with probe(s) ${requiredProbeIds.join(', ')}`);
@@ -1075,14 +1248,19 @@ export async function runCli(argv = process.argv.slice(2)) {
         // Every entry is the flags of the command it stands for: a probe is `probe add`, a decision is `intent add`, a claim is `fix`.
         for (const p of plan.probes ?? []) if (await runCli(['probe', 'add', '--repo', repoDir, '--state', stateDir, ...argv(p)]) !== 0) throw new Error(`wave: probe ${p.id} was refused`);
         for (const d of decisions) if (await runCli(['intent', 'add', '--repo', repoDir, '--state', stateDir, ...argv(d)]) !== 0) throw new Error(`wave: decision ${d.id} was refused`);
+        for (const c of plan.contracts ?? []) if (await runCli(['contract', 'freeze', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: contract ${c.id} was refused`);
         for (const c of claims) if (await runCli(['fix', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: claim ${c.id} was refused`);
       } finally { console.log = say; }
       fs.mkdirSync(path.join(stateDir, 'dispatch'), { recursive: true });
       fs.writeFileSync(path.join(stateDir, 'dispatch', 'wave.json'), JSON.stringify({ wave: claims.map((c) => c.id) }));
       const next = (levels[0] ?? []).map((id) => `self-loop dispatch --claim ${id}`);
-      const out = { levels, next };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`WAVE: ${claims.length} claim(s) in ${levels.length} level(s)`,
-        ...levels.map((ids, i) => `  ${i + 1}. ${ids.join(' | ')}`), ...out.next.map((line) => `  next: ${line}`)].join('\n'));
+      // How wide the work in flight can now run (the number `metrics` reports), and which slice a
+      // frozen contract would stop holding the others back.
+      const width = graphMod.analyzeWorkGraphWidth(store.listClaims(), store.listContracts());
+      const out = { levels, next, contracts: (plan.contracts ?? []).map((c) => c.id), maxParallelWidth: width.maxParallelWidth, serialBottlenecks: width.serialBottlenecks };
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`WAVE: ${claims.length} claim(s) in ${levels.length} level(s), max width ${out.maxParallelWidth}${out.contracts.length ? `, ${out.contracts.length} contract(s) frozen` : ''}`,
+        ...levels.map((ids, i) => `  ${i + 1}. ${ids.join(' | ')}`), ...out.next.map((line) => `  next: ${line}`),
+        ...out.serialBottlenecks.map((b) => `  WIDEN: ${b.claimId} holds back ${b.dependentsCount} claim(s); freeze its surface under "contracts" to build them in parallel`)].join('\n'));
       return 0;
     }
 
@@ -1237,11 +1415,29 @@ export async function runCli(argv = process.argv.slice(2)) {
         allowOracleUpdate: Boolean(claim.allowOracleUpdate),
       });
       // Boundaries first: they are certain, cost no probe run, and no green probe outweighs them.
-      const fenced = intentMod.checkWriteFences(store, claim, inspectCommitDiff(repoDir, baseSha, headSha).writes);
+      const diff = inspectCommitDiff(repoDir, baseSha, headSha);
+      const fenced = intentMod.checkWriteFences(store, claim, diff.writes);
       if (fenced.length) {
         const summary = fenced.map(intentMod.describeFenceViolation).join('\n');
         const updated = store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', { lastFailureSummary: summary, lastWitnessPath: null });
         return refuse('fence-violation', { violations: fenced, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining, hint: summary });
+      }
+      // A frozen contract surface is a boundary too. `mergeOnly`: the change's own range keeps every
+      // surface and only the merge onto a moved head drifts, which is a rebase and costs no budget.
+      const refuseDrift = ({ violations = [], mergeOnly = false }) => {
+        const summary = violations.map(describeContractDrift).join('\n') || 'Contract drift on the candidate head';
+        const patch = { lastFailureSummary: summary, lastWitnessPath: null };
+        const updated = mergeOnly ? store.transitionClaim(claim.id, 'ARMED', patch, { spendBudget: false, cause: 'rebase' })
+          : store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', patch);
+        return refuse('contract-drift', { violations, mergeOnly, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining,
+          hint: `${summary}\n${mergeOnly ? `Rebuild on the current candidate head: self-loop dispatch --claim ${claim.id} --reset`
+            : 'Keep the frozen exports, or register the provider claim with --allow-contract-update.'}` });
+      };
+      // While the candidate head is still the builder's base, the integrated tree is its own head:
+      // this is the train's verdict, known before a probe runs. On a moved head the train judges the merge.
+      if ((front.candidateHead ?? baseSha) === baseSha) {
+        const { violations } = trainMod.checkContractSurfaces({ store, repoDir, claim, parentSha: baseSha, integratedSha: headSha, writes: diff.writes });
+        if (violations.length) return refuseDrift({ violations });
       }
       const ev = await verify(headSha);
       if (!ev.passed) {
@@ -1269,7 +1465,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           });
         }
       }
-      const diff = inspectCommitDiff(repoDir, baseSha, headSha);
       const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
       const change = store.putChange({
         id: flags['change-id'] ?? `chg-${claim.id}-${Date.now()}`,
@@ -1304,6 +1499,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         store.transitionClaim(claim.id, 'PROVEN');
       });
       if (!adm.admitted) {
+        if (adm.reason === 'contract-drift') return refuseDrift(adm);
         const updated = rejectClaim(store, claim, adm.reason, rebased);
         console.log(flags.json ? JSON.stringify({ ...adm, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining }, null, 2) : `ADMIT CONFLICT (${adm.reason}) -> ${updated.state}`);
         return 1;
@@ -1395,22 +1591,30 @@ export async function runCli(argv = process.argv.slice(2)) {
       return report.snapshot.publication?.syncDeferred ? 1 : 0;
     }
 
+    if (cmd === 'metrics') {
+      const quantities = threeQuantities(store);
+      console.log(flags.json ? JSON.stringify(quantities, null, 2) : renderThreeQuantities(quantities));
+      return 0;
+    }
+
     const snap = store.statusSnapshot();
     if (flags.json) {
       console.log(JSON.stringify(snap, null, 2));
     } else {
+      const { verificationThroughput: vt, intentBitrate: ib, contractGraphWidth: gw } = threeQuantities(store);
       const hasMeasuredTokens = (snap.measuredCalls ?? (snap.totalTokens > 0 ? 1 : 0)) > 0;
       const tokPerClaimLabel = hasMeasuredTokens
         ? `${snap.tokensPerMeasuredClaim ?? snap.tokensPerVerifiedClaim} tokens/claim`
         : 'n/a tokens/claim (unmeasured)';
       console.log([
-        `=== Self-Loop v3.3 (Warp Kernel) ===`,
+        `=== Self-Loop v3.4 (Warp Kernel) ===`,
         `Verified Head   : ${snap.frontier.verifiedHead ?? '-'}`,
         `Candidate Head  : ${snap.frontier.candidateHead ?? '-'}`,
         `Claims          : ${snap.totalClaims} total | ${snap.verifiedCount} verified | ${snap.mootCount} moot | ${snap.quarantinedCount} quarantined`,
         `Efficiency      : ${tokPerClaimLabel} | ${snap.avgHandoffsPerVerifiedClaim} handoffs/claim | cache ${(snap.promptCacheHitRate * 100).toFixed(1)}%`,
         `Work Eliminated : ${snap.duplicateWorkSavedCount} redundant tasks canceled (~${snap.estimatedTokensSaved} tokens saved)`,
         `Anti-Nitpick    : ${snap.nitpickNotesIgnored} unbacked prose notes ignored | ${snap.blockingChallengesProven} live repro blocks`,
+        `Physics (3Q)    : verify ${vt.probesPerSec} probes/s (median ${vt.medianProbeMs}ms, zero-retest ${percent(vt.occZeroRetestRate)}) | intent ${percent(ib.executableIntentRatio)} executable (${ib.assumedDecisions} assumed) | width ${gw.maxParallelWidth} (${ib.frozenContracts} frozen contract(s))`,
         ...(leadEdits(store, repoDir).length ? [`LEAD GUARD      : ${leadEdits(store, repoDir).length} uncommitted tracked edit(s) in the orchestrator checkout while >1 claim is in flight: ${leadEdits(store, repoDir).slice(0, 5).join(', ')}`] : []),
       ].join('\n'));
     }

@@ -193,7 +193,36 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       updated_at TEXT NOT NULL,
       PRIMARY KEY (claim_id, base_sha, probes_digest)
     );
+    CREATE TABLE IF NOT EXISTS oracle_telemetry (
+      id INTEGER PRIMARY KEY CHECK (id = 1),
+      receipts INTEGER NOT NULL DEFAULT 0,
+      pass INTEGER NOT NULL DEFAULT 0,
+      fail INTEGER NOT NULL DEFAULT 0,
+      unknown INTEGER NOT NULL DEFAULT 0,
+      probe_ms INTEGER NOT NULL DEFAULT 0,
+      admissions INTEGER NOT NULL DEFAULT 0,
+      zero_retest INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE TRIGGER IF NOT EXISTS receipts_minted AFTER INSERT ON receipts BEGIN
+      UPDATE oracle_telemetry SET
+        receipts = receipts + 1,
+        pass = pass + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'PASS'),
+        fail = fail + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'FAIL'),
+        unknown = unknown + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'UNKNOWN'),
+        probe_ms = probe_ms + IFNULL(json_extract(NEW.json, '$.durationMs'), 0)
+      WHERE id = 1;
+    END;
   `));
+  // Oracle telemetry is one row of lifetime counters. It is created once, from whatever an older
+  // store still retains; an existing row is only read here, so opening a store stays lock-free.
+  if (!db.prepare('SELECT 1 FROM oracle_telemetry WHERE id = 1').get()) {
+    retryBusy(() => db.exec(`
+      INSERT OR IGNORE INTO oracle_telemetry (id, receipts, pass, fail, unknown, probe_ms, admissions)
+      SELECT 1, COUNT(*), COALESCE(SUM(verdict = 'PASS'), 0), COALESCE(SUM(verdict = 'FAIL'), 0), COALESCE(SUM(verdict = 'UNKNOWN'), 0),
+             COALESCE(SUM(ms), 0), (SELECT COUNT(*) FROM admissions)
+      FROM (SELECT IFNULL(json_extract(json, '$.verdict'), '') AS verdict, json_extract(json, '$.durationMs') AS ms FROM receipts)
+    `));
+  }
 
   // Ledger drift from older stores, repaired once under the write lock so racing processes agree.
   // v3.0 declared `tokens INTEGER NOT NULL` (an unmeasured call must be storable as NULL); v3.1 had
@@ -718,9 +747,15 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   function recordAdmission(input) {
     return tx(() => {
       const admission = insertAdmission(input);
+      db.prepare('UPDATE oracle_telemetry SET admissions = admissions + 1 WHERE id = 1').run();
       appendEvent('admission.recorded', admission);
       return admission;
     });
+  }
+
+  /** An admission the train landed on the OCC fast path: merged and admitted without re-running a probe. */
+  function recordZeroRetest() {
+    db.prepare('UPDATE oracle_telemetry SET zero_retest = zero_retest + 1 WHERE id = 1').run();
   }
 
   function promotedSeq(verifiedHead) {
@@ -999,6 +1034,29 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     };
   }
 
+  /**
+   * Quantity 1, verification throughput. Lifetime counters: a trigger counts each receipt in the
+   * statement that mints it and `recordAdmission` each admission in its transaction, so retention
+   * (a few receipts per probe) never erases what the oracle did. A survivor that a promotion
+   * re-journals is not a new admission. Only the median is read from the receipts still retained.
+   */
+  function oracleMetrics() {
+    const t = db.prepare('SELECT * FROM oracle_telemetry WHERE id = 1').get() ?? {};
+    const ms = db.prepare("SELECT IFNULL(json_extract(json, '$.durationMs'), 0) AS ms FROM receipts ORDER BY ms ASC").all().map((row) => Number(row.ms));
+    const mid = ms.length >> 1;
+    return {
+      totalReceipts: Number(t.receipts ?? 0),
+      passReceipts: Number(t.pass ?? 0),
+      failReceipts: Number(t.fail ?? 0),
+      unknownReceipts: Number(t.unknown ?? 0),
+      flakyProbes: Number(db.prepare('SELECT COUNT(*) AS n FROM probes WHERE flaky = 1').get().n),
+      medianProbeMs: ms.length === 0 ? 0 : ms.length % 2 ? ms[mid] : Math.round((ms[mid - 1] + ms[mid]) / 2),
+      totalProbeMs: Number(t.probe_ms ?? 0),
+      totalAdmissions: Number(t.admissions ?? 0),
+      zeroRetestAdmissions: Number(t.zero_retest ?? 0),
+    };
+  }
+
   // ---- Retention: everything that grows with the number of rounds is cut back to what the ----
   // ---- frontier, the open work and a short history window still need.                      ----
 
@@ -1211,6 +1269,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     putChallenge,
     listChallenges,
     recordAdmission,
+    recordZeroRetest,
     listAdmissions,
     replaceAdmissionsAfter,
     acquireLease,
@@ -1228,6 +1287,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     listSavings,
     statusSnapshot,
     summary: statusSnapshot,
+    oracleMetrics,
     compact,
     close,
   };

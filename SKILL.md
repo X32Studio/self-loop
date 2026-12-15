@@ -45,6 +45,23 @@ Every probe runs in a clean checkout of the commit: no `dist/`, no host files. D
 - `gitRefs` lets probes read tags/branches (`git describe`) from a private snapshot. `--timeout-ms` overrides the default per probe.
 - Unsure of a flag? `self-loop <command> --help` lists every one. Unknown flags are errors.
 
+### Step 1c · Ambiguous Owner Words Cost One Bit, Not an Interview
+When interpreters (you, another vendor) read the owner's words differently, do not stop the work and do not guess silently:
+```bash
+# interpretations.json: [{ "vendor": "claude", "cards": [{ "kind": "goal", "key": "retry-policy", "text": "Retry three times", "polarity": "+", "option": "three", "blastRadius": 4 }] },
+#                        { "vendor": "codex",  "cards": [{ "kind": "goal", "key": "retry-policy", "text": "Retry forever with backoff", "polarity": "+", "option": "forever" }] }]
+self-loop intent reconcile --word W-<id> --text "<owner's words>" --file interpretations.json --json
+```
+- A card two vendors agree on becomes a live `derived_policy`. A disputed one is stored as an **`assumed`** hypothesis (work continues on it: `--decisions D-<assumed>`) and raises **one A/B question**, ranked by `impactScore`. Ask the owner exactly that question.
+- Record the owner's answer in the owner's own words (an agent envelope is rejected). One bit settles it:
+```bash
+self-loop intent resolve --id D-<assumed> --word W-<id> --text "<owner's answer>" --choice A            # the assumed reading stands, now owner policy
+self-loop intent resolve --id D-<assumed> --word W-<id> --text "<owner's answer>" --choice B \
+  --option-text "<the other reading>" --probes P-RETRY                                                  # replaces it; claims built only on it are RETIRED
+self-loop intent resolve --id D-<assumed> --word W-<id> --text "<owner's answer>" --choice reject       # not wanted at all: becomes a non-goal
+```
+  `retiredClaimIds` in the result is the work the answer ended. Bind the answer with `--probes` / `--deny-writes` so it is executable, not prose.
+
 ### Step 2 · Register Executable Behavioral Claims (`Prove It Works`)
 Register every bug or feature slice with a real entrypoint reproduction/acceptance command (`RED` on bug, `GREEN` when fixed):
 ```bash
@@ -77,6 +94,21 @@ A claim owes the probes of every decision it serves. If a change modifies nothin
   ]
 }
 ```
+**Widen the wave with a frozen contract.** `after` makes consumers wait for the provider (`wave` prints `WIDEN:` for such a serial bottleneck). If the shared surface already exists at the candidate head (write the types/stubs first if it does not), freeze it and cite it instead of waiting:
+```json
+{
+  "contracts": [{ "id": "C-WIRE", "owns": ["packages/contracts/src"] }],
+  "claims": [
+    { "id": "WORK-WIRE", "probe": "npm test -w @acme/contracts", "contracts": ["C-WIRE"] },
+    { "id": "WORK-OPS",  "probe": "npm test -w @acme/ops",       "contracts": ["C-WIRE"] },
+    { "id": "WORK-VARA", "probe": "npm test -w @acme/vara",      "contracts": ["C-WIRE"] }
+  ]
+}
+```
+- All three are now one level (`maxParallelWidth: 3`): dispatch them together. Each pack pins `CONTRACT [C-WIRE]` with its exports.
+- A change that adds or removes an exported symbol of a frozen surface is refused at `admit` as **`contract-drift`** (the result names the contract and the `removedExports` / `addedExports`), however green its probes are. With `mergeOnly: true` only the merge onto a moved head drifts: the claim is re-armed at no cost, re-dispatch it with `--reset`.
+- Only the provider may change the surface: register that claim with `--allow-contract-update` (`"allowContractUpdate": true` in a wave). Its admission re-pins the contract, and consumers admitted after it are re-verified on the merged tree.
+- Outside a wave: `self-loop contract freeze --id C-WIRE --owns <f,..>`, `self-loop contract verify` (exit 1 on drift), `self-loop contract list`.
 
 ### Step 3 · Run `Failure Matrix` First (Eliminate Work Before Spawning Builders!)
 ```bash
@@ -102,6 +134,7 @@ For each cluster representative:
    ```bash
    self-loop promote --verify-cmd "<full-build-or-e2e-cmd>" --target dev --json
    ```
+   One certification session serves the tip and every bisection prefix: `certificationStats` reports `probeRuns` against `sessionCacheHits` (give probes `--reads` so unchanged content is never re-run).
 
 ### Step 4B · Mode 2 — Autonomous Single-Command Loop
 When `codex` or `claude` CLI is authenticated on the host, let the kernel manage worktrees, risk-tiered routing (`T0` 1-shot -> `T1` parallel blind prober -> `T2` K-way Arena), OCC train, and promotion automatically:
@@ -114,7 +147,9 @@ self-loop run --concurrency 6 --target dev
 - `self-loop watch --max-gap-ms <n> [--for-ms <n>] -- <cmd>` — Kernel-timed liveness: fails when the command's output goes silent longer than the bound.
 - `self-loop strength --claim <ID> [--max-mutants 12]` — Measure changed-cone JS/TS mutation kill rate and zero-rent probes.
 - `self-loop twin <record|replay|drift> --cassette <path> ...` — Record, replay, and drift-check process/HTTP boundary twins.
-- `self-loop status` — Live scoreboard (`Verified (LANDED)` vs `Candidate (PROVEN)`, honest `Tokens/Claim` (`n/a` when unmeasured), `Collateral Tasks Saved`, `Contested/Quarantined`).
+- `self-loop status` — Live scoreboard (`Verified (LANDED)` vs `Candidate (PROVEN)`, honest `Tokens/Claim` (`n/a` when unmeasured), `Collateral Tasks Saved`, `Contested/Quarantined`, one-line `Physics (3Q)`).
+- `self-loop metrics [--json]` — The three first-principles quantities, measured: `verificationThroughput` (lifetime receipts, median probe ms, `OCC` zero-retest rate), `intentBitrate` (`executableIntentRatio`, `assumedDecisions` awaiting one owner bit) and `contractGraphWidth` (`maxParallelWidth`, `serialBottlenecks` a contract would remove). Read it when a wave feels slow: it says which of the three is the limit.
+- `self-loop contract [freeze|verify|list]` — Pin, check and list commit-pinned exported surfaces (see Step 2).
 - `self-loop check [--strict] [--docs]` — `< 50ms` forward-layer architectural DAG, 20,000-node iterative Kosaraju SCC rename-aware cycle ratchet, and generated documentation drift check.
 - `self-loop docs [--check|--sync]` — Synchronize or verify deterministic module/CLI blocks in `ARCHITECTURE.md`.
 - `self-loop gc` — Trigger frontier & byte-ring `.warp` compaction (also runs automatically on promotion and every 256 writes).
