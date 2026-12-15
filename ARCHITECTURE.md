@@ -16,40 +16,42 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
 ## 2. Generated Module Surface (`self-loop docs --sync` · 0-Byte Drift Gate)
 
 <!-- warp:module-contracts -->
-- `src/schema.mjs` (L0): `CHANGE_STRATEGIES`, `CLAIM_STATES`, `DECISION_KINDS`, `DECISION_STATUSES`, `DECISION_TIERS`, `KERNEL_MINT`, `PROBE_SURFACES`, `PROBE_VERDICTS`, `canonicalJson`, `cleanGitEnv`, `computeEvidenceKey`, `computeIssueKey`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `scopeCovers`, `scopesIntersect`, `sha256`
+- `src/schema.mjs` (L0): `CHANGE_STRATEGIES`, `CLAIM_STATES`, `DECISION_KINDS`, `DECISION_STATUSES`, `DECISION_TIERS`, `KERNEL_MINT`, `PROBE_SURFACES`, `PROBE_VERDICTS`, `canonicalJson`, `cleanGitEnv`, `computeEvidenceKey`, `computeIssueKey`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `scopeCovers`, `scopesIntersect`, `sha256`
 - `src/store.mjs` (L0): `openStore`
 - `src/debt.mjs` (L1): `PONYTAIL_LADDER_PROMPT`, `countManifestDependencyDelta`, `harvestShortcuts`
 - `src/graph.mjs` (L1): `SELF_LOOP_LAYERS`, `checkLayerViolations`, `computeInputClosureHash`, `dependencyCone`, `detectGitRenames`, `diffArchitectureRatchet`, `extractContractSurface`, `findStronglyConnectedComponents`, `scanCommitGraph`, `scanModuleGraph`
-- `src/intent.mjs` (L1): `compareDecisions`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `reconcileInterpretations`, `renderNorthStar`, `syncNorthStarFile`
+- `src/intent.mjs` (L1): `checkWriteFences`, `compareDecisions`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `reconcileInterpretations`, `renderNorthStar`, `syncNorthStarFile`
 - `src/pack.mjs` (L1): `SELFCHECK_MANIFEST_FILENAME`, `compileContextPack`, `estimateTokens`, `writeSelfcheckManifest`
 - `src/risk.mjs` (L1): `scoreRisk`
 - `src/cluster.mjs` (L2): `buildFailureMatrix`, `checkClaimSatisfied`, `runFailureMatrix`, `sweepCollateralFixes`
-- `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `certifyStanding`, `evaluateClaimProbes`, `evaluateProbe`, `materializeCommit`, `runShellCommand`
+- `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `certifyStanding`, `evaluateClaimProbes`, `evaluateProbe`, `evictSetupCache`, `materializeCommit`, `probeProfile`, `publishSetupEntry`, `runShellCommand`
 - `src/strength.mjs` (L2): `evaluateSessionCorpus`, `generateConeMutants`, `maskNonCode`, `measureMutationStrength`
 - `src/twin.mjs` (L2): `TwinMissError`, `TwinTimeoutError`, `createTwinReplayer`, `detectTwinDrift`, `loadCassette`, `recordTwinInteraction`, `twinRequestKey`
 - `src/runners.mjs` (L3): `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `pickIndependentVendor`, `selectWinningCandidate`
 - `src/train.mjs` (L3): `admitCandidate`, `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkOccCompatibility`, `ddminFaults`, `settleProvisionalClaims`
 - `src/scheduler.mjs` (L4): `runKernelTick`, `runUntilIdle`
-- `src/cli.mjs` (L5): `CLI_COMMANDS`, `renderGeneratedDocBlocks`, `runCli`, `syncGeneratedDocs`
+- `src/cli.mjs` (L5): `CLI_COMMANDS`, `renderCommandHelp`, `renderGeneratedDocBlocks`, `runCli`, `syncGeneratedDocs`
 <!-- /warp:module-contracts -->
 
 ## 3. Generated CLI Command Registry (`self-loop` / `warp`)
 
 <!-- warp:cli-commands -->
 - `self-loop init [--repo <dir>]` — Initialize .warp store & auto-detect agent CLIs
-- `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--pin-oracle]` — Register bug/feature claim + probe in one step
+- `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle]` — Register bug/feature claim + probe in one step
 - `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend]` — Register or amend a behavioral claim
-- `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--shareable] [--exclusive] [--holdout]` — Register an executable probe
-- `self-loop intent [add|show] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--supersedes <D>]` — Record authentic Owner decision cards & render NORTH_STAR.md
+- `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout]` — Register an executable probe
+- `self-loop intent [add|show] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>]` — Record authentic Owner decision cards & render NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
+- `self-loop dispatch --claim <id> [--role builder|prober]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
 - `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack (hides holdouts)
 - `self-loop selfcheck --claim <id> [--manifest <path>]` — Run visible probes on the current worktree via private Git index
 - `self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]` — Measure diff-targeted JS/TS mutation strength
 - `self-loop twin record|replay|drift --cassette <path> ...` — Record, replay, and drift-check boundary twins
+- `self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] -- <cmd>` — Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound
 - `self-loop verify --claim <id> [--commit <sha>] [--json]` — Clean-checkout Kernel observation + holdout check
 - `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
-- `self-loop admit --claim <id> --commit <sha> [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
-- `self-loop promote [--verify-cmd "<cmd>"] [--target <branch>] [--json]` — Certify standing obligations, red-first bisect & advance Verified Head
+- `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
+- `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--json]` — Certify standing obligations, red-first bisect & advance Verified Head
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks

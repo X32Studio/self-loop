@@ -2,7 +2,7 @@
 // differential compilation of multi-vendor interpretations into decision cards.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DECISION_KINDS, sha256 } from './schema.mjs';
+import { DECISION_KINDS, scopeCovers, sha256 } from './schema.mjs';
 
 // Envelopes that only machines produce. Each one was observed verbatim in recorded "owner" words
 // that were in fact agent-to-agent traffic.
@@ -26,7 +26,7 @@ export function isAuthenticOwnerInput(rawText, meta = {}) {
   return { ok: true, cleanText };
 }
 
-export function ingestOwnerDirective(store, { id, wordId, rawText, scope = ['*'], kind = 'goal', probeIds = [], supersedes = null, meta = {} }) {
+export function ingestOwnerDirective(store, { id, wordId, rawText, scope = ['*'], kind = 'goal', probeIds = [], denyWrites = [], supersedes = null, meta = {} }) {
   const verdict = isAuthenticOwnerInput(rawText, meta);
   if (!verdict.ok) {
     throw new Error(`Rejected owner directive ${wordId ?? id ?? '(no id)'}: not authentic owner input (${verdict.reason})`);
@@ -42,10 +42,33 @@ export function ingestOwnerDirective(store, { id, wordId, rawText, scope = ['*']
       sourceSha256: sha256(rawText),
       scope,
       probeIds,
+      denyWrites,
       supersedes,
     },
     { caller: 'owner' },
   );
+}
+
+/**
+ * Boundaries that are certain enough to be code. A live decision's `denyWrites` fences every
+ * change; a claim's `writeScope` is an allow-list for that claim alone. Pure function of the diff.
+ */
+export function checkWriteFences(store, claim, writes) {
+  const violations = [];
+  for (const d of store.listDecisions({ statuses: ['live'] })) {
+    const deny = d.denyWrites ?? [];
+    const files = deny.length ? writes.filter((file) => deny.some((glob) => scopeCovers(glob, file))) : [];
+    if (files.length) violations.push({ decisionId: d.id, sourceWordId: d.sourceWordId, rule: `deny-writes ${deny.join(',')}`, files });
+  }
+  const allow = claim?.writeScope ?? [];
+  const outside = allow.length ? writes.filter((file) => !allow.some((glob) => scopeCovers(glob, file))) : [];
+  if (outside.length) violations.push({ decisionId: null, sourceWordId: null, rule: `write-scope ${allow.join(',')}`, files: outside });
+  return violations;
+}
+
+export function describeFenceViolation(v) {
+  const who = v.decisionId ? `FENCE ${v.decisionId} [${v.sourceWordId ?? 'no-source-word'}]` : 'CLAIM WRITE-SCOPE';
+  return `${who} (${v.rule}): ${v.files.length} file(s) written across the boundary: ${v.files.slice(0, 12).join(', ')}${v.files.length > 12 ? ', …' : ''}`;
 }
 
 const NORTH_STAR_SECTIONS = [

@@ -150,6 +150,8 @@ export function normalizeDecision(input) {
     sourceSha256: input.sourceSha256 ? String(input.sourceSha256).trim() : sha256(text),
     scope: cleanArray(input.scope),
     probeIds: cleanArray(input.probeIds),
+    // A boundary that is certain enough to be code: no admitted change may write these paths.
+    denyWrites: cleanArray(input.denyWrites),
     supersedes: input.supersedes ? String(input.supersedes).trim() : null,
     status,
     createdAt: input.createdAt ?? new Date().toISOString(),
@@ -192,9 +194,25 @@ export function normalizeProbe(input) {
     holdout: Boolean(input.holdout),
     flaky: Boolean(input.flaky),
     timeoutMs,
+    gitRefs: cleanArray(input.gitRefs),
     twinCassette: input.twinCassette ? String(input.twinCassette).trim() : null,
     pinnedOracleSha: input.pinnedOracleSha ? String(input.pinnedOracleSha).trim() : null,
     pinnedPaths: cleanArray(input.pinnedPaths),
+  };
+}
+
+/** A kernel-run build step whose declared outputs are cached by the commit content it reads. */
+export function normalizeSetup(input) {
+  if (!input || typeof input !== 'object') throw new TypeError('Setup must be an object');
+  const outputs = cleanArray(input.outputs);
+  if (outputs.length === 0) throw new TypeError('setup.outputs must name at least one path');
+  return {
+    id: assertNonEmpty(input.id, 'setup.id'),
+    command: assertNonEmpty(input.command, 'setup.command'),
+    cwd: input.cwd ? String(input.cwd).trim() : '.',
+    reads: cleanArray(input.reads),
+    outputs,
+    timeoutMs: Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? Math.floor(input.timeoutMs) : 600_000,
   };
 }
 
@@ -215,6 +233,7 @@ export function normalizeClaim(input) {
     goalDecisionIds: cleanArray(input.goalDecisionIds),
     requiredProbeIds: cleanArray(input.requiredProbeIds),
     scope: cleanArray(input.scope),
+    writeScope: cleanArray(input.writeScope),
     risk,
     declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
     lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,

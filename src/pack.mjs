@@ -456,7 +456,7 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
  * Writes the probes a builder may run itself into its worktree, so `self-loop selfcheck` works
  * there without the kernel store. Holdout and flaky probes are dropped here as well as by callers.
  */
-export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [] } = {}) {
+export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], stateDir = undefined } = {}) {
   if (!claim || typeof claim.id !== 'string') throw new TypeError('writeSelfcheckManifest requires a claim');
   const probes = visibleProbes.filter((p) => p && p.holdout !== true && p.flaky !== true);
   const manifest = {
@@ -465,6 +465,7 @@ export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [] } = {}
     claimId: claim.id,
     claim: { id: claim.id, title: claim.title ?? claim.id, requiredProbeIds: probes.map((p) => p.id) },
     visibleProbes: probes,
+    stateDir,
   };
   const file = path.join(wtDir, SELFCHECK_MANIFEST_FILENAME);
   fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
@@ -508,7 +509,7 @@ export function compileContextPack({
 
   const head = [
     `# TASK ${claim.id}`,
-    `Role: ${roleName}`,
+    `Role: ${roleName} (for the agent this pack is handed to; the lead that registered the claim does not carry it out)`,
     `Claim: ${clip(oneLine(claim.title ?? claim.id), MAX_LINE_CHARS)}`,
     `State: ${claim.state ?? 'OPEN'} · repair budget remaining: ${claim.repairBudgetRemaining ?? 1}`,
     `Scope: ${clip(claimScope.join(', '), MAX_LINE_CHARS) || '(unscoped)'}`,
@@ -517,6 +518,10 @@ export function compileContextPack({
   if (source.sha) head.push(`Snapshot: ${source.sha}`);
   const goalIds = claim.goalDecisionIds ?? [];
   if (goalIds.length > 0) head.push(`Serves decisions: ${clip(goalIds.join(', '), MAX_LINE_CHARS)}`);
+  // Fences are enforced at admission whatever the probes say; a builder is told before it writes.
+  const fences = active.filter((d) => d.status === 'live' && (d.denyWrites ?? []).length > 0);
+  for (const d of fences.slice(0, 8)) head.push(clip(`FENCE [${d.id}]: do not write ${d.denyWrites.join(', ')} (a change that does is refused, green or not)`, MAX_LINE_CHARS));
+  if ((claim.writeScope ?? []).length > 0) head.push(clip(`WRITE-SCOPE: write only ${claim.writeScope.join(', ')}`, MAX_LINE_CHARS));
   // The count changes with every new card; in the prefix it would end the cache hit one line early.
   if (policy.moreDecisions > 0) head.push(`[+${policy.moreDecisions} more decisions; use --page ${page + 1}]`);
   if (policy.moreContracts > 0) head.push(`[+${policy.moreContracts} more contract surfaces not shown]`);

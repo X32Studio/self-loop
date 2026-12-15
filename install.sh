@@ -97,14 +97,19 @@ elif has_legacy_hooks "$HOME/.gemini/config/hooks.json" || has_legacy_hooks "$HO
   echo "   NOTE   : Legacy Self-Loop v0.9 hooks detected (left untouched). Re-run with --migrate-v09 to disarm them."
 fi
 
-# Install SKILL.md across existing agent skill directories (`self-loop` and `warp`)
+# Install SKILL.md into existing agent skill directories as a regular file. A symlink into
+# $INSTALL_DIR is outside what an agent sandbox grants to its skills directory (Permission denied).
+# Re-running install.sh refreshes the copy; an older symlink is removed first, never written through.
 for base in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills"; do
   if [ -d "$(dirname "$base")" ]; then
-    mkdir -p "$base/self-loop" "$base/warp"
-    ln -sfn "$INSTALL_DIR/SKILL.md" "$base/self-loop/SKILL.md"
-    ln -sfn "$INSTALL_DIR/SKILL.md" "$base/warp/SKILL.md"
+    for name in self-loop warp; do
+      mkdir -p "$base/$name"
+      rm -f "$base/$name/SKILL.md"
+      install -m 0644 "$INSTALL_DIR/SKILL.md" "$base/$name/SKILL.md"
+    done
   fi
 done
+
 
 echo "==> Running self-verification suite on this host ($(node -v)) ..."
 (cd "$INSTALL_DIR" && npm test --silent && ./bin/self-loop check --repo .)

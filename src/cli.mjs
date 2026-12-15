@@ -2,7 +2,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, execSync, spawnSync } from 'node:child_process';
+import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { cleanGitEnv } from './schema.mjs';
 import { measureMutationStrength } from './strength.mjs';
@@ -32,7 +32,13 @@ function parseArgs(argv) {
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
-    if (a.startsWith('--')) {
+    if (a === '--') {
+      flags['--'] = argv.slice(i + 1);
+      break;
+    }
+    if (a.startsWith('--') && a.includes('=')) {
+      flags[a.slice(2, a.indexOf('='))] = a.slice(a.indexOf('=') + 1);
+    } else if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
       if (!next || next.startsWith('--')) {
@@ -48,29 +54,82 @@ function parseArgs(argv) {
   return { positional, flags };
 }
 
+const PROBE_FLAGS = {
+  'timeout-ms <n>': 'Kill the probe after n ms (default: config probe.timeoutMs, else 30000)',
+  'git-refs <glob,..>': 'Host refs the probe may read as a private snapshot, e.g. "refs/tags/*" or "*" (default: config probe.gitRefs)',
+  'surface <s>': 'cli | http | ui | lib | corpus | static', 'twin <path>': 'Boundary twin cassette to replay',
+  'reads <f,..>': 'Files the probe depends on (its cache key); default: the whole tree',
+  'shareable': 'One run may serve several claims', 'exclusive': 'Never run concurrently with another probe',
+  'pin-sha <sha>': 'Commit the oracle files are restored from', 'pin-paths <f,..>': 'Oracle files restored before the probe runs',
+};
+const CLAIM_FLAGS = {
+  'id <id>': 'Claim id', 'title "<t>"': 'One-line statement of the behavior', 'scope <f,..>': 'Files/dirs the work is expected in (context cone; not a fence)',
+  'write-scope <f,..>': 'Strict allow-list: a change writing outside it is refused at admit',
+  'decisions <D,..>': 'Decision cards served; their probes become obligations of this claim', 'risk <0..1>': 'Declared risk (routes T0/T1/T2)',
+  'allow-oracle-update': 'The change may edit pinned oracle files', 'allow-amend': 'Re-open a LANDED / QUARANTINE / RETIRED claim',
+};
 export const CLI_COMMANDS = [
-  { cmd: 'init', usage: 'self-loop init [--repo <dir>]', summary: 'Initialize .warp store & auto-detect agent CLIs' },
-  { cmd: 'fix', usage: 'self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--pin-oracle]', summary: 'Register bug/feature claim + probe in one step' },
-  { cmd: 'claim', usage: 'self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend]', summary: 'Register or amend a behavioral claim' },
-  { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--shareable] [--exclusive] [--holdout]', summary: 'Register an executable probe' },
-  { cmd: 'intent', usage: 'self-loop intent [add|show] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--supersedes <D>]', summary: 'Record authentic Owner decision cards & render NORTH_STAR.md' },
-  { cmd: 'matrix', usage: 'self-loop matrix [--base <sha>] [--json]', summary: 'Run Failure Matrix: moot fixed bugs & cluster root causes' },
-  { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack (hides holdouts)' },
-  { cmd: 'selfcheck', usage: 'self-loop selfcheck --claim <id> [--manifest <path>]', summary: 'Run visible probes on the current worktree via private Git index' },
-  { cmd: 'strength', usage: 'self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]', summary: 'Measure diff-targeted JS/TS mutation strength' },
-  { cmd: 'twin', usage: 'self-loop twin record|replay|drift --cassette <path> ...', summary: 'Record, replay, and drift-check boundary twins' },
-  { cmd: 'verify', usage: 'self-loop verify --claim <id> [--commit <sha>] [--json]', summary: 'Clean-checkout Kernel observation + holdout check' },
-  { cmd: 'challenge', usage: 'self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]', summary: 'Zero-veto adversarial challenge adjudication' },
-  { cmd: 'admit', usage: 'self-loop admit --claim <id> --commit <sha> [--base <sha>] [--tokens <n>] [--json]', summary: 'Atomic candidate admission via merge-first OCC + collateral sweep' },
-  { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--target <branch>] [--json]', summary: 'Certify standing obligations, red-first bisect & advance Verified Head' },
-  { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop' },
-  { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]', summary: 'Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate' },
-  { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks' },
-  { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction' },
-  { cmd: 'debt', usage: 'self-loop debt [--json]', summary: 'Harvest deliberate shortcut: and lubricate: tags' },
-  { cmd: 'status', usage: 'self-loop status [--json]', summary: 'Display live kernel frontier, claim states & honest token ledger' },
-  { cmd: 'help', usage: 'self-loop help', summary: 'Show CLI command reference' },
+  { cmd: 'init', usage: 'self-loop init [--repo <dir>]', summary: 'Initialize .warp store & auto-detect agent CLIs', flags: { 'concurrency <k>': 'Default builder concurrency' } },
+  { cmd: 'fix', usage: 'self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle]', summary: 'Register bug/feature claim + probe in one step',
+    flags: { ...CLAIM_FLAGS, 'probe "<cmd>"': 'Acceptance command: RED before the change, GREEN after', 'holdout-probe "<cmd>"': 'Hidden probe of the same behavior (never shown to builders)',
+      'probe-id <id>': 'Probe id (default P-<claim id>)', 'pin-oracle': 'Pin --reads (or --pin-paths) to the verified head', ...PROBE_FLAGS } },
+  { cmd: 'claim', usage: 'self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend]', summary: 'Register or amend a behavioral claim',
+    flags: { ...CLAIM_FLAGS, 'probes <P,..>': 'Required probe ids' } },
+  { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout]', summary: 'Register an executable probe',
+    flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache its receipts', ...PROBE_FLAGS } },
+  { cmd: 'intent', usage: 'self-loop intent [add|show] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>]', summary: 'Record authentic Owner decision cards & render NORTH_STAR.md',
+    flags: { 'id <D>': 'Decision id', 'word <W>': 'Owner word id this card quotes', 'text "<t>"': 'The decision, in the owner\'s words', 'kind <k>': 'goal | non-goal | invariant | journey | preference | threat',
+      'scope <f,..>': 'Where the card applies (default *)', 'probes <P,..>': 'Probes that check it; inherited by every claim that serves it',
+      'deny-writes <glob,..>': 'Write fence: no admitted change may touch these paths while the card is live', 'supersedes <D>': 'Retire an earlier card' } },
+  { cmd: 'matrix', usage: 'self-loop matrix [--base <sha>] [--json]', summary: 'Run Failure Matrix: moot fixed bugs & cluster root causes', flags: { 'base <sha>': 'Commit to observe (default: candidate head)', 'jobs <n>': 'Parallel probes' } },
+  { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
+    flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget' } },
+  { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack (hides holdouts)',
+    flags: { 'claim <id>': 'Claim', 'role <r>': 'builder | prober', 'base <sha>': 'Snapshot commit', 'page <n>': 'Decision card page', 'budget <tokens>': 'Token budget', 'worktree': 'Read the working tree instead of a commit', 'manifest [path]': 'Also write the selfcheck manifest' } },
+  { cmd: 'selfcheck', usage: 'self-loop selfcheck --claim <id> [--manifest <path>]', summary: 'Run visible probes on the current worktree via private Git index', flags: { 'claim <id>': 'Claim', 'manifest <path>': 'Manifest written by pack/dispatch', 'jobs <n>': 'Parallel probes' } },
+  { cmd: 'strength', usage: 'self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]', summary: 'Measure diff-targeted JS/TS mutation strength', flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Commit to mutate', 'base <sha>': 'Diff base', 'max-mutants <n>': 'Mutant budget' } },
+  { cmd: 'twin', usage: 'self-loop twin record|replay|drift --cassette <path> ...', summary: 'Record, replay, and drift-check boundary twins',
+    flags: { 'cassette <path>': 'Cassette file', 'boundary <name>': 'Boundary name', 'request <json>': 'Request', 'response <json>': 'Response to record', 'metadata <json>': 'Metadata', 'strict': 'Miss is an error', 'live-cmd "<cmd>"': 'Live boundary for drift', 'cmd "<cmd>"': 'Alias of --live-cmd' } },
+  { cmd: 'watch', usage: 'self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] -- <cmd>', summary: 'Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound',
+    flags: { 'max-gap-ms <n>': 'Longest silence allowed between two output lines (and before the first)', 'for-ms <n>': 'Observe this long, then stop the command (default 4x the gap)', 'min-events <n>': 'Fewest lines that must arrive (default 2)' } },
+  { cmd: 'verify', usage: 'self-loop verify --claim <id> [--commit <sha>] [--json]', summary: 'Clean-checkout Kernel observation + holdout check', flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Commit (default HEAD)', 'no-holdout': 'Skip holdout probes', 'jobs <n>': 'Parallel probes', 'require-complete': 'UNKNOWN is not green' } },
+  { cmd: 'challenge', usage: 'self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]', summary: 'Zero-veto adversarial challenge adjudication',
+    flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Candidate commit', 'cmd "<cmd>"': 'Red probe that proves the objection', 'id <id>': 'Challenge id', 'base <sha>': 'Green-witness base', 'vendor <v>': 'Prober vendor', 'model <m>': 'Prober model',
+      'notes "<t>"': 'Non-blocking note', 'probe-id <id>': 'Probe id', 'surface <s>': 'Probe surface', 'holdout': 'Keep the probe hidden', 'siblings <sha,..>': 'Sibling candidates', 'require-green-witness': 'Bind only if green somewhere', 'timeout-ms <n>': 'Probe timeout' } },
+  { cmd: 'admit', usage: 'self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]', summary: 'Atomic candidate admission via merge-first OCC + collateral sweep',
+    flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Builder commit (default: the HEAD of the worktree `dispatch` created)', 'base <sha>': 'Commit the builder started from', 'tokens <n>': 'Measured tokens',
+      'solo': 'The lead wrote this change itself in the orchestrator checkout (recorded as vendor=lead)', 'allow-green-base': 'Admit although every probe was already green on the base (behavior-preserving change)',
+      'change-id <id>': 'Change id', 'strategy <s>': 'direct | repair | arena_*', 'reads <f,..>': 'OCC read set', 'vendor <v>': 'Builder vendor', 'model <m>': 'Builder model', 'cache-tokens <n>': 'Cache-hit tokens', 'sweep': 'Sweep every open claim, not only the cluster', 'jobs <n>': 'Parallel probes' } },
+  { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--json]', summary: 'Certify standing obligations, red-first bisect & advance Verified Head',
+    flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward', 'jobs <n>': 'Parallel probes' } },
+  { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
+  { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]', summary: 'Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate', flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs' } },
+  { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks', flags: { 'check': 'Exit 1 on drift', 'sync': 'Rewrite the generated blocks' } },
+  { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
+  { cmd: 'debt', usage: 'self-loop debt [--json]', summary: 'Harvest deliberate shortcut: and lubricate: tags', flags: {} },
+  { cmd: 'status', usage: 'self-loop status [--json]', summary: 'Display live kernel frontier, claim states & honest token ledger', flags: {} },
+  { cmd: 'help', usage: 'self-loop help [<command>]', summary: 'Show CLI command reference', flags: {} },
 ];
+const GLOBAL_FLAGS = { 'repo <dir>': 'Repository (default: cwd)', 'state <dir>': 'Kernel state directory (default: <repo>/.warp)', 'json': 'Machine-readable output', 'help': 'Show this command\'s flags' };
+const flagName = (spec) => spec.split(' ')[0];
+
+/** Usage, summary and every flag of one command: what `self-loop <cmd> --help` prints. */
+export function renderCommandHelp(cmd) {
+  const c = CLI_COMMANDS.find((entry) => entry.cmd === cmd);
+  const rows = (table) => Object.entries(table).map(([spec, text]) => `  --${spec.padEnd(26)} ${text}`);
+  return [c.usage, c.summary, '', 'Flags:', ...rows(c.flags), '', 'Global:', ...rows(GLOBAL_FLAGS)].join('\n');
+}
+
+/** A flag the command does not read is an error, never a silent no-op. */
+function unknownFlags(cmd, flags) {
+  const known = new Set([...Object.keys(CLI_COMMANDS.find((c) => c.cmd === cmd).flags), ...Object.keys(GLOBAL_FLAGS)].map(flagName));
+  known.add('--');
+  for (const alias of ['decision', 'probe']) if (known.has(alias + 's')) known.add(alias);
+  return Object.keys(flags).filter((key) => !known.has(key)).map((key) => {
+    const near = [...known].find((k) => k !== '--' && (k.startsWith(key) || key.startsWith(k) || k.replace(/-/g, '') === key.replace(/[-_]/g, '').toLowerCase()));
+    return `--${key}${near ? ` (did you mean --${near}?)` : ''}`;
+  });
+}
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
 
 export function renderGeneratedDocBlocks(repoDir) {
@@ -233,13 +292,85 @@ async function runTwin(repoDir, sub, flags) {
 
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
 
-function writeManifest(file, claim, probes) {
+function msFlag(flags, name, fallback) {
+  if (flags[name] === undefined) return fallback;
+  const ms = Number(flags[name]);
+  if (!Number.isFinite(ms) || ms <= 0) throw new Error(`Invalid --${name}: ${flags[name]}`);
+  return ms;
+}
+
+// What every probe-registering command shares; the repo profile supplies what a flag does not.
+const probeEnv = (flags, cfg) => ({
+  timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs),
+  gitRefs: flags['git-refs'] ? String(flags['git-refs']).split(',') : [],
+});
+
+// A claim that serves a decision owes that decision's probes: an invariant with a probe is never prose.
+const decisionProbes = (store, decisionIds) => decisionIds
+  .flatMap((id) => store.getDecision(id)?.probeIds ?? []).filter((id) => store.getProbe(id));
+
+const UNFINISHED = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN'];
+const ticketFile = (stateDir, claimId) => path.join(stateDir, 'dispatch', String(claimId).replace(/[^\w.-]/g, '_') + '.json');
+function readTicket(stateDir, claimId) {
+  try { return JSON.parse(fs.readFileSync(ticketFile(stateDir, claimId), 'utf8')); } catch { return null; }
+}
+
+/** Tracked files edited in the orchestrator's own checkout while more than one claim is in flight. */
+function leadEdits(store, repoDir) {
+  if (store.listClaims({ states: UNFINISHED }).length < 2) return [];
+  try {
+    return git(repoDir, ['status', '--porcelain', '--untracked-files=no']).split('\n').filter(Boolean).map((row) => row.slice(3));
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Liveness as the kernel sees it: the command's stdout is timestamped on arrival here, so a product
+ * cannot report its own latency. Fails when it stays silent longer than the bound while running.
+ */
+async function watch(flags) {
+  const command = (flags['--'] ?? []).join(' ');
+  const maxGap = msFlag(flags, 'max-gap-ms');
+  if (!command || !maxGap) throw new Error('watch requires --max-gap-ms <n> -- <cmd>');
+  const forMs = msFlag(flags, 'for-ms', maxGap * 4);
+  const minEvents = Number(flags['min-events'] ?? 2);
+  const child = spawn(command, { shell: true, detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
+  const started = performance.now();
+  let last = started;
+  let worst = 0;
+  let events = 0;
+  let pending = '';
+  child.stdout.on('data', (chunk) => {
+    const lines = (pending + chunk).split('\n');
+    pending = lines.pop();
+    if (!lines.some((line) => line.trim())) return;
+    const now = performance.now();
+    worst = Math.max(worst, now - last);
+    last = now;
+    events += lines.filter((line) => line.trim()).length;
+  });
+  const ended = await Promise.race([
+    new Promise((resolve) => child.on('close', () => resolve('exit'))),
+    new Promise((resolve) => setTimeout(resolve, forMs, 'window')),
+  ]);
+  // Still running at the end of the window: the silence since the last line counts too.
+  if (ended === 'window') worst = Math.max(worst, performance.now() - last);
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
+  const ok = events >= minEvents && worst <= maxGap;
+  const out = { ok, events, longestSilenceMs: Math.round(worst), maxGapMs: maxGap, observedMs: Math.round(performance.now() - started) };
+  console.log(flags.json ? JSON.stringify(out, null, 2)
+    : `WATCH ${ok ? 'OK' : 'FAILED'}: ${events} event(s), longest silence ${out.longestSilenceMs}ms (bound ${maxGap}ms) over ${out.observedMs}ms`);
+  return ok ? 0 : 1;
+}
+
+function writeManifest(file, claim, probes, stateDir) {
   const visibleProbes = probes.filter(p => !p.holdout);
   const visibleClaim = { id: claim.id, requiredProbeIds: visibleProbes.map(p => p.id) };
   if (typeof packMod.writeSelfcheckManifest === 'function' && path.basename(file) === manifestName) {
-    packMod.writeSelfcheckManifest(path.dirname(file), { claim: visibleClaim, visibleProbes });
+    packMod.writeSelfcheckManifest(path.dirname(file), { claim: visibleClaim, visibleProbes, stateDir });
   } else {
-    fs.writeFileSync(file, JSON.stringify({ claim: visibleClaim, visibleProbes }, null, 2) + '\n');
+    fs.writeFileSync(file, JSON.stringify({ claim: visibleClaim, visibleProbes, stateDir }, null, 2) + '\n');
   }
 }
 
@@ -284,7 +415,29 @@ async function selfcheck(repoDir, stateDir, flags) {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-selfcheck-'));
   const store = openStore(tmp);
   try {
+    // The kernel's state: this checkout's own, or the one named by the manifest `dispatch` wrote.
+    let home = stateDir;
+    try { home = JSON.parse(fs.readFileSync(file, 'utf8')).stateDir ?? stateDir; } catch { /* no manifest */ }
+    const profile = loadConfig(home).probe;
+    if (profile) {
+      // Same setups, same content-addressed cache: a setup is keyed by commit content, not by who asks.
+      fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ probe: { ...profile, cacheDir: path.resolve(home, profile.cacheDir ?? 'cache/setup') } }));
+    }
     const commitSha = snapshotWorktree(repoDir, tmp, [tmp, stateDir, file, path.join(repoDir, '.warp'), path.join(repoDir, manifestName)]);
+    if (fs.existsSync(path.join(home, 'warp.sqlite'))) {
+      const kernel = openStore(home);
+      try {
+        const writes = git(repoDir, ['diff', '--name-only', '--no-renames', '-z', `${commitSha}^1`, commitSha]).split('\0').filter(Boolean);
+        const fenced = intentMod.checkWriteFences(kernel, kernel.getClaim(id), writes);
+        if (fenced.length) {
+          console.log(flags.json ? JSON.stringify({ commitSha, passed: false, outcome: 'FENCE', violations: fenced }, null, 2)
+            : ['SELFCHECK ' + id + ' FENCE', ...fenced.map(intentMod.describeFenceViolation)].join('\n'));
+          return 1;
+        }
+      } finally {
+        kernel.close();
+      }
+    }
     const requiredProbeIds = probes.filter(p => p && !p.holdout).map(p => store.putProbe(p).id);
     const res = await probeMod.evaluateClaimProbes({
       store, repoDir, commitSha, claim: { id, requiredProbeIds }, includeHoldout: false, jobs: flags.jobs,
@@ -405,7 +558,7 @@ function rejectClaim(store, claim, reason, evaluation) {
   });
 }
 
-async function promote(store, repoDir, flags) {
+async function promote(store, repoDir, flags, cfg = {}) {
   const { candidateHead, verifiedHead } = store.getFrontier();
   const tip = candidateHead ?? verifiedHead;
   if (!tip) throw new Error('Initialize the train before promotion');
@@ -425,6 +578,7 @@ async function promote(store, repoDir, flags) {
       pendingChanges,
       includedChangeIds: isPrefix ? new Set(batch.map(ch => ch.id)) : null,
       verifyCmd: flags['verify-cmd'] || null,
+      verifyTimeoutMs: msFlag(flags, 'verify-timeout-ms', cfg.probe?.timeoutMs),
       jobs: flags.jobs ? Number(flags.jobs) : 1,
       forceRun: true,
       preferClaimIds: context.preferClaimIds ?? null,
@@ -505,10 +659,15 @@ export async function runCli(argv = process.argv.slice(2)) {
   const cmd = positional[0] ?? 'status';
   const sub = positional[1];
 
+  const helpFor = cmd === 'help' ? sub : flags.help ? positional[0] : null;
+  if (helpFor && VALID_COMMAND_SET.has(helpFor) && helpFor !== 'help') {
+    console.log(renderCommandHelp(helpFor));
+    return 0;
+  }
   if (cmd === 'help' || flags.help) {
     console.log([
-      'Self-Loop v3.2 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine',
-      'Commands (`self-loop` or `warp`):',
+      'Self-Loop v3.3 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine',
+      'Commands (`self-loop` or `warp`); `self-loop <command> --help` lists every flag:',
       ...CLI_COMMANDS.map((c) => `  ${c.usage.padEnd(76)} ${c.summary}`),
     ].join('\n'));
     return 0;
@@ -520,10 +679,18 @@ export async function runCli(argv = process.argv.slice(2)) {
     else console.error(msg);
     return 1;
   }
+  const unknown = unknownFlags(cmd, flags);
+  if (unknown.length) {
+    const msg = `Unknown flag for '${cmd}': ${unknown.join(', ')}. Run 'self-loop ${cmd} --help'.`;
+    if (flags.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
+    else console.error(msg);
+    return 2;
+  }
 
   const repoDir = path.resolve(flags.repo ?? process.cwd());
   const stateDir = path.resolve(flags.state ?? path.join(repoDir, '.warp'));
   if (cmd === 'twin') return runTwin(repoDir, sub, flags);
+  if (cmd === 'watch') return watch(flags);
   if (cmd === 'selfcheck') return selfcheck(repoDir, stateDir, flags);
   if (cmd === 'docs') {
     const checkOnly = !flags.sync || Boolean(flags.check);
@@ -620,6 +787,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           kind: flags.kind ?? 'goal',
           scope: flags.scope ? String(flags.scope).split(',') : ['*'],
           probeIds,
+          denyWrites: flags['deny-writes'] ? String(flags['deny-writes']).split(',') : [],
           supersedes: flags.supersedes ? String(flags.supersedes).trim() : null,
         });
         intentMod.syncNorthStarFile(store, stateDir);
@@ -644,6 +812,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         holdout: Boolean(flags.holdout),
         pinnedOracleSha: flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : null,
         pinnedPaths: flags['pin-paths'] ? String(flags['pin-paths']).split(',') : [],
+        ...probeEnv(flags, cfg),
       });
       console.log(flags.json ? JSON.stringify(p, null, 2) : `Registered Probe ${p.id}`);
       return 0;
@@ -655,8 +824,9 @@ export async function runCli(argv = process.argv.slice(2)) {
         id: flags.id,
         title: flags.title ?? flags.id,
         goalDecisionIds,
-        requiredProbeIds: flags.probes ? String(flags.probes).split(',') : [],
+        requiredProbeIds: [...(flags.probes ? String(flags.probes).split(',') : []), ...decisionProbes(store, goalDecisionIds)],
         scope: flags.scope ? String(flags.scope).split(',') : [],
+        writeScope: flags['write-scope'] ? String(flags['write-scope']).split(',') : [],
         risk: flags.risk ? Number(flags.risk) : 0.2,
         allowOracleUpdate: Boolean(flags['allow-oracle-update']),
       }, { allowAmend: Boolean(flags['allow-amend']) });
@@ -681,6 +851,8 @@ export async function runCli(argv = process.argv.slice(2)) {
       const pinPaths = flags['pin-paths'] ? String(flags['pin-paths']).split(',') : (pinSha ? reads : []);
       const requiredProbeIds = [probeId];
       if (flags['holdout-probe']) requiredProbeIds.push(`${probeId}-holdout`);
+      requiredProbeIds.push(...decisionProbes(store, goalDecisionIds));
+      const env = probeEnv(flags, cfg);
       let c;
       store.tx(() => {
         store.putProbe({
@@ -694,6 +866,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           holdout: false,
           pinnedOracleSha: pinSha,
           pinnedPaths: pinPaths,
+          ...env,
         });
         if (flags['holdout-probe']) {
           store.putProbe({
@@ -707,6 +880,7 @@ export async function runCli(argv = process.argv.slice(2)) {
             holdout: true,
             pinnedOracleSha: pinSha,
             pinnedPaths: pinPaths,
+            ...env,
           });
         }
         c = store.putClaim({
@@ -715,6 +889,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           goalDecisionIds,
           requiredProbeIds,
           scope,
+          writeScope: flags['write-scope'] ? String(flags['write-scope']).split(',') : [],
           risk: flags.risk ? Number(flags.risk) : 0.2,
           allowOracleUpdate: Boolean(flags['allow-oracle-update']),
         }, { allowAmend });
@@ -770,8 +945,33 @@ export async function runCli(argv = process.argv.slice(2)) {
         preferWorktree: Boolean(flags.worktree),
         decisionPage: flags.page ? Number(flags.page) : 0,
       });
-      if (flags.manifest) writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes);
+      if (flags.manifest) writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes, stateDir);
       console.log(flags.json ? JSON.stringify(pack, null, 2) : `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
+      return 0;
+    }
+
+    if (cmd === 'dispatch') {
+      const claim = store.getClaim(flags.claim);
+      if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
+      const role = flags.role ?? 'builder';
+      const front = store.getFrontier();
+      const baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
+      const wt = createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).acquire(claim.id, baseSha);
+      const pack = packMod.compileContextPack({ store, repoDir, claim, role, baseSha, tokenBudget: flags.budget ? Number(flags.budget) : 3000 });
+      const packFile = ticketFile(stateDir, claim.id).replace(/\.json$/, `.${role}.md`);
+      fs.mkdirSync(path.dirname(packFile), { recursive: true });
+      fs.writeFileSync(packFile, `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
+      writeManifest(path.join(wt.wtDir, manifestName), claim, pack.visibleProbes, stateDir);
+      // One ticket per claim: a second dispatch replaces the worktree the first one left behind.
+      const prior = readTicket(stateDir, claim.id);
+      if (prior) createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).release(prior);
+      fs.writeFileSync(ticketFile(stateDir, claim.id), JSON.stringify({ claimId: claim.id, role, wtDir: wt.wtDir, baseSha, packFile }));
+      const out = {
+        claimId: claim.id, role, worktree: wt.wtDir, baseSha, packFile,
+        handoff: `Spawn ONE ${role} subagent with cwd=${wt.wtDir} and this whole prompt: "Read ${packFile} and do exactly what it says, inside this directory only." `
+          + `When it returns, run: self-loop admit --claim ${claim.id}   (do not open, edit or commit product files yourself)`,
+      };
+      console.log(flags.json ? JSON.stringify(out, null, 2) : `DISPATCHED ${claim.id}\n  worktree: ${out.worktree}\n  pack    : ${packFile} (${pack.totalEstimatedTokens} tokens)\n  ${out.handoff}`);
       return 0;
     }
 
@@ -807,6 +1007,7 @@ export async function runCli(argv = process.argv.slice(2)) {
               surface: flags.surface ?? 'cli',
               command: flags.cmd,
               holdout: Boolean(flags.holdout),
+              timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs),
             }
           : null,
       };
@@ -829,8 +1030,30 @@ export async function runCli(argv = process.argv.slice(2)) {
         return 1;
       }
       const front = store.getFrontier();
-      const headSha = gitSha(repoDir, flags.commit);
-      const baseSha = flags.base ? gitSha(repoDir, flags.base) : gitSha(repoDir, `${headSha}^1`);
+      const refuse = (reason, detail, code = 1) => {
+        if (flags.json) console.log(JSON.stringify({ admitted: false, reason, ...detail }, null, 2));
+        else console.error(`ADMIT REFUSED (${reason}): ${detail.hint}`);
+        return code;
+      };
+      // Without --commit the change is whatever the dispatched builder left in its worktree.
+      const ticket = readTicket(stateDir, claim.id);
+      const workPool = ticket ? createWorktreePool(repoDir, path.join(stateDir, 'worktrees')) : null;
+      if (!flags.commit && !ticket) return refuse('no-commit', { hint: 'pass --commit <sha>, or hand the claim to a builder first: self-loop dispatch --claim ' + claim.id });
+      const headSha = flags.commit ? gitSha(repoDir, flags.commit)
+        : workPool.extractDiff({ wtDir: ticket.wtDir, baseSha: ticket.baseSha }, `warp(${claim.id}): ${ticket.role}`).headCommit;
+      const baseSha = flags.base ? gitSha(repoDir, flags.base) : (!flags.commit && ticket ? ticket.baseSha : gitSha(repoDir, `${headSha}^1`));
+      // Lead guard. A commit that already sits on the orchestrator's own HEAD was written in the
+      // orchestrator's checkout. With one claim in flight that is a small solo task; with several
+      // it is the lead doing the builders' work in the shared tree, and it has to say so.
+      const onLeadHead = headSha !== baseSha
+        && spawnSync('git', ['merge-base', '--is-ancestor', headSha, 'HEAD'], { cwd: repoDir, env: cleanGitEnv() }).status === 0;
+      if (onLeadHead && !flags.solo && store.listClaims({ states: UNFINISHED }).length >= 2) {
+        return refuse('lead-solo-commit', {
+          commit: headSha,
+          hint: `${headSha.slice(0, 10)} was committed in the orchestrator checkout while several claims are in flight. `
+            + `Hand the claim to a builder (self-loop dispatch --claim ${claim.id}), or own it explicitly with --solo.`,
+        });
+      }
       if (!front.verifiedHead) store.setVerifiedHead(baseSha, null);
       if (!front.candidateHead) store.setCandidateHead(baseSha, null);
 
@@ -841,6 +1064,13 @@ export async function runCli(argv = process.argv.slice(2)) {
         store, repoDir, commitSha, claim, requireComplete: true, jobs: flags.jobs,
         allowOracleUpdate: Boolean(claim.allowOracleUpdate),
       });
+      // Boundaries first: they are certain, cost no probe run, and no green probe outweighs them.
+      const fenced = intentMod.checkWriteFences(store, claim, inspectCommitDiff(repoDir, baseSha, headSha).writes);
+      if (fenced.length) {
+        const summary = fenced.map(intentMod.describeFenceViolation).join('\n');
+        const updated = store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', { lastFailureSummary: summary, lastWitnessPath: null });
+        return refuse('fence-violation', { violations: fenced, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining, hint: summary });
+      }
       const ev = await verify(headSha);
       if (!ev.passed) {
         const updated = rejectClaim(store, claim, 'probe-red', ev);
@@ -849,6 +1079,15 @@ export async function runCli(argv = process.argv.slice(2)) {
         return 1;
       }
 
+      // RED first, mechanically: probes that were all green before the change say nothing about it.
+      if (!flags['allow-green-base'] && headSha !== baseSha && (await verify(baseSha)).verdict === 'PASS') {
+        store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'vacuous' });
+        return refuse('vacuous-claim', {
+          base: baseSha,
+          hint: `every probe of ${claim.id} already passes on its base ${baseSha.slice(0, 10)}, so none of them observes this change. `
+            + 'Register a probe that is RED on the base, or pass --allow-green-base for a behavior-preserving change.',
+        });
+      }
       const diff = inspectCommitDiff(repoDir, baseSha, headSha);
       const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
       const change = store.putChange({
@@ -863,7 +1102,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         publicSymbolsDelta: diff.publicSymbolsDelta,
         reads: flags.reads ? String(flags.reads).split(',') : (claim.scope.length ? claim.scope : diff.writes),
         writes: diff.writes,
-        vendor: flags.vendor ?? 'subagent',
+        vendor: flags.vendor ?? (flags.solo ? 'lead' : 'subagent'),
         model: flags.model ?? 'default',
         tokensUsed: measuredTokens,
       });
@@ -902,12 +1141,37 @@ export async function runCli(argv = process.argv.slice(2)) {
           changeId: change.id,
           evaluateProbeFn: probeMod.evaluateProbe,
         });
-      const out = { admitted: true, changeId: change.id, newCandidateHead: adm.newCandidateHead, zeroRetest: adm.zeroRetest, collateralSaved: sweep.satisfiedClaimIds };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : `ADMITTED ${claim.id} -> Candidate ${adm.newCandidateHead.slice(0, 10)} (zeroRetest=${adm.zeroRetest}, collateralSaved=${sweep.canceledCount})`);
+      // A cluster is a hypothesis. Siblings this fix did not turn green are not its symptoms:
+      // they leave the cluster, so nothing keeps waiting for a fix that already landed.
+      const clusterRefuted = claim.rootCauseCluster
+        ? store.listClaims({ cluster: claim.rootCauseCluster }).filter((c) => c.id !== claim.id && ['OPEN', 'ARMED'].includes(c.state)) : [];
+      for (const sibling of clusterRefuted) store.putClaim({ ...store.getClaim(sibling.id), rootCauseCluster: null });
+      if (ticket) {
+        workPool.release(ticket);
+        fs.rmSync(ticketFile(stateDir, claim.id), { force: true });
+        fs.rmSync(ticket.packFile, { force: true });
+      }
+      // Never a veto, never silent: what this green does not show.
+      const attention = [];
+      const probes = claim.requiredProbeIds.map((id) => store.getProbe(id)).filter(Boolean);
+      if (claim.risk >= 0.5 && !probes.some((p) => p.holdout) && !store.listChallenges(claim.id).some((c) => c.disposition === 'BLOCK')) {
+        attention.push('no independent probe: every probe of this risk>=0.5 claim was visible to its builder (add --holdout-probe or run a prober + self-loop challenge)');
+      }
+      for (const d of claim.goalDecisionIds.map((id) => store.getDecision(id)).filter(Boolean)) {
+        if (['invariant', 'non-goal'].includes(d.kind) && !d.probeIds.length && !(d.denyWrites ?? []).length) attention.push(`decision ${d.id} (${d.kind}) is prose only: no probe and no fence checks it`);
+      }
+      if (flags['allow-green-base']) attention.push('--allow-green-base: no probe distinguishes this change from its base');
+      if (flags.solo) attention.push('solo: written by the lead in the orchestrator checkout');
+      const dirty = leadEdits(store, repoDir);
+      if (dirty.length) attention.push(`orchestrator checkout has ${dirty.length} uncommitted tracked edit(s): ${dirty.slice(0, 5).join(', ')}`);
+      const out = { admitted: true, changeId: change.id, newCandidateHead: adm.newCandidateHead, zeroRetest: adm.zeroRetest, collateralSaved: sweep.satisfiedClaimIds,
+        clusterRefuted: clusterRefuted.map((c) => c.id), attention };
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`ADMITTED ${claim.id} -> Candidate ${adm.newCandidateHead.slice(0, 10)} (zeroRetest=${adm.zeroRetest}, collateralSaved=${sweep.canceledCount})`,
+        ...out.clusterRefuted.map((id) => `  NOT FIXED BY THIS CHANGE (left the cluster, dispatch it): ${id}`), ...attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
       return 0;
     }
 
-    if (cmd === 'promote') return await promote(store, repoDir, flags);
+    if (cmd === 'promote') return await promote(store, repoDir, flags, cfg);
 
     if (cmd === 'gc') {
       const stats = typeof store.compact === 'function' ? store.compact() : { compacted: false };
@@ -954,13 +1218,14 @@ export async function runCli(argv = process.argv.slice(2)) {
         ? `${snap.tokensPerMeasuredClaim ?? snap.tokensPerVerifiedClaim} tokens/claim`
         : 'n/a tokens/claim (unmeasured)';
       console.log([
-        `=== Self-Loop v3.2 (Warp Kernel) ===`,
+        `=== Self-Loop v3.3 (Warp Kernel) ===`,
         `Verified Head   : ${snap.frontier.verifiedHead ?? '-'}`,
         `Candidate Head  : ${snap.frontier.candidateHead ?? '-'}`,
         `Claims          : ${snap.totalClaims} total | ${snap.verifiedCount} verified | ${snap.mootCount} moot | ${snap.quarantinedCount} quarantined`,
         `Efficiency      : ${tokPerClaimLabel} | ${snap.avgHandoffsPerVerifiedClaim} handoffs/claim | cache ${(snap.promptCacheHitRate * 100).toFixed(1)}%`,
         `Work Eliminated : ${snap.duplicateWorkSavedCount} redundant tasks canceled (~${snap.estimatedTokensSaved} tokens saved)`,
         `Anti-Nitpick    : ${snap.nitpickNotesIgnored} unbacked prose notes ignored | ${snap.blockingChallengesProven} live repro blocks`,
+        ...(leadEdits(store, repoDir).length ? [`LEAD GUARD      : ${leadEdits(store, repoDir).length} uncommitted tracked edit(s) in the orchestrator checkout while >1 claim is in flight: ${leadEdits(store, repoDir).slice(0, 5).join(', ')}`] : []),
       ].join('\n'));
     }
     return 0;

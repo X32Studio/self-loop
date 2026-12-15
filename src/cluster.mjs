@@ -1,30 +1,61 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { mapLimit, scopesIntersect, sha256 } from './schema.mjs';
-import { dependencyCone, scanModuleGraph } from './graph.mjs';
 
-function errorSignature(receipt) {
-  const lines = (receipt.stderrPreview || receipt.stdoutPreview || '').replace(/\x1b\[[0-9;]*m/g, '')
-    .split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-  const error = lines.find(line => /\b\w*(?:Error|Exception)\b/.test(line)) ?? lines[0];
-  const frame = lines.find(line => /^at\s|^File "/.test(line));
-  return [error, frame].filter(Boolean).join(' ')
+// What a package manager or script runner prints around a failure. Never the failure itself.
+const NOISE = /^(?:(?:added|removed|changed|audited) \d+ packages?\b|up to date\b|found \d+ vulnerabilit|\d+ packages? are looking for funding|run `npm fund`|npm (?:warn|notice|info|http|error|ERR!)|> \S|\$ \S|yarn (?:run|install)\b|Done in \d|Progress: |Lockfile is up to date|\[kernel\] |\[setup std(?:out|err)\]|node:internal\/\S+:\d+$|\^+$|Node\.js v\d|triggerUncaughtException\()/i;
+// A line that states a failure, strongest reading first: an error class or compiler code, then any mention.
+const DIAGNOSTICS = [
+  /^(?:Uncaught )?(?:\w+\.)*\w*(?:Error|Exception)\b(?: \[\w+\])?:|\berror TS\d+|: error\b|^(?:FAIL|not ok|panic)\b|^thread '.*' panicked/,
+  /\b\w*(?:Error|Exception)\b|\berror\b|\bFAIL(?:ED|URE)?\b|\bnot ok\b|\bpanic(?:ked)?\b|\bassert/i,
+];
+const FRAME = /^at\s|^File "/;
+
+function normalize(text) {
+  return text
     .replace(/(?:file:\/\/)?\/[^\s()'"]*?\/warp-probe-[^/\s]+(?:\/tree)?/g, '<checkout>')
     .replace(/(?:file:\/\/)?\/[^\s()'"]*?\/run-[^/\s]+\//g, '<tmp>/')
     .replace(/(?:file:\/\/)?\/(?:private\/)?tmp\/[^/ \n]+\//g, '<tmp>/')
     .replace(/:\d+(?::\d+)?\b/g, ':#')
-    .replace(/\b(?:0x[\da-f]+|\d+(?:\.\d+)?ms)\b/gi, '#')
-    .replace(/\s+/g, ' ') || receipt.stdoutDigest || 'exit ' + receipt.exitCode;
+    .replace(/\(\d+,\d+\)/g, '(#)')
+    .replace(/\b(?:0x[\da-f]+|\d+(?:\.\d+)?m?s)\b/gi, '#')
+    .replace(/\s+/g, ' ');
 }
 
-// Generic diagnostics keep their probe/reads and scope identity. A concrete
-// error shared by different callers can explain failures across scope cones.
-function specific(signature) {
-  const message = signature.split(/ at | File "/)[0].replace(/^\w*(?:Error|Exception):?\s*/i, '');
-  return !/^(?:|[a-f\d]{64}|exit \d+|broken|fail(?:ed|ure)?|assertion failed|false|unknown|boom)$/i.test(message);
+/**
+ * The diagnostic a failure ends in, from both streams of its full witness (the 500-character
+ * preview only when there is none): the first line that reads as a diagnostic, else the last line
+ * that is not runner noise. `readWitness` is how the caller reads a kernel witness file.
+ */
+function errorSignature(receipt, readWitness = () => null) {
+  const witness = receipt.witnessPath ? readWitness(receipt.witnessPath) : null;
+  const streams = witness
+    ? [witness.split('\n[stderr]\n')[1] ?? '', (witness.split('\n[stderr]\n')[0] ?? '').replace(/^\[stdout\]\n/, '')]
+    : [receipt.stderrPreview ?? '', receipt.stdoutPreview ?? ''];
+  const lines = streams.flatMap(stream => stream.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).map(line => line.trim()))
+    .filter(line => line && !NOISE.test(line));
+  const said = lines.filter(line => !FRAME.test(line));
+  const error = DIAGNOSTICS.map(pattern => said.find(line => pattern.test(line))).find(Boolean) ?? said.at(-1);
+  const frame = lines.find(line => FRAME.test(line));
+  return normalize([error, frame].filter(Boolean).join(' ')) || receipt.stdoutDigest || 'exit ' + receipt.exitCode;
+}
+
+// Two failing claims are one root cause only on positive evidence: the same diagnostic at the same
+// place inside the checkout (`<checkout>/path`, `path.ext:line`, `path.ext(line,col)`). Any other
+// signature, however alike it reads, keeps its probe's identity and merges nothing.
+function anchored(signature) {
+  return /<checkout>\/[\w./@+-]+|(?:^|[\s('"])(?:[\w@+-]+\/)*[\w@+-]+\.[A-Za-z]\w{0,4}(?::#|\(#\))/.test(signature);
 }
 
 // Schedule cells across the entire matrix with one concurrency limit. Shared
 // pure probes point to the same cell even when claims run concurrently.
 async function evaluateRows({ store, repoDir, commitSha, claims, evaluateProbeFn, jobs = 1 }) {
+  // A witness is read only from inside the kernel state directory.
+  const readWitness = file => {
+    const root = store.rootDir ? path.resolve(store.rootDir, 'witness') : null;
+    if (!root || path.dirname(path.resolve(file)) !== root) return null;
+    try { return fs.readFileSync(path.resolve(file), 'utf8'); } catch { return null; }
+  };
   const cache = new Map();
   const work = [];
   const rows = new Map();
@@ -48,8 +79,10 @@ async function evaluateRows({ store, repoDir, commitSha, claims, evaluateProbeFn
   await mapLimit(work, jobs, async ({ probe, cell, allowOracleUpdate }) => {
     const { receipt, flakyQuarantined } = await evaluateProbeFn({ store, repoDir, commitSha, probe, allowOracleUpdate });
     cell.passed = receipt.passed === true && !probe.flaky && !flakyQuarantined;
+    // A timeout or a probe that could not start says nothing about the code: it is never a symptom.
+    cell.unknown = receipt.verdict === 'UNKNOWN' || receipt.timedOut === true;
     if (!cell.passed) {
-      cell.signature = errorSignature(receipt);
+      cell.signature = cell.unknown ? 'unknown' : errorSignature(receipt, readWitness);
       if (!probe.holdout) {
         cell.lastFailureSummary = receipt.stderrPreview || receipt.stdoutPreview || null;
         cell.lastWitnessPath = receipt.witnessPath ?? null;
@@ -65,17 +98,9 @@ export async function checkClaimSatisfied({ store, repoDir, candidateSha, claim,
   return [...rows.get(claim.id).values()].every(cell => cell.passed);
 }
 
-function scopeCone(graph, scope) {
-  const seeds = new Set(scope);
-  for (const file of graph.nodes.keys()) {
-    if (scopesIntersect(scope, file)) seeds.add(file);
-  }
-  return dependencyCone(graph, [...seeds]).all;
-}
-
 export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = baseSha, claims, evaluateProbeFn, jobs = 1 }) {
-  let graph;
   const groups = new Map();
+  const unknownClaimIds = [];
   const rows = new Map();
   const snapshots = new Map();
   const alreadySatisfiedClaimIds = [];
@@ -95,20 +120,17 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
       alreadySatisfiedClaimIds.push(claim.id);
       continue;
     }
-    const normalizedFailures = failures.map(([pid, cell]) => {
-      if (specific(cell.signature)) return { signature: cell.signature };
-      const p = store.getProbe(pid);
-      return p?.reads?.length
-        ? { reads: [...p.reads].sort(), signature: cell.signature }
-        : { probeId: pid, signature: cell.signature };
-    });
+    if (failures.some(([, cell]) => cell.unknown)) {
+      unknownClaimIds.push(claim.id);
+      continue;
+    }
+    const normalizedFailures = failures.map(([pid, cell]) =>
+      (anchored(cell.signature) ? { signature: cell.signature } : { probeId: pid, signature: cell.signature }));
     const uniqueFailures = [...new Map(normalizedFailures.map(f => [JSON.stringify(f), f])).values()]
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
-    const scope = uniqueFailures.some(f => f.reads || f.probeId)
-      ? scopeCone(graph ??= scanModuleGraph(repoDir), claim.scope) : undefined;
-    const signature = sha256({ failures: uniqueFailures, scope });
+    const signature = sha256({ failures: uniqueFailures });
     if (!groups.has(signature)) {
-      groups.set(signature, { clusterId: 'rc-' + signature, signature, claimIds: [] });
+      groups.set(signature, { clusterId: 'rc-' + signature, signature, claimIds: [], anchored: uniqueFailures.every(f => !f.probeId) });
     }
     groups.get(signature).claimIds.push(claim.id);
   }
@@ -138,7 +160,7 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
       }
     }
   });
-  return { matrix: Object.fromEntries(rows), clusters, alreadySatisfiedClaimIds };
+  return { matrix: Object.fromEntries(rows), clusters, alreadySatisfiedClaimIds, unknownClaimIds };
 }
 
 export { buildFailureMatrix as runFailureMatrix };

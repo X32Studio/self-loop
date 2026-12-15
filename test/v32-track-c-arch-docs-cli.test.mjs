@@ -225,13 +225,13 @@ test('Track C · collateral PROVEN claim neither deadlocks promote bisection wit
   execFileSync('git', ['checkout', '-q', '-b', 'fix-a', baseSha], { cwd: repo });
   fs.writeFileSync(path.join(repo, 'a.mjs'), 'export const a = 1;\n');
   const shaA = gitCommitAll(repo, 'fix a');
-  assert.equal((await captureCli(['admit', '--repo', repo, '--claim', 'C-1-OK', '--base', baseSha, '--commit', shaA, '--json'])).code, 0);
+  assert.equal((await captureCli(['admit', '--repo', repo, '--claim', 'C-1-OK', '--base', baseSha, '--commit', shaA, '--solo', '--json'])).code, 0);
 
   // Admit B (sweeps C-2-COLLAT to PROVEN, but breaks globalOk!)
   execFileSync('git', ['checkout', '-q', '-b', 'fix-b', baseSha], { cwd: repo });
   fs.writeFileSync(path.join(repo, 'b.mjs'), 'export const b = 1;\nexport const globalOk = false;\n');
   const shaB = gitCommitAll(repo, 'fix b breaking global');
-  const admB = await captureCli(['admit', '--repo', repo, '--claim', 'C-2-PRIMARY', '--base', baseSha, '--commit', shaB, '--sweep', '--json']);
+  const admB = await captureCli(['admit', '--repo', repo, '--claim', 'C-2-PRIMARY', '--base', baseSha, '--commit', shaB, '--sweep', '--solo', '--json']);
   assert.equal(admB.code, 0);
   assert.deepEqual(JSON.parse(admB.stdout).collateralSaved, ['C-2-COLLAT']);
 

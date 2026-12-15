@@ -96,7 +96,9 @@ test('dependency evidence follows only linked roots at depth zero through two', 
     assert.equal(result.cacheHit, false);
     assert.notEqual(result.receipt.evidenceKey, previous);
     previous = result.receipt.evidenceKey;
-    assert.equal((await observe({ id: dir, command: 'test -L ' + dir + ' && test -f ' + dir + '/flag' })).receipt.passed, true);
+    // v3.3: a node_modules root is a real directory of links, never one symlink into the host tree.
+    const linked = dir === '.venv' ? 'test -L ' + dir : 'test -d ' + dir + ' && test ! -L ' + dir;
+    assert.equal((await observe({ id: dir, command: linked + ' && test -f ' + dir + '/flag' })).receipt.passed, true);
   }
   assert.equal((await observe(probe)).cacheHit, true);
   write('node_modules/new-package/main', 'new');
@@ -274,12 +276,12 @@ test('admit excludes historical writes and only sweeps unclustered claims on req
   cli(['fix', '--id', 'other', '--probe', 'true']);
   cli(['fix', '--id', 'first', '--probe', 'test -f value']);
   const first = commit({ value: 'first' });
-  assert.deepEqual(cli(['admit', '--claim', 'first', '--commit', first, '--base', base]).collateralSaved, []);
+  assert.deepEqual(cli(['admit', '--claim', 'first', '--commit', first, '--base', base, '--solo', '--allow-green-base']).collateralSaved, []);
   assert.equal(store.getClaim('other').state, 'OPEN');
   cli(['promote']);
   cli(['fix', '--id', 'second', '--probe', 'grep -qx second value']);
   const second = commit({ value: 'second' });
-  const adm = cli(['admit', '--claim', 'second', '--commit', second, '--base', first, '--sweep']);
+  const adm = cli(['admit', '--claim', 'second', '--commit', second, '--base', first, '--sweep', '--solo']);
   assert.equal(adm.newCandidateHead, git('rev-parse', 'HEAD'));
   assert.deepEqual(adm.collateralSaved, ['other']);
   assert.equal(store.getClaim('other').state, 'PROVEN');
@@ -294,7 +296,7 @@ test('write conflicts re-arm without repair cost and disjoint merges still under
   for (const [id, command] of [['trunk', 'true'], ['conflict', 'true'], ['bad', 'grep -qx base value || { echo regression >&2; exit 1; }']]) {
     cli(['fix', '--id', id, '--probe', command]);
   }
-  const admit = (id, sha, code) => cli(['admit', '--claim', id, '--base', base, '--commit', sha], code);
+  const admit = (id, sha, code) => cli(['admit', '--claim', id, '--base', base, '--commit', sha, '--allow-green-base'], code);
   assert.equal(admit('trunk', trunk, 0).admitted, true);
   assert.equal(admit('conflict', conflict, 1).reason, 'write-conflict');
   const c = store.getClaim('conflict');

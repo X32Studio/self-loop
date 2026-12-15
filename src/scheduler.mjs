@@ -384,7 +384,13 @@ export async function runKernelTick({
 
       // allSettled: one builder timing out must not discard a sibling that finished.
       const [builderResults, proberResult] = await Promise.all([Promise.allSettled(builderPromises), Promise.allSettled([proberPromise])]);
-      const candidates = builderResults.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
+      const produced = builderResults.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
+      // Boundaries are certain: a candidate that crosses a write fence is not a candidate, green or not.
+      const crossed = hooks.checkWriteFences ? produced.flatMap((cand) => hooks.checkWriteFences(store, claim, cand.writes ?? [])) : [];
+      const candidates = produced.filter((cand) => !hooks.checkWriteFences || hooks.checkWriteFences(store, claim, cand.writes ?? []).length === 0);
+      if (produced.length > 0 && candidates.length === 0) {
+        return { claim, kind: 'fail', evaluation: null, witness: { summary: crossed.map(hooks.describeFenceViolation).join('\n'), witnessPath: null } };
+      }
       const builderErrors = builderResults.filter((r) => r.status === 'rejected').map((r) => String(r.reason?.message ?? r.reason));
       const proberOut = proberResult[0].status === 'fulfilled' ? proberResult[0].value : null;
 
@@ -626,6 +632,10 @@ export async function runKernelTick({
                 estimatedTokensPerClaim: winner.tokensUsed ?? 0,
               });
               summary.collateralSaved.push(...(sweep.satisfiedClaimIds ?? []));
+              // Siblings the fix did not turn green were never its symptoms: they leave the cluster.
+              for (const sibling of claim.rootCauseCluster ? store.listClaims({ cluster: claim.rootCauseCluster }) : []) {
+                if (sibling.id !== claim.id && ['OPEN', 'ARMED'].includes(sibling.state)) store.putClaim({ ...sibling, rootCauseCluster: null });
+              }
             }
           } else if (adm.reason === 'write-conflict') {
             // Git could not merge it onto the moved head: rebuild on the new head, at no cost.
