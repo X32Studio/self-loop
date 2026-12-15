@@ -315,6 +315,18 @@ function readTicket(stateDir, claimId) {
   try { return JSON.parse(fs.readFileSync(ticketFile(stateDir, claimId), 'utf8')); } catch { return null; }
 }
 
+/** A ticket lives as long as its claim can still be admitted; the worktree and pack of any other are removed. */
+function reapTickets(store, repoDir, stateDir) {
+  const dir = path.join(stateDir, 'dispatch');
+  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json')) : []) {
+    let ticket = null;
+    try { ticket = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { /* unreadable: remove */ }
+    if (ticket && ['OPEN', 'ARMED', 'RACING', 'REPAIR'].includes(store.getClaim(ticket.claimId)?.state)) continue;
+    if (ticket?.wtDir) createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).release(ticket);
+    for (const file of [path.join(dir, name), ticket?.packFile]) if (file) fs.rmSync(file, { force: true });
+  }
+}
+
 /** Tracked files edited in the orchestrator's own checkout while more than one claim is in flight. */
 function leadEdits(store, repoDir) {
   if (store.listClaims({ states: UNFINISHED }).length < 2) return [];
@@ -558,7 +570,7 @@ function rejectClaim(store, claim, reason, evaluation) {
   });
 }
 
-async function promote(store, repoDir, flags, cfg = {}) {
+async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(repoDir, '.warp')) {
   const { candidateHead, verifiedHead } = store.getFrontier();
   const tip = candidateHead ?? verifiedHead;
   if (!tip) throw new Error('Initialize the train before promotion');
@@ -636,6 +648,7 @@ async function promote(store, repoDir, flags, cfg = {}) {
       result.conflicts.push({ changeIds: [], reason: 'verification-failed' });
     }
   }
+  reapTickets(store, repoDir, stateDir);
   if (result.advancedTo) {
     await trainMod.settleProvisionalClaims({ store, repoDir, advancedTo: result.advancedTo, jobs: flags.jobs ? Number(flags.jobs) : 1 });
     for (const c of standing) {
@@ -969,6 +982,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
       const role = flags.role ?? 'builder';
+      reapTickets(store, repoDir, stateDir);
       const front = store.getFrontier();
       const baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
       const wt = createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).acquire(claim.id, baseSha);
@@ -1186,7 +1200,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
 
-    if (cmd === 'promote') return await promote(store, repoDir, flags, cfg);
+    if (cmd === 'promote') return await promote(store, repoDir, flags, cfg, stateDir);
 
     if (cmd === 'gc') {
       const stats = typeof store.compact === 'function' ? store.compact() : { compacted: false };

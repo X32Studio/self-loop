@@ -509,3 +509,26 @@ test('F5 · a decision probe that is green on Verified Head is owed by every lat
   const verified = execFileSync('git', ['show', promoted.advancedTo + ':alphax-kernel/k1.js'], { cwd: repo, env, encoding: 'utf8' });
   assert.match(verified, /k1 = 1/);
 });
+
+test('F6 · dispatch tickets and worktrees are bounded by the claims still in flight', (t) => {
+  const { cli, repo } = monorepo(t);
+  const tickets = () => fs.readdirSync(path.join(repo, '.warp/dispatch')).sort();
+  const worktrees = () => fs.readdirSync(path.join(repo, '.warp/worktrees')).length;
+  for (let round = 0; round < 6; round++) {
+    const id = 'DEAD-' + round;
+    cli(['fix', '--id', id, '--probe', 'test -f never-' + round + '.txt']);
+    const { worktree } = cli(['dispatch', '--claim', id]);
+    for (const attempt of [1, 2]) {
+      fs.writeFileSync(path.join(worktree, 'VERSION'), `${round}.${attempt}\n`);
+      assert.equal(cli(['admit', '--claim', id], { expect: 1 }).admitted, false);
+    }
+    const store = openStore(path.join(repo, '.warp'));
+    assert.equal(store.getClaim(id).state, 'QUARANTINE');
+    store.close();
+    assert.ok(tickets().length <= 2 && worktrees() <= 1, `round ${round}: ${tickets()} / ${worktrees()} worktree(s)`);
+  }
+  cli(['fix', '--id', 'LIVE', '--probe', 'test -f live.txt']);
+  cli(['dispatch', '--claim', 'LIVE']);
+  assert.deepEqual(tickets(), ['LIVE.builder.md', 'LIVE.json']);
+  assert.equal(worktrees(), 1);
+});
