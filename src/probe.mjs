@@ -29,6 +29,16 @@ function memoSet(map, key, value, limit = MEMO_LIMIT) {
   return value;
 }
 
+// Publish the promise before the first await so parallel probes share cold Git lookups.
+function memoLookup(map, key, load, limit) {
+  if (map.has(key)) return map.get(key);
+  const pending = load().catch(err => {
+    if (map.get(key) === pending) map.delete(key);
+    throw err;
+  });
+  return memoSet(map, key, pending, limit);
+}
+
 function git(repoDir, args, extraEnv) {
   return new Promise((resolve, reject) => {
     execFile(
@@ -43,26 +53,30 @@ function git(repoDir, args, extraEnv) {
   });
 }
 
-async function resolveCommit(repo, commitSha) {
+async function resolveCommit(repo, commitSha, batch = null) {
+  if (batch) return batch.commit ??= resolveCommit(repo, commitSha);
   const rev = typeof commitSha === 'string' ? commitSha.trim() : '';
   if (!rev || rev.startsWith('-')) throw new TypeError(`Invalid commitSha: ${JSON.stringify(commitSha)}`);
-  const memoKey = `${repo}\0${rev}`;
-  if (FULL_SHA.test(rev) && commitMemo.has(memoKey)) return commitMemo.get(memoKey);
-  const [sha, tree] = (await git(repo, ['rev-parse', `${rev}^{commit}`, `${rev}^{tree}`])).trim().split('\n');
-  if (!FULL_SHA.test(sha ?? '') || !FULL_SHA.test(tree ?? '')) throw new Error(`Cannot resolve commit ${rev} in ${repo}`);
-  return memoSet(commitMemo, `${repo}\0${sha}`, { sha, tree });
+  const lookup = async () => {
+    const [sha, tree] = (await git(repo, ['rev-parse', `${rev}^{commit}`, `${rev}^{tree}`])).trim().split('\n');
+    if (!FULL_SHA.test(sha ?? '') || !FULL_SHA.test(tree ?? '')) throw new Error(`Cannot resolve commit ${rev} in ${repo}`);
+    return { sha, tree };
+  };
+  if (FULL_SHA.test(rev)) return memoLookup(commitMemo, `${repo}\0${rev}`, lookup);
+  // Never retain a branch, HEAD or abbreviated revision across calls.
+  const commit = await lookup();
+  return memoSet(commitMemo, `${repo}\0${commit.sha}`, commit);
 }
 
 async function listTree(repo, sha) {
-  const key = `${repo}\0${sha}`;
-  if (treeMemo.has(key)) return treeMemo.get(key);
-  const out = await git(repo, ['ls-tree', '-r', '-z', '--full-tree', sha]);
-  const entries = out.split('\0').filter(Boolean).map((row) => {
-    const tab = row.indexOf('\t');
-    const [mode, , oid] = row.slice(0, tab).split(' ');
-    return { path: row.slice(tab + 1), mode, oid };
-  });
-  return memoSet(treeMemo, key, entries, TREE_MEMO_LIMIT);
+  return memoLookup(treeMemo, `${repo}\0${sha}`, async () => {
+    const out = await git(repo, ['ls-tree', '-r', '-z', '--full-tree', sha]);
+    return out.split('\0').filter(Boolean).map((row) => {
+      const tab = row.indexOf('\t');
+      const [mode, , oid] = row.slice(0, tab).split(' ');
+      return { path: row.slice(tab + 1), mode, oid };
+    });
+  }, TREE_MEMO_LIMIT);
 }
 
 function normalizeRead(read) {
@@ -216,13 +230,12 @@ function lockView(name, text) {
 const homesMemo = new Map();
 const commonDirs = new Map();
 async function dependencyHomes(repo) {
-  if (!homesMemo.has(repo)) {
+  return memoLookup(homesMemo, repo, async () => {
     const [top, common] = (await git(repo, ['rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir'])).trim().split('\n');
     memoSet(commonDirs, repo, common);
     const primary = (await git(repo, ['worktree', 'list', '--porcelain'])).split('\n')[0].replace(/^worktree /, '');
-    memoSet(homesMemo, repo, [...new Set([top, primary])]);
-  }
-  return homesMemo.get(repo);
+    return [...new Set([top, primary])];
+  });
 }
 
 async function gitCommonDir(repo) {
@@ -360,7 +373,7 @@ function linkDependencyRoot(hostRoot, home, target, treeDir) {
  * `refs` accepts a packed-refs string or the private snapshot from snapshotRefs.
  * `only` projects the commit: nothing but the tracked files matching those reads is written.
  */
-export async function materializeCommit(repo, sha, deps = null, oracle = null, refs = '', only = null) {
+export async function materializeCommit(repo, sha, deps = null, oracle = null, refs = '', only = null, batch = null) {
   repo = path.resolve(repo);
   sha = (await resolveCommit(repo, sha)).sha;
   deps ??= await dependencies(repo, sha);
@@ -391,13 +404,20 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
       await fs.promises.writeFile(file, 'ref: ' + target + '\n');
     }
     await fs.promises.writeFile(path.join(gitDir, 'HEAD'), sha + '\n');
+    // Only the pristine tracked tree and index can be batched. Never hand the template
+    // to a probe: refs, pins, dependency links and restored outputs are private writes.
+    if (batch) {
+      const template = await (batch.template ??= materializeCommit(repo, sha, { links: [] }, null, { shallow: snapshot.shallow }));
+      fs.cpSync(template.treeDir, treeDir, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
+      fs.copyFileSync(path.join(template.root, 'gitdir', 'index'), path.join(gitDir, 'index'));
+    }
     await fs.promises.writeFile(path.join(treeDir, '.git'), 'gitdir: ' + gitDir + '\n');
     if (only) {
       const matchers = only.map(readMatcher);
       const files = (await listTree(repo, sha)).filter(entry => matchers.some(matches => matches(entry.path))).map(entry => entry.path);
       await git(treeDir, ['read-tree', '--reset', sha]);
       execFileSync('git', ['-C', treeDir, 'checkout-index', '-f', '-z', '--stdin'], { env: cleanGitEnv(), input: files.join('\0') });
-    } else {
+    } else if (!batch) {
       await git(treeDir, ['read-tree', '--reset', '-u', sha]);
     }
     if (oracle) await git(treeDir, ['checkout', oracle.pinnedOracleSha, '--', ...oracle.pinnedPaths]);
@@ -413,16 +433,32 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
   }
 }
 
-// Share only concurrent walks. Even at the same SHA a fetch can change history or retarget a symref.
+// A batch spans one call at one commit. No working-tree or mutable ref state survives it.
+async function withProbeBatch(count, run) {
+  if (count < 2) return run(null);
+  const batch = { tags: new Map() };
+  try {
+    return await run(batch);
+  } finally {
+    const template = await batch.template?.catch(() => null);
+    if (template) await fs.promises.rm(template.root, { recursive: true, force: true });
+  }
+}
+
+// Across calls share only concurrent walks. A fetch can change tags or retarget a symref.
 const refSnapshots = new Map();
-async function snapshotRefs(repo, patterns, sha) {
+async function snapshotRefs(repo, patterns, sha, batch) {
   const shallow = shallowBoundary(await gitCommonDir(repo));
   if (!patterns.length) return { shallow };
   const key = [repo, sha, shallow, ...patterns].join('\0');
+  const tags = batch && patterns.every(p => p === 'refs/tags' || p.startsWith('refs/tags/')) ? batch.tags : null;
+  if (tags?.has(key)) return tags.get(key);
   if (!refSnapshots.has(key)) {
     refSnapshots.set(key, readRefs(repo, patterns, sha).finally(() => refSnapshots.delete(key)));
   }
-  return { shallow, ...await refSnapshots.get(key) };
+  const snapshot = { shallow, ...await refSnapshots.get(key) };
+  tags?.set(key, snapshot);
+  return snapshot;
 }
 async function readRefs(repo, patterns, sha) {
   const format = '--format=%(objectname)%00%(refname)%00%(*objectname)%00%(symref)';
@@ -537,10 +573,39 @@ export function publishSetupEntry(cacheDir, key, stage, meta, limits) {
 const setupFlights = new Map();
 let leaseSeq = 0;
 
-// Trial entries and their in-flight producers are private, even when another trial or
-// an ordinary probe builds the same key concurrently. Share failures for this trial too.
-async function withFreshSetups(run) {
-  const trial = { entries: new Set(), builds: new Map() };
+function newSetupTrial() {
+  return { entries: new Set(), builds: new Map() };
+}
+
+// Explicit sessions outlive a single call. Reclaim private outputs when the session is
+// dropped, or at process exit if a short-lived CLI never collects it.
+const retainedSetups = new Set();
+function releaseSetups(entries) {
+  retainedSetups.delete(entries);
+  if (!retainedSetups.size) process.off('exit', releaseAllSetups);
+  for (const entry of entries) fs.rmSync(entry, { recursive: true, force: true });
+}
+const setupCleanup = new FinalizationRegistry(releaseSetups);
+function retainSetups(trial) {
+  if (!trial.entries.size || retainedSetups.has(trial.entries)) return;
+  if (!retainedSetups.size) process.once('exit', releaseAllSetups);
+  retainedSetups.add(trial.entries);
+  setupCleanup.register(trial, trial.entries);
+}
+function releaseAllSetups() {
+  for (const entries of retainedSetups) releaseSetups(entries);
+}
+
+export function createCertificationSession() {
+  return {
+    id: crypto.randomUUID(), setupTrial: newSetupTrial(),
+    verifiedEvidence: new Map(), inflightEvidence: new Map(),
+    stats: { trials: 0, probeRuns: 0, sessionCacheHits: 0, setupsBuilt: 0, totalDurationMs: 0 },
+  };
+}
+
+// One-shot callers can discard their outputs immediately, including on exceptions.
+async function withFreshSetups(run, trial = newSetupTrial()) {
   try {
     return await run(trial);
   } finally {
@@ -881,11 +946,11 @@ export async function evaluateProbe(options) {
 async function observeProbe({
   store, repoDir, commitSha, probe, computeClosureHashFn, env = {}, forceRun = false,
   allowOracleUpdate = false, writeGreenWitness = false, freshSetup = false, setupTrial = null,
-}) {
+}, batch = null, session = null) {
   if (!store) throw new TypeError('evaluateProbe requires a store');
   const p = normalizeProbe(probe);
   const repo = path.resolve(repoDir);
-  const commit = await resolveCommit(repo, commitSha);
+  const commit = await resolveCommit(repo, commitSha, batch);
 
   let deps = await dependencies(repo, commit.sha);
   const { pinnedPaths } = p;
@@ -894,7 +959,7 @@ async function observeProbe({
   const oracle = pinnedOracleSha || pinnedPaths.length || allowOracleUpdate
     ? { pinnedOracleSha, pinnedPaths, allowOracleUpdate: Boolean(allowOracleUpdate) } : null;
   const profile = probeProfile(store);
-  const refs = await snapshotRefs(repo, p.gitRefs.length ? p.gitRefs : profile.gitRefs, commit.sha);
+  const refs = await snapshotRefs(repo, p.gitRefs.length ? p.gitRefs : profile.gitRefs, commit.sha, batch);
   // A root that a setup installs is that setup's output: the host's copy is neither linked nor evidence.
   const owned = new Set(profile.setup.flatMap(setup => setup.outputs));
   if (deps.roots.some(([rel]) => owned.has(rel))) {
@@ -905,11 +970,11 @@ async function observeProbe({
   const leak = venvLeak(deps.links);
   if (leak) deps.digest = sha256({ dependencies: deps.digest, leak });
   const plan = await planSetups(repo, commit, deps, profile, refs.shallow, restore ? oracle : null);
-  if ((freshSetup && plan.length) || leak) forceRun = true;
+  if ((freshSetup && plan.length) || leak || deps.drift.length) forceRun = true;
   const built = [];
   const leases = [];
   let checkout = null;
-  const ensureCheckout = async () => (checkout ??= await materializeCommit(repo, commit.sha, deps, restore ? oracle : null, refs));
+  const ensureCheckout = async () => (checkout ??= await materializeCommit(repo, commit.sha, deps, restore ? oracle : null, refs, null, batch));
 
   try {
     let inputClosureHash;
@@ -947,7 +1012,18 @@ async function observeProbe({
     // The store is the authority on quarantine: a stale probe object must not revive a flaky cache.
     const knownFlaky = p.flaky || store.getProbe(p.id)?.flaky === true;
     const cacheable = p.pure !== false && !knownFlaky;
-    const prior = store.getCachedReceipt(evidenceKey);
+    // Only evidence observed cold in this promotion can satisfy another prefix. Do
+    // this after computing all inputs, including setup keys, refs and the oracle pin.
+    const reuse = session && cacheable && !leak && !deps.drift.length;
+    if (reuse) {
+      const verified = session.verifiedEvidence.get(evidenceKey);
+      if (verified) return { ...verified, cacheHit: true, flakyQuarantined: false };
+      if (p.shareable && session.inflightEvidence.has(evidenceKey)) {
+        return { ...await session.inflightEvidence.get(evidenceKey), cacheHit: true };
+      }
+      forceRun = true;
+    }
+    const prior = forceRun ? null : store.getCachedReceipt(evidenceKey);
     if (writeGreenWitness === true && !prior?.witnessPath) forceRun = true;
     if (cacheable && prior?.verdict && prior.verdict !== 'UNKNOWN' && forceRun !== true) {
       return { receipt: prior, cacheHit: true, flakyQuarantined: false };
@@ -1035,10 +1111,16 @@ async function observeProbe({
     })();
 
     if (cacheable && !forceRun) inflight.set(flightKey, execution);
+    if (reuse && p.shareable) session.inflightEvidence.set(evidenceKey, execution);
     try {
-      return await execution;
+      const result = await execution;
+      if (reuse && !result.flakyQuarantined && result.receipt.verdict !== 'UNKNOWN') {
+        session.verifiedEvidence.set(evidenceKey, { receipt: result.receipt });
+      }
+      return result;
     } finally {
       if (inflight.get(flightKey) === execution) inflight.delete(flightKey);
+      if (reuse && p.shareable) session.inflightEvidence.delete(evidenceKey);
     }
   } finally {
     for (const lease of leases) fs.rmSync(lease, { force: true });
@@ -1053,10 +1135,10 @@ async function observeProbe({
 export async function evaluateClaimProbes(options) {
   const { store, repoDir, commitSha, claim, computeClosureHashFn, env, forceRun, writeGreenWitness, freshSetup, setupTrial } = options;
   if (freshSetup && !setupTrial) return withFreshSetups(trial => evaluateClaimProbes({ ...options, setupTrial: trial }));
-  return observeClaim(options, probe => evaluateProbe({
+  return withProbeBatch(claim?.requiredProbeIds?.length, batch => observeClaim(options, probe => observeProbe({
     store, repoDir, commitSha, probe, computeClosureHashFn, env, forceRun, writeGreenWitness, freshSetup, setupTrial,
     allowOracleUpdate: claim?.allowOracleUpdate,
-  }));
+  }, batch)));
 }
 
 async function observeClaim({ store, claim, includeHoldout = true, requireComplete = false, jobs = 1 }, observe) {
@@ -1146,29 +1228,52 @@ function trialClaims(store, claims, pendingChanges, includedChangeIds) {
 }
 
 export async function certifyStanding(options) {
-  return withFreshSetups(setupTrial => certifyTrial(options, setupTrial));
+  const startedAt = performance.now();
+  const { session = null, store, claims = null, pendingChanges = [], includedChangeIds = null, verifyCmd } = options;
+  const active = session ?? createCertificationSession();
+  const trial = trialClaims(store, claims, pendingChanges, includedChangeIds);
+  const count = trial.reduce((n, claim) => n + (claim.requiredProbeIds?.length ?? 0), verifyCmd ? 1 : 0);
+  const run = () => withProbeBatch(count, batch => certifyTrial(options, active.setupTrial, trial, batch));
+  try {
+    const result = session ? await run() : await withFreshSetups(run, active.setupTrial);
+    const durationMs = performance.now() - startedAt;
+    const { stats } = active;
+    stats.trials++;
+    stats.probeRuns += result.probeRuns;
+    stats.sessionCacheHits += result.sessionCacheHits;
+    stats.setupsBuilt = active.setupTrial.entries.size;
+    stats.totalDurationMs += durationMs;
+    return { ...result, durationMs, probesPerSec: durationMs > 0 ? result.probeRuns * 1000 / durationMs : 0 };
+  } finally {
+    if (session) retainSetups(session.setupTrial);
+  }
 }
 
 async function certifyTrial({
-  store, repoDir, commitSha, claims = null, pendingChanges = [], includedChangeIds = null,
+  store, repoDir, commitSha, pendingChanges = [], includedChangeIds = null, session = null,
   verifyCmd = null, verifyTimeoutMs = undefined, jobs = 4, forceRun = true, preferClaimIds = null, failFast = false,
-}, setupTrial) {
+}, setupTrial, trial, batch) {
   const stageProvisionals = store.beginCertification?.(commitSha);
-  const trial = trialClaims(store, claims, pendingChanges, includedChangeIds);
   const preferred = new Set(preferClaimIds);
   if (preferred.size) trial.sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)));
 
   const observations = new Map();
   let probeRuns = 0;
+  let sessionCacheHits = 0;
   function observe(probe, allowOracleUpdate) {
     const key = JSON.stringify([probe, allowOracleUpdate]);
     const prior = observations.get(key);
-    if (prior && probe.shareable) return prior;
+    if (prior && probe.shareable) {
+      if (!session || probe.pure === false) return prior;
+      sessionCacheHits++;
+      return prior.then(result => ({ ...result, cacheHit: true }));
+    }
     // A second private subscriber must bypass both the receipt cache and in-flight deduplication.
-    const observation = evaluateProbe({
+    const observation = observeProbe({
       store, repoDir, commitSha, probe, allowOracleUpdate, forceRun: forceRun || Boolean(prior), freshSetup: true, setupTrial,
-    }).then(result => {
+    }, batch, prior ? null : session).then(result => {
       if (!result.cacheHit) probeRuns++;
+      else if (session) sessionCacheHits++;
       return result;
     });
     observations.set(key, observation);
@@ -1198,7 +1303,7 @@ async function certifyTrial({
   let globalReceipt = null;
   if (verifyCmd && !stopped) {
     const probe = { id: 'P-GLOBAL-VERIFY-CMD', command: verifyCmd, pure: false, exclusive: true, timeoutMs: verifyTimeoutMs };
-    ({ receipt: globalReceipt } = await evaluateProbe({ store, repoDir, commitSha, probe, forceRun: true, freshSetup: true, setupTrial }));
+    ({ receipt: globalReceipt } = await observeProbe({ store, repoDir, commitSha, probe, forceRun: true, freshSetup: true, setupTrial }, batch));
     probeRuns++;
   }
   const verdict = failedClaimIds.length || globalReceipt?.verdict === 'FAIL' ? 'FAIL'
@@ -1209,7 +1314,7 @@ async function certifyTrial({
       claim.provisionalAt && ['PROVEN', 'MOOT'].includes(claim.state) && !admitted.has(claim.id)));
   }
   return {
-    passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds, probeRuns, globalReceipt,
+    passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds, probeRuns, sessionCacheHits, globalReceipt,
     evaluatedClaimIds: evaluated.map(r => r.id),
     receiptsByClaim: Object.fromEntries(evaluated.map(r => [r.id, r.receipts])),
   };
