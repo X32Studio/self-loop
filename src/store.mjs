@@ -25,6 +25,8 @@ const ACTIVE_STATES = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'CONTESTED
 const CHALLENGE_DISPOSITIONS = new Set(['BLOCK', 'NOTE', 'DEDUP', 'CONTESTED']);
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 const COMPACT_EVERY_WRITES = 256;
+const RECEIPT_SWEEP_INTERVAL = 32; // rowids span short-lived CLI handles
+const RECEIPTS_PER_COMMIT_PROBE = 4;
 const COMPACT_MIN_WRITES = 32; // promotions closer together than this share one retention pass
 const HISTORY_WINDOW = 128; // settled admissions and losing changes kept for diagnosis
 const MAX_MILESTONES = 256;
@@ -232,7 +234,8 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   let outbox = []; // committed and numbered, not yet written to events.jsonl
   let writes = 0; // by this handle
   let compactDue = false; // set by a promotion and by every COMPACT_EVERY_WRITES-th write
-  let fullPassDue = false; // set by the latter only
+  let receiptSweepDue = false;
+  let fullPassDue = false;
   let compactedAt = 0; // value of `writes` at the last pass
   let compacting = false;
   const unreported = { admissions: 0, changes: 0, receipts: 0, proberMemos: 0, witnessFiles: 0 }; // trimmed since the last store.compacted
@@ -240,9 +243,9 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   // Retention is automatic, so a store that only ever fails (no promotion at all) stays bounded too.
   function noteWrite() {
     if (++writes % COMPACT_EVERY_WRITES === 0) compactDue = fullPassDue = true;
-    if (!compactDue || txDepth > 0 || compacting) return;
-    if (!fullPassDue && writes - compactedAt < COMPACT_MIN_WRITES) return; // stays due
-    // A promotion only trims rows. The log line and the WAL checkpoint (two fsyncs) belong to the
+    if ((!compactDue && !receiptSweepDue) || txDepth > 0 || compacting) return;
+    if (!fullPassDue && !receiptSweepDue && writes - compactedAt < COMPACT_MIN_WRITES) return; // stays due
+    // A promotion or receipt sweep only trims rows. The log line and the WAL checkpoint belong to the
     // periodic pass, unless a blocked checkpoint let the WAL grow far beyond its usual size.
     const options = fullPassDue ? {} : { report: false, walTruncateMinBytes: AUTO_WAL_TRUNCATE_BYTES };
     fullPassDue = false;
@@ -365,10 +368,37 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     };
   }
 
+  // One-shot handoff from a full train certification to its verified-head CAS on
+  // this handle. No setup or receipt from here is reused by a later certification.
+  let certification = null;
+  const definitions = probes => canonicalJson(Object.fromEntries(probes.map(p => [p.id, p])));
+  function beginCertification(sha) {
+    const current = { sha, rows: [] };
+    certification = current;
+    return rows => {
+      current.rows = rows.map(({ claim, probes }) => ({
+        id: claim.id, definition: canonicalJson(claim), probes: definitions(probes),
+      }));
+    };
+  }
+
   function setVerifiedHead(sha, expected) {
+    const certified = certification;
+    certification = null;
     return tx(() => {
       const head = setMetaCas('verified_head', sha, expected);
       setMeta('settled_admission_seq', settledSeq());
+      // The tip trial already observed these collateral claims. Settle only unchanged
+      // obligations here. Prefix trials and edits still go through provisional settlement.
+      if (certified?.rows.length && certified.sha === sha && getFrontier().candidateHead === sha) {
+        const pending = new Set(listAdmissions({ unpromotedOnly: true }).map(row => row.claimId));
+        for (const { id, definition, probes } of certified.rows) {
+          const claim = getClaim(id);
+          if (pending.has(id) || canonicalJson(claim) !== definition) continue;
+          if (definitions(claim.requiredProbeIds.map(getProbe).filter(Boolean)) !== probes) continue;
+          transitionClaim(claim.id, claim.state === 'MOOT' ? 'MOOT' : 'LANDED', { provisionalAt: null });
+        }
+      }
       compactDue = true;
       return head;
     });
@@ -613,11 +643,12 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     return db.prepare('SELECT json FROM changes WHERE claim_id = ? ORDER BY rowid ASC').all(claimId).map((r) => JSON.parse(r.json));
   }
 
+  const putReceipt = db.prepare('INSERT INTO receipts (id, evidence_key, commit_sha, probe_id, passed, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET passed=excluded.passed, json=excluded.json');
   function mintAndStoreReceipt(input) {
     const r = normalizeReceipt(input, KERNEL_MINT);
-    const { lastInsertRowid } = db.prepare('INSERT INTO receipts (id, evidence_key, commit_sha, probe_id, passed, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET passed=excluded.passed, json=excluded.json')
-      .run(r.id, r.evidenceKey, r.commitSha, r.probeId, r.passed ? 1 : 0, JSON.stringify(r));
+    const { lastInsertRowid } = putReceipt.run(r.id, r.evidenceKey, r.commitSha, r.probeId, r.passed ? 1 : 0, JSON.stringify(r));
     // Short-lived handles (one CLI call each) never reach the per-handle write count: go by row id too.
+    if (Number(lastInsertRowid) % RECEIPT_SWEEP_INTERVAL === 0) receiptSweepDue = true;
     if (Number(lastInsertRowid) % COMPACT_EVERY_WRITES === 0) compactDue = fullPassDue = true;
     noteWrite();
     return r;
@@ -1028,9 +1059,9 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   }
 
   /**
-   * Runs by itself: after a promotion (rows only) and in full every COMPACT_EVERY_WRITES writes.
-   * Kept: receipts on the two heads, on the candidates of open claims, and the newest
-   * `maxReceiptsPerProbe` of every probe (what flaky detection compares against); unpromoted
+   * Runs after a promotion or receipt sweep and in full every COMPACT_EVERY_WRITES writes.
+   * Kept: recent receipts on both heads and open candidates, the newest
+   * `maxReceiptsPerProbe` of every probe, and their deterministic comparators; unpromoted
    * admissions and their changes; the latest change of every open claim; a HISTORY_WINDOW of
    * settled admissions and losing changes. `store.compacted` reports what was trimmed since the
    * last report, so the quiet passes after promotions are accounted for too.
@@ -1042,6 +1073,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     if (txDepth > 0) throw new Error('compact() cannot run inside a transaction');
     if (compacting) return null;
     compacting = true;
+    receiptSweepDue = false;
     compactDue = false;
     compactedAt = writes;
     const stats = { admissions: 0, changes: 0, receipts: 0, proberMemos: 0, witnessFiles: 0, eventsRotated: false, walTruncated: false };
@@ -1066,20 +1098,40 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
               SELECT MAX(ch.rowid) FROM changes ch JOIN claims cl ON cl.id = ch.claim_id
               WHERE cl.state IN (${marks(ACTIVE_STATES)}) GROUP BY ch.claim_id)
         `, HISTORY_WINDOW, ...ACTIVE_STATES);
+        // Restrict comparator retention to live pairs, or every historical commit would
+        // survive forever. UNKNOWN must never displace a real PASS or FAIL.
+        const witnessHolders = [...ACTIVE_STATES, 'QUARANTINE'];
         stats.receipts = deleted(`
-          DELETE FROM receipts
-          WHERE (commit_sha NOT IN (?, ?)
-            AND commit_sha NOT IN (
-              SELECT ch.head_commit FROM changes ch JOIN claims cl ON cl.id = ch.claim_id WHERE cl.state IN (${marks(ACTIVE_STATES)}))
-            AND rowid NOT IN (
-              SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY probe_id ORDER BY rowid DESC) AS nth FROM receipts)
-              WHERE nth <= ?))
-            -- A head that does not move still gets new evidence keys (refs, setups, forced runs):
-            -- keep the newest few per (commit, probe), on the heads too.
-            OR rowid IN (
-              SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY commit_sha, probe_id ORDER BY rowid DESC) AS nth FROM receipts)
-              WHERE nth > 4)
-        `, ...heads, ...ACTIVE_STATES, Math.max(1, Math.floor(maxReceiptsPerProbe)));
+          WITH ranked AS (
+            SELECT rowid AS seq, commit_sha, probe_id, json_extract(json, '$.verdict') AS verdict,
+              ROW_NUMBER() OVER (PARTITION BY probe_id ORDER BY rowid DESC) AS recent,
+              ROW_NUMBER() OVER (PARTITION BY commit_sha, probe_id ORDER BY rowid DESC) AS local
+            FROM receipts
+          ), live AS (
+            SELECT seq, commit_sha, probe_id FROM ranked
+            WHERE local <= ? AND (recent <= ? OR commit_sha IN (?, ?) OR commit_sha IN (
+              SELECT ch.head_commit FROM changes ch JOIN claims cl ON cl.id = ch.claim_id
+              WHERE cl.state IN (${marks(ACTIVE_STATES)})))
+          ), keep AS (
+            SELECT seq FROM live
+            UNION ALL
+            SELECT MAX(seq) FROM ranked WHERE verdict IN ('PASS', 'FAIL')
+              AND (commit_sha, probe_id) IN (SELECT commit_sha, probe_id FROM live)
+              GROUP BY commit_sha, probe_id, verdict
+            UNION ALL
+            SELECT rowid FROM receipts WHERE json_extract(json, '$.witnessPath') IN (
+              SELECT json_extract(json, '$.lastWitnessPath') FROM claims
+              WHERE state IN (${marks(witnessHolders)}) AND json_extract(json, '$.lastWitnessPath') <> '')
+          )
+          DELETE FROM receipts WHERE rowid NOT IN (
+            SELECT seq FROM keep
+            UNION ALL
+            -- Never turn a historical comparator or pin into a stale cache hit.
+            SELECT MAX(rowid) FROM receipts WHERE evidence_key IN (
+              SELECT evidence_key FROM receipts WHERE rowid IN (SELECT seq FROM keep))
+            GROUP BY evidence_key
+          )
+        `, RECEIPTS_PER_COMMIT_PROBE, Math.max(1, Math.floor(maxReceiptsPerProbe)), ...heads, ...ACTIVE_STATES, ...witnessHolders);
         // A memo answers one (claim, base, probes) question; only claims still being worked on ask again.
         stats.proberMemos = deleted(`
           DELETE FROM prober_memo
@@ -1089,7 +1141,6 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
               WHERE nth <= 2)
         `, ...REWIND_TARGETS);
         // Decide what the witness directory still owes, in the same snapshot as the deletes above.
-        const witnessHolders = [...ACTIVE_STATES, 'QUARANTINE'];
         pinned = new Set(db.prepare(`SELECT json_extract(json, '$.lastWitnessPath') AS file FROM claims WHERE state IN (${marks(witnessHolders)})`)
           .all(...witnessHolders).filter((row) => row.file).map((row) => baseName(row.file)));
         referenced = new Set(db.prepare("SELECT json_extract(json, '$.witnessPath') AS file FROM receipts").all()
@@ -1134,6 +1185,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     getFrontier,
     setCandidateHead: (sha, expected) => setMetaCas('candidate_head', sha, expected),
     setVerifiedHead,
+    beginCertification,
     getPolicyState,
     markNorthStarClean,
     putDecision,

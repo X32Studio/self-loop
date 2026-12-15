@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import path from 'node:path';
 
 export const DECISION_KINDS = new Set(['goal', 'non-goal', 'invariant', 'journey', 'preference', 'threat']);
 export const DECISION_TIERS = new Set(['owner_directive', 'approved_principle', 'derived_policy', 'hypothesis']);
@@ -13,6 +14,7 @@ const SCRUBBED_GIT_ENV_KEYS = [
   'GIT_DIR',
   'GIT_WORK_TREE',
   'GIT_INDEX_FILE',
+  'GIT_SHALLOW_FILE',
   'GIT_OBJECT_DIRECTORY',
   'GIT_ALTERNATE_OBJECT_DIRECTORIES',
   'GIT_COMMON_DIR',
@@ -204,7 +206,15 @@ export function normalizeProbe(input) {
 /** A kernel-run build step whose declared outputs are cached by the commit content it reads. */
 export function normalizeSetup(input) {
   if (!input || typeof input !== 'object') throw new TypeError('Setup must be an object');
-  const outputs = cleanArray(input.outputs);
+  const outputs = cleanArray(input.outputs).map(raw => {
+    const rel = raw.replaceAll('\\', '/');
+    const out = path.posix.normalize(rel).replace(/\/$/, '');
+    if (!out || out === '.' || path.win32.isAbsolute(rel) || rel.includes('\0')
+        || rel.split('/').some(part => part === '..' || part.toLowerCase() === '.git')) {
+      throw new RangeError(`Invalid setup output path: ${raw}`);
+    }
+    return out;
+  });
   if (outputs.length === 0) throw new TypeError('setup.outputs must name at least one path');
   return {
     id: assertNonEmpty(input.id, 'setup.id'),
@@ -212,6 +222,7 @@ export function normalizeSetup(input) {
     cwd: input.cwd ? String(input.cwd).trim() : '.',
     reads: cleanArray(input.reads),
     outputs,
+    allowTrackedOutputs: input.allowTrackedOutputs === true,
     timeoutMs: Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? Math.floor(input.timeoutMs) : 600_000,
   };
 }
@@ -315,6 +326,7 @@ export function normalizeReceipt(input, mintToken) {
     probeId,
     exitCode,
     timedOut,
+    ...(input.setupFailed === true ? { setupFailed: true } : {}),
     passed,
     verdict,
     durationMs: Math.max(0, Math.floor(input.durationMs ?? 0)),

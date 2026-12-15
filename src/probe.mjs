@@ -214,13 +214,74 @@ function lockView(name, text) {
 }
 
 const homesMemo = new Map();
+const commonDirs = new Map();
 async function dependencyHomes(repo) {
   if (!homesMemo.has(repo)) {
-    const top = (await git(repo, ['rev-parse', '--show-toplevel'])).trim();
+    const [top, common] = (await git(repo, ['rev-parse', '--show-toplevel', '--path-format=absolute', '--git-common-dir'])).trim().split('\n');
+    memoSet(commonDirs, repo, common);
     const primary = (await git(repo, ['worktree', 'list', '--porcelain'])).split('\n')[0].replace(/^worktree /, '');
     memoSet(homesMemo, repo, [...new Set([top, primary])]);
   }
   return homesMemo.get(repo);
+}
+
+async function gitCommonDir(repo) {
+  return commonDirs.get(repo) ?? (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+}
+
+function shallowBoundary(common) {
+  try { return fs.readFileSync(path.join(common, 'shallow'), 'utf8'); }
+  catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+    return null;
+  }
+}
+
+function inside(root, target) {
+  const rel = path.relative(root, target);
+  return rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+// Python resolves relative .pth and .egg-link entries from site-packages. Check these
+// independently of the bounded dependency walk, including on the receipt cache-hit path.
+function venvLeak(links) {
+  for (const [rel, home] of links) {
+    if (path.basename(rel) !== '.venv') continue;
+    try {
+      const leak = inspectVenv(fs.realpathSync(path.join(home, rel)), fs.realpathSync(home));
+      if (leak) return leak;
+    } catch (err) {
+      return `cannot verify editable installs in ${rel} (${err.code ?? err.message})`;
+    }
+  }
+  return null;
+}
+
+function inspectVenv(root, repo) {
+  const names = dir => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory() ? fs.readdirSync(dir) : [];
+  const lib = path.join(root, 'lib');
+  const sites = [path.join(root, 'Lib/site-packages'), ...names(lib).map(name => path.join(lib, name, 'site-packages'))];
+  for (const site of sites) {
+    for (const name of names(site)) {
+      if (!/\.(pth|egg-link)$/i.test(name)) continue;
+      const file = path.join(site, name);
+      if (!fs.statSync(file).isFile()) return `cannot verify ${file}`;
+      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+      for (const raw of name.toLowerCase().endsWith('.egg-link') ? lines.slice(0, 1) : lines) {
+        const line = raw.trim();
+        if (!line || line.startsWith('#')) continue;
+        if (/^import\s/.test(line)) {
+          // PEP 660 finders can inject the source tree without spelling its path here.
+          if (line.includes('__editable__') || line.includes(repo)) return `${file} installs an editable import hook`;
+          continue;
+        }
+        const dest = path.resolve(site, line);
+        const real = fs.existsSync(dest) ? fs.realpathSync(dest) : dest;
+        if (inside(repo, real) && !inside(root, real)) return `${file} points into the working tree`;
+      }
+    }
+  }
+  return null;
 }
 
 /**
@@ -296,17 +357,20 @@ function linkDependencyRoot(hostRoot, home, target, treeDir) {
 }
 
 /**
- * `refs` is a private packed-refs snapshot (see snapshotRefs): readable inside, never shared.
+ * `refs` accepts a packed-refs string or the private snapshot from snapshotRefs.
  * `only` projects the commit: nothing but the tracked files matching those reads is written.
  */
 export async function materializeCommit(repo, sha, deps = null, oracle = null, refs = '', only = null) {
   repo = path.resolve(repo);
   sha = (await resolveCommit(repo, sha)).sha;
   deps ??= await dependencies(repo, sha);
+  const links = deps.links ?? deps.roots.map(([rel]) => [rel, repo]);
+  const leak = venvLeak(links);
+  if (leak) throw Object.assign(new Error(leak), { dependencyLeak: true });
   const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'warp-probe-'));
   const treeDir = path.join(root, 'tree');
   try {
-    const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+    const common = await gitCommonDir(repo);
     const gitDir = path.join(root, 'gitdir');
     await fs.promises.mkdir(treeDir);
     // Borrow immutable objects for reads. Every ref, pack and loose object written here is private.
@@ -317,9 +381,15 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
     if (sha.length === 64) {
       await fs.promises.writeFile(path.join(gitDir, 'config'), '[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n');
     }
-    // History the host does not have is a boundary, not a corrupt object: keep its shallow file.
-    await fs.promises.copyFile(path.join(common, 'shallow'), path.join(gitDir, 'shallow')).catch(() => {});
-    if (refs) await fs.promises.writeFile(path.join(gitDir, 'packed-refs'), refs);
+    // Use the exact history boundary hashed into the receipt, even if a fetch just finished.
+    const snapshot = !refs || typeof refs === 'string' ? { packed: refs, shallow: shallowBoundary(common) } : refs;
+    if (snapshot.shallow != null) await fs.promises.writeFile(path.join(gitDir, 'shallow'), snapshot.shallow);
+    if (snapshot.packed) await fs.promises.writeFile(path.join(gitDir, 'packed-refs'), snapshot.packed);
+    for (const [name, target] of snapshot.symbolic ?? []) {
+      const file = resolveInside(gitDir, name);
+      await fs.promises.mkdir(path.dirname(file), { recursive: true });
+      await fs.promises.writeFile(file, 'ref: ' + target + '\n');
+    }
     await fs.promises.writeFile(path.join(gitDir, 'HEAD'), sha + '\n');
     await fs.promises.writeFile(path.join(treeDir, '.git'), 'gitdir: ' + gitDir + '\n');
     if (only) {
@@ -331,7 +401,7 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
       await git(treeDir, ['read-tree', '--reset', '-u', sha]);
     }
     if (oracle) await git(treeDir, ['checkout', oracle.pinnedOracleSha, '--', ...oracle.pinnedPaths]);
-    for (const [rel, home] of deps.links ?? deps.roots.map(([rel]) => [rel, repo])) {
+    for (const [rel, home] of links) {
       if (only && !fs.existsSync(path.dirname(path.join(treeDir, rel)))) continue;
       if (path.basename(rel) === 'node_modules') linkDependencyRoot(path.join(home, rel), home, path.join(treeDir, rel), treeDir);
       else await fs.promises.symlink(path.join(home, rel), path.join(treeDir, rel), 'dir');
@@ -343,25 +413,19 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
   }
 }
 
-/**
- * The host refs matching `patterns`, in packed-refs format. Written into the throwaway gitdir, it
- * gives a probe `git describe`, tags and branches to read, while every ref a probe deletes, moves
- * or packs is its own copy: the host's refs directory is never part of the probe's repository.
- */
-// One snapshot per (repo, commit, patterns) serves every probe of a run: the ref walk is paid once.
+// Share only concurrent walks. Even at the same SHA a fetch can change history or retarget a symref.
 const refSnapshots = new Map();
-function snapshotRefs(repo, patterns, sha) {
-  if (!patterns.length) return '';
-  const key = [repo, sha, ...patterns].join('\0');
-  const hit = refSnapshots.get(key);
-  if (hit && Date.now() - hit.at < 1000) return hit.rows;
-  if (refSnapshots.size >= 64) refSnapshots.clear();
-  const rows = readRefs(repo, patterns, sha);
-  refSnapshots.set(key, { at: Date.now(), rows });
-  return rows;
+async function snapshotRefs(repo, patterns, sha) {
+  const shallow = shallowBoundary(await gitCommonDir(repo));
+  if (!patterns.length) return { shallow };
+  const key = [repo, sha, shallow, ...patterns].join('\0');
+  if (!refSnapshots.has(key)) {
+    refSnapshots.set(key, readRefs(repo, patterns, sha).finally(() => refSnapshots.delete(key)));
+  }
+  return { shallow, ...await refSnapshots.get(key) };
 }
 async function readRefs(repo, patterns, sha) {
-  const format = '--format=%(objectname) %(refname)%(if)%(*objectname)%(then)%0a^%(*objectname)%(end)';
+  const format = '--format=%(objectname)%00%(refname)%00%(*objectname)%00%(symref)';
   const all = patterns.includes('*') || patterns.includes('refs');
   // A tag belongs to a commit's past or it does not: one on a later commit is invisible to this
   // probe and does not change its evidence. Branches are shown as they stand (opt-in).
@@ -369,10 +433,19 @@ async function readRefs(repo, patterns, sha) {
   const tags = all ? [] : patterns.filter(isTag);
   const rest = all ? [] : patterns.filter(pattern => !isTag(pattern));
   const rows = [
-    tags.length ? await git(repo, ['for-each-ref', format, '--merged=' + sha, ...tags]) : '',
-    all || rest.length ? await git(repo, ['for-each-ref', format, ...rest]) : '',
+    tags.length ? await git(repo, ['for-each-ref', format, '--merged=' + sha, '--', ...tags]) : '',
+    all || rest.length ? await git(repo, ['for-each-ref', format, '--', ...rest]) : '',
   ].join('');
-  return '# pack-refs with: peeled fully-peeled \n' + rows.split('\n').filter(Boolean).map(row => row + '\n').join('');
+  // packed-refs cannot represent a symbolic ref. Store it loose and include its referent
+  // even for an exact pattern like refs/remotes/origin/HEAD so rev-parse also works.
+  const symbolic = [];
+  const direct = new Map();
+  for (const row of rows.split('\n').filter(Boolean)) {
+    const [oid, name, peeled, target] = row.split('\0');
+    if (target) symbolic.push([name, target]);
+    direct.set(target || name, oid + ' ' + (target || name) + '\n' + (peeled ? '^' + peeled + '\n' : ''));
+  }
+  return { packed: '# pack-refs with: peeled fully-peeled \n' + [...direct.values()].join(''), symbolic };
 }
 
 // The repo-level probe environment, declared once in <state>/config.json under `probe`.
@@ -403,7 +476,7 @@ function pidAlive(pid) {
 /**
  * Setup cache: a byte- and entry-bounded LRU ring of kernel-built outputs. An entry is published
  * by one atomic rename and is immutable afterwards. Use renews its directory mtime; an entry is
- * never evicted while a live process holds a lease on it (a probe is linked into it).
+ * never evicted while a live process holds a lease on it.
  */
 export function evictSetupCache(cacheDir, { maxBytes, maxEntries }) {
   const rows = [];
@@ -462,17 +535,36 @@ export function publishSetupEntry(cacheDir, key, stage, meta, limits) {
 }
 
 const setupFlights = new Map();
-const freshSetups = new Set(); // keys rebuilt from a clean tree by this process (certification)
 let leaseSeq = 0;
 
+// Trial entries and their in-flight producers are private, even when another trial or
+// an ordinary probe builds the same key concurrently. Share failures for this trial too.
+async function withFreshSetups(run) {
+  const trial = { entries: new Set(), builds: new Map() };
+  try {
+    return await run(trial);
+  } finally {
+    for (const entry of trial.entries) await fs.promises.rm(entry, { recursive: true, force: true });
+  }
+}
+
 /** What each setup's outputs are a function of: its definition, the commit content it reads, and everything before it. */
-async function planSetups(repo, commit, deps, profile) {
+async function planSetups(repo, commit, deps, profile, shallow, oracle) {
   const plan = [];
   let prior = null;
   for (const setup of profile.setup) {
+    for (const rel of setup.outputs) {
+      const overlaps = file => file === rel || file.startsWith(rel + '/') || rel.startsWith(file + '/');
+      if (oracle?.pinnedPaths.map(normalizeRead).some(file => file === '.' || overlaps(file) || readMatcher(file)(rel))) {
+        throw new RangeError(`Setup output overlaps pinned oracle: ${rel}`);
+      }
+      if (!setup.allowTrackedOutputs && (await listTree(repo, commit.sha)).some(file => overlaps(file.path))) {
+        throw new RangeError(`Setup output overlaps tracked files: ${rel}`);
+      }
+    }
     const closure = setup.reads.length
       ? await gitClosureHash(repo, commit, [...new Set(setup.reads.map(normalizeRead))].sort()) : commit.tree;
-    prior = sha256({ v: 1, setup, closure, deps: deps.digest, prior, host: [process.platform, process.arch, process.versions.node.split('.')[0]] });
+    prior = sha256({ v: 2, setup, closure, deps: deps.digest, prior, shallow, host: [process.platform, process.arch, process.versions.node.split('.')[0]] });
     plan.push({ ...setup, key: prior });
   }
   return plan;
@@ -480,6 +572,40 @@ async function planSetups(repo, commit, deps, profile) {
 
 const setupFailure = (setup, run, why) => ({ ...run, exitCode: run.exitCode || 1,
   stderr: `[kernel] setup ${setup.id} ${why}\n[setup stdout]\n${run.stdout}\n[setup stderr]\n${run.stderr}` });
+
+// Never follow a parent link when removing an old output or capturing a new one.
+function outputPath(root, rel) {
+  root = path.resolve(root);
+  const target = resolveInside(root, rel);
+  if (target === root) throw new RangeError('Setup output cannot replace the checkout');
+  for (let dir = path.dirname(target); dir !== root; dir = path.dirname(dir)) {
+    if (fs.lstatSync(dir, { throwIfNoEntry: false })?.isSymbolicLink()) {
+      throw new RangeError(`Setup output traverses a symlink: ${rel}`);
+    }
+  }
+  return target;
+}
+
+// Copy regular files (including installed packages) onto private, writable inodes.
+// Keep relative workspace and .bin links relocatable, never a link back to the cache.
+function copyOutput(from, to, sourceRoot, restoredLinks = null) {
+  const stat = fs.lstatSync(from);
+  if (stat.isDirectory()) {
+    fs.mkdirSync(to, { recursive: true });
+    for (const name of fs.readdirSync(from)) copyOutput(path.join(from, name), path.join(to, name), sourceRoot, restoredLinks);
+  } else if (stat.isSymbolicLink()) {
+    const link = fs.readlinkSync(from);
+    const dest = path.resolve(path.dirname(from), link);
+    if (!inside(sourceRoot, dest) || (!restoredLinks && !inside(fs.realpathSync(sourceRoot), fs.realpathSync(from)))) {
+      throw new RangeError(`Setup output symlink escapes the checkout: ${from}`);
+    }
+    fs.symlinkSync(path.relative(path.dirname(from), dest) || '.', to);
+    restoredLinks?.push(to);
+  } else if (stat.isFile()) {
+    fs.copyFileSync(from, to, fs.constants.COPYFILE_FICLONE);
+    if (!(stat.mode & 0o200)) fs.chmodSync(to, (stat.mode & 0o777) | 0o200);
+  } else throw new RangeError(`Unsupported setup output: ${from}`);
+}
 
 /**
  * Builds one setup in a clean checkout of the commit that holds nothing but the commit, its
@@ -489,9 +615,11 @@ async function buildSetup(ctx, index) {
   const setup = ctx.plan[index];
   // Declared reads are all the build may see: an input missing from them fails here, loudly,
   // instead of being left out of the key and served stale. No reads: the whole commit, keyed whole.
-  const only = setup.reads.length ? setup.reads.map(normalizeRead) : null;
-  const { root, treeDir } = await materializeCommit(ctx.repo, ctx.commit.sha, ctx.deps, null, '', only);
+  const reads = setup.reads.map(normalizeRead);
+  const only = reads.length && !reads.includes('.') ? reads : null;
+  const { root, treeDir } = await materializeCommit(ctx.repo, ctx.commit.sha, ctx.deps, null, { shallow: ctx.shallow }, only);
   const leases = [];
+  let stage;
   try {
     const before = await restoreSetups(ctx, treeDir, leases, index);
     if (before) return { failed: before };
@@ -499,21 +627,27 @@ async function buildSetup(ctx, index) {
       command: setup.command, cwd: resolveInside(treeDir, setup.cwd), timeoutMs: setup.timeoutMs, env: { GIT_CEILING_DIRECTORIES: root },
     });
     if (run.timedOut || run.exitCode !== 0) return { failed: setupFailure(setup, run, run.timedOut ? 'timed out' : `failed (exit ${run.exitCode})`) };
-    fs.mkdirSync(ctx.profile.cacheDir, { recursive: true });
-    const stage = path.join(ctx.profile.cacheDir, `${setup.key}.tmp-${process.pid}-${++leaseSeq}`);
+    const dir = ctx.trial ? os.tmpdir() : ctx.profile.cacheDir;
+    fs.mkdirSync(dir, { recursive: true });
+    stage = fs.mkdtempSync(path.join(dir, `${setup.key}.tmp-${process.pid}-`));
+    const out = path.join(stage, 'out');
     for (const rel of setup.outputs) {
-      const from = resolveInside(treeDir, rel);
+      const from = outputPath(treeDir, rel);
       if (!fs.existsSync(from)) {
-        fs.rmSync(stage, { recursive: true, force: true });
         return { failed: setupFailure(setup, run, `did not produce its declared output ${rel}`) };
       }
-      await fs.promises.cp(from, path.join(stage, 'out', rel), { recursive: true, verbatimSymlinks: true });
+      const to = outputPath(out, rel);
+      fs.mkdirSync(path.dirname(to), { recursive: true });
+      copyOutput(from, to, treeDir);
     }
-    const { entry } = publishSetupEntry(ctx.profile.cacheDir, setup.key, stage, { id: setup.id, commitSha: ctx.commit.sha },
-      { maxBytes: ctx.profile.cacheBytes, maxEntries: ctx.profile.cacheEntries });
+    if (ctx.trial) ctx.trial.entries.add(stage);
+    const entry = ctx.trial ? stage : publishSetupEntry(ctx.profile.cacheDir, setup.key, stage, { id: setup.id, commitSha: ctx.commit.sha },
+      { maxBytes: ctx.profile.cacheBytes, maxEntries: ctx.profile.cacheEntries }).entry;
+    stage = null;
     ctx.built?.push(setup.id);
     return { entry };
   } finally {
+    if (stage) fs.rmSync(stage, { recursive: true, force: true });
     for (const lease of leases) fs.rmSync(lease, { force: true });
     await fs.promises.rm(root, { recursive: true, force: true });
   }
@@ -521,12 +655,19 @@ async function buildSetup(ctx, index) {
 
 /** Puts the outputs of setups [0, upTo) into `treeDir`. Returns a failed run, or null. */
 async function restoreSetups(ctx, treeDir, leases, upTo = ctx.plan.length) {
+  const restoredLinks = [];
   for (let index = 0; index < upTo; index++) {
     const setup = ctx.plan[index];
-    const entry = path.join(ctx.profile.cacheDir, setup.key);
+    let entry = path.join(ctx.profile.cacheDir, setup.key);
+    if (ctx.trial) {
+      const { builds } = ctx.trial;
+      if (!builds.has(setup.key)) builds.set(setup.key, buildSetup(ctx, index));
+      const built = await builds.get(setup.key);
+      if (built.failed) return built.failed;
+      entry = built.entry;
+    }
     for (let attempt = 0; ; attempt++) {
-      const stale = ctx.fresh && !freshSetups.has(entry);
-      if (stale || !fs.existsSync(path.join(entry, 'meta.json'))) {
+      if (!ctx.trial && !fs.existsSync(path.join(entry, 'meta.json'))) {
         let flight = setupFlights.get(entry);
         if (!flight) {
           flight = buildSetup(ctx, index).finally(() => setupFlights.delete(entry));
@@ -534,27 +675,33 @@ async function restoreSetups(ctx, treeDir, leases, upTo = ctx.plan.length) {
         }
         const built = await flight;
         if (built.failed) return built.failed;
-        freshSetups.add(entry);
       }
       const lease = path.join(entry, `lease-${process.pid}-${++leaseSeq}`);
       try {
-        fs.writeFileSync(lease, '');
-        leases.push(lease);
+        if (!ctx.trial) {
+          fs.writeFileSync(lease, '');
+          leases.push(lease);
+        }
+        const out = path.join(entry, 'out');
         for (const rel of setup.outputs) {
-          const from = path.join(entry, 'out', rel);
-          const to = path.join(treeDir, rel);
-          await fs.promises.rm(to, { recursive: true, force: true });
-          await fs.promises.mkdir(path.dirname(to), { recursive: true });
-          // Dependencies are linked (and their workspace links re-pointed at this checkout); builds are private copies.
-          if (path.basename(rel) === 'node_modules') linkDependencyRoot(from, path.join(entry, 'out'), to, treeDir);
-          else await fs.promises.cp(from, to, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
+          const from = outputPath(out, rel);
+          const to = outputPath(treeDir, rel);
+          fs.rmSync(to, { recursive: true, force: true });
+          fs.mkdirSync(path.dirname(to), { recursive: true });
+          copyOutput(from, to, out, restoredLinks);
         }
         break;
       } catch (err) {
         // Evicted under us by another process: build it again, once.
-        if (attempt > 0) throw err;
+        if (ctx.trial || attempt > 0 || err.code !== 'ENOENT') throw err;
         fs.rmSync(entry, { recursive: true, force: true });
       }
+    }
+  }
+  // Workspace link targets may only exist in the checkout, or in a later output.
+  for (const link of restoredLinks) {
+    if (fs.lstatSync(link, { throwIfNoEntry: false })?.isSymbolicLink() && !inside(fs.realpathSync(treeDir), fs.realpathSync(link))) {
+      throw new RangeError(`Restored setup symlink escapes the checkout: ${link}`);
     }
   }
   return null;
@@ -646,7 +793,7 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
       // cleanGitEnv trusts explicit overrides. A forwarded environment must not redirect Git either.
       const extra = { ...env, NODE_TEST_CONTEXT: null };
       for (const key of Object.keys(extra)) {
-        if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX)$/.test(key)) delete extra[key];
+        if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX|SHALLOW_FILE)$/.test(key)) delete extra[key];
       }
       child = spawn(command, {
         cwd, env: cleanGitEnv(extra), shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
@@ -724,9 +871,16 @@ function closureFnId(fn) {
  * `computeClosureHashFn(cleanDir, reads)` is optional (e.g. `graph.computeInputClosureHash`); it is
  * always handed the clean checkout, never the live workspace.
  */
-export async function evaluateProbe({
+export async function evaluateProbe(options) {
+  if (options.freshSetup && !options.setupTrial) {
+    return withFreshSetups(setupTrial => observeProbe({ ...options, setupTrial }));
+  }
+  return observeProbe(options);
+}
+
+async function observeProbe({
   store, repoDir, commitSha, probe, computeClosureHashFn, env = {}, forceRun = false,
-  allowOracleUpdate = false, writeGreenWitness = false, freshSetup = false,
+  allowOracleUpdate = false, writeGreenWitness = false, freshSetup = false, setupTrial = null,
 }) {
   if (!store) throw new TypeError('evaluateProbe requires a store');
   const p = normalizeProbe(probe);
@@ -748,7 +902,10 @@ export async function evaluateProbe({
     deps = { roots: deps.roots.filter(keep), links: deps.links.filter(keep), drift: deps.drift.filter(keep) };
     deps.digest = deps.roots.length ? sha256(deps.roots) : 'none';
   }
-  const plan = await planSetups(repo, commit, deps, profile);
+  const leak = venvLeak(deps.links);
+  if (leak) deps.digest = sha256({ dependencies: deps.digest, leak });
+  const plan = await planSetups(repo, commit, deps, profile, refs.shallow, restore ? oracle : null);
+  if ((freshSetup && plan.length) || leak) forceRun = true;
   const built = [];
   const leases = [];
   let checkout = null;
@@ -756,7 +913,7 @@ export async function evaluateProbe({
 
   try {
     let inputClosureHash;
-    if (p.reads.length === 0) {
+    if (p.reads.length === 0 || leak) {
       inputClosureHash = commit.tree;
     } else {
       const memoKey = [repo, commit.sha, closureFnId(computeClosureHashFn), JSON.stringify([p.reads, oracle])].join('\0');
@@ -773,7 +930,9 @@ export async function evaluateProbe({
     if (oracle) inputClosureHash = sha256({ inputClosureHash, oracle });
     // Whatever else the probe can observe is part of its identity: the setup outputs restored into
     // its checkout and the refs it may read. A probe that uses neither keeps its v3.2 evidence key.
-    if (plan.length || refs) inputClosureHash = sha256({ inputClosureHash, setups: plan.map(s => s.key), refs: refs && sha256(refs) });
+    if (plan.length || refs.packed || refs.shallow !== null) {
+      inputClosureHash = sha256({ inputClosureHash, setups: plan.map(s => s.key), refs: { ...refs, shallow: refs.shallow ?? 'unshallow' } });
+    }
 
     let envHash = Object.keys(env).length > 0 ? sha256(env) : 'default';
     if (p.twinCassette) {
@@ -800,26 +959,26 @@ export async function evaluateProbe({
     }
 
     const execution = (async () => {
-      let leak = null;
+      let dependencyLeak = leak;
       const { treeDir, root } = await ensureCheckout().catch((err) => {
         if (!err.dependencyLeak) throw err;
-        leak = err.message;
+        dependencyLeak = err.message;
         return { treeDir: os.tmpdir(), root: os.tmpdir() };
       });
-      const cwd = leak ? treeDir : resolveInside(treeDir, p.cwd);
+      const cwd = dependencyLeak ? treeDir : resolveInside(treeDir, p.cwd);
       // An environment the kernel cannot vouch for is UNKNOWN: never a verdict about the commit.
       const unknown = (why, remedy) => ({
         exitCode: 127, spawnError: true, timedOut: false, durationMs: 0, stdoutDigest: sha256(''), stdout: '',
         stderr: `[kernel] ${why}. Neither green nor red can be trusted. ${remedy}`,
       });
       const leaked = message => unknown(`dependency leak: ${message}, which resolves it outside the checkout`,
-        'A pnpm store cannot be isolated by linking: set node-linker=hoisted, or install inside the probe command.');
-      const drifted = leak ? leaked(leak) : deps.drift.length ? unknown(
+        'Remove editable workspace links, use node-linker=hoisted for pnpm, or install inside the probe command.');
+      const drifted = dependencyLeak ? leaked(dependencyLeak) : deps.drift.length ? unknown(
         `dependency drift: ${[...new Set(deps.drift.map(([, lock]) => lock))].join(', ')} of ${commit.sha.slice(0, 10)} differs from the install linked from the working tree`,
         'Declare the install as a probe.setup step with outputs ["node_modules"], or install this commit\'s lockfile in the working tree.') : null;
       // A setup that fails is the commit's own build failing: the probe is red with that output.
       const setupFailed = plan.length && !drifted
-        ? await restoreSetups({ repo, commit, deps, plan, profile, fresh: freshSetup, built }, treeDir, leases).catch((err) => {
+        ? await restoreSetups({ repo, commit, deps, plan, profile, shallow: refs.shallow, trial: freshSetup ? setupTrial : null, built }, treeDir, leases).catch((err) => {
           if (!err.dependencyLeak) throw err;
           return leaked(err.message);
         }) : null;
@@ -833,7 +992,10 @@ export async function evaluateProbe({
       const passed = verdict === 'PASS';
       let flakyQuarantined = false;
       const before = store.getCachedReceipt(evidenceKey);
-      if (before?.verdict && before.verdict !== 'UNKNOWN' && verdict !== 'UNKNOWN' && before.passed !== passed) {
+      // A failed producer is a build failure. The consumer never ran, so there is no
+      // observation of its behavior to compare or quarantine.
+      if (!setupFailed && !before?.setupFailed && before?.verdict && before.verdict !== 'UNKNOWN'
+          && verdict !== 'UNKNOWN' && before.passed !== passed) {
         store.markProbeFlaky(p.id, FLAKY_REASON);
         flakyQuarantined = true;
       }
@@ -864,6 +1026,7 @@ export async function evaluateProbe({
         stderrPreview: preview(stderr),
         diagnostic: passed ? '' : scrub(run.diagnostic ?? ''),
         timedOut: run.timedOut,
+        setupFailed: Boolean(setupFailed),
         verdict,
         inputClosureHash,
         envHash,
@@ -888,9 +1051,10 @@ export async function evaluateProbe({
  * or a claim that produced no receipt at all, is never green.
  */
 export async function evaluateClaimProbes(options) {
-  const { store, repoDir, commitSha, claim, computeClosureHashFn, env, forceRun, writeGreenWitness } = options;
+  const { store, repoDir, commitSha, claim, computeClosureHashFn, env, forceRun, writeGreenWitness, freshSetup, setupTrial } = options;
+  if (freshSetup && !setupTrial) return withFreshSetups(trial => evaluateClaimProbes({ ...options, setupTrial: trial }));
   return observeClaim(options, probe => evaluateProbe({
-    store, repoDir, commitSha, probe, computeClosureHashFn, env, forceRun, writeGreenWitness,
+    store, repoDir, commitSha, probe, computeClosureHashFn, env, forceRun, writeGreenWitness, freshSetup, setupTrial,
     allowOracleUpdate: claim?.allowOracleUpdate,
   }));
 }
@@ -981,10 +1145,15 @@ function trialClaims(store, claims, pendingChanges, includedChangeIds) {
   });
 }
 
-export async function certifyStanding({
+export async function certifyStanding(options) {
+  return withFreshSetups(setupTrial => certifyTrial(options, setupTrial));
+}
+
+async function certifyTrial({
   store, repoDir, commitSha, claims = null, pendingChanges = [], includedChangeIds = null,
   verifyCmd = null, verifyTimeoutMs = undefined, jobs = 4, forceRun = true, preferClaimIds = null, failFast = false,
-}) {
+}, setupTrial) {
+  const stageProvisionals = store.beginCertification?.(commitSha);
   const trial = trialClaims(store, claims, pendingChanges, includedChangeIds);
   const preferred = new Set(preferClaimIds);
   if (preferred.size) trial.sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)));
@@ -992,12 +1161,12 @@ export async function certifyStanding({
   const observations = new Map();
   let probeRuns = 0;
   function observe(probe, allowOracleUpdate) {
-    const key = JSON.stringify([probe.id, allowOracleUpdate]);
+    const key = JSON.stringify([probe, allowOracleUpdate]);
     const prior = observations.get(key);
     if (prior && probe.shareable) return prior;
     // A second private subscriber must bypass both the receipt cache and in-flight deduplication.
     const observation = evaluateProbe({
-      store, repoDir, commitSha, probe, allowOracleUpdate, forceRun: forceRun || Boolean(prior), freshSetup: forceRun,
+      store, repoDir, commitSha, probe, allowOracleUpdate, forceRun: forceRun || Boolean(prior), freshSetup: true, setupTrial,
     }).then(result => {
       if (!result.cacheHit) probeRuns++;
       return result;
@@ -1011,12 +1180,16 @@ export async function certifyStanding({
   let stopped = false;
   const results = await mapLimit(trial, width, async claim => {
     if (stopped) return;
+    const probes = [];
     const { verdict, receipts } = await observeClaim(
       { store, claim, requireComplete: true, jobs: jobs / width },
-      probe => observe(probe, Boolean(claim.allowOracleUpdate)),
+      probe => {
+        probes.push(probe);
+        return observe(probe, Boolean(claim.allowOracleUpdate));
+      },
     );
     if (failFast && verdict === 'FAIL') stopped = true;
-    return { id: claim.id, verdict, receipts };
+    return { id: claim.id, verdict, receipts, claim, probes };
   });
   const evaluated = results.filter(Boolean);
   const ids = verdict => evaluated.filter(r => r.verdict === verdict).map(r => r.id);
@@ -1025,11 +1198,16 @@ export async function certifyStanding({
   let globalReceipt = null;
   if (verifyCmd && !stopped) {
     const probe = { id: 'P-GLOBAL-VERIFY-CMD', command: verifyCmd, pure: false, exclusive: true, timeoutMs: verifyTimeoutMs };
-    ({ receipt: globalReceipt } = await evaluateProbe({ store, repoDir, commitSha, probe, forceRun: true, freshSetup: true }));
+    ({ receipt: globalReceipt } = await evaluateProbe({ store, repoDir, commitSha, probe, forceRun: true, freshSetup: true, setupTrial }));
     probeRuns++;
   }
   const verdict = failedClaimIds.length || globalReceipt?.verdict === 'FAIL' ? 'FAIL'
     : unknownClaimIds.length || globalReceipt?.verdict === 'UNKNOWN' ? 'UNKNOWN' : 'PASS';
+  if (verdict === 'PASS' && forceRun && pendingChanges.length && includedChangeIds === null) {
+    const admitted = new Set(pendingChanges.map(ch => ch.claimId));
+    stageProvisionals?.(evaluated.filter(({ claim }) =>
+      claim.provisionalAt && ['PROVEN', 'MOOT'].includes(claim.state) && !admitted.has(claim.id)));
+  }
   return {
     passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds, probeRuns, globalReceipt,
     evaluatedClaimIds: evaluated.map(r => r.id),
