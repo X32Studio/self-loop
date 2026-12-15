@@ -6,16 +6,12 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile } from 'node:child_process';
-import { computeEvidenceKey, normalizeChallenge, normalizeProbe, sha256 } from './schema.mjs';
+import { cleanGitEnv, computeEvidenceKey, mapLimit, normalizeChallenge, normalizeProbe, sha256 } from './schema.mjs';
 
 export const FLAKY_REASON = 'Non-deterministic outcome on identical input closure';
 export const TIMEOUT_EXIT_CODE = 124;
 
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const LEAKY_ENV = [
-  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
-  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'NODE_TEST_CONTEXT',
-];
 const MEMO_LIMIT = 4096;
 const TREE_MEMO_LIMIT = 8;
 
@@ -33,21 +29,12 @@ function memoSet(map, key, value, limit = MEMO_LIMIT) {
   return value;
 }
 
-function sanitizedEnv(extra = {}) {
-  const env = { ...process.env };
-  for (const key of LEAKY_ENV) delete env[key];
-  for (const [key, value] of Object.entries(extra)) {
-    if (value !== undefined && value !== null) env[key] = String(value);
-  }
-  return env;
-}
-
 function git(repoDir, args, extraEnv) {
   return new Promise((resolve, reject) => {
     execFile(
       'git',
       ['-C', repoDir, ...args],
-      { env: sanitizedEnv(extraEnv), encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 },
+      { env: cleanGitEnv(extraEnv), encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err) reject(new Error(`git ${args[0]} failed in ${repoDir}: ${String(stderr || err.message).trim()}`));
         else resolve(stdout);
@@ -185,7 +172,7 @@ async function dependencies(repo, sha) {
   return { roots, digest: roots.length ? sha256(roots) : 'none' };
 }
 
-export async function materializeCommit(repo, sha, deps = null) {
+export async function materializeCommit(repo, sha, deps = null, oracle = null) {
   repo = path.resolve(repo);
   sha = (await resolveCommit(repo, sha)).sha;
   deps ??= await dependencies(repo, sha);
@@ -195,16 +182,18 @@ export async function materializeCommit(repo, sha, deps = null) {
     const common = (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
     const gitDir = path.join(root, 'gitdir');
     await fs.promises.mkdir(treeDir);
-    await fs.promises.mkdir(gitDir);
-    for (const name of ['objects', 'refs']) {
-      await fs.promises.symlink(path.join(common, name), path.join(gitDir, name), 'dir');
+    // Borrow immutable objects for reads. Every ref, pack and loose object written here is private.
+    for (const dir of ['objects/info', 'refs/heads', 'refs/tags']) {
+      await fs.promises.mkdir(path.join(gitDir, dir), { recursive: true });
     }
+    await fs.promises.writeFile(path.join(gitDir, 'objects/info/alternates'), path.join(common, 'objects') + '\n');
     if (sha.length === 64) {
       await fs.promises.writeFile(path.join(gitDir, 'config'), '[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n');
     }
     await fs.promises.writeFile(path.join(gitDir, 'HEAD'), sha + '\n');
     await fs.promises.writeFile(path.join(treeDir, '.git'), 'gitdir: ' + gitDir + '\n');
     await git(treeDir, ['read-tree', '--reset', '-u', sha]);
+    if (oracle) await git(treeDir, ['checkout', oracle.pinnedOracleSha, '--', ...oracle.pinnedPaths]);
     for (const [rel] of deps.roots) {
       await fs.promises.symlink(path.join(repo, rel), path.join(treeDir, rel), 'dir');
     }
@@ -266,14 +255,15 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
     let timer = null;
     let graceTimer = null;
 
-    const finish = (exitCode) => {
+    const finish = (exitCode, spawnError = false) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       clearTimeout(graceTimer);
       resolve({
-        exitCode,
+        exitCode: timedOut ? TIMEOUT_EXIT_CODE : exitCode,
         timedOut,
+        spawnError,
         durationMs: Math.round(performance.now() - startedAt),
         stdoutDigest: digest.digest('hex'),
         stdout: stdout.text(),
@@ -283,15 +273,21 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
 
     let child;
     try {
-      child = spawn(command, { cwd, env: sanitizedEnv(env), shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
+      // cleanGitEnv trusts explicit overrides. A forwarded environment must not redirect Git either.
+      const extra = { ...env, NODE_TEST_CONTEXT: null };
+      for (const key of Object.keys(extra)) {
+        if (/^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX)$/.test(key)) delete extra[key];
+      }
+      child = spawn(command, {
+        cwd, env: cleanGitEnv(extra), shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'],
+      });
     } catch (err) {
       stderr.write(`spawn failed: ${err.message}`);
-      finish(127);
+      finish(127, true);
       return;
     }
 
     const exitCodeOf = (code, signal) => {
-      if (timedOut) return TIMEOUT_EXIT_CODE;
       if (Number.isInteger(code)) return code;
       return 128 + (os.constants.signals[signal] ?? 0);
     };
@@ -304,7 +300,7 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
     child.stderr.on('data', stderr.write);
     child.on('error', (err) => {
       stderr.write(`spawn failed: ${err.message}`);
-      finish(127);
+      finish(127, true);
     });
     child.on('exit', (code, signal) => {
       exitCode = exitCodeOf(code, signal);
@@ -328,9 +324,23 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
   });
 }
 
-function stderrPreview(stderr) {
-  const text = String(stderr ?? '').trim();
-  return text.length > 500 ? `…${text.slice(-499)}` : text;
+function preview(stream) {
+  const text = stream.trim();
+  return text.length > 500 ? text.slice(0, 249) + '…' + text.slice(-250) : text;
+}
+
+// A writer waits for all earlier readers and fences off every later reader, across calls.
+let exclusiveTail = Promise.resolve();
+const readers = new Set();
+function inProbeLane(exclusive, run) {
+  if (exclusive) {
+    const result = Promise.allSettled([exclusiveTail, ...readers]).then(run);
+    exclusiveTail = result.then(() => {}, () => {});
+    return result;
+  }
+  const result = exclusiveTail.then(run);
+  readers.add(result);
+  return result.finally(() => readers.delete(result));
 }
 
 function closureFnId(fn) {
@@ -344,22 +354,30 @@ function closureFnId(fn) {
  * `computeClosureHashFn(cleanDir, reads)` is optional (e.g. `graph.computeInputClosureHash`); it is
  * always handed the clean checkout, never the live workspace.
  */
-export async function evaluateProbe({ store, repoDir, commitSha, probe, computeClosureHashFn, env = {}, forceRun = false }) {
+export async function evaluateProbe({
+  store, repoDir, commitSha, probe, computeClosureHashFn, env = {}, forceRun = false,
+  allowOracleUpdate = false, writeGreenWitness = false,
+}) {
   if (!store) throw new TypeError('evaluateProbe requires a store');
   const p = normalizeProbe(probe);
   const repo = path.resolve(repoDir);
   const commit = await resolveCommit(repo, commitSha);
 
   const deps = await dependencies(repo, commit.sha);
+  const { pinnedPaths } = p;
+  const restore = p.pinnedOracleSha && pinnedPaths.length && !allowOracleUpdate;
+  const pinnedOracleSha = restore ? (await resolveCommit(repo, p.pinnedOracleSha)).sha : p.pinnedOracleSha;
+  const oracle = pinnedOracleSha || pinnedPaths.length || allowOracleUpdate
+    ? { pinnedOracleSha, pinnedPaths, allowOracleUpdate: Boolean(allowOracleUpdate) } : null;
   let checkout = null;
-  const ensureCheckout = async () => (checkout ??= await materializeCommit(repo, commit.sha, deps));
+  const ensureCheckout = async () => (checkout ??= await materializeCommit(repo, commit.sha, deps, restore ? oracle : null));
 
   try {
     let inputClosureHash;
     if (p.reads.length === 0) {
       inputClosureHash = commit.tree;
     } else {
-      const memoKey = [repo, commit.sha, closureFnId(computeClosureHashFn), JSON.stringify(p.reads)].join('\0');
+      const memoKey = [repo, commit.sha, closureFnId(computeClosureHashFn), JSON.stringify([p.reads, oracle])].join('\0');
       inputClosureHash = closureMemo.get(memoKey);
       if (!inputClosureHash) {
         const computed = computeClosureHashFn
@@ -369,6 +387,8 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
         inputClosureHash = memoSet(closureMemo, memoKey, computed);
       }
     }
+
+    if (oracle) inputClosureHash = sha256({ inputClosureHash, oracle });
 
     let envHash = Object.keys(env).length > 0 ? sha256(env) : 'default';
     if (p.twinCassette) {
@@ -384,7 +404,8 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
     const knownFlaky = p.flaky || store.getProbe(p.id)?.flaky === true;
     const cacheable = p.pure !== false && !knownFlaky;
     const prior = store.getCachedReceipt(evidenceKey);
-    if (cacheable && prior && forceRun !== true) {
+    if (writeGreenWitness === true && !prior?.witnessPath) forceRun = true;
+    if (cacheable && prior?.verdict && prior.verdict !== 'UNKNOWN' && forceRun !== true) {
       return { receipt: prior, cacheHit: true, flakyQuarantined: false };
     }
 
@@ -396,16 +417,17 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
     const execution = (async () => {
       const { treeDir, root } = await ensureCheckout();
       const cwd = resolveInside(treeDir, p.cwd);
-      const run = await runShellCommand({
+      const run = await inProbeLane(p.exclusive, () => runShellCommand({
         command: p.command,
         cwd,
         timeoutMs: p.timeoutMs,
         env: { ...env, GIT_CEILING_DIRECTORIES: root },
-      });
-      const passed = run.exitCode === 0;
+      }));
+      const verdict = run.timedOut || run.spawnError ? 'UNKNOWN' : run.exitCode === 0 ? 'PASS' : 'FAIL';
+      const passed = verdict === 'PASS';
       let flakyQuarantined = false;
       const before = store.getCachedReceipt(evidenceKey);
-      if (before && before.passed !== passed) {
+      if (before?.verdict && before.verdict !== 'UNKNOWN' && verdict !== 'UNKNOWN' && before.passed !== passed) {
         store.markProbeFlaky(p.id, FLAKY_REASON);
         flakyQuarantined = true;
       }
@@ -413,13 +435,14 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
       const realRoot = fs.realpathSync(root);
       const paths = [treeDir, root, path.join(realRoot, 'tree'), realRoot].sort((a, b) => b.length - a.length);
       const scrub = text => paths.reduce((s, dir) => s.replaceAll(dir, '<checkout>'), text);
+      const stdout = scrub(run.stdout);
       const stderr = scrub(run.stderr);
       const id = 'rcpt-' + crypto.randomUUID();
       let witnessPath = null;
-      if (store.rootDir && (!passed || run.stdout || stderr)) {
+      if (store.rootDir && (!passed || writeGreenWitness === true)) {
         witnessPath = path.resolve(store.rootDir, 'witness', id + '.log');
         fs.mkdirSync(path.dirname(witnessPath), { recursive: true });
-        fs.writeFileSync(witnessPath, `[stdout]\n${scrub(run.stdout)}\n[stderr]\n${stderr}\n`, { mode: 0o600 });
+        fs.writeFileSync(witnessPath, `[stdout]\n${stdout}\n[stderr]\n${stderr}\n`, { mode: 0o600 });
       }
       const receipt = store.mintAndStoreReceipt({
         id,
@@ -431,14 +454,17 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
         exitCode: run.exitCode,
         durationMs: run.durationMs,
         stdoutDigest: run.stdoutDigest,
-        stderrPreview: stderrPreview(stderr),
+        stdoutPreview: preview(stdout),
+        stderrPreview: preview(stderr),
+        timedOut: run.timedOut,
+        verdict,
         inputClosureHash,
         envHash,
       });
       return { receipt, cacheHit: false, flakyQuarantined };
     })();
 
-    if (cacheable) inflight.set(flightKey, execution);
+    if (cacheable && !forceRun) inflight.set(flightKey, execution);
     try {
       return await execution;
     } finally {
@@ -453,10 +479,15 @@ export async function evaluateProbe({ store, repoDir, commitSha, probe, computeC
  * Observe every required probe of a claim. Fail-closed: a required probe missing from the store,
  * or a claim that produced no receipt at all, is never green.
  */
-export async function evaluateClaimProbes({
-  store, repoDir, commitSha, claim, includeHoldout = true, requireComplete = false,
-  computeClosureHashFn, env = {}, jobs = 1, forceRun = false,
-}) {
+export async function evaluateClaimProbes(options) {
+  const { store, repoDir, commitSha, claim, computeClosureHashFn, env, forceRun, writeGreenWitness } = options;
+  return observeClaim(options, probe => evaluateProbe({
+    store, repoDir, commitSha, probe, computeClosureHashFn, env, forceRun, writeGreenWitness,
+    allowOracleUpdate: claim?.allowOracleUpdate,
+  }));
+}
+
+async function observeClaim({ store, claim, includeHoldout = true, requireComplete = false, jobs = 1 }, observe) {
   const missingProbeIds = [];
   const skippedFlakyIds = [];
   const visible = [];
@@ -474,25 +505,14 @@ export async function evaluateClaimProbes({
   }
 
   const probes = [...visible, ...holdout];
-  const results = [];
-  let next = 0;
-  async function worker() {
-    while (next < probes.length) {
-      const i = next++;
-      results[i] = await evaluateProbe({ store, repoDir, commitSha, probe: probes[i], computeClosureHashFn, env, forceRun });
-    }
-  }
-  const count = Math.min(probes.length, Math.max(1, Math.floor(jobs) || 1));
-  // Drain all active observations before the caller can close the store.
-  const workers = await Promise.allSettled(Array.from({ length: count }, worker));
-  const error = workers.find(w => w.status === 'rejected');
-  if (error) throw error.reason;
-
+  const results = await mapLimit(probes, jobs, observe);
   const receipts = [];
   const failedProbeIds = [];
   let cacheHits = 0;
   let holdoutCount = 0;
   let visibleRed = false;
+  let visibleUnknown = false;
+  let holdoutUnknown = false;
   let holdoutRed = false;
   for (const [i, { receipt, cacheHit, flakyQuarantined }] of results.entries()) {
     const probe = probes[i];
@@ -503,23 +523,30 @@ export async function evaluateClaimProbes({
     receipts.push(receipt);
     if (cacheHit) cacheHits++;
     if (probe.holdout) holdoutCount++;
-    if (!receipt.passed) {
+    if (receipt.verdict === 'UNKNOWN') {
+      if (probe.holdout) holdoutUnknown = true;
+      else visibleUnknown = true;
+    } else if (!receipt.passed) {
       failedProbeIds.push(probe.id);
       if (probe.holdout) holdoutRed = true;
       else visibleRed = true;
     }
   }
-  const complete = !missingProbeIds.length && !skippedFlakyIds.length && receipts.length > 0;
-  const unknown = missingProbeIds.length || !receipts.length || (hasHoldouts && !holdoutCount)
-    || (requireComplete && !complete);
-  const outcome = unknown ? 'UNKNOWN' : failedProbeIds.length ? 'FAIL' : 'PASS';
-  const visiblePassed = !visibleRed && !missingProbeIds.length && receipts.length > 0;
+  const unknown = visibleUnknown || holdoutUnknown || missingProbeIds.length || !receipts.length
+    || (hasHoldouts && !holdoutCount);
+  const complete = !unknown && !skippedFlakyIds.length;
+  const verdict = failedProbeIds.length ? 'FAIL' : complete ? 'PASS' : 'UNKNOWN';
+  // v3.1 permits partial visible evidence for non-strict callers. Certification always uses verdict.
+  const partial = !requireComplete && !unknown && !failedProbeIds.length && (!claim.state || claim.state === 'OPEN');
+  const outcome = partial ? 'PASS' : verdict;
+  const visiblePassed = !visibleRed && !visibleUnknown && !missingProbeIds.length && receipts.length > 0;
   return {
     passed: outcome === 'PASS',
+    verdict,
     complete,
     outcome,
     visiblePassed,
-    holdoutPassed: includeHoldout && !holdoutRed && (!hasHoldouts || holdoutCount > 0),
+    holdoutPassed: includeHoldout && !holdoutUnknown && !holdoutRed && (!hasHoldouts || holdoutCount > 0),
     holdoutEvaluated: includeHoldout,
     overfitDetected: visiblePassed && holdoutRed,
     receipts,
@@ -527,6 +554,78 @@ export async function evaluateClaimProbes({
     failedProbeIds,
     missingProbeIds,
     skippedFlakyIds,
+  };
+}
+
+// Only a change present in the trial can be held to its new obligations.
+function trialClaims(store, claims, pendingChanges, includedChangeIds) {
+  const standing = claims ?? store.listClaims().filter(c => ['MOOT', 'LANDED', 'PROVEN'].includes(c.state));
+  const active = standing.filter(c => c.state !== 'RETIRED');
+  if (includedChangeIds === null) return active;
+  const included = new Set(includedChangeIds);
+  const pending = new Map(pendingChanges.map(ch => [ch.claimId, ch.id]));
+  const savings = typeof store.listSavings === 'function' ? store.listSavings() : [];
+  const savedBy = new Map(savings.map(s => [s.claimId, s.savedByChangeId]));
+  return active.filter(c => {
+    if (c.state === 'PROVEN') return included.has(pending.get(c.id));
+    if (c.state !== 'MOOT' || pending.has(c.id)) return true;
+    return !c.provisionalAt && (!savedBy.has(c.id) || included.has(savedBy.get(c.id)));
+  });
+}
+
+export async function certifyStanding({
+  store, repoDir, commitSha, claims = null, pendingChanges = [], includedChangeIds = null,
+  verifyCmd = null, jobs = 4, forceRun = true, preferClaimIds = null, failFast = false,
+}) {
+  const trial = trialClaims(store, claims, pendingChanges, includedChangeIds);
+  const preferred = new Set(preferClaimIds);
+  if (preferred.size) trial.sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)));
+
+  const observations = new Map();
+  let probeRuns = 0;
+  function observe(probe, allowOracleUpdate) {
+    const key = JSON.stringify([probe.id, allowOracleUpdate]);
+    const prior = observations.get(key);
+    if (prior && probe.shareable) return prior;
+    // A second private subscriber must bypass both the receipt cache and in-flight deduplication.
+    const observation = evaluateProbe({
+      store, repoDir, commitSha, probe, allowOracleUpdate, forceRun: forceRun || Boolean(prior),
+    }).then(result => {
+      if (!result.cacheHit) probeRuns++;
+      return result;
+    });
+    observations.set(key, observation);
+    return observation;
+  }
+
+  // Prefix trials admit one claim at a time. Parallelize its probes within the same jobs budget.
+  const width = failFast ? 1 : Math.max(1, Math.min(trial.length, jobs));
+  let stopped = false;
+  const results = await mapLimit(trial, width, async claim => {
+    if (stopped) return;
+    const { verdict, receipts } = await observeClaim(
+      { store, claim, requireComplete: true, jobs: jobs / width },
+      probe => observe(probe, Boolean(claim.allowOracleUpdate)),
+    );
+    if (failFast && verdict === 'FAIL') stopped = true;
+    return { id: claim.id, verdict, receipts };
+  });
+  const evaluated = results.filter(Boolean);
+  const ids = verdict => evaluated.filter(r => r.verdict === verdict).map(r => r.id);
+  const failedClaimIds = ids('FAIL');
+  const unknownClaimIds = ids('UNKNOWN');
+  let globalReceipt = null;
+  if (verifyCmd && !stopped) {
+    const probe = { id: 'P-GLOBAL-VERIFY-CMD', command: verifyCmd, pure: false, exclusive: true };
+    ({ receipt: globalReceipt } = await evaluateProbe({ store, repoDir, commitSha, probe, forceRun: true }));
+    probeRuns++;
+  }
+  const verdict = failedClaimIds.length || globalReceipt?.verdict === 'FAIL' ? 'FAIL'
+    : unknownClaimIds.length || globalReceipt?.verdict === 'UNKNOWN' ? 'UNKNOWN' : 'PASS';
+  return {
+    passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds, probeRuns, globalReceipt,
+    evaluatedClaimIds: evaluated.map(r => r.id),
+    receiptsByClaim: Object.fromEntries(evaluated.map(r => [r.id, r.receipts])),
   };
 }
 
@@ -586,7 +685,7 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
   let result;
   try {
     result = await evaluateProbe({ store, repoDir, commitSha: candidateSha, probe, computeClosureHashFn });
-    if (!result.receipt.passed && !result.cacheHit && !result.flakyQuarantined && !existing?.flaky) {
+    if (result.receipt.verdict === 'FAIL' && !result.cacheHit && !result.flakyQuarantined && !existing?.flaky) {
       // "Reproducible" is observed, not assumed: a fresh red must stay red on an immediate rerun.
       const confirm = await evaluateProbe({ store, repoDir, commitSha: candidateSha, probe, computeClosureHashFn, forceRun: true });
       result = { ...confirm, flakyQuarantined: result.flakyQuarantined || confirm.flakyQuarantined };
@@ -601,6 +700,10 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
   if (flakyQuarantined || existing?.flaky) {
     store.putChallenge(norm, 'NOTE');
     return { disposition: 'NOTE', receipt, reason: 'flaky-probe-not-reproducible' };
+  }
+  if (receipt.verdict === 'UNKNOWN') {
+    store.putChallenge(norm, 'NOTE');
+    return { disposition: 'NOTE', receipt, reason: 'verification-unknown' };
   }
   if (receipt.passed) {
     store.putChallenge(norm, 'NOTE');
