@@ -5,8 +5,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { spawn, execFile } from 'node:child_process';
-import { cleanGitEnv, computeEvidenceKey, mapLimit, normalizeChallenge, normalizeProbe, normalizeSetup, sha256 } from './schema.mjs';
+import { spawn, execFile, execFileSync } from 'node:child_process';
+import { cleanGitEnv, computeEvidenceKey, diagnosticRank, mapLimit, normalizeChallenge, normalizeProbe, normalizeSetup, sha256 } from './schema.mjs';
 
 export const FLAKY_REASON = 'Non-deterministic outcome on identical input closure';
 export const TIMEOUT_EXIT_CODE = 124;
@@ -133,6 +133,8 @@ async function dependencies(repo, sha) {
         }
         if (i < 2 && parts.length > i + 1) candidates.add(prefix + '/node_modules');
       }
+      // A tracked package.json names a package directory at any depth (pnpm, nested apps).
+      if (entry.path.endsWith('/package.json')) candidates.add(entry.path.slice(0, -'package.json'.length) + 'node_modules');
     }
     paths = [...candidates].filter(rel => !tracked.has(rel)).sort();
     dependencyPaths.set(tree, paths);
@@ -175,7 +177,40 @@ async function dependencies(repo, sha) {
     }
     roots.push([rel, stat.size, fileCount, totalSize, maxMtime, maxCtime]);
   }
-  return { roots, links, digest: roots.length ? sha256(roots) : 'none' };
+  // An install linked from a working tree is only evidence for a commit with the same lockfile.
+  const drift = [];
+  for (const [rel, home] of links.filter(([dir]) => path.basename(dir) === 'node_modules')) {
+    for (const dir of new Set(['', rel.slice(0, -'node_modules'.length)])) {
+      for (const name of LOCKFILES) {
+        const entry = tree.find(item => item.path === dir + name);
+        const file = path.join(home, dir, name);
+        const stat = entry && fs.statSync(file, { throwIfNoEntry: false });
+        if (!stat) continue;
+        const memoKey = [file, stat.mtimeMs, stat.size, entry.oid].join('\0');
+        if (!driftMemo.has(memoKey)) {
+          const host = fs.readFileSync(file);
+          const oid = crypto.createHash(entry.oid.length === 64 ? 'sha256' : 'sha1').update(`blob ${host.length}\0`).update(host).digest('hex');
+          memoSet(driftMemo, memoKey, oid !== entry.oid
+            && lockView(name, host.toString()) !== lockView(name, await git(repo, ['cat-file', 'blob', entry.oid])));
+        }
+        if (driftMemo.get(memoKey)) drift.push([rel, dir + name]);
+      }
+    }
+  }
+  return { roots, links, drift, digest: roots.length ? sha256(roots) : 'none' };
+}
+
+const LOCKFILES = ['package-lock.json', 'npm-shrinkwrap.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'bun.lockb'];
+const driftMemo = new Map();
+// What an install is a function of. For an npm lock that is its third-party entries: a version
+// bump of the repository's own packages changes the file without changing the install.
+function lockView(name, text) {
+  if (!name.endsWith('.json')) return text;
+  try {
+    const packages = JSON.parse(text).packages ?? {};
+    return JSON.stringify(Object.keys(packages).filter(key => key.includes('node_modules/') && !packages[key].link).sort()
+      .map(key => [key, packages[key].version, packages[key].resolved, packages[key].integrity]));
+  } catch { return text; }
 }
 
 const homesMemo = new Map();
@@ -189,36 +224,82 @@ async function dependencyHomes(repo) {
 }
 
 /**
- * A node_modules root is rebuilt as a real directory of links, never linked as one directory.
+ * A node_modules root is rebuilt as a private directory of links, never linked as one directory.
  * A link that leaves node_modules for the working tree (an npm/pnpm workspace package) is pointed
- * at the same path inside the clean checkout; everything else points at the host's copy. So a probe
- * can neither resolve a workspace package into the host's dirty tree, nor delete or rewrite the
- * host's packages through the directory (`npm ci` removes every entry of node_modules).
+ * at the same path inside the clean checkout; everything else points at the installed copy. So a
+ * probe can neither resolve a workspace package into a dirty tree, nor delete or rewrite installed
+ * packages through the directory (`npm ci` removes every entry of node_modules).
+ *
+ * Node resolves from a package's real path. A third-party package that requires a workspace
+ * package would therefore still find it next to its own real location, in the working tree. Such
+ * packages (and whatever requires them) get a private copy here; in a pnpm store, where that
+ * cannot be done by copying one directory, the root is refused (`err.dependencyLeak`).
  */
+const requiresMemo = new Map();
 function linkDependencyRoot(hostRoot, home, target, treeDir) {
-  // Synchronous on purpose: a few thousand symlink calls cost less than their promises would.
-  const mirror = (hostDir, outDir) => {
-    fs.mkdirSync(outDir, { recursive: true });
-    for (const ent of fs.readdirSync(hostDir, { withFileTypes: true })) {
-      const from = path.join(hostDir, ent.name);
-      const to = path.join(outDir, ent.name);
-      if (ent.isSymbolicLink()) {
-        const dest = path.resolve(hostDir, fs.readlinkSync(from));
-        const inHome = path.relative(home, dest);
-        const workspace = !inHome.startsWith('..') && !path.isAbsolute(inHome) && !inHome.split(path.sep).includes('node_modules');
-        fs.symlinkSync(workspace ? path.join(treeDir, inHome) : dest, to);
-      } else if (ent.isDirectory() && (ent.name.startsWith('@') || ent.name === '.bin')) {
-        mirror(from, to);
-      } else if (ent.name !== '.cache') {
-        fs.symlinkSync(from, to);
+  const inRepo = (dest) => {
+    const rel = path.relative(home, dest);
+    return !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.split(path.sep).includes('node_modules') ? rel : null;
+  };
+  // Every package entry of one node_modules directory, scopes flattened: [name, path, dirent].
+  const packages = dir => fs.readdirSync(dir, { withFileTypes: true }).flatMap(ent => (ent.isDirectory() && ent.name.startsWith('@')
+    ? fs.readdirSync(path.join(dir, ent.name), { withFileTypes: true }).map(sub => [`${ent.name}/${sub.name}`, path.join(dir, ent.name, sub.name), sub])
+    : [[ent.name, path.join(dir, ent.name), ent]]));
+  const entries = packages(hostRoot);
+  const links = new Map(entries.filter(([, , ent]) => ent.isSymbolicLink()).map(([name, from]) => [name, path.resolve(path.dirname(from), fs.readlinkSync(from))]));
+  const workspace = new Set([...links].filter(([, dest]) => inRepo(dest) !== null).map(([name]) => name));
+  const copied = new Set();
+  const store = path.join(hostRoot, '.pnpm');
+  for (const id of fs.existsSync(store) ? fs.readdirSync(store) : []) {
+    const dir = path.join(store, id, 'node_modules');
+    const back = fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory()
+      && packages(dir).find(([, from, ent]) => ent.isSymbolicLink() && inRepo(path.resolve(path.dirname(from), fs.readlinkSync(from))) !== null);
+    if (back) throw Object.assign(new Error(`${id} requires the workspace package ${back[0]} through the pnpm store`), { dependencyLeak: true });
+  }
+  if (workspace.size) {
+    const requires = (name, from) => {
+      if (!requiresMemo.has(from)) {
+        let names = [];
+        try {
+          const pkg = JSON.parse(fs.readFileSync(path.join(from, 'package.json'), 'utf8'));
+          names = ['dependencies', 'peerDependencies', 'optionalDependencies'].flatMap(field => Object.keys(pkg[field] ?? {}));
+        } catch { /* not a package */ }
+        memoSet(requiresMemo, from, names, 16384);
+      }
+      return requiresMemo.get(from).some(dep => workspace.has(dep) || copied.has(dep));
+    };
+    for (let grew = true; grew;) {
+      grew = false;
+      for (const [name, from, ent] of entries) {
+        if (ent.isDirectory() && !name.startsWith('.') && !copied.has(name) && requires(name, from)) grew = Boolean(copied.add(name));
       }
     }
-  };
-  mirror(hostRoot, target);
+  }
+  // The checkout sees one symlink (as it always has); what it points at is private to the probe.
+  const shadow = path.join(path.dirname(treeDir), 'deps', path.relative(treeDir, target));
+  fs.rmSync(shadow, { recursive: true, force: true });
+  fs.rmSync(target, { recursive: true, force: true });
+  for (const [name, from, ent] of entries) {
+    const to = path.join(shadow, name);
+    if (name === '.cache') continue;
+    fs.mkdirSync(path.dirname(to), { recursive: true });
+    if (links.has(name)) fs.symlinkSync(workspace.has(name) ? path.join(treeDir, inRepo(links.get(name))) : links.get(name), to);
+    else if (name === '.bin' && ent.isDirectory()) {
+      fs.mkdirSync(to);
+      for (const bin of fs.readdirSync(from)) fs.symlinkSync(fs.realpathSync(path.join(from, bin)), path.join(to, bin));
+    } else if (copied.has(name)) fs.cpSync(from, to, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
+    else fs.symlinkSync(from, to);
+  }
+  fs.mkdirSync(shadow, { recursive: true });
+  fs.mkdirSync(path.dirname(target), { recursive: true });
+  fs.symlinkSync(shadow, target, 'dir');
 }
 
-/** `refs` is a private packed-refs snapshot (see snapshotRefs): readable inside, never shared. */
-export async function materializeCommit(repo, sha, deps = null, oracle = null, refs = '') {
+/**
+ * `refs` is a private packed-refs snapshot (see snapshotRefs): readable inside, never shared.
+ * `only` projects the commit: nothing but the tracked files matching those reads is written.
+ */
+export async function materializeCommit(repo, sha, deps = null, oracle = null, refs = '', only = null) {
   repo = path.resolve(repo);
   sha = (await resolveCommit(repo, sha)).sha;
   deps ??= await dependencies(repo, sha);
@@ -241,9 +322,17 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
     if (refs) await fs.promises.writeFile(path.join(gitDir, 'packed-refs'), refs);
     await fs.promises.writeFile(path.join(gitDir, 'HEAD'), sha + '\n');
     await fs.promises.writeFile(path.join(treeDir, '.git'), 'gitdir: ' + gitDir + '\n');
-    await git(treeDir, ['read-tree', '--reset', '-u', sha]);
+    if (only) {
+      const matchers = only.map(readMatcher);
+      const files = (await listTree(repo, sha)).filter(entry => matchers.some(matches => matches(entry.path))).map(entry => entry.path);
+      await git(treeDir, ['read-tree', '--reset', sha]);
+      execFileSync('git', ['-C', treeDir, 'checkout-index', '-f', '-z', '--stdin'], { env: cleanGitEnv(), input: files.join('\0') });
+    } else {
+      await git(treeDir, ['read-tree', '--reset', '-u', sha]);
+    }
     if (oracle) await git(treeDir, ['checkout', oracle.pinnedOracleSha, '--', ...oracle.pinnedPaths]);
     for (const [rel, home] of deps.links ?? deps.roots.map(([rel]) => [rel, repo])) {
+      if (only && !fs.existsSync(path.dirname(path.join(treeDir, rel)))) continue;
       if (path.basename(rel) === 'node_modules') linkDependencyRoot(path.join(home, rel), home, path.join(treeDir, rel), treeDir);
       else await fs.promises.symlink(path.join(home, rel), path.join(treeDir, rel), 'dir');
     }
@@ -259,12 +348,31 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
  * gives a probe `git describe`, tags and branches to read, while every ref a probe deletes, moves
  * or packs is its own copy: the host's refs directory is never part of the probe's repository.
  */
-async function snapshotRefs(repo, patterns) {
+// One snapshot per (repo, commit, patterns) serves every probe of a run: the ref walk is paid once.
+const refSnapshots = new Map();
+function snapshotRefs(repo, patterns, sha) {
   if (!patterns.length) return '';
+  const key = [repo, sha, ...patterns].join('\0');
+  const hit = refSnapshots.get(key);
+  if (hit && Date.now() - hit.at < 1000) return hit.rows;
+  if (refSnapshots.size >= 64) refSnapshots.clear();
+  const rows = readRefs(repo, patterns, sha);
+  refSnapshots.set(key, { at: Date.now(), rows });
+  return rows;
+}
+async function readRefs(repo, patterns, sha) {
+  const format = '--format=%(objectname) %(refname)%(if)%(*objectname)%(then)%0a^%(*objectname)%(end)';
   const all = patterns.includes('*') || patterns.includes('refs');
-  const format = '%(objectname) %(refname)%(if)%(*objectname)%(then)%0a^%(*objectname)%(end)';
-  const rows = await git(repo, ['for-each-ref', '--format=' + format, ...(all ? [] : patterns)]);
-  return '# pack-refs with: peeled fully-peeled sorted \n' + rows;
+  // A tag belongs to a commit's past or it does not: one on a later commit is invisible to this
+  // probe and does not change its evidence. Branches are shown as they stand (opt-in).
+  const isTag = pattern => pattern.startsWith('refs/tags');
+  const tags = all ? [] : patterns.filter(isTag);
+  const rest = all ? [] : patterns.filter(pattern => !isTag(pattern));
+  const rows = [
+    tags.length ? await git(repo, ['for-each-ref', format, '--merged=' + sha, ...tags]) : '',
+    all || rest.length ? await git(repo, ['for-each-ref', format, ...rest]) : '',
+  ].join('');
+  return '# pack-refs with: peeled fully-peeled \n' + rows.split('\n').filter(Boolean).map(row => row + '\n').join('');
 }
 
 // The repo-level probe environment, declared once in <state>/config.json under `probe`.
@@ -379,7 +487,10 @@ const setupFailure = (setup, run, why) => ({ ...run, exitCode: run.exitCode || 1
  */
 async function buildSetup(ctx, index) {
   const setup = ctx.plan[index];
-  const { root, treeDir } = await materializeCommit(ctx.repo, ctx.commit.sha, ctx.deps);
+  // Declared reads are all the build may see: an input missing from them fails here, loudly,
+  // instead of being left out of the key and served stale. No reads: the whole commit, keyed whole.
+  const only = setup.reads.length ? setup.reads.map(normalizeRead) : null;
+  const { root, treeDir } = await materializeCommit(ctx.repo, ctx.commit.sha, ctx.deps, null, '', only);
   const leases = [];
   try {
     const before = await restoreSetups(ctx, treeDir, leases, index);
@@ -433,6 +544,7 @@ async function restoreSetups(ctx, treeDir, leases, upTo = ctx.plan.length) {
           const from = path.join(entry, 'out', rel);
           const to = path.join(treeDir, rel);
           await fs.promises.rm(to, { recursive: true, force: true });
+          await fs.promises.mkdir(path.dirname(to), { recursive: true });
           // Dependencies are linked (and their workspace links re-pointed at this checkout); builds are private copies.
           if (path.basename(rel) === 'node_modules') linkDependencyRoot(from, path.join(entry, 'out'), to, treeDir);
           else await fs.promises.cp(from, to, { recursive: true, verbatimSymlinks: true, mode: fs.constants.COPYFILE_FICLONE });
@@ -472,10 +584,23 @@ function witnessStream() {
   let head = Buffer.alloc(0);
   let tail = Buffer.alloc(0);
   let size = 0;
+  // The first line that states a failure, wherever in the stream it is: head and tail can miss it.
+  let partial = '';
+  let best = { rank: 0, line: '' };
+  const consider = (line) => {
+    const rank = best.rank < 2 && line.length <= 2048 ? diagnosticRank(line.trim()) : 0;
+    if (rank > best.rank) best = { rank, line: line.trim().slice(0, 500) };
+  };
   return {
+    diagnostic() { consider(partial); return best; },
     write(data) {
       const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
       size += chunk.length;
+      if (best.rank < 2) {
+        const lines = (partial + chunk.toString()).split(/\r?\n/);
+        partial = lines.pop().slice(-2048);
+        lines.forEach(consider);
+      }
       const n = Math.min(chunk.length, limit - head.length);
       if (n) head = Buffer.concat([head, chunk.subarray(0, n)]);
       if (n < chunk.length) tail = Buffer.concat([tail, chunk.subarray(n)]).subarray(-limit);
@@ -512,6 +637,7 @@ export function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) 
         stdoutDigest: digest.digest('hex'),
         stdout: stdout.text(),
         stderr: stderr.text(),
+        diagnostic: [stderr.diagnostic(), stdout.diagnostic()].sort((a, b) => b.rank - a.rank)[0].line,
       });
     };
 
@@ -607,14 +733,21 @@ export async function evaluateProbe({
   const repo = path.resolve(repoDir);
   const commit = await resolveCommit(repo, commitSha);
 
-  const deps = await dependencies(repo, commit.sha);
+  let deps = await dependencies(repo, commit.sha);
   const { pinnedPaths } = p;
   const restore = p.pinnedOracleSha && pinnedPaths.length && !allowOracleUpdate;
   const pinnedOracleSha = restore ? (await resolveCommit(repo, p.pinnedOracleSha)).sha : p.pinnedOracleSha;
   const oracle = pinnedOracleSha || pinnedPaths.length || allowOracleUpdate
     ? { pinnedOracleSha, pinnedPaths, allowOracleUpdate: Boolean(allowOracleUpdate) } : null;
   const profile = probeProfile(store);
-  const refs = await snapshotRefs(repo, p.gitRefs.length ? p.gitRefs : profile.gitRefs);
+  const refs = await snapshotRefs(repo, p.gitRefs.length ? p.gitRefs : profile.gitRefs, commit.sha);
+  // A root that a setup installs is that setup's output: the host's copy is neither linked nor evidence.
+  const owned = new Set(profile.setup.flatMap(setup => setup.outputs));
+  if (deps.roots.some(([rel]) => owned.has(rel))) {
+    const keep = ([rel]) => !owned.has(rel);
+    deps = { roots: deps.roots.filter(keep), links: deps.links.filter(keep), drift: deps.drift.filter(keep) };
+    deps.digest = deps.roots.length ? sha256(deps.roots) : 'none';
+  }
   const plan = await planSetups(repo, commit, deps, profile);
   const built = [];
   const leases = [];
@@ -667,12 +800,30 @@ export async function evaluateProbe({
     }
 
     const execution = (async () => {
-      const { treeDir, root } = await ensureCheckout();
-      const cwd = resolveInside(treeDir, p.cwd);
+      let leak = null;
+      const { treeDir, root } = await ensureCheckout().catch((err) => {
+        if (!err.dependencyLeak) throw err;
+        leak = err.message;
+        return { treeDir: os.tmpdir(), root: os.tmpdir() };
+      });
+      const cwd = leak ? treeDir : resolveInside(treeDir, p.cwd);
+      // An environment the kernel cannot vouch for is UNKNOWN: never a verdict about the commit.
+      const unknown = (why, remedy) => ({
+        exitCode: 127, spawnError: true, timedOut: false, durationMs: 0, stdoutDigest: sha256(''), stdout: '',
+        stderr: `[kernel] ${why}. Neither green nor red can be trusted. ${remedy}`,
+      });
+      const leaked = message => unknown(`dependency leak: ${message}, which resolves it outside the checkout`,
+        'A pnpm store cannot be isolated by linking: set node-linker=hoisted, or install inside the probe command.');
+      const drifted = leak ? leaked(leak) : deps.drift.length ? unknown(
+        `dependency drift: ${[...new Set(deps.drift.map(([, lock]) => lock))].join(', ')} of ${commit.sha.slice(0, 10)} differs from the install linked from the working tree`,
+        'Declare the install as a probe.setup step with outputs ["node_modules"], or install this commit\'s lockfile in the working tree.') : null;
       // A setup that fails is the commit's own build failing: the probe is red with that output.
-      const setupFailed = plan.length
-        ? await restoreSetups({ repo, commit, deps, plan, profile, fresh: freshSetup, built }, treeDir, leases) : null;
-      const run = setupFailed ?? await inProbeLane(p.exclusive, () => runShellCommand({
+      const setupFailed = plan.length && !drifted
+        ? await restoreSetups({ repo, commit, deps, plan, profile, fresh: freshSetup, built }, treeDir, leases).catch((err) => {
+          if (!err.dependencyLeak) throw err;
+          return leaked(err.message);
+        }) : null;
+      const run = drifted ?? setupFailed ?? await inProbeLane(p.exclusive, () => runShellCommand({
         command: p.command,
         cwd,
         timeoutMs: p.timeoutMs,
@@ -711,6 +862,7 @@ export async function evaluateProbe({
         stdoutDigest: run.stdoutDigest,
         stdoutPreview: preview(stdout),
         stderrPreview: preview(stderr),
+        diagnostic: passed ? '' : scrub(run.diagnostic ?? ''),
         timedOut: run.timedOut,
         verdict,
         inputClosureHash,

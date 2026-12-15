@@ -1,4 +1,5 @@
-// Season 3 · Round 1 (Fable) prototype tests: one test per v3.3 mechanism, F1..F6.
+// Season 3 prototype tests: one test per v3.3 mechanism (F1..F6), then the Round 2 mechanisms
+// merged from the cross-examination (projection, drift, streamed diagnostics, retention, wave).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -8,7 +9,9 @@ import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { openStore } from '../src/store.mjs';
 import { evictSetupCache, publishSetupEntry } from '../src/probe.mjs';
-import { buildFailureMatrix } from '../src/cluster.mjs';
+import { buildFailureMatrix, sweepCollateralFixes } from '../src/cluster.mjs';
+import { evaluateProbe } from '../src/probe.mjs';
+import { sha256 } from '../src/schema.mjs';
 import { checkWriteFences } from '../src/intent.mjs';
 import { CLI_COMMANDS, renderCommandHelp } from '../src/cli.mjs';
 
@@ -280,7 +283,8 @@ test('F3 · a probe reads tags and branches from a private snapshot and cannot c
     cli(['claim', 'add', '--id', 'C-' + id, '--probes', id]);
     return cli(['verify', '--claim', 'C-' + id]);
   };
-  assert.equal(observe('HERMETIC', 'git describe --tags').verdict, 'FAIL', 'no refs unless a probe or the profile asks');
+  assert.equal(observe('DEFAULT', 'git describe --tags').verdict, 'PASS', 'init turns on the tags of the commit\'s own history: no flag to discover');
+  assert.equal(observe('NO-BRANCH', 'git rev-parse --verify -q main').verdict, 'FAIL', 'branches stay opt-in');
   const tagged = observe('TAGS', 'git describe --tags && test "$(git cat-file -t v9)" = tag', ['--git-refs', 'refs/tags/*']);
   assert.equal(tagged.verdict, 'PASS');
   assert.equal(tagged.receipts[0].stdoutPreview, 'v9');
@@ -396,16 +400,24 @@ test('F5 · an owner fence refuses a green change that crosses it, in admit and 
   assert.equal(cli(['admit', '--claim', 'NARROW', '--base', admitted.newCandidateHead, '--commit', wide.sha], { expect: 1 }).reason, 'fence-violation');
 });
 
-test('F5 · probes that were green before the change prove nothing, and a decision with a probe binds every claim that serves it', (t) => {
+test('F5 · a change no probe can have observed is refused, a green base is only said, and a decision with a probe binds every claim that serves it', (t) => {
   const { cli, commit, base, repo } = monorepo(t);
-  cli(['fix', '--id', 'VACUOUS', '--probe', 'test -f VERSION']);
+  // The probe reads packages/ops only; the change touches VERSION: the receipts are the base's receipts.
+  cli(['fix', '--id', 'VACUOUS', '--probe', 'test -f packages/ops/check.mjs', '--reads', 'packages/ops']);
   const change = commit({ VERSION: '1\n' });
   const refused = cli(['admit', '--claim', 'VACUOUS', '--base', base, '--commit', change.sha], { expect: 1 });
   assert.equal(refused.reason, 'vacuous-claim');
+  // TDD in one commit: the suite is green before and after, but the commit adds the test and the code.
+  cli(['fix', '--id', 'TDD', '--probe', 'for f in tests/*.sh; do sh "$f" || exit 1; done']);
+  const tdd = commit({ 'tests/existing.sh': 'true\n' }, 'existing suite');
+  const feature = commit({ 'tests/new.sh': 'grep -q feature VERSION\n', VERSION: 'feature\n' }, 'test and code together', tdd.sha);
+  const together = cli(['admit', '--claim', 'TDD', '--base', tdd.sha, '--commit', feature.sha]);
+  assert.equal(together.admitted, true, 'not a refusal: the probe did read what the change touched');
+  assert.match(together.attention.join('\n'), /every probe already passed on the base/);
   let store = openStore(path.join(repo, '.warp'));
   assert.deepEqual([store.getClaim('VACUOUS').state, store.getClaim('VACUOUS').repairBudgetRemaining], ['ARMED', 1], 'no budget is spent');
   store.close();
-  const allowed = cli(['admit', '--claim', 'VACUOUS', '--base', base, '--commit', change.sha, '--allow-green-base']);
+  const allowed = cli(['admit', '--claim', 'VACUOUS', '--base', feature.sha, '--commit', commit({ VERSION: 'feature 1\n' }, 'x', feature.sha).sha, '--allow-green-base']);
   assert.equal(allowed.admitted, true);
   assert.match(allowed.attention.join('\n'), /no probe distinguishes this change from its base/);
 
@@ -428,7 +440,7 @@ test('F5 · probes that were green before the change prove nothing, and a decisi
   store.close();
 });
 
-test('F6 · the lead hands work off through dispatch; its own commits in the orchestrator checkout need --solo once several claims are in flight', (t) => {
+test('F6 · the lead hands work off through dispatch; once work is handed out, its own commits in the orchestrator checkout need --solo', (t) => {
   const { cli, run, git, write, repo } = monorepo(t);
   // One claim in flight: a small solo task is none of the kernel's business.
   cli(['fix', '--id', 'ONLY', '--probe', 'grep -q only VERSION']);
@@ -439,11 +451,23 @@ test('F6 · the lead hands work off through dispatch; its own commits in the orc
 
   cli(['fix', '--id', 'A', '--probe', 'grep -q aaa VERSION']);
   cli(['fix', '--id', 'B', '--probe', 'grep -q bbb NOTES']);
-  write('VERSION', 'only aaa\n');
+  cli(['fix', '--id', 'Z', '--probe', 'grep -q zzz VERSION']);
+  // Nothing handed out yet (the v3.2 manual flow): admitted, but the ledger and the output say who wrote it.
+  write('VERSION', 'only zzz\n');
+  git('commit', '-qam', 'lead writes claim Z itself');
+  const manual = cli(['admit', '--claim', 'Z', '--commit', 'HEAD']);
+  assert.equal(manual.admitted, true);
+  assert.match(manual.attention.join('\n'), /written in the orchestrator checkout with other claims in flight \(ledger: vendor=lead\)/);
+  let ledger = openStore(path.join(repo, '.warp'));
+  assert.equal(ledger.listChangesForClaim('Z').at(-1).vendor, 'lead', 'never recorded as a subagent');
+  ledger.close();
+  // Work is handed out: from here on the lead's own commits are refused.
+  const ticket = cli(['dispatch', '--claim', 'B']);
+  write('VERSION', 'only zzz aaa\n');
   git('commit', '-qam', 'lead hacks claim A in the orchestrator checkout');
   const refused = run(['admit', '--claim', 'A', '--commit', 'HEAD'], { expect: 1 });
   assert.match(refused.stderr, /ADMIT REFUSED \(lead-solo-commit\).*self-loop dispatch --claim A.*--solo/);
-  write('VERSION', 'only aaa dirty\n');
+  write('VERSION', 'only zzz aaa dirty\n');
   assert.match(run(['status']).stdout, /LEAD GUARD\s+: 1 uncommitted tracked edit\(s\).*VERSION/);
   git('checkout', '-q', 'VERSION');
   const solo = cli(['admit', '--claim', 'A', '--commit', 'HEAD', '--solo']);
@@ -454,7 +478,6 @@ test('F6 · the lead hands work off through dispatch; its own commits in the orc
   store.close();
 
   // The orchestrated path is the shorter one: no worktree, no SHAs, no --base.
-  const ticket = cli(['dispatch', '--claim', 'B']);
   assert.ok(ticket.worktree.startsWith(path.join(repo, '.warp/worktrees')));
   assert.match(ticket.handoff, /Spawn ONE builder subagent with cwd=.*do not open, edit or commit product files yourself/);
   assert.match(fs.readFileSync(ticket.packFile, 'utf8'), /# TASK B\nRole: builder \(for the agent this pack is handed to/);
@@ -531,4 +554,152 @@ test('F6 · dispatch tickets and worktrees are bounded by the claims still in fl
   cli(['dispatch', '--claim', 'LIVE']);
   assert.deepEqual(tickets(), ['LIVE.builder.md', 'LIVE.json']);
   assert.equal(worktrees(), 1);
+});
+
+// ───────────────────────── Round 2: merged from the cross-examination ─────────────────────────
+
+test('R2 · projection · a setup is built from exactly what it declares to read, so an under-declared input fails closed', (t) => {
+  const { cli, profile, builds } = monorepo(t, { buildEmitsTypes: true });
+  // build.sh is an input of the build that the profile forgot. Built in the whole tree, the entry
+  // would be keyed without it and served stale to every commit that edits it.
+  profile({ setup: [{ ...CONTRACTS_SETUP, reads: ['packages/contracts/src'] }] });
+  cli(['fix', '--id', 'A', '--probe', 'node packages/ops/check.mjs']);
+  const narrow = cli(['verify', '--claim', 'A']);
+  assert.equal(narrow.verdict, 'FAIL');
+  assert.match(narrow.receipts[0].stderrPreview, /\[kernel\] setup contracts failed/);
+  assert.equal(builds(), 0, 'nothing was built, nothing was published');
+  profile({ setup: [CONTRACTS_SETUP] });
+  assert.equal(cli(['verify', '--claim', 'A']).verdict, 'PASS');
+  assert.equal(builds(), 1);
+});
+
+test('R2 · dependencies · host packages are used only while they match the commit, and never lead back into the host tree', (t) => {
+  const { cli, commit, git, write, repo } = monorepo(t);
+  const lock = (version, workspace = 'packages/contracts') => JSON.stringify({ lockfileVersion: 3, packages: {
+    '': { name: 'mono' }, 'node_modules/@dk/contracts': { resolved: workspace, link: true },
+    'node_modules/tiny-dep': { version, resolved: 'https://registry.invalid/tiny-dep-' + version + '.tgz', integrity: 'sha512-' + version } } }) + '\n';
+  write('package-lock.json', lock('1.0.0'));
+  // a third-party package that requires a workspace package: from its real path, node would walk up into the host
+  write('node_modules/plugin/package.json', '{"name":"plugin","version":"1.0.0","peerDependencies":{"@dk/contracts":"*"}}');
+  write('node_modules/plugin/index.js', "module.exports = require('fs').realpathSync(require.resolve('@dk/contracts/package.json'));\n");
+  git('add', 'package-lock.json');
+  git('commit', '-q', '-m', 'lock');
+  cli(['fix', '--id', 'P', '--probe', `node -e "const p = require('plugin'); console.log(p.startsWith('${repo}/') ? 'HOST-LEAK' : 'IN-CHECKOUT')"`]);
+  assert.match(cli(['verify', '--claim', 'P']).receipts[0].stdoutPreview, /IN-CHECKOUT/);
+  assert.ok(fs.existsSync(path.join(repo, 'node_modules/plugin/index.js')), 'the host copy is untouched');
+  // The commit asks for another third-party version than the one installed: neither green nor red can be trusted.
+  const drift = cli(['verify', '--claim', 'P', '--commit', commit({ 'package-lock.json': lock('2.0.0') }).sha]);
+  assert.equal(drift.verdict, 'UNKNOWN');
+  assert.match(drift.receipts[0].stderrPreview, /dependency drift: package-lock\.json/);
+  // A lockfile change that only moves a workspace link is not drift: links are re-pointed at the checkout anyway.
+  assert.equal(cli(['verify', '--claim', 'P', '--commit', commit({ 'package-lock.json': lock('1.0.0', 'packages/contracts-next') }).sha]).verdict, 'PASS');
+});
+
+test('R2 · diagnostics · the first real diagnostic is captured while the stream flows, and a bound in a message is part of it', (t) => {
+  const { cli } = monorepo(t);
+  const flood = "printf '%010000d\\n' 0";
+  for (const id of ['ops', 'vara']) {
+    const fix = (name, probe) => cli(['fix', '--id', name + '-' + id, '--scope', 'packages/' + id, '--probe', probe]);
+    fix('MID', `${flood}; echo "src/shared.ts(7,3): error TS2339: Property 'x' does not exist"; ${flood}; false # ${id}`);
+    fix('GAP', `echo "AssertionError: max gap ${id === 'ops' ? 350 : 5000}ms exceeded" >&2; echo "    at check ($PWD/src/stream.mjs:10:1)" >&2; false`);
+    fix('DUR', `echo "Error: socket closed after ${id === 'ops' ? 1203 : 1377}ms" >&2; echo "    at read ($PWD/src/net.mjs:20:1)" >&2; false`);
+  }
+  const res = cli(['matrix', '--jobs', '4']);
+  const clusterOf = Object.fromEntries(res.clusters.flatMap((c) => c.claimIds.map((id) => [id, c.clusterId])));
+  assert.match(res.matrix['MID-ops']['P-MID-ops'].signature, /^src\/shared\.ts\(#\): error TS2339/, '20 KB of output around it, 4 KiB kept at each end');
+  assert.equal(clusterOf['MID-ops'], clusterOf['MID-vara'], 'one diagnostic at one place in shared code: one root cause');
+  assert.notEqual(clusterOf['GAP-ops'], clusterOf['GAP-vara'], '350ms and 5000ms are different requirements');
+  assert.equal(clusterOf['DUR-ops'], clusterOf['DUR-vara'], 'a measured duration is noise');
+});
+
+test('R2 · holdout and race · a holdout clusters on what it saw and publishes nothing; a probe redefined mid-sweep earns no credit', async (t) => {
+  const { repo, dir, git, base } = monorepo(t);
+  const store = openStore(path.join(dir, 'db'));
+  t.after(() => store.close());
+  const detail = 'TypeError: oracle expects the secret shape\n    at check (/tmp/x/warp-probe-aaa/tree/src/auth.js:3:9)';
+  const claims = ['a', 'b'].map((id) => {
+    store.putProbe({ id: 'H-' + id, command: 'false # ' + id, holdout: true });
+    return store.putClaim({ id, scope: ['packages/' + id], requiredProbeIds: ['H-' + id] });
+  });
+  const res = await buildFailureMatrix({ store, repoDir: repo, baseSha: base, claims, evaluateProbeFn: async () => ({ receipt: { passed: false, exitCode: 1, stderrPreview: detail } }) });
+  assert.equal(res.matrix.a['H-a'].signature, 'holdout failed');
+  assert.deepEqual(res.clusters.map((c) => c.claimIds), [['a', 'b']], 'the same hidden failure is still one root cause');
+  assert.doesNotMatch(JSON.stringify(res), /secret shape/);
+
+  store.setCandidateHead(base, null);
+  store.setVerifiedHead(base, null);
+  const open = ['x', 'y'].map((id) => {
+    store.putProbe({ id: 'R-' + id, command: 'grep -q ' + id + ' VERSION' });
+    return store.putClaim({ id, scope: [id], requiredProbeIds: ['R-' + id] });
+  });
+  await buildFailureMatrix({ store, repoDir: repo, baseSha: base, claims: open, evaluateProbeFn: evaluateProbe });
+  fs.writeFileSync(path.join(repo, 'VERSION'), 'x\n');
+  git('commit', '-qam', 'x only');
+  const head = git('rev-parse', 'HEAD');
+  store.setCandidateHead(head, base);
+  const race = await sweepCollateralFixes({ store, repoDir: repo, candidateSha: head, primaryClaimId: 'x', changeId: 'race',
+    evaluateProbeFn: async ({ probe }) => { store.putProbe({ ...probe, command: 'false' }); return { receipt: { passed: true } }; } });
+  assert.equal(race.canceledCount, 0, 'a pass observed for a definition that no longer exists cancels nothing');
+});
+
+test('R2 · retention · receipts of one head stay bounded while its evidence keys keep changing', (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-s3r2-keep-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  let store = openStore(dir);
+  store.setVerifiedHead('fixed', null);
+  store.setCandidateHead('fixed', null);
+  // a head that never moves, re-probed under 3,000 different environments (tags, dependency digests, setups)
+  for (let i = 1; i <= 3000; i++) {
+    store.mintAndStoreReceipt({ probeId: 'one', commitSha: 'fixed', exitCode: 0, evidenceKey: sha256('environment ' + i) });
+    if (i % 100 === 0) { store.close(); store = openStore(dir); }
+  }
+  assert.ok(store.listReceiptsForCommit('fixed').length < 600, 'bounded without anyone calling compact');
+  store.compact();
+  assert.ok(store.listReceiptsForCommit('fixed').length <= 4);
+  assert.ok(store.getCachedReceipt(sha256('environment 3000')), 'the newest evidence is still a cache hit');
+  store.close();
+});
+
+test('R2 · tags · a tag is part of a commit only when it is reachable from it', (t) => {
+  const { cli, commit, git, base } = monorepo(t);
+  cli(['fix', '--id', 'T', '--probe', 'git describe --tags --abbrev=0 && git tag | wc -l']);
+  const before = cli(['verify', '--claim', 'T', '--commit', base]).receipts[0];
+  assert.match(before.stdoutPreview, /^v9\n\s*1\b/);
+  git('tag', 'v10', commit({ VERSION: '1\n' }).sha);
+  const after = cli(['verify', '--claim', 'T', '--commit', base]).receipts[0];
+  assert.equal(after.evidenceKey, before.evidenceKey, 'a tag on a later commit is invisible and changes nothing');
+  git('tag', '-d', 'v9');
+  git('tag', 'v9b', base);
+  const moved = cli(['verify', '--claim', 'T', '--commit', base]).receipts[0];
+  assert.notEqual(moved.evidenceKey, before.evidenceKey, 'a reachable tag that changed is new evidence, never a stale cache hit');
+  assert.match(moved.stdoutPreview, /^v9b\n/);
+});
+
+test('R2 · wave · one file registers probes, decisions and a slice DAG, and dispatch follows the DAG', (t) => {
+  const { cli, run, dir, repo } = monorepo(t);
+  const plan = path.join(dir, 'plan.json');
+  const put = (value) => fs.writeFileSync(plan, JSON.stringify(value));
+  put({ claims: [{ id: 'A', after: ['B'], probe: 'true' }, { id: 'B', after: ['A'], probe: 'true' }] });
+  const cycle = run(['wave', '--file', plan]);
+  assert.equal(cycle.status, 1);
+  assert.match(cycle.stdout + cycle.stderr, /cycle or unknown prerequisite among A, B/);
+  put({
+    probes: [{ id: 'P-KERNEL-API', cmd: 'grep -q "k1 = 1" alphax-kernel/k1.js' }],
+    decisions: [{ id: 'D-ZERO-KERNEL', kind: 'non-goal', word: 'W-1', denyWrites: 'alphax-kernel/**', text: 'zero-kernel projection' },
+      { id: 'D-KERNEL-API', kind: 'invariant', word: 'W-2', probes: 'P-KERNEL-API', text: 'k1 stays 1' }],
+    claims: [{ id: 'WIRE', probe: 'grep -q wire VERSION' }, { id: 'OPS', after: ['WIRE'], probe: 'grep -q ops VERSION' }, { id: 'VARA', after: ['WIRE'], probe: 'grep -q vara VERSION' }],
+  });
+  assert.deepEqual(cli(['wave', '--file', plan]).levels, [['WIRE'], ['OPS', 'VARA']]);
+  const store = openStore(path.join(repo, '.warp'));
+  assert.deepEqual(store.getClaim('OPS').after, ['WIRE']);
+  assert.equal(store.getClaim('A'), null, 'the refused plan registered nothing');
+  store.close();
+  const early = cli(['dispatch', '--claim', 'OPS']);
+  assert.deepEqual([early.dispatched, early.reason, early.pending], [false, 'prerequisite-pending', ['WIRE']]);
+  const ticket = cli(['dispatch', '--claim', 'WIRE']);
+  fs.writeFileSync(path.join(ticket.worktree, 'VERSION'), 'wire\n');
+  execFileSync('git', ['commit', '-qam', 'wire'], { cwd: ticket.worktree, env });
+  assert.equal(cli(['admit', '--claim', 'WIRE']).admitted, true);
+  const next = cli(['dispatch', '--claim', 'OPS']);
+  assert.equal(fs.readFileSync(path.join(next.worktree, 'VERSION'), 'utf8'), 'wire\n', 'the downstream slice starts from the admitted contract');
 });

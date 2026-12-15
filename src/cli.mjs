@@ -65,6 +65,7 @@ const PROBE_FLAGS = {
 const CLAIM_FLAGS = {
   'id <id>': 'Claim id', 'title "<t>"': 'One-line statement of the behavior', 'scope <f,..>': 'Files/dirs the work is expected in (context cone; not a fence)',
   'write-scope <f,..>': 'Strict allow-list: a change writing outside it is refused at admit',
+  'after <id,..>': 'Claims this one builds on: dispatch waits until they are admitted',
   'decisions <D,..>': 'Decision cards served; their probes become obligations of this claim', 'risk <0..1>': 'Declared risk (routes T0/T1/T2)',
   'allow-oracle-update': 'The change may edit pinned oracle files', 'allow-amend': 'Re-open a LANDED / QUARANTINE / RETIRED claim',
 };
@@ -82,6 +83,8 @@ export const CLI_COMMANDS = [
       'scope <f,..>': 'Where the card applies (default *)', 'probes <P,..>': 'Probes that check it; inherited by every claim that serves it',
       'deny-writes <glob,..>': 'Write fence: no admitted change may touch these paths while the card is live', 'supersedes <D>': 'Retire an earlier card' } },
   { cmd: 'matrix', usage: 'self-loop matrix [--base <sha>] [--json]', summary: 'Run Failure Matrix: moot fixed bugs & cluster root causes', flags: { 'base <sha>': 'Commit to observe (default: candidate head)', 'jobs <n>': 'Parallel probes' } },
+  { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), claims (fix flags + after), probe profile',
+    flags: { 'file <plan.json>': '{ "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "claims": [{id, title, probe, after, writeScope, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
     flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget' } },
   { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack (hides holdouts)',
@@ -321,10 +324,17 @@ function reapTickets(store, repoDir, stateDir) {
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json')) : []) {
     let ticket = null;
     try { ticket = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { /* unreadable: remove */ }
-    if (ticket && ['OPEN', 'ARMED', 'RACING', 'REPAIR'].includes(store.getClaim(ticket.claimId)?.state)) continue;
+    if ((ticket?.wave ?? [ticket?.claimId]).some((id) => ['OPEN', 'ARMED', 'RACING', 'REPAIR'].includes(store.getClaim(id)?.state))) continue;
     if (ticket?.wtDir) createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).release(ticket);
     for (const file of [path.join(dir, name), ticket?.packFile]) if (file) fs.rmSync(file, { force: true });
   }
+}
+
+/** Coordinated mode: the lead has handed work out (a dispatch ticket or a wave is live). Latched by its own commands, not guessed. */
+function coordinated(store, repoDir, stateDir) {
+  reapTickets(store, repoDir, stateDir);
+  const dir = path.join(stateDir, 'dispatch');
+  return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => name.endsWith('.json'));
 }
 
 /** Tracked files edited in the orchestrator's own checkout while more than one claim is in flight. */
@@ -791,7 +801,8 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cmd === 'init') {
       const cfgPath = path.join(stateDir, 'config.json');
       const models = cfg.models ?? detectDefaultModelPool();
-      const written = { models, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6) };
+      // Tags of the commit's own history are visible to probes of a repository set up here (git describe).
+      const written = { ...cfg, models, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6), probe: { gitRefs: ['refs/tags/*'], ...cfg.probe } };
       fs.writeFileSync(cfgPath, JSON.stringify(written, null, 2) + '\n', 'utf8');
       try {
         const head = gitSha(repoDir, 'HEAD');
@@ -918,6 +929,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           requiredProbeIds,
           scope,
           writeScope: flags['write-scope'] ? String(flags['write-scope']).split(',') : [],
+          after: flags.after ? String(flags.after).split(',') : [],
           risk: flags.risk ? Number(flags.risk) : 0.2,
           allowOracleUpdate: Boolean(flags['allow-oracle-update']),
         }, { allowAmend });
@@ -978,13 +990,53 @@ export async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
 
+    if (cmd === 'wave') {
+      const plan = JSON.parse(fs.readFileSync(path.resolve(String(flags.file)), 'utf8'));
+      const claims = plan.claims ?? [];
+      // Levels of the slice DAG. A cycle or an unknown prerequisite is refused before anything is registered.
+      const left = new Map(claims.map((c) => [c.id, c.after ?? []]));
+      if (left.size !== claims.length) throw new Error('wave: duplicate claim id');
+      const levels = [];
+      while (left.size) {
+        const ready = [...left].filter(([, after]) => after.every((id) => !left.has(id) && (claims.some((c) => c.id === id) || store.getClaim(id)))).map(([id]) => id);
+        if (!ready.length) throw new Error(`wave: cycle or unknown prerequisite among ${[...left.keys()].join(', ')}`);
+        ready.forEach((id) => left.delete(id));
+        levels.push(ready);
+      }
+      const kebab = (key) => key.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
+      const argv = (entry) => Object.entries(entry).flatMap(([key, value]) => (value === false || (Array.isArray(value) && !value.length) ? []
+        : value === true ? ['--' + kebab(key)] : ['--' + kebab(key), Array.isArray(value) ? value.join(',') : String(value)]));
+      if (plan.probe) fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ ...cfg, probe: { ...cfg.probe, ...plan.probe } }, null, 2) + '\n');
+      const say = console.log;
+      console.log = () => {};
+      try {
+        // Every entry is the flags of the command it stands for: a probe is `probe add`, a decision is `intent add`, a claim is `fix`.
+        for (const p of plan.probes ?? []) if (await runCli(['probe', 'add', '--repo', repoDir, '--state', stateDir, ...argv(p)]) !== 0) throw new Error(`wave: probe ${p.id} was refused`);
+        for (const d of plan.decisions ?? []) if (await runCli(['intent', 'add', '--repo', repoDir, '--state', stateDir, ...argv(d)]) !== 0) throw new Error(`wave: decision ${d.id} was refused`);
+        for (const c of claims) if (await runCli(['fix', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: claim ${c.id} was refused`);
+      } finally { console.log = say; }
+      fs.mkdirSync(path.join(stateDir, 'dispatch'), { recursive: true });
+      fs.writeFileSync(path.join(stateDir, 'dispatch', 'wave.json'), JSON.stringify({ wave: claims.map((c) => c.id) }));
+      const out = { levels, next: levels[0].map((id) => `self-loop dispatch --claim ${id}`) };
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`WAVE: ${claims.length} claim(s) in ${levels.length} level(s)`,
+        ...levels.map((ids, i) => `  ${i + 1}. ${ids.join(' | ')}`), ...out.next.map((line) => `  next: ${line}`)].join('\n'));
+      return 0;
+    }
+
     if (cmd === 'dispatch') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
       const role = flags.role ?? 'builder';
       reapTickets(store, repoDir, stateDir);
+      const pending = (claim.after ?? []).filter((id) => !['PROVEN', 'LANDED', 'MOOT'].includes(store.getClaim(id)?.state));
+      if (pending.length) {
+        const hint = `${claim.id} builds on ${pending.join(', ')}, which ${pending.length > 1 ? 'are' : 'is'} not admitted yet. Dispatch ${pending.join(', ')} first.`;
+        console.log(flags.json ? JSON.stringify({ dispatched: false, reason: 'prerequisite-pending', pending, hint }, null, 2) : `DISPATCH REFUSED (prerequisite-pending): ${hint}`);
+        return 1;
+      }
       const front = store.getFrontier();
       const baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
+      const green = role === 'builder' && (await probeMod.evaluateClaimProbes({ store, repoDir, commitSha: baseSha, claim, includeHoldout: false })).verdict === 'PASS';
       const wt = createWorktreePool(repoDir, path.join(stateDir, 'worktrees')).acquire(claim.id, baseSha);
       const pack = packMod.compileContextPack({ store, repoDir, claim, role, baseSha, tokenBudget: flags.budget ? Number(flags.budget) : 3000 });
       const packFile = ticketFile(stateDir, claim.id).replace(/\.json$/, `.${role}.md`);
@@ -999,8 +1051,10 @@ export async function runCli(argv = process.argv.slice(2)) {
         claimId: claim.id, role, worktree: wt.wtDir, baseSha, packFile,
         handoff: `Spawn ONE ${role} subagent with cwd=${wt.wtDir} and this whole prompt: "Read ${packFile} and do exactly what it says, inside this directory only." `
           + `When it returns, run: self-loop admit --claim ${claim.id}   (do not open, edit or commit product files yourself)`,
+        attention: green ? [`every visible probe of ${claim.id} already passes on ${baseSha.slice(0, 10)}: the builder has no red target (self-loop matrix would mark it MOOT)`] : [],
       };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : `DISPATCHED ${claim.id}\n  worktree: ${out.worktree}\n  pack    : ${packFile} (${pack.totalEstimatedTokens} tokens)\n  ${out.handoff}`);
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`DISPATCHED ${claim.id}`, `  worktree: ${out.worktree}`, `  pack    : ${packFile} (${pack.totalEstimatedTokens} tokens)`, `  ${out.handoff}`,
+        ...out.attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
       return 0;
     }
 
@@ -1076,10 +1130,10 @@ export async function runCli(argv = process.argv.slice(2)) {
       // it is the lead doing the builders' work in the shared tree, and it has to say so.
       const onLeadHead = headSha !== baseSha
         && spawnSync('git', ['merge-base', '--is-ancestor', headSha, 'HEAD'], { cwd: repoDir, env: cleanGitEnv() }).status === 0;
-      if (onLeadHead && !flags.solo && store.listClaims({ states: UNFINISHED }).length >= 2) {
+      if (onLeadHead && !flags.solo && coordinated(store, repoDir, stateDir)) {
         return refuse('lead-solo-commit', {
           commit: headSha,
-          hint: `${headSha.slice(0, 10)} was committed in the orchestrator checkout while several claims are in flight. `
+          hint: `${headSha.slice(0, 10)} was committed in the orchestrator checkout while work is handed out to builders. `
             + `Hand the claim to a builder (self-loop dispatch --claim ${claim.id}), or own it explicitly with --solo.`,
         });
       }
@@ -1109,13 +1163,22 @@ export async function runCli(argv = process.argv.slice(2)) {
       }
 
       // RED first, mechanically: probes that were all green before the change say nothing about it.
-      if (!flags['allow-green-base'] && headSha !== baseSha && (await verify(baseSha)).verdict === 'PASS') {
-        store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'vacuous' });
-        return refuse('vacuous-claim', {
-          base: baseSha,
-          hint: `every probe of ${claim.id} already passes on its base ${baseSha.slice(0, 10)}, so none of them observes this change. `
-            + 'Register a probe that is RED on the base, or pass --allow-green-base for a behavior-preserving change.',
-        });
+      // Certain: the receipts for this commit ARE the receipts of its base (same evidence keys), so
+      // nothing any probe reads was changed. Uncertain: green before and after with different
+      // evidence (a new test added with its code, a refactor) is said, not refused.
+      let greenBase = false;
+      if (!flags['allow-green-base'] && headSha !== baseSha) {
+        const before = await verify(baseSha);
+        const keys = (res) => res.receipts.map((r) => r.evidenceKey).sort().join();
+        greenBase = before.verdict === 'PASS';
+        if (greenBase && keys(before) === keys(ev)) {
+          store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'vacuous' });
+          return refuse('vacuous-claim', {
+            base: baseSha,
+            hint: `no probe of ${claim.id} reads anything this change touches: its receipts are the receipts of the base ${baseSha.slice(0, 10)}. `
+              + 'Widen the probe reads, register a probe that observes the change, or pass --allow-green-base.',
+          });
+        }
       }
       const diff = inspectCommitDiff(repoDir, baseSha, headSha);
       const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
@@ -1131,7 +1194,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         publicSymbolsDelta: diff.publicSymbolsDelta,
         reads: flags.reads ? String(flags.reads).split(',') : (claim.scope.length ? claim.scope : diff.writes),
         writes: diff.writes,
-        vendor: flags.vendor ?? (flags.solo ? 'lead' : 'subagent'),
+        vendor: flags.vendor ?? (flags.solo || onLeadHead ? 'lead' : 'subagent'),
         model: flags.model ?? 'default',
         tokensUsed: measuredTokens,
       });
@@ -1190,7 +1253,9 @@ export async function runCli(argv = process.argv.slice(2)) {
         if (['invariant', 'non-goal'].includes(d.kind) && !d.probeIds.length && !(d.denyWrites ?? []).length) attention.push(`decision ${d.id} (${d.kind}) is prose only: no probe and no fence checks it`);
       }
       if (flags['allow-green-base']) attention.push('--allow-green-base: no probe distinguishes this change from its base');
+      if (greenBase) attention.push('every probe already passed on the base: nothing was red before this change');
       if (flags.solo) attention.push('solo: written by the lead in the orchestrator checkout');
+      else if (onLeadHead && store.listClaims({ states: UNFINISHED }).length >= 2) attention.push('written in the orchestrator checkout with other claims in flight (ledger: vendor=lead); hand work out with self-loop dispatch');
       const dirty = leadEdits(store, repoDir);
       if (dirty.length) attention.push(`orchestrator checkout has ${dirty.length} uncommitted tracked edit(s): ${dirty.slice(0, 5).join(', ')}`);
       const out = { admitted: true, changeId: change.id, newCandidateHead: adm.newCandidateHead, zeroRetest: adm.zeroRetest, collateralSaved: sweep.satisfiedClaimIds,

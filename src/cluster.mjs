@@ -1,14 +1,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { mapLimit, scopesIntersect, sha256 } from './schema.mjs';
+import { DIAGNOSTICS, NOISE, mapLimit, scopesIntersect, sha256 } from './schema.mjs';
 
-// What a package manager or script runner prints around a failure. Never the failure itself.
-const NOISE = /^(?:(?:added|removed|changed|audited) \d+ packages?\b|up to date\b|found \d+ vulnerabilit|\d+ packages? are looking for funding|run `npm fund`|npm (?:warn|notice|info|http|error|ERR!)|> \S|\$ \S|yarn (?:run|install)\b|Done in \d|Progress: |Lockfile is up to date|\[kernel\] |\[setup std(?:out|err)\]|node:internal\/\S+:\d+$|\^+$|Node\.js v\d|triggerUncaughtException\()/i;
-// A line that states a failure, strongest reading first: an error class or compiler code, then any mention.
-const DIAGNOSTICS = [
-  /^(?:Uncaught )?(?:\w+\.)*\w*(?:Error|Exception)\b(?: \[\w+\])?:|\berror TS\d+|: error\b|^(?:FAIL|not ok|panic)\b|^thread '.*' panicked/,
-  /\b\w*(?:Error|Exception)\b|\berror\b|\bFAIL(?:ED|URE)?\b|\bnot ok\b|\bpanic(?:ked)?\b|\bassert/i,
-];
+const hidden = new WeakMap(); // a holdout's real signature: clustered on, never published
 const FRAME = /^at\s|^File "/;
 
 function normalize(text) {
@@ -18,7 +12,10 @@ function normalize(text) {
     .replace(/(?:file:\/\/)?\/(?:private\/)?tmp\/[^/ \n]+\//g, '<tmp>/')
     .replace(/:\d+(?::\d+)?\b/g, ':#')
     .replace(/\(\d+,\d+\)/g, '(#)')
-    .replace(/\b(?:0x[\da-f]+|\d+(?:\.\d+)?m?s)\b/gi, '#')
+    // An elapsed time is noise ("after 1203ms", "(12 ms)"); a bound is meaning ("max gap 350ms"): keep it.
+    .replace(/\b0x[\da-f]+\b/gi, '#')
+    .replace(/\b(in|after|took|elapsed)\s+\d+(?:\.\d+)?\s?m?s\b/gi, '$1 #')
+    .replace(/\(\d+(?:\.\d+)?\s?m?s\)/g, '(#)')
     .replace(/\s+/g, ' ');
 }
 
@@ -34,7 +31,8 @@ function errorSignature(receipt, readWitness = () => null) {
     : [receipt.stderrPreview ?? '', receipt.stdoutPreview ?? ''];
   const lines = streams.flatMap(stream => stream.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).map(line => line.trim()))
     .filter(line => line && !NOISE.test(line));
-  const said = lines.filter(line => !FRAME.test(line));
+  // The streamed diagnostic covers what the 4 KiB head and tail of a witness left out.
+  const said = [...lines.filter(line => !FRAME.test(line)), ...(receipt.diagnostic ? [receipt.diagnostic] : [])];
   const error = DIAGNOSTICS.map(pattern => said.find(line => pattern.test(line))).find(Boolean) ?? said.at(-1);
   const frame = lines.find(line => FRAME.test(line));
   return normalize([error, frame].filter(Boolean).join(' ')) || receipt.stdoutDigest || 'exit ' + receipt.exitCode;
@@ -83,6 +81,10 @@ async function evaluateRows({ store, repoDir, commitSha, claims, evaluateProbeFn
     cell.unknown = receipt.verdict === 'UNKNOWN' || receipt.timedOut === true;
     if (!cell.passed) {
       cell.signature = cell.unknown ? 'unknown' : errorSignature(receipt, readWitness);
+      if (probe.holdout && !cell.unknown) {
+        hidden.set(cell, cell.signature);
+        cell.signature = 'holdout failed';
+      }
       if (!probe.holdout) {
         cell.lastFailureSummary = receipt.stderrPreview || receipt.stdoutPreview || null;
         cell.lastWitnessPath = receipt.witnessPath ?? null;
@@ -91,6 +93,8 @@ async function evaluateRows({ store, repoDir, commitSha, claims, evaluateProbeFn
   });
   return rows;
 }
+
+const probeDefinitions = (store, claims) => sha256([...claims].flatMap(claim => claim.requiredProbeIds.map(id => store.getProbe(id))));
 
 export async function checkClaimSatisfied({ store, repoDir, candidateSha, claim, evaluateProbeFn, jobs = 1 }) {
   if (!claim.requiredProbeIds?.length || claim.requiredProbeIds.some(id => !store.getProbe(id))) return false;
@@ -109,6 +113,7 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
     if (!claim) throw new Error('Unknown claim: ' + id);
     snapshots.set(id, claim);
   }
+  const definitions = probeDefinitions(store, snapshots.values());
   const evaluated = await evaluateRows({ store, repoDir, commitSha, claims: snapshots.values(), evaluateProbeFn, jobs });
   for (const claim of snapshots.values()) {
     const row = evaluated.get(claim.id);
@@ -124,8 +129,10 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
       unknownClaimIds.push(claim.id);
       continue;
     }
-    const normalizedFailures = failures.map(([pid, cell]) =>
-      (anchored(cell.signature) ? { signature: cell.signature } : { probeId: pid, signature: cell.signature }));
+    const normalizedFailures = failures.map(([pid, cell]) => {
+      const signature = hidden.get(cell) ?? cell.signature;
+      return anchored(signature) ? { signature } : { probeId: pid, signature };
+    });
     const uniqueFailures = [...new Map(normalizedFailures.map(f => [JSON.stringify(f), f])).values()]
       .sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)));
     const signature = sha256({ failures: uniqueFailures });
@@ -145,6 +152,7 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
         throw new Error('Claim changed during failure matrix evaluation: ' + id);
       }
     }
+    if (probeDefinitions(store, snapshots.values()) !== definitions) throw new Error('Probe changed during failure matrix evaluation');
     const { candidateHead, verifiedHead } = store.getFrontier();
     const provisionalAt = candidateHead && verifiedHead && candidateHead !== verifiedHead ? commitSha : null;
     for (const id of alreadySatisfiedClaimIds) store.transitionClaim(id, 'MOOT', { rootCauseCluster: null, provisionalAt });
@@ -178,6 +186,7 @@ export async function sweepCollateralFixes({
   const siblings = store.listClaims(sameClusterOnly ? { cluster: primary?.rootCauseCluster } : {})
     .filter(c => eligible(c) && (!sameClusterOnly || priority(c) === 0))
     .sort((a, b) => priority(a) - priority(b));
+  const definitions = probeDefinitions(store, siblings);
   const rows = await evaluateRows({ store, repoDir, commitSha: candidateSha, claims: siblings, evaluateProbeFn, jobs });
   const satisfiedClaimIds = [];
   for (const sibling of siblings) {
@@ -185,6 +194,8 @@ export async function sweepCollateralFixes({
     if (!row.size || [...row.values()].some(cell => !cell.passed)) continue;
     store.tx(() => {
       const current = store.getClaim(sibling.id);
+      // What was observed must still be what is owed: no credit across a redefined probe.
+      if (probeDefinitions(store, siblings) !== definitions) return;
       if (!eligible(current) || current.allowOracleUpdate !== sibling.allowOracleUpdate
           || !current.requiredProbeIds.length || !current.requiredProbeIds.every(id => row.has(id))) return;
       store.transitionClaim(current.id, 'PROVEN', { provisionalAt: candidateSha });

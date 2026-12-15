@@ -615,8 +615,10 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
 
   function mintAndStoreReceipt(input) {
     const r = normalizeReceipt(input, KERNEL_MINT);
-    db.prepare('INSERT INTO receipts (id, evidence_key, commit_sha, probe_id, passed, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET passed=excluded.passed, json=excluded.json')
+    const { lastInsertRowid } = db.prepare('INSERT INTO receipts (id, evidence_key, commit_sha, probe_id, passed, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET passed=excluded.passed, json=excluded.json')
       .run(r.id, r.evidenceKey, r.commitSha, r.probeId, r.passed ? 1 : 0, JSON.stringify(r));
+    // Short-lived handles (one CLI call each) never reach the per-handle write count: go by row id too.
+    if (Number(lastInsertRowid) % COMPACT_EVERY_WRITES === 0) compactDue = fullPassDue = true;
     noteWrite();
     return r;
   }
@@ -1066,12 +1068,17 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
         `, HISTORY_WINDOW, ...ACTIVE_STATES);
         stats.receipts = deleted(`
           DELETE FROM receipts
-          WHERE commit_sha NOT IN (?, ?)
+          WHERE (commit_sha NOT IN (?, ?)
             AND commit_sha NOT IN (
               SELECT ch.head_commit FROM changes ch JOIN claims cl ON cl.id = ch.claim_id WHERE cl.state IN (${marks(ACTIVE_STATES)}))
             AND rowid NOT IN (
               SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY probe_id ORDER BY rowid DESC) AS nth FROM receipts)
-              WHERE nth <= ?)
+              WHERE nth <= ?))
+            -- A head that does not move still gets new evidence keys (refs, setups, forced runs):
+            -- keep the newest few per (commit, probe), on the heads too.
+            OR rowid IN (
+              SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY commit_sha, probe_id ORDER BY rowid DESC) AS nth FROM receipts)
+              WHERE nth > 4)
         `, ...heads, ...ACTIVE_STATES, Math.max(1, Math.floor(maxReceiptsPerProbe)));
         // A memo answers one (claim, base, probes) question; only claims still being worked on ask again.
         stats.proberMemos = deleted(`

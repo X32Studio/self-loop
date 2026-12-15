@@ -16,7 +16,7 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
 ## 2. Generated Module Surface (`self-loop docs --sync` · 0-Byte Drift Gate)
 
 <!-- warp:module-contracts -->
-- `src/schema.mjs` (L0): `CHANGE_STRATEGIES`, `CLAIM_STATES`, `DECISION_KINDS`, `DECISION_STATUSES`, `DECISION_TIERS`, `KERNEL_MINT`, `PROBE_SURFACES`, `PROBE_VERDICTS`, `canonicalJson`, `cleanGitEnv`, `computeEvidenceKey`, `computeIssueKey`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `scopeCovers`, `scopesIntersect`, `sha256`
+- `src/schema.mjs` (L0): `CHANGE_STRATEGIES`, `CLAIM_STATES`, `DECISION_KINDS`, `DECISION_STATUSES`, `DECISION_TIERS`, `DIAGNOSTICS`, `KERNEL_MINT`, `NOISE`, `PROBE_SURFACES`, `PROBE_VERDICTS`, `canonicalJson`, `cleanGitEnv`, `computeEvidenceKey`, `computeIssueKey`, `diagnosticRank`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `scopeCovers`, `scopesIntersect`, `sha256`
 - `src/store.mjs` (L0): `openStore`
 - `src/debt.mjs` (L1): `PONYTAIL_LADDER_PROMPT`, `countManifestDependencyDelta`, `harvestShortcuts`
 - `src/graph.mjs` (L1): `SELF_LOOP_LAYERS`, `checkLayerViolations`, `computeInputClosureHash`, `dependencyCone`, `detectGitRenames`, `diffArchitectureRatchet`, `extractContractSurface`, `findStronglyConnectedComponents`, `scanCommitGraph`, `scanModuleGraph`
@@ -42,6 +42,7 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout]` — Register an executable probe
 - `self-loop intent [add|show] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>]` — Record authentic Owner decision cards & render NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
+- `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), claims (fix flags + after), probe profile
 - `self-loop dispatch --claim <id> [--role builder|prober]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
 - `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack (hides holdouts)
 - `self-loop selfcheck --claim <id> [--manifest <path>]` — Run visible probes on the current worktree via private Git index

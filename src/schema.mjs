@@ -234,6 +234,7 @@ export function normalizeClaim(input) {
     requiredProbeIds: cleanArray(input.requiredProbeIds),
     scope: cleanArray(input.scope),
     writeScope: cleanArray(input.writeScope),
+    after: cleanArray(input.after),
     risk,
     declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
     lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,
@@ -280,6 +281,19 @@ export function normalizeChange(input) {
   };
 }
 
+// What a package manager or script runner prints around a failure. Never the failure itself.
+export const NOISE = /^(?:(?:added|removed|changed|audited) \d+ packages?\b|up to date\b|found \d+ vulnerabilit|\d+ packages? are looking for funding|run `npm fund`|npm (?:warn|notice|info|http|error|ERR!)|> \S|\$ \S|yarn (?:run|install)\b|Done in \d|Progress: |Lockfile is up to date|\[kernel\] |\[setup std(?:out|err)\]|node:internal\/\S+:\d+$|\^+$|Node\.js v\d|triggerUncaughtException\()/i;
+// A line that states a failure, strongest reading first: an error class or compiler code, then any mention.
+export const DIAGNOSTICS = [
+  /^(?:Uncaught )?(?:\w+\.)*\w*(?:Error|Exception)\b(?: \[\w+\])?:|\berror TS\d+|: error\b|^(?:FAIL|not ok|panic)\b|^thread '.*' panicked/,
+  /\b\w*(?:Error|Exception)\b|\berror\b|\bFAIL(?:ED|URE)?\b|\bnot ok\b|\bpanic(?:ked)?\b|\bassert/i,
+];
+/** 2: states a failure, 1: mentions one, 0: neither (or runner noise). */
+export function diagnosticRank(line) {
+  if (!line || NOISE.test(line)) return 0;
+  return DIAGNOSTICS[0].test(line) ? 2 : DIAGNOSTICS[1].test(line) ? 1 : 0;
+}
+
 export function normalizeReceipt(input, mintToken) {
   if (mintToken !== KERNEL_MINT) {
     throw new Error('Security invariant violation: only the deterministic Kernel may mint Receipt objects');
@@ -307,6 +321,7 @@ export function normalizeReceipt(input, mintToken) {
     stdoutDigest: input.stdoutDigest ? String(input.stdoutDigest) : sha256(''),
     stdoutPreview: typeof input.stdoutPreview === 'string' ? input.stdoutPreview.slice(0, 500) : '',
     stderrPreview: typeof input.stderrPreview === 'string' ? input.stderrPreview.slice(0, 500) : '',
+    diagnostic: typeof input.diagnostic === 'string' ? input.diagnostic.slice(0, 500) : '',
     inputClosureHash: assertNonEmpty(input.inputClosureHash ?? 'untracked', 'receipt.inputClosureHash'),
     envHash: input.envHash ? String(input.envHash).trim() : 'default',
     witnessPath: input.witnessPath ? String(input.witnessPath).trim() : null,
