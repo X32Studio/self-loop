@@ -2,14 +2,14 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { sha256 } from './schema.mjs';
+import { cleanGitEnv, sha256 } from './schema.mjs';
 import { PONYTAIL_LADDER_PROMPT, countManifestDependencyDelta } from './debt.mjs';
 import { SELFCHECK_MANIFEST_FILENAME, writeSelfcheckManifest } from './pack.mjs';
 
 const DEFAULT_AGENT_TIMEOUT_MS = 900_000;
 
 function gitRaw(cwd, args) {
-  return execFileSync('git', args, { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024 });
+  return execFileSync('git', args, { cwd, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024 });
 }
 
 function git(cwd, args) {
@@ -72,7 +72,7 @@ export function inspectCommitDiff(repoDir, baseCommit, headCommit) {
 
 function isTracked(cwd, commit, file) {
   try {
-    execFileSync('git', ['cat-file', '-e', `${commit}:${file}`], { cwd, stdio: 'ignore' });
+    git(cwd, ['cat-file', '-e', `${commit}:${file}`]);
     return true;
   } catch {
     return false;
@@ -96,11 +96,7 @@ export function createWorktreePool(repoDir, workRoot) {
     const status = git(wt.wtDir, ['status', '--porcelain']);
     if (status) {
       git(wt.wtDir, ['add', '-A']);
-      execFileSync(
-        'git',
-        ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', 'commit', '-m', commitMessage],
-        { cwd: wt.wtDir, stdio: ['ignore', 'pipe', 'pipe'] }
-      );
+      git(wt.wtDir, ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', 'commit', '-m', commitMessage]);
     }
     const headCommit = git(wt.wtDir, ['rev-parse', 'HEAD']);
     if (headCommit === wt.baseSha) {
@@ -174,7 +170,7 @@ function runShellProcess(cmd, args, { cwd, input, timeoutMs = DEFAULT_AGENT_TIME
     const started = Date.now();
     const child = spawn(cmd, args, {
       cwd,
-      env: { ...process.env, ...env },
+      env: cleanGitEnv(env),
       stdio: ['pipe', 'pipe', 'pipe'],
       detached: true,
     });
@@ -292,11 +288,20 @@ export function parseAgentOutput(stdout) {
     }
   }
 
-  // codex: {"type":"turn.completed","usage":{input_tokens (cached included), cached_input_tokens, output_tokens}}
+  // Prefer complete turns over message events. Keep the latest usage snapshot per stable id.
   if (tokensUsed === null) {
-    const turns = docs.filter((doc) => doc.type === 'turn.completed' && doc.usage && typeof doc.usage === 'object');
-    tokensUsed = sumTokens(turns.flatMap((turn) => [turn.usage.input_tokens, turn.usage.output_tokens]));
-    cacheHitTokens = sumTokens(turns.map((turn) => turn.usage.cached_input_tokens));
+    const turns = docs.filter(doc => doc.type === 'turn.completed' && doc.usage);
+    const usage = new Map();
+    for (const doc of turns.length ? turns : docs) {
+      const u = doc.message?.usage ?? doc.usage;
+      if (!u || typeof u !== 'object') continue;
+      const id = doc.turn_id ?? doc.message?.id ?? doc.request_id ?? doc.id;
+      usage.set(id ?? doc, u); // Anonymous events are independent observations.
+    }
+    const rows = [...usage.values()];
+    // Codex includes cached tokens in input_tokens. Claude reports cache reads and writes separately.
+    tokensUsed = sumTokens(rows.flatMap(u => [u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens]));
+    cacheHitTokens = sumTokens(rows.map(u => u.cached_input_tokens ?? u.cache_read_input_tokens));
   }
   if (text === null) {
     const messages = docs.filter((doc) => doc.type === 'item.completed' && doc.item?.type === 'agent_message' && typeof doc.item.text === 'string');
@@ -434,7 +439,7 @@ export function createAgentRunner(config = {}) {
 
     const snapDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-blind-prober-'));
     try {
-      execFileSync('sh', ['-c', 'git archive "$1" | tar -x -C "$2"', 'sh', baseSha, snapDir], { cwd: repoDir });
+      execFileSync('sh', ['-c', 'git archive "$1" | tar -x -C "$2"', 'sh', baseSha, snapDir], { cwd: repoDir, env: cleanGitEnv() });
       const proberPrompt = [
         contextPack.stablePrefix,
         '---',

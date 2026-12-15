@@ -1,9 +1,11 @@
 import { execFileSync } from 'node:child_process';
+import { cleanGitEnv, scopesIntersect, sha256 } from './schema.mjs';
+import { certifyStanding } from './probe.mjs';
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
-  const writes = new Set(trunkChanges.flatMap(change => change.writes ?? []));
+  const writes = trunkChanges.flatMap(change => change.writes ?? []);
   const contracts = new Map(trunkChanges.flatMap(change => Object.entries(change.contractHashes ?? {})));
-  const intersect = keys => [...new Set(keys)].filter(key => writes.has(key)).sort();
+  const intersect = keys => [...new Set(keys)].filter(key => scopesIntersect(key, writes)).sort();
   const readConflicts = intersect(candidateChange.reads);
   const writeConflicts = intersect(candidateChange.writes);
   const contractConflicts = Object.entries(candidateChange.contractHashes ?? {})
@@ -19,13 +21,9 @@ const KERNEL_IDENTITY = {
   GIT_COMMITTER_NAME: 'Warp Kernel',
   GIT_COMMITTER_EMAIL: 'warp@local',
 };
-// Set by a hook or a wrapping git command; any of them would point these calls at another repository.
-const LEAKY_ENV = ['GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_PREFIX', 'GIT_COMMON_DIR', 'GIT_NAMESPACE',
-  'GIT_OBJECT_DIRECTORY', 'GIT_ALTERNATE_OBJECT_DIRECTORIES'];
 
 function git(repoDir, args, extraEnv = {}) {
-  const env = { ...KERNEL_IDENTITY, ...process.env, ...extraEnv };
-  for (const key of LEAKY_ENV) delete env[key];
+  const env = cleanGitEnv({ ...KERNEL_IDENTITY, ...extraEnv });
   return execFileSync('git', ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', ...args],
     { cwd: repoDir, env, encoding: 'utf8', stdio: 'pipe' }).trim();
 }
@@ -99,9 +97,11 @@ function integrate(repoDir, base, changes) {
  * on any real merge) says the merged tree was never observed.
  */
 export async function admitToCandidateTrain({
-  store, repoDir, change, trunkChanges = [], verifyRebasedFn, alwaysVerifyMerge = false, recordJournal = false,
+  store, repoDir, change, trunkChanges = [], verifyRebasedFn, alwaysVerifyMerge = false, onAdmitTx, recordJournal = Boolean(onAdmitTx),
 }) {
   const reject = reason => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason });
+  const blocked = () => ['QUARANTINE', 'RETIRED'].includes(store.getClaim(change.claimId)?.state);
+  if (blocked()) return reject('claim-ineligible');
   const occ = checkOccCompatibility({ trunkChanges, candidateChange: change });
   const { candidateHead } = store.getFrontier();
   const { baseSha, headSha } = resolveChange(repoDir, change);
@@ -115,17 +115,20 @@ export async function admitToCandidateTrain({
   }
   const journal = recordJournal && typeof store.recordAdmission === 'function';
   const treeSha = journal ? treesOf(repoDir, [commitSha])[0] : null;
-  // The head and its journal row move together or not at all.
-  store.tx(() => {
+  return store.tx(() => {
+    // Recheck eligibility under the write lock after any asynchronous merge verification.
+    if (blocked()) return reject('claim-ineligible');
     store.setCandidateHead(commitSha, candidateHead);
-    if (journal) {
-      store.recordAdmission({
-        changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha,
-      });
-    }
+    const admission = journal && store.recordAdmission({
+      changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha,
+    });
+    const result = onAdmitTx?.({ integratedSha: commitSha, seq: admission?.seq ?? null });
+    if (result?.then) throw new TypeError('onAdmitTx must be synchronous');
+    return { admitted: true, newCandidateHead: commitSha, zeroRetest: !mustVerify };
   });
-  return { admitted: true, newCandidateHead: commitSha, zeroRetest: !mustVerify };
 }
+
+export { admitToCandidateTrain as admitCandidate };
 
 // Preserve input order. Support maps keyed by item or id, and id-keyed records.
 export async function ddminFaults(items, testBatchFn, dependsMap = {}) {
@@ -217,7 +220,7 @@ function settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, d
       store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'rebase' });
     }
     for (const { change } of chain) {
-      if (!unsettled.has(change.claimId)) store.transitionClaim(change.claimId, 'LANDED');
+      if (!unsettled.has(change.claimId)) store.transitionClaim(change.claimId, 'LANDED', { provisionalAt: null });
     }
     if (survivors) {
       // A rejected change must not stay in the base the next builder starts from.
@@ -241,11 +244,11 @@ async function advanceByDdmin({ store, repoDir, pendingChanges, batchVerifierFn,
   const trials = new Map();
 
   // Memoize the SHA with the verdict so promotion always uses the exact tested object.
-  async function evaluate(batch) {
+  async function evaluate(batch, phase = 'prefix') {
     const key = JSON.stringify(batch.map(change => change.id));
     if (!trials.has(key)) {
       const sha = integrate(repoDir, base, batch);
-      const passed = sha !== null && await batchVerifierFn(batch, sha) === true;
+      const passed = sha !== null && await batchVerifierFn(batch, sha, phase);
       trials.set(key, { sha, passed });
     }
     return trials.get(key);
@@ -254,7 +257,7 @@ async function advanceByDdmin({ store, repoDir, pendingChanges, batchVerifierFn,
   let remaining = pendingChanges;
   let advancedTo = null;
   while (remaining.length) {
-    const result = await evaluate(remaining);
+    const result = await evaluate(remaining, 'tip');
     if (result.passed) {
       advancedTo = result.sha;
       break;
@@ -341,11 +344,11 @@ async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifie
 
   // A prefix SHA fixes both the tree and the changes in it, so a verdict is reusable across rounds.
   const verdicts = new Map();
-  async function green(length) {
+  async function green(length, phase = 'prefix') {
     if (length === 0) return true; // the verified head itself
     const sha = chain[length - 1].sha;
     if (!verdicts.has(sha)) {
-      verdicts.set(sha, await batchVerifierFn(chain.slice(0, length).map(entry => entry.change), sha) === true);
+      verdicts.set(sha, await batchVerifierFn(chain.slice(0, length).map(entry => entry.change), sha, phase));
     }
     return verdicts.get(sha);
   }
@@ -353,7 +356,7 @@ async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifie
   let known = 0; // chain[0, known) is green
   let baseObserved = false;
   while (chain.length > known) {
-    if (await green(chain.length)) break; // the first check is the candidate head itself
+    if (await green(chain.length, 'tip')) break; // the first check is the candidate head itself
     let lo = known;
     let hi = chain.length;
     while (hi - lo > 1) {
@@ -365,7 +368,7 @@ async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifie
       // Blaming the first change says "the verified head is green and this change turned it red".
       // Observe the first half of that sentence before acting on the second.
       baseObserved = true;
-      if (await batchVerifierFn([], base) !== true) {
+      if (await batchVerifierFn([], base, 'base') !== true) {
         // The verifier wants something the verified head does not have, so its verdicts are not
         // ordered along the chain. The newest prefix that is green on its own is still a witness:
         // the change right after it turned a green tree red.
@@ -436,7 +439,57 @@ async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifie
 export async function advanceVerifiedTrain({
   store, repoDir, pendingChanges, batchVerifierFn, isolationMode = 'ddmin', syncCandidate = false,
 }) {
-  if (isolationMode === 'bisect') return advanceByBisection({ store, repoDir, pendingChanges, batchVerifierFn, syncCandidate });
-  if (isolationMode !== 'ddmin') throw new RangeError('Unsupported isolationMode: ' + isolationMode);
-  return advanceByDdmin({ store, repoDir, pendingChanges, batchVerifierFn, syncCandidate });
+  if (!['bisect', 'ddmin'].includes(isolationMode)) throw new RangeError('Unsupported isolationMode: ' + isolationMode);
+  const advance = isolationMode === 'bisect' ? advanceByBisection : advanceByDdmin;
+  let preferClaimIds = [];
+  // Abort even nested ddmin trials before settle can move a frontier or charge any claim.
+  const unknown = new Error('verification-unknown');
+  async function verify(batch, sha, phase) {
+    const result = await batchVerifierFn(batch, sha, { phase, preferClaimIds, failFast: phase === 'prefix' });
+    if (typeof result === 'boolean') return result;
+    if (result?.verdict !== 'PASS' && result?.verdict !== 'FAIL') {
+      store.appendEvent?.('train.verification_unknown', {
+        phase, sha, unknownClaimIds: result?.unknownClaimIds ?? [], spendBudget: false, cause: 'infra',
+      });
+      throw unknown;
+    }
+    if (phase === 'tip') preferClaimIds = result.failedClaimIds ?? [];
+    return result.verdict === 'PASS';
+  }
+  try {
+    return await advance({ store, repoDir, pendingChanges, batchVerifierFn: verify, syncCandidate });
+  } catch (err) {
+    if (err !== unknown) throw err;
+    return {
+      advancedTo: null, infraBlocked: true, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
+      conflicts: [{ changeIds: [], reason: 'verification-unknown' }],
+    };
+  }
+}
+
+// Promoted admissions were settled above. Unpromoted admissions still belong to the next train.
+export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs = 4 }) {
+  const pendingIds = () => new Set(store.listAdmissions({ unpromotedOnly: true }).map(row => row.claimId));
+  const pending = pendingIds();
+  const claims = advancedTo ? store.listClaims().filter(c =>
+    (c.state === 'PROVEN' && !pending.has(c.id)) || (c.state === 'MOOT' && c.provisionalAt)) : [];
+  const { failedClaimIds, unknownClaimIds } = await certifyStanding({ store, repoDir, commitSha: advancedTo, claims, jobs });
+  const landedClaimIds = [], retainedMootClaimIds = [], evictedClaimIds = [];
+  store.tx(() => {
+    // A claim can be edited or admitted while its probes run. Leave changed obligations for the next pass.
+    const skip = pendingIds();
+    for (const id of unknownClaimIds) skip.add(id);
+    for (const claim of claims) {
+      if (skip.has(claim.id) || sha256(store.getClaim(claim.id)) !== sha256(claim)) continue;
+      if (failedClaimIds.includes(claim.id)) {
+        store.transitionClaim(claim.id, 'ARMED', { provisionalAt: null }, { spendBudget: false, cause: 'provisional-evicted' });
+        evictedClaimIds.push(claim.id);
+      } else {
+        const moot = claim.state === 'MOOT';
+        store.transitionClaim(claim.id, moot ? 'MOOT' : 'LANDED', { provisionalAt: null });
+        (moot ? retainedMootClaimIds : landedClaimIds).push(claim.id);
+      }
+    }
+  });
+  return { landedClaimIds, retainedMootClaimIds, evictedClaimIds, unknownClaimIds };
 }
