@@ -573,8 +573,10 @@ export function publishSetupEntry(cacheDir, key, stage, meta, limits) {
 const setupFlights = new Map();
 let leaseSeq = 0;
 
-function newSetupTrial() {
-  return { entries: new Set(), builds: new Map() };
+function initSetupTrial(trial = {}) {
+  trial.entries ??= new Set();
+  trial.builds ??= new Map();
+  return trial;
 }
 
 // Explicit sessions outlive a single call. Reclaim private outputs when the session is
@@ -596,16 +598,25 @@ function releaseAllSetups() {
   for (const entries of retainedSetups) releaseSetups(entries);
 }
 
+function initCertificationSession(session) {
+  initSetupTrial(session.setupTrial ??= {});
+  session.verifiedEvidence ??= new Map();
+  session.inflightEvidence ??= new Map();
+  const stats = session.stats ??= {};
+  stats.trials ??= 0;
+  stats.probeRuns ??= 0;
+  stats.sessionCacheHits ??= 0;
+  stats.setupsBuilt ??= 0;
+  stats.totalDurationMs ??= 0;
+  return session;
+}
+
 export function createCertificationSession() {
-  return {
-    id: crypto.randomUUID(), setupTrial: newSetupTrial(),
-    verifiedEvidence: new Map(), inflightEvidence: new Map(),
-    stats: { trials: 0, probeRuns: 0, sessionCacheHits: 0, setupsBuilt: 0, totalDurationMs: 0 },
-  };
+  return initCertificationSession({ id: crypto.randomUUID() });
 }
 
 // One-shot callers can discard their outputs immediately, including on exceptions.
-async function withFreshSetups(run, trial = newSetupTrial()) {
+async function withFreshSetups(run, trial = initSetupTrial()) {
   try {
     return await run(trial);
   } finally {
@@ -1230,7 +1241,7 @@ function trialClaims(store, claims, pendingChanges, includedChangeIds) {
 export async function certifyStanding(options) {
   const startedAt = performance.now();
   const { session = null, store, claims = null, pendingChanges = [], includedChangeIds = null, verifyCmd } = options;
-  const active = session ?? createCertificationSession();
+  const active = session ? initCertificationSession(session) : createCertificationSession();
   const trial = trialClaims(store, claims, pendingChanges, includedChangeIds);
   const count = trial.reduce((n, claim) => n + (claim.requiredProbeIds?.length ?? 0), verifyCmd ? 1 : 0);
   const run = () => withProbeBatch(count, batch => certifyTrial(options, active.setupTrial, trial, batch));

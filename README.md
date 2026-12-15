@@ -7,11 +7,11 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
-[![Kernel LOC](https://img.shields.io/badge/kernel-9%2C493%20LOC-0D1117.svg)](./src)
+[![Kernel LOC](https://img.shields.io/badge/kernel-9%2C510%20LOC-0D1117.svg)](./src)
 
 Most multi-agent coding frameworks automate **human bureaucracy** — stage gates, role handoffs, markdown plans, and prose review loops. Once code generation drops near zero cost, throughput and reliability are governed by **verification bandwidth**, **root-cause deduplication**, **semantic merge safety**, and **asymptotic `O(1)` steady-state hygiene across 20,000+ rounds**.
 
-**Self-Loop v3.4 (Warp Kernel)** replaces ceremonial agent pipelines with a **9,493-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` / `alternates` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**. `v3.4` measures and optimizes the three quantities that remain once writing code is free: **verification throughput**, **intent channel bitrate**, and **contract graph width** (`self-loop metrics`).
+**Self-Loop v3.4 (Warp Kernel)** replaces ceremonial agent pipelines with a **9,510-line, zero-dependency deterministic kernel** (`node:sqlite` WAL + Git `read-tree` / `merge-tree` / `alternates` plumbing). Agents propose Git commits and executable probes; **only the Kernel mints `Receipt`s**. `v3.4` measures and optimizes the three quantities that remain once writing code is free: **verification throughput**, **intent channel bitrate**, and **contract graph width** (`self-loop metrics`).
 
 <p align="center">
   <img src="./assets/architecture-hero.svg" alt="Self-Loop v3 (Warp Kernel) vs Traditional Multi-Agent Swarm" width="100%" />
@@ -61,7 +61,7 @@ Every figure below can be verified locally via `npm test`:
 
 | Dimension | Legacy `v0.9.21` ([`v0.9` branch](https://github.com/X32Studio/self-loop/tree/v0.9)) | `Self-Loop v3.4.0` (Warp Kernel) | How to Verify Locally |
 | :--- | :--- | :--- | :--- |
-| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`9,493` LOC** (`9,473` in `15` `src/*.mjs` + `20` in `bin/*`) — **`71.1%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
+| **Production Codebase** | `32,807` LOC across `134` `.mjs` files | **`9,510` LOC** (`9,490` in `15` `src/*.mjs` + `20` in `bin/*`) — **`71.0%` smaller** | `cat bin/* src/*.mjs \| wc -l` |
 | **Runtime Dependencies** | `0` npm deps + global JSONL hook chain | **`0` npm deps** (`node:sqlite` WAL + Git plumbing) | `cat package.json` |
 | **Agent Calls (25-Ticket Batch)** | `~75+` serial stage calls (`Frame -> Actor -> Critic -> Judge`) | **`10` agent calls (`-86.7%`)** via `MOOT` skip + anchored root-cause clustering | `npm run benchmark` |
 | **Monorepo Warm Setup & Deps** | Dirty working-tree leaks or per-probe cold `npm ci` | **Per-entry shadow `node_modules` (zero host `dist/` leak) + projected-`reads` bounded `setup` cache + cold `promote` rebuild** | `node --test test/v33-monorepo-fences-dispatch.test.mjs` |
@@ -154,7 +154,7 @@ self-loop run --concurrency 6 --target main
 
 ---
 
-## Strict Forward-Only Architecture (`9,493` LOC · `WARP CHECK: CLEAN`)
+## Strict Forward-Only Architecture (`9,510` LOC · `WARP CHECK: CLEAN`)
 
 Enforced in `< 50ms` via `./bin/self-loop check --repo . --docs` (6 execution groups `L0..L5` organized into 4 conceptual tiers, zero circular or upward imports, 0-byte generated contract drift):
 

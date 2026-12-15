@@ -240,7 +240,13 @@ export async function admitToCandidateTrain({
     store.setCandidateHead(commitSha, candidateHead);
     if (live.claim?.allowContractUpdate) {
       for (const { contract, after, changed } of live.matched.values()) {
-        if (changed) store.putContract({ ...contract, pinnedSha: commitSha, surfaceExports: after.exports, hash: after.hash });
+        if (!changed) continue;
+        // A legacy SHA-only pin has no published export list on its first surface capture.
+        const pinOnly = contract.pinnedSha && !contract.surfaceExports && !contract.exports?.length;
+        store.putContract({
+          ...contract, pinnedSha: commitSha, surfaceExports: after.exports, hash: after.hash,
+          exports: pinOnly ? contract.exports : after.flatExports,
+        });
       }
     }
     if (live.matched.size) {
