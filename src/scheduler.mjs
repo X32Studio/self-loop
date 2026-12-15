@@ -4,6 +4,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { sha256, cleanGitEnv, mapLimit } from './schema.mjs';
 import { compileContextPack } from './pack.mjs';
+import { buildStandingDecisionClaims, checkWriteFences, describeFenceViolation } from './intent.mjs';
 import { scoreRisk } from './risk.mjs';
 import { measureMutationStrength } from './strength.mjs';
 import { admitToCandidateTrain, advanceVerifiedTrain } from './train.mjs';
@@ -17,6 +18,8 @@ const WORKER_ID = /^warp:(.+):(\d+):[0-9a-z]+$/;
 const OVERFIT_WITNESS = 'OVERFIT_DETECTED: a hidden holdout probe is red while every visible probe is green';
 const STANDING_STATES = ['MOOT', 'LANDED', 'PROVEN']; // what a promotion has to keep green
 const ISOLATED_STATES = new Set(['QUARANTINE', 'RETIRED']); // a late result never moves these
+const ADMITTED_STATES = new Set(['PROVEN', 'LANDED', 'MOOT']); // a prerequisite in one of these is in the candidate head
+const BLOCK_RANK = { 'prerequisite-pending': 1, 'prerequisite-unsatisfiable': 2, 'prerequisite-cycle': 3 };
 
 const processWorkerId = `warp:${os.hostname()}:${process.pid}:${Math.random().toString(36).slice(2, 8)}`;
 
@@ -130,6 +133,61 @@ async function measureArenaKillRates({ repoDir, store, claim, candidates, maxMut
   return rates;
 }
 
+/**
+ * Which of `claims` may not be dispatched yet, as Map(claim id -> { reason, pending }). `claim.after`
+ * names the claims a slice builds on: it is ready once every one of them is PROVEN, LANDED or MOOT,
+ * that is, part of the candidate head its builder starts from.
+ *   prerequisite-pending        a prerequisite is still in flight; the loop's own work can finish it
+ *   prerequisite-unsatisfiable  a prerequisite is unknown, quarantined or retired
+ *   prerequisite-cycle          the claim is on, or behind, a cycle of `after` edges
+ * The last two wait for the owner: nothing the loop does makes them ready. Iterative, so a long
+ * chain or a cycle costs no stack; only the claims reachable through `after` are read.
+ */
+function prerequisiteBlocks(store, claims) {
+  const blocks = new Map();
+  if (!claims.some((claim) => (claim.after ?? []).length > 0)) return blocks;
+  const known = new Map(claims.map((claim) => [claim.id, claim]));
+  const get = (id) => {
+    if (!known.has(id)) known.set(id, store.getClaim(id));
+    return known.get(id);
+  };
+  const pendingOf = (claim) => (claim.after ?? []).filter((id) => !ADMITTED_STATES.has(get(id)?.state));
+  const worse = (a, b) => (BLOCK_RANK[a] >= BLOCK_RANK[b] ? a : b);
+  const fate = new Map(); // claim id -> what waiting on that claim means
+  const onPath = new Set();
+  const stack = [];
+  const enter = (id) => {
+    const claim = get(id);
+    if (!claim || ISOLATED_STATES.has(claim.state)) return fate.set(id, 'prerequisite-unsatisfiable');
+    onPath.add(id);
+    return stack.push({ id, todo: pendingOf(claim), result: 'prerequisite-pending' });
+  };
+  for (const claim of claims) {
+    const pending = pendingOf(claim);
+    if (pending.length === 0) continue;
+    if (!fate.has(claim.id)) enter(claim.id);
+    while (stack.length > 0) {
+      const frame = stack.at(-1);
+      const dep = frame.todo.at(-1);
+      if (dep === undefined) {
+        stack.pop();
+        onPath.delete(frame.id);
+        fate.set(frame.id, frame.result);
+      } else if (fate.has(dep)) {
+        frame.todo.pop();
+        frame.result = worse(frame.result, fate.get(dep));
+      } else if (onPath.has(dep)) {
+        frame.todo.pop();
+        frame.result = 'prerequisite-cycle';
+      } else {
+        enter(dep); // its fate is merged when this frame sees `dep` again
+      }
+    }
+    blocks.set(claim.id, { reason: fate.get(claim.id), pending });
+  }
+  return blocks;
+}
+
 export async function runKernelTick({
   store,
   repoDir,
@@ -145,6 +203,10 @@ export async function runKernelTick({
   const buildFailureMatrixFn = hooks.buildFailureMatrix;
   const sweepCollateralFixesFn = hooks.sweepCollateralFixes;
   const checkClaimSatisfiedFn = hooks.checkClaimSatisfied;
+  // Boundaries and the decision ratchet are certain: they hold whether or not a caller wires them in.
+  const checkWriteFencesFn = hooks.checkWriteFences ?? checkWriteFences;
+  const describeFenceViolationFn = hooks.describeFenceViolation ?? describeFenceViolation;
+  const buildStandingDecisionClaimsFn = hooks.buildStandingDecisionClaims ?? buildStandingDecisionClaims;
   const admitToCandidateTrainFn = hooks.admitToCandidateTrain ?? admitToCandidateTrain;
   const advanceVerifiedTrainFn = hooks.advanceVerifiedTrain ?? advanceVerifiedTrain;
 
@@ -156,6 +218,7 @@ export async function runKernelTick({
   // last seen red. How often a claim may be dispatched is not remembered here but in the store, so a
   // restart cannot buy it again.
   const run = config.runState ?? { parked: new Set(), redAt: new Map() };
+  run.blocked ??= new Map(); // claim id -> the block last reported for it, so the event log says it once
   const maxDispatches = 1 + (config.maxFreeRetries ?? DEFAULT_FREE_RETRIES);
   // Rebuilding on a base the claim was never built on is progress; flipping between two bases is not.
   const rebased = (claimId) => store.advanceDispatchEpoch({ claimId, milestone: `base:${store.getFrontier().candidateHead}`, reason: 'rebase' });
@@ -181,6 +244,11 @@ export async function runKernelTick({
     arena: [],
     promotedToVerified: [],
     deferredRebase: [],
+    blocked: [],
+    clusterRefuted: [],
+    clusterDeferred: [],
+    fenceRefused: [],
+    regressedDecisions: [],
   };
 
   const observe = (claim, commitSha) => evaluateClaimProbesFn({ store, repoDir, commitSha, claim, includeHoldout: true });
@@ -250,8 +318,22 @@ export async function runKernelTick({
   const seenClusters = new Set();
   const maxConcurrency = config.maxConcurrency ?? 6;
   const selected = [];
-  for (const c of listActionable()) {
+  const actionable = listActionable();
+  // A slice whose prerequisites are not in the candidate head yet is not work for this tick. It is
+  // skipped before anything is taken for it: no lease, no dispatch slot, no epoch, no budget. Once
+  // they are admitted it is dispatched from the head that contains them.
+  const blocks = prerequisiteBlocks(store, actionable);
+  for (const [claimId, block] of blocks) {
+    summary.blocked.push({ claimId, ...block });
+    const said = `${block.reason}:${block.pending.join(',')}`;
+    if (run.blocked.get(claimId) === said) continue;
+    run.blocked.set(claimId, said);
+    store.appendEvent('dispatch.blocked', { claimId, ...block, spendBudget: false });
+  }
+  for (const id of [...run.blocked.keys()]) if (!blocks.has(id)) run.blocked.delete(id);
+  for (const c of actionable) {
     if (selected.length >= maxConcurrency) break;
+    if (blocks.has(c.id)) continue;
     if (c.rootCauseCluster) {
       if (seenClusters.has(c.rootCauseCluster)) continue;
       seenClusters.add(c.rootCauseCluster);
@@ -300,7 +382,7 @@ export async function runKernelTick({
       if (claim.state === 'ARMED') store.transitionClaim(claim.id, 'RACING');
       summary.executed.push({ id: claim.id, tier: plan.tier, kCandidates: plan.kCandidates });
 
-      const failureWitness = failureWitnessMap.get(claim.id) ?? '';
+      const failureWitness = failureWitnessMap.get(claim.id) ?? claim.lastFailureSummary ?? '';
       // Packs are read from the commit the builders are checked out at, never from a dirty working tree.
       const builderPack = compileContextPackFn({ store, repoDir, claim, role: 'builder', failureWitness: failureWitness || null, baseSha });
 
@@ -386,10 +468,11 @@ export async function runKernelTick({
       const [builderResults, proberResult] = await Promise.all([Promise.allSettled(builderPromises), Promise.allSettled([proberPromise])]);
       const produced = builderResults.filter((r) => r.status === 'fulfilled' && r.value).map((r) => r.value);
       // Boundaries are certain: a candidate that crosses a write fence is not a candidate, green or not.
-      const crossed = hooks.checkWriteFences ? produced.flatMap((cand) => hooks.checkWriteFences(store, claim, cand.writes ?? [])) : [];
-      const candidates = produced.filter((cand) => !hooks.checkWriteFences || hooks.checkWriteFences(store, claim, cand.writes ?? []).length === 0);
+      const crossedBy = new Map(produced.map((cand) => [cand, checkWriteFencesFn(store, claim, cand.writes ?? [])]));
+      const candidates = produced.filter((cand) => crossedBy.get(cand).length === 0);
       if (produced.length > 0 && candidates.length === 0) {
-        return { claim, kind: 'fail', evaluation: null, witness: { summary: crossed.map(hooks.describeFenceViolation).join('\n'), witnessPath: null } };
+        const crossed = [...crossedBy.values()].flat();
+        return { claim, kind: 'fail', evaluation: null, witness: { summary: crossed.map(describeFenceViolationFn).join('\n'), witnessPath: null } };
       }
       const builderErrors = builderResults.filter((r) => r.status === 'rejected').map((r) => String(r.reason?.message ?? r.reason));
       const proberOut = proberResult[0].status === 'fulfilled' ? proberResult[0].value : null;
@@ -526,10 +609,10 @@ export async function runKernelTick({
 
     // A retry that is nobody's fault costs no budget. It is not unlimited either: the next dispatch
     // has to get a slot, and those only come back with progress.
-    const freeRetry = (claim, cause, bucket) => {
+    const freeRetry = (claim, cause, bucket, patch = {}) => {
       const latest = store.getClaim(claim.id);
       // A repair attempt stays a repair attempt; anything else goes back to ARMED.
-      store.transitionClaim(claim.id, latest.state === 'REPAIR' ? 'REPAIR' : 'ARMED', {}, { spendBudget: false, cause });
+      store.transitionClaim(claim.id, latest.state === 'REPAIR' ? 'REPAIR' : 'ARMED', patch, { spendBudget: false, cause });
       if (cause === 'rebase') rebased(claim.id);
       bucket.push(claim.id);
     };
@@ -560,6 +643,9 @@ export async function runKernelTick({
         alwaysVerifyMerge: true,
         recordJournal: true,
         onAdmitTx,
+        // Fences are judged again on what the merge really adds to the candidate head: a candidate's
+        // own write set is what its builder's worktree reported, not what git integrated.
+        policyCheck: ({ writes }) => checkWriteFencesFn(store, store.getClaim(claim.id), writes),
         verifyRebasedFn: async ({ commitSha }) => {
           if (!evaluateClaimProbesFn) return true;
           return (await observe(claim, commitSha)).passed === true;
@@ -632,14 +718,32 @@ export async function runKernelTick({
                 estimatedTokensPerClaim: winner.tokensUsed ?? 0,
               });
               summary.collateralSaved.push(...(sweep.satisfiedClaimIds ?? []));
-              // Siblings the fix did not turn green were never its symptoms: they leave the cluster.
-              for (const sibling of claim.rootCauseCluster ? store.listClaims({ cluster: claim.rootCauseCluster }) : []) {
-                if (sibling.id !== claim.id && ['OPEN', 'ARMED'].includes(sibling.state)) store.putClaim({ ...sibling, rootCauseCluster: null });
+              // A sibling observed red on the new head was never a symptom of this fix: it leaves the
+              // cluster. One whose probes could not answer (UNKNOWN, a timeout) is not refuted by
+              // that: it stays, and is checked again before anything is dispatched for it.
+              for (const id of sweep.refutedClaimIds ?? []) {
+                const sibling = store.getClaim(id);
+                if (!sibling || sibling.id === claim.id || !['OPEN', 'ARMED'].includes(sibling.state)) continue;
+                if (sibling.rootCauseCluster !== claim.rootCauseCluster) continue;
+                store.putClaim({ ...sibling, rootCauseCluster: null });
+                summary.clusterRefuted.push(id);
               }
+              summary.clusterDeferred.push(...(sweep.unknownClaimIds ?? []));
             }
           } else if (adm.reason === 'write-conflict') {
             // Git could not merge it onto the moved head: rebuild on the new head, at no cost.
             freeRetry(claim, 'rebase', summary.rebaseRetried);
+          } else if (adm.reason === 'fence-violation') {
+            const witness = { summary: (adm.violations ?? []).map(describeFenceViolationFn).join('\n') || 'The change crosses a write fence once merged onto the candidate head', witnessPath: null };
+            summary.fenceRefused.push(claim.id);
+            if (adm.mergeOnly) {
+              // Its own range crosses nothing; only the merge onto the moved head does. That is a
+              // rebase, not a red probe: rebuild on the new head, told where the boundary is.
+              freeRetry(claim, 'rebase', summary.rebaseRetried, { lastFailureSummary: witness.summary, lastWitnessPath: null });
+              failureWitnessMap.set(claim.id, witness.summary);
+            } else {
+              disputeFailure(claim, null, witness);
+            }
           } else {
             disputeFailure(claim, null, { summary: 'The change is green on its own base but red once merged onto the candidate head', witnessPath: null });
           }
@@ -683,14 +787,24 @@ export async function runKernelTick({
    * Only a verdict that got worse is the train's doing: what the verified head already fails, or
    * cannot answer, is older than the batch. UNKNOWN is never red: nobody is blamed and no budget is
    * spent for it; the promotion waits (cause: infra) and the journal keeps everything.
+   * `decisionClaims` are the held decisions of the ratchet (see heldDecisionClaims): they were just
+   * observed green on the verified head, so a red one is a regression by the batch, whoever cites it.
    */
-  const standingVerifier = (pending) => {
-    const standing = store.listClaims({ states: STANDING_STATES }).filter((claim) => claim.requiredProbeIds.length > 0);
+  const standingVerifier = (pending, decisionClaims = []) => {
+    const standing = [
+      ...store.listClaims({ states: STANDING_STATES }).filter((claim) => claim.requiredProbeIds.length > 0),
+      ...decisionClaims,
+    ];
+    const decisions = new Map(decisionClaims.map((claim) => [claim.id, claim]));
+    const subjectOf = (claimId) => (decisions.has(claimId)
+      ? `decision ${decisions.get(claimId).decisionId} [${decisions.get(claimId).sourceWordId ?? 'no-source-word'}]`
+      : `claim ${claimId}`);
     const pendingClaims = new Set(pending.map((ch) => ch.claimId));
     const pendingChangeIds = new Set(pending.map((ch) => ch.id));
     const provenBy = new Map(store.listSavings().map((saving) => [saving.claimId, saving.savedByChangeId]));
     const { verifiedHead } = store.getFrontier();
-    const baseline = new Map(); // claim id -> its verdict on the verified head, observed at most once
+    // claim id -> its verdict on the verified head, observed at most once
+    const baseline = new Map(decisionClaims.map((claim) => [claim.id, 'PASS']));
     const brokenBy = new Map(); // change id -> the standing failure seen in the last red trial it was part of
     const defer = (sha, claimIds) => {
       store.appendEvent('promotion.deferred', { commitSha: sha, claimIds, cause: 'infra', spendBudget: false });
@@ -723,7 +837,7 @@ export async function runKernelTick({
             }
             const receipts = res.receiptsByClaim?.[cid] ?? [];
             const failedProbeIds = receipts.filter((r) => !r.passed).map((r) => r.probeId);
-            realFailure ??= { claimId: cid, ...describeFailure(store, { receipts, failedProbeIds }) };
+            realFailure ??= { claimId: cid, subject: subjectOf(cid), ...describeFailure(store, { receipts, failedProbeIds }) };
           }
           if (!realFailure && (res.failedClaimIds?.length ?? 0) > 0 && !res.globalReceipt) return true;
           if (realFailure) {
@@ -751,7 +865,7 @@ export async function runKernelTick({
           if (baseline.get(claim.id) !== 'PASS') return;
         }
         if (verdict === 'UNKNOWN') unknown.push(claim.id);
-        else red ??= { claimId: claim.id, ...describeFailure(store, ev) };
+        else red ??= { claimId: claim.id, subject: subjectOf(claim.id), ...describeFailure(store, ev) };
       });
       if (red) {
         for (const change of batch) brokenBy.set(change.id, red);
@@ -760,7 +874,23 @@ export async function runKernelTick({
       if (unknown.length > 0) defer(sha, unknown);
       return true;
     };
-    return Object.assign(verify, { brokenBy });
+    return Object.assign(verify, { brokenBy, decisionIdOf: (claimId) => decisions.get(claimId)?.decisionId ?? null });
+  };
+
+  /**
+   * The decision ratchet, the one `promote` applies: a live decision whose probes are green on the
+   * verified head is owed by every later promotion, cited by a claim or not. Each such probe is
+   * observed there once; only a PASS makes its decision a standing obligation (what the verified
+   * head already fails, or cannot answer, is not this batch's doing).
+   */
+  const heldDecisionClaims = async () => {
+    const { verifiedHead } = store.getFrontier();
+    if (!verifiedHead || !evaluateClaimProbesFn || typeof store.listDecisions !== 'function') return [];
+    const probeIds = [...new Set(buildStandingDecisionClaimsFn(store).flatMap((claim) => claim.requiredProbeIds))];
+    if (probeIds.length === 0) return [];
+    const verdicts = await mapLimit(probeIds, jobs, async (id) => verdictOf(
+      await observe({ id: `decision-probe:${id}`, state: 'LANDED', requiredProbeIds: [id] }, verifiedHead)));
+    return buildStandingDecisionClaimsFn(store, new Map(probeIds.map((id, index) => [id, verdicts[index]])));
   };
 
   // Phase 5: Advance Verified Frontier. The admissions journal, not this tick's memory, says what is
@@ -770,7 +900,7 @@ export async function runKernelTick({
   const pendingChanges = journaled.length === journal.length && journaled.length > 0 ? journaled : newlyAdmittedChanges;
   if (pendingChanges.length > 0) {
     try {
-      const batchVerifierFn = config.batchVerifierFn ?? standingVerifier(pendingChanges);
+      const batchVerifierFn = config.batchVerifierFn ?? standingVerifier(pendingChanges, await heldDecisionClaims());
       const adv = await advanceVerifiedTrainFn({
         store,
         repoDir,
@@ -786,10 +916,12 @@ export async function runKernelTick({
       // (or, once quarantined, its owner) has to be told what it broke, or the same thing is built again.
       for (const changeId of (adv.conflicts ?? []).filter((c) => c.reason === 'verification-failed').flatMap((c) => c.changeIds)) {
         const broke = batchVerifierFn.brokenBy?.get(changeId);
+        const regressed = broke ? batchVerifierFn.decisionIdOf?.(broke.claimId) : null;
+        if (regressed && !summary.regressedDecisions.includes(regressed)) summary.regressedDecisions.push(regressed);
         const claimId = store.getChange(changeId)?.claimId;
         const claim = broke && claimId ? store.getClaim(claimId) : null;
         if (!['REPAIR', 'QUARANTINE'].includes(claim?.state)) continue;
-        const patch = { lastFailureSummary: `Promotion rejected: with this change claim ${broke.claimId} is red. ${broke.summary}`, lastWitnessPath: broke.witnessPath };
+        const patch = { lastFailureSummary: `Promotion rejected: with this change ${broke.subject ?? `claim ${broke.claimId}`} is red. ${broke.summary}`, lastWitnessPath: broke.witnessPath };
         store.transitionClaim(claim.id, claim.state, patch, { spendBudget: false, cause: 'standing-regression' });
         if (claim.state === 'REPAIR') failureWitnessMap.set(claim.id, patch.lastFailureSummary);
       }
@@ -844,8 +976,10 @@ export async function runUntilIdle({ store, repoDir, runner, workPool, hooks = {
     if (!t.progress) break;
   }
 
-  return {
-    ticks,
-    snapshot: store.statusSnapshot(),
-  };
+  const snapshot = store.statusSnapshot();
+  // What the loop left ARMED without ever starting it, and why: said, never silently skipped.
+  const waiting = [...store.listClaims({ state: 'REPAIR' }), ...store.listClaims({ state: 'ARMED' })];
+  const blocked = [...prerequisiteBlocks(store, waiting)].map(([claimId, block]) => ({ claimId, ...block }));
+  if (blocked.length > 0) snapshot.prerequisiteBlocked = blocked;
+  return { ticks, snapshot };
 }

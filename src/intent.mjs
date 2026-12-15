@@ -71,6 +71,38 @@ export function describeFenceViolation(v) {
   return `${who} (${v.rule}): ${v.files.length} file(s) written across the boundary: ${v.files.slice(0, 12).join(', ')}${v.files.length > 12 ? ', …' : ''}`;
 }
 
+/**
+ * The decision ratchet, as claims a train can certify. A live decision whose probes are green on
+ * Verified Head is a standing obligation of every later promotion, cited by a claim or not: it is
+ * returned as a synthetic LANDED claim `decision:<id>`, so a regression is observed, attributed and
+ * evicted like the regression of any other standing claim.
+ * `verifiedPassMap` (a Map or object: probe id -> `true` or `'PASS'` as observed on Verified Head)
+ * selects the decisions that are held. Without it every live decision with a usable probe is
+ * returned: the probes a caller has to observe before it can ask again. An unregistered probe cannot
+ * run and a flaky one witnesses nothing, so neither binds; a decision's other probes still do.
+ */
+export function buildStandingDecisionClaims(store, verifiedPassMap = null) {
+  const verdictOn = (id) => (verifiedPassMap instanceof Map ? verifiedPassMap.get(id) : verifiedPassMap[id]);
+  const claims = [];
+  for (const d of store.listDecisions({ statuses: ['live'] })) {
+    const requiredProbeIds = [...new Set(d.probeIds ?? [])].filter((id) => {
+      const probe = store.getProbe(id);
+      return probe && probe.flaky !== true;
+    });
+    if (requiredProbeIds.length === 0) continue;
+    if (verifiedPassMap && !requiredProbeIds.every((id) => verdictOn(id) === true || verdictOn(id) === 'PASS')) continue;
+    claims.push({
+      id: `decision:${d.id}`,
+      decisionId: d.id,
+      sourceWordId: d.sourceWordId ?? null,
+      title: `Standing decision ${d.id}`,
+      state: 'LANDED',
+      requiredProbeIds,
+    });
+  }
+  return claims;
+}
+
 const NORTH_STAR_SECTIONS = [
   ['Goals', ['goal']],
   ['Hard Invariants', ['invariant']],

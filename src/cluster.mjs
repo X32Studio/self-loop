@@ -2,8 +2,12 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { DIAGNOSTICS, NOISE, mapLimit, scopesIntersect, sha256 } from './schema.mjs';
 
-const hidden = new WeakMap(); // a holdout's real signature: clustered on, never published
+// What the kernel knows about a matrix cell and never publishes: a holdout's real signature
+// (clustered on, never shown) and whether its red is a deterministic FAIL.
+const internal = new WeakMap();
+const HOLDOUT_SIGNATURE = 'holdout failed';
 const FRAME = /^at\s|^File "/;
+const ANSI = /\x1b\[[0-9;]*m/g;
 
 function normalize(text) {
   return text
@@ -29,12 +33,20 @@ function errorSignature(receipt, readWitness = () => null) {
   const streams = witness
     ? [witness.split('\n[stderr]\n')[1] ?? '', (witness.split('\n[stderr]\n')[0] ?? '').replace(/^\[stdout\]\n/, '')]
     : [receipt.stderrPreview ?? '', receipt.stdoutPreview ?? ''];
-  const lines = streams.flatMap(stream => stream.replace(/\x1b\[[0-9;]*m/g, '').split(/\r?\n/).map(line => line.trim()))
+  const lines = streams.flatMap(stream => stream.replace(ANSI, '').split(/\r?\n/).map(line => line.trim()))
     .filter(line => line && !NOISE.test(line));
-  // The streamed diagnostic covers what the 4 KiB head and tail of a witness left out.
-  const said = [...lines.filter(line => !FRAME.test(line)), ...(receipt.diagnostic ? [receipt.diagnostic] : [])];
+  // The streamed diagnostic is the first line of the whole run that states a failure, so it covers
+  // what the 4 KiB head and tail of a witness (or a 500-character preview) left out. Where they kept
+  // it, it is that line and not a second one: counted twice, a stack frame that merely mentions a
+  // failure would be both the error and its own frame. Where it was cut out it is read first,
+  // because every kept line of its rank came after it. A receipt keeps at most 500 characters of it.
+  const streamed = (receipt.diagnostic ?? '').replace(ANSI, '').trim();
+  const kept = !streamed || NOISE.test(streamed)
+    || lines.some(line => line === streamed || (streamed.length >= 400 && line.startsWith(streamed)));
+  const extra = kept ? [] : [streamed];
+  const said = [...extra, ...lines].filter(line => !FRAME.test(line));
   const error = DIAGNOSTICS.map(pattern => said.find(line => pattern.test(line))).find(Boolean) ?? said.at(-1);
-  const frame = lines.find(line => FRAME.test(line));
+  const frame = [...lines, ...extra].find(line => FRAME.test(line));
   return normalize([error, frame].filter(Boolean).join(' ')) || receipt.stdoutDigest || 'exit ' + receipt.exitCode;
 }
 
@@ -76,14 +88,21 @@ async function evaluateRows({ store, repoDir, commitSha, claims, evaluateProbeFn
   }
   await mapLimit(work, jobs, async ({ probe, cell, allowOracleUpdate }) => {
     const { receipt, flakyQuarantined } = await evaluateProbeFn({ store, repoDir, commitSha, probe, allowOracleUpdate });
-    cell.passed = receipt.passed === true && !probe.flaky && !flakyQuarantined;
+    const flaky = Boolean(probe.flaky || flakyQuarantined);
+    cell.passed = receipt.passed === true && !flaky;
     // A timeout or a probe that could not start says nothing about the code: it is never a symptom.
     cell.unknown = receipt.verdict === 'UNKNOWN' || receipt.timedOut === true;
+    // Only a deterministic FAIL is evidence against the code; a flaky probe's red is as empty as its green.
+    const definiteRed = !flaky && !cell.unknown && (receipt.verdict ? receipt.verdict === 'FAIL' : receipt.passed === false);
+    internal.set(cell, { definiteRed });
     if (!cell.passed) {
       cell.signature = cell.unknown ? 'unknown' : errorSignature(receipt, readWitness);
       if (probe.holdout && !cell.unknown) {
-        hidden.set(cell, cell.signature);
-        cell.signature = 'holdout failed';
+        // A holdout's diagnostic describes the hidden case. It is clustered on, so the same hidden
+        // failure is still one root cause, and published only as this fixed token (a cluster is
+        // named by a hash of its signatures, never by their text).
+        internal.get(cell).signature = cell.signature;
+        cell.signature = HOLDOUT_SIGNATURE;
       }
       if (!probe.holdout) {
         cell.lastFailureSummary = receipt.stderrPreview || receipt.stdoutPreview || null;
@@ -130,7 +149,7 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
       continue;
     }
     const normalizedFailures = failures.map(([pid, cell]) => {
-      const signature = hidden.get(cell) ?? cell.signature;
+      const signature = internal.get(cell)?.signature ?? cell.signature;
       return anchored(signature) ? { signature } : { probeId: pid, signature };
     });
     const uniqueFailures = [...new Map(normalizedFailures.map(f => [JSON.stringify(f), f])).values()]
@@ -173,6 +192,16 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
 
 export { buildFailureMatrix as runFailureMatrix };
 
+/**
+ * After a change is admitted: which open claims did it also turn green (`satisfiedClaimIds`, proven
+ * here at no agent cost), and what does that say about the primary's root-cause cluster? A cluster
+ * is a hypothesis that one fix answers all its claims. Only a sibling observed deterministically
+ * red on `candidateSha` contradicts it (`refutedClaimIds`: the caller takes those out of the
+ * cluster). A sibling whose observation said nothing (UNKNOWN, a timeout, a flaky probe) is in
+ * `unknownClaimIds`: neither credited nor refuted, it stays in the cluster until it can be observed.
+ * Both lists are returned only when the primary is in a cluster: without one there is no
+ * hypothesis to judge, and the result keeps the shape it always had.
+ */
 export async function sweepCollateralFixes({
   store, repoDir, candidateSha, primaryClaimId, changeId, evaluateProbeFn, estimatedTokensPerClaim = 15000,
   jobs = 1, sameClusterOnly = false,
@@ -189,20 +218,34 @@ export async function sweepCollateralFixes({
   const definitions = probeDefinitions(store, siblings);
   const rows = await evaluateRows({ store, repoDir, commitSha: candidateSha, claims: siblings, evaluateProbeFn, jobs });
   const satisfiedClaimIds = [];
+  const refutedClaimIds = [];
+  const unknownClaimIds = [];
   for (const sibling of siblings) {
     const row = rows.get(sibling.id);
-    if (!row.size || [...row.values()].some(cell => !cell.passed)) continue;
+    if (!row.size) continue;
+    const cells = [...row.values()];
+    const green = cells.every(cell => cell.passed);
+    if (!green && priority(sibling) !== 0) continue;
     store.tx(() => {
       const current = store.getClaim(sibling.id);
-      // What was observed must still be what is owed: no credit across a redefined probe.
+      // What was observed must still be what is owed: no credit, and no verdict, across a redefined probe.
       if (probeDefinitions(store, siblings) !== definitions) return;
       if (!eligible(current) || current.allowOracleUpdate !== sibling.allowOracleUpdate
           || !current.requiredProbeIds.length || !current.requiredProbeIds.every(id => row.has(id))) return;
+      if (!green) {
+        if (current.rootCauseCluster !== primary.rootCauseCluster) return;
+        const red = cells.some(cell => internal.get(cell)?.definiteRed);
+        (red ? refutedClaimIds : unknownClaimIds).push(current.id);
+        return;
+      }
       store.transitionClaim(current.id, 'PROVEN', { provisionalAt: candidateSha });
       store.recordDuplicateSaved(current.id, changeId, estimatedTokensPerClaim);
       satisfiedClaimIds.push(current.id);
     });
   }
   const canceledCount = satisfiedClaimIds.length;
-  return { satisfiedClaimIds, canceledCount, estimatedTokensSaved: canceledCount * estimatedTokensPerClaim };
+  return {
+    satisfiedClaimIds, canceledCount, estimatedTokensSaved: canceledCount * estimatedTokensPerClaim,
+    ...(primary?.rootCauseCluster ? { refutedClaimIds, unknownClaimIds } : {}),
+  };
 }
