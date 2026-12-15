@@ -564,6 +564,17 @@ async function promote(store, repoDir, flags, cfg = {}) {
   if (!tip) throw new Error('Initialize the train before promotion');
   const expected = flags.target ? branchTip(repoDir, flags.target) : null;
   const standing = store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] });
+  // Ratchet: a live decision whose probes are green on Verified Head is a standing obligation of every
+  // later promotion, cited by a claim or not. The train attributes a regression like any other.
+  const unmet = [];
+  for (const d of store.listDecisions({ statuses: ['live'] })) {
+    const probes = (d.probeIds ?? []).map((id) => store.getProbe(id)).filter(Boolean);
+    if (!probes.length) continue;
+    const held = verifiedHead && (await Promise.all(probes.map((probe) => probeMod.evaluateProbe({ store, repoDir, commitSha: verifiedHead, probe }))))
+      .every(({ receipt }) => receipt.passed === true);
+    if (held) standing.push({ id: 'decision:' + d.id, state: 'LANDED', requiredProbeIds: probes.map((probe) => probe.id) });
+    else if (!store.listClaims({ states: UNFINISHED }).some((c) => c.requiredProbeIds.some((id) => d.probeIds.includes(id)))) unmet.push(d.id);
+  }
   const journal = store.listAdmissions({ unpromotedOnly: true });
   const pendingChanges = journal.map(row => {
     const change = store.getChange(row.changeId);
@@ -637,8 +648,12 @@ async function promote(store, repoDir, flags, cfg = {}) {
     updateGitRef(repoDir, 'refs/warp/candidate', store.getFrontier().candidateHead);
     if (flags.target) Object.assign(result, promoteBranchToSha(repoDir, flags.target, result.advancedTo, expected));
   }
+  result.regressedDecisions = tipEval.failedClaimIds.filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
+  result.attention = unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`);
   const status = result.advancedTo ? 'PROMOTED ' + result.advancedTo : 'PROMOTION REFUSED';
-  console.log(flags.json ? JSON.stringify(result, null, 2) : status + (result.syncDeferred ? ' | target deferred: ' + result.reason : ''));
+  console.log(flags.json ? JSON.stringify(result, null, 2) : [status + (result.syncDeferred ? ' | target deferred: ' + result.reason : ''),
+    ...result.regressedDecisions.map((id) => `  REGRESSED: decision ${id} was green on Verified Head and is red on the candidate`),
+    ...result.attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
   return result.advancedTo && !result.syncDeferred ? 0 : 1;
 }
 

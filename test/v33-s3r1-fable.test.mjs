@@ -484,3 +484,28 @@ test('F5 · the autonomous loop never admits a candidate that crosses a fence, a
   assert.match(fs.readFileSync(prompts, 'utf8'), /FENCE \[D-ZERO-KERNEL\]: do not write alphax-kernel[\s\S]*FENCE D-ZERO-KERNEL \[W-1\] \(deny-writes alphax-kernel\): 1 file\(s\) written across the boundary/,
     'the fence is in the first prompt and the violation is in the repair prompt');
 });
+
+test('F5 · a decision probe that is green on Verified Head is owed by every later promotion, and the train names the change that broke it', (t) => {
+  const { cli, commit, base, repo } = monorepo(t);
+  cli(['probe', 'add', '--id', 'P-KERNEL-API', '--cmd', 'grep -q "export const k1 = 1" alphax-kernel/k1.js']);
+  cli(['intent', 'add', '--id', 'D-KERNEL-API', '--kind', 'invariant', '--word', 'W-3', '--probes', 'P-KERNEL-API', '--text', 'k1 stays 1']);
+  cli(['probe', 'add', '--id', 'P-LATER', '--cmd', 'test -f later.txt']);
+  cli(['intent', 'add', '--id', 'D-LATER', '--kind', 'invariant', '--word', 'W-4', '--probes', 'P-LATER', '--text', 'not built yet']);
+  // neither claim cites the decisions
+  cli(['fix', '--id', 'GOOD', '--probe', 'grep -q good VERSION']);
+  cli(['fix', '--id', 'BAD', '--probe', 'test -f bad.txt']);
+  const good = commit({ VERSION: 'good\n' });
+  assert.equal(cli(['admit', '--claim', 'GOOD', '--base', base, '--commit', good.sha]).admitted, true);
+  const bad = commit({ 'bad.txt': 'x\n', 'alphax-kernel/k1.js': 'export const k1 = 2;\n' }, 'breaks the invariant, own probe green');
+  assert.equal(cli(['admit', '--claim', 'BAD', '--base', base, '--commit', bad.sha]).admitted, true, 'no claim-level probe sees it');
+  const promoted = cli(['promote'], { expect: 0 });
+  assert.deepEqual(promoted.regressedDecisions, ['D-KERNEL-API']);
+  assert.match(promoted.promotedIds.join(), /^chg-GOOD-/, 'the innocent change still lands');
+  assert.match(promoted.conflicts.map((c) => c.changeIds.join()).join(), /^chg-BAD-/, 'ddmin isolates the change that broke the decision');
+  assert.match(promoted.attention.join('\n'), /decision D-LATER: its probe is not green on Verified Head and no claim in flight owes it/);
+  const store = openStore(path.join(repo, '.warp'));
+  assert.deepEqual([store.getClaim('GOOD').state, store.getClaim('BAD').state], ['LANDED', 'REPAIR']);
+  store.close();
+  const verified = execFileSync('git', ['show', promoted.advancedTo + ':alphax-kernel/k1.js'], { cwd: repo, env, encoding: 'utf8' });
+  assert.match(verified, /k1 = 1/);
+});
