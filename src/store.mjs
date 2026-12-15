@@ -1,9 +1,10 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import {
   KERNEL_MINT,
-  CLAIM_STATES,
+  canonicalJson,
   normalizeDecision,
   normalizeContract,
   normalizeProbe,
@@ -13,14 +14,23 @@ import {
   normalizeChallenge,
 } from './schema.mjs';
 
-// v3.1 seam: `CONTESTED` is declared by schema.mjs once both tracks are merged. Adding it here is a
-// no-op after the merge and keeps this module usable against a v3.0 schema until then.
-if (!CLAIM_STATES.has('CONTESTED')) CLAIM_STATES.add('CONTESTED');
-
 const PROTECTED_TIERS = new Set(['owner_directive', 'approved_principle']);
-const TERMINAL_OR_ISOLATED = new Set(['QUARANTINE', 'LANDED', 'MOOT', 'CONTESTED']);
+const TERMINAL_OR_ISOLATED = new Set(['QUARANTINE', 'LANDED', 'MOOT', 'CONTESTED', 'RETIRED']);
+// `putClaim` may not take a claim out of the first set into the second: that is a rewind, and a
+// rewind is either a kernel transition or an explicit amendment, never a side effect of a put.
+const REWIND_GUARDED = new Set(['LANDED', 'QUARANTINE', 'RETIRED']);
+const REWIND_TARGETS = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR']);
+const STANDING_STATES = ['LANDED', 'MOOT', 'PROVEN']; // obligations that a superseded decision can retire
+const ACTIVE_STATES = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'CONTESTED']; // never compacted away
 const CHALLENGE_DISPOSITIONS = new Set(['BLOCK', 'NOTE', 'DEDUP', 'CONTESTED']);
 const DEFAULT_BUSY_TIMEOUT_MS = 5000;
+const COMPACT_EVERY_WRITES = 256;
+const COMPACT_MIN_WRITES = 32; // promotions closer together than this share one retention pass
+const HISTORY_WINDOW = 128; // settled admissions and losing changes kept for diagnosis
+const MAX_MILESTONES = 256;
+// SQLite checkpoints by itself and keeps the WAL near 4 MiB; a reader that blocked it lets the file grow.
+const AUTO_WAL_TRUNCATE_BYTES = 8 * 1024 * 1024;
+const CLAIM_SLOT = '*'; // the dispatch_epochs row (role and strategy) that carries a claim's epoch
 
 const TOKEN_LEDGER_COLUMNS = `
       id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -31,7 +41,11 @@ const TOKEN_LEDGER_COLUMNS = `
       tokens INTEGER,
       cache_hit_tokens INTEGER NOT NULL DEFAULT 0,
       duration_ms INTEGER NOT NULL DEFAULT 0,
-      recorded_at TEXT NOT NULL`;
+      recorded_at TEXT NOT NULL,
+      attempt_id TEXT`;
+
+const marks = (list) => list.map(() => '?').join(',');
+const parseRow = (row) => JSON.parse(row.json);
 
 function isBusyError(err) {
   return (Number(err?.errcode) & 0xff) === 5 || /database is locked|SQLITE_BUSY/i.test(String(err?.message ?? ''));
@@ -155,15 +169,45 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_admissions_integrated ON admissions(integrated_sha);
+    CREATE INDEX IF NOT EXISTS idx_claims_state ON claims(state);
+    CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
+
+    CREATE TABLE IF NOT EXISTS dispatch_epochs (
+      claim_id TEXT NOT NULL,
+      role TEXT NOT NULL,
+      strategy TEXT NOT NULL,
+      epoch INTEGER NOT NULL DEFAULT 0,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      milestones_json TEXT NOT NULL DEFAULT '[]',
+      last_fingerprint TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (claim_id, role, strategy)
+    );
+    CREATE TABLE IF NOT EXISTS prober_memo (
+      claim_id TEXT NOT NULL,
+      base_sha TEXT NOT NULL,
+      probes_digest TEXT NOT NULL,
+      json TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (claim_id, base_sha, probes_digest)
+    );
   `));
 
-  // A v3.0 store declared `tokens INTEGER NOT NULL`; an unmeasured call must be storable as NULL.
-  const tokensIsNotNull = () =>
-    Number(db.prepare('PRAGMA table_info(token_ledger)').all().find((col) => col.name === 'tokens')?.notnull) === 1;
-  if (tokensIsNotNull()) {
+  // Ledger drift from older stores, repaired once under the write lock so racing processes agree.
+  // v3.0 declared `tokens INTEGER NOT NULL` (an unmeasured call must be storable as NULL); v3.1 had
+  // no `attempt_id` to deduplicate a report on.
+  const ledgerDrift = () => {
+    const columns = db.prepare('PRAGMA table_info(token_ledger)').all();
+    return {
+      tokensNotNull: Number(columns.find((col) => col.name === 'tokens')?.notnull) === 1,
+      noAttemptId: !columns.some((col) => col.name === 'attempt_id'),
+    };
+  };
+  if (Object.values(ledgerDrift()).some(Boolean)) {
     retryBusy(() => db.exec('BEGIN IMMEDIATE'));
     try {
-      if (tokensIsNotNull()) {
+      const drift = ledgerDrift();
+      if (drift.tokensNotNull) {
         db.exec(`
           ALTER TABLE token_ledger RENAME TO token_ledger_v30;
           CREATE TABLE token_ledger (${TOKEN_LEDGER_COLUMNS}
@@ -172,6 +216,8 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
             SELECT id, claim_id, role, vendor, model, tokens, cache_hit_tokens, duration_ms, recorded_at FROM token_ledger_v30;
           DROP TABLE token_ledger_v30;
         `);
+      } else if (drift.noAttemptId) {
+        db.exec('ALTER TABLE token_ledger ADD COLUMN attempt_id TEXT');
       }
       db.exec('COMMIT');
     } catch (err) {
@@ -179,10 +225,33 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       throw err;
     }
   }
+  retryBusy(() => db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_token_ledger_attempt ON token_ledger(attempt_id) WHERE attempt_id IS NOT NULL'));
 
   let txDepth = 0;
   let pendingEvents = []; // appended inside the open transaction; dropped if it rolls back
   let outbox = []; // committed and numbered, not yet written to events.jsonl
+  let writes = 0; // by this handle
+  let compactDue = false; // set by a promotion and by every COMPACT_EVERY_WRITES-th write
+  let fullPassDue = false; // set by the latter only
+  let compactedAt = 0; // value of `writes` at the last pass
+  let compacting = false;
+  const unreported = { admissions: 0, changes: 0, receipts: 0, proberMemos: 0, witnessFiles: 0 }; // trimmed since the last store.compacted
+
+  // Retention is automatic, so a store that only ever fails (no promotion at all) stays bounded too.
+  function noteWrite() {
+    if (++writes % COMPACT_EVERY_WRITES === 0) compactDue = fullPassDue = true;
+    if (!compactDue || txDepth > 0 || compacting) return;
+    if (!fullPassDue && writes - compactedAt < COMPACT_MIN_WRITES) return; // stays due
+    // A promotion only trims rows. The log line and the WAL checkpoint (two fsyncs) belong to the
+    // periodic pass, unless a blocked checkpoint let the WAL grow far beyond its usual size.
+    const options = fullPassDue ? {} : { report: false, walTruncateMinBytes: AUTO_WAL_TRUNCATE_BYTES };
+    fullPassDue = false;
+    try {
+      compact(options);
+    } catch {
+      compactDue = true; // maintenance must never fail the write that happened to trigger it; a later one retries
+    }
+  }
 
   function tx(fn) {
     const outer = txDepth === 0;
@@ -211,7 +280,10 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     } finally {
       txDepth--;
     }
-    if (outer) flushEvents();
+    if (outer) {
+      flushEvents();
+      noteWrite();
+    }
     return result;
   }
 
@@ -241,7 +313,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     const row = db.prepare("SELECT value FROM meta WHERE key = 'event_seq'").get();
     let seq = row ? Number(row.value) : lastLoggedSeq();
     const sealed = pendingEvents.map((event) => ({ seq: ++seq, at: event.at, type: event.type, payload: event.payload }));
-    db.prepare("INSERT INTO meta (key, value) VALUES ('event_seq', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value").run(String(seq));
+    setMeta('event_seq', seq);
     pendingEvents = [];
     return sealed;
   }
@@ -270,13 +342,17 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     return row ? row.value : fallback;
   }
 
+  function setMeta(key, value) {
+    db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
+  }
+
   function setMetaCas(key, nextVal, expectedVal) {
     return tx(() => {
       const cur = getMeta(key, null);
       if (expectedVal !== undefined && cur !== expectedVal) {
         throw new Error(`CAS mismatch on ${key}: expected ${expectedVal}, actual ${cur}`);
       }
-      db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, nextVal);
+      setMeta(key, nextVal);
       appendEvent('frontier.cas', { key, from: cur, to: nextVal });
       return nextVal;
     });
@@ -289,6 +365,42 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     };
   }
 
+  function setVerifiedHead(sha, expected) {
+    return tx(() => {
+      const head = setMetaCas('verified_head', sha, expected);
+      setMeta('settled_admission_seq', settledSeq());
+      compactDue = true;
+      return head;
+    });
+  }
+
+  function getPolicyState() {
+    return { policyRevision: Number(getMeta('policy_revision', 0)), northStarDirty: getMeta('north_star_dirty', '0') === '1' };
+  }
+
+  /** Call once NORTH_STAR.md is rendered from revision `rev`; a decision put since then keeps it dirty. */
+  function markNorthStarClean(rev) {
+    return tx(() => {
+      if (Number(rev) !== getPolicyState().policyRevision) return false;
+      setMeta('north_star_dirty', '0');
+      return true;
+    });
+  }
+
+  // A standing claim whose every goal decision is superseded serves nothing that is still wanted.
+  function retireOrphanedClaims(decisionId) {
+    const linked = db.prepare(`
+      SELECT json FROM claims
+      WHERE state IN (${marks(STANDING_STATES)})
+        AND EXISTS (SELECT 1 FROM json_each(claims.json, '$.goalDecisionIds') WHERE value = ?)
+      ORDER BY rowid ASC
+    `).all(...STANDING_STATES, decisionId).map(parseRow);
+    for (const claim of linked) {
+      if (!claim.goalDecisionIds.every((id) => getDecision(id)?.status === 'superseded')) continue;
+      transitionClaim(claim.id, 'RETIRED', {}, { spendBudget: false, cause: 'decision-superseded' });
+    }
+  }
+
   function putDecision(input, { caller = 'agent' } = {}) {
     const d = normalizeDecision(input);
     return tx(() => {
@@ -299,22 +411,33 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       if (PROTECTED_TIERS.has(d.tier) && caller !== 'owner') {
         throw new Error(`Authority violation: ${caller} cannot mint ${d.tier} decision ${d.id}`);
       }
-      if (d.supersedes) {
-        const prev = getDecision(d.supersedes);
-        if (prev) {
-          if (PROTECTED_TIERS.has(prev.tier) && caller !== 'owner') {
-            throw new Error(`Authority violation: ${caller} cannot supersede ${prev.tier} decision ${prev.id}`);
-          }
-          const sup = { ...prev, status: 'superseded' };
-          db.prepare('UPDATE decisions SET status = ?, json = ? WHERE id = ?').run('superseded', JSON.stringify(sup), prev.id);
+      // A card that is put again keeps its place in the (createdAt, id) order packs are rendered in.
+      if (existing && input.createdAt == null) d.createdAt = existing.createdAt;
+      const superseded = [];
+      const prev = d.supersedes ? getDecision(d.supersedes) : null;
+      if (prev) {
+        if (PROTECTED_TIERS.has(prev.tier) && caller !== 'owner') {
+          throw new Error(`Authority violation: ${caller} cannot supersede ${prev.tier} decision ${prev.id}`);
+        }
+        if (prev.status !== 'superseded') {
+          db.prepare('UPDATE decisions SET status = ?, json = ? WHERE id = ?').run('superseded', JSON.stringify({ ...prev, status: 'superseded' }), prev.id);
+          superseded.push(prev.id);
         }
       }
+      // Putting the same card twice is not a policy change: no revision, no event, nothing to re-render.
+      if (existing && superseded.length === 0 && canonicalJson(existing) === canonicalJson(d)) return existing;
       db.prepare(`
         INSERT INTO decisions (id, kind, tier, status, supersedes, json)
         VALUES (?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET kind=excluded.kind, tier=excluded.tier, status=excluded.status, supersedes=excluded.supersedes, json=excluded.json
       `).run(d.id, d.kind, d.tier, d.status, d.supersedes, JSON.stringify(d));
-      appendEvent('decision.put', { id: d.id, tier: d.tier, status: d.status, caller });
+      if (d.status === 'superseded' && existing && existing.status !== 'superseded') superseded.push(d.id);
+      for (const id of superseded) retireOrphanedClaims(id);
+      // The revision and the dirty flag commit with the card, so a reader can tell a stale NORTH_STAR.md.
+      const policyRevision = getPolicyState().policyRevision + 1;
+      setMeta('policy_revision', policyRevision);
+      setMeta('north_star_dirty', '1');
+      appendEvent('decision.put', { id: d.id, tier: d.tier, status: d.status, caller, policyRevision });
       return d;
     });
   }
@@ -324,11 +447,22 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     return row ? JSON.parse(row.json) : null;
   }
 
-  function listDecisions({ status, scope, tier } = {}) {
-    const rows = db.prepare('SELECT json FROM decisions ORDER BY rowid ASC').all();
-    return rows
-      .map((r) => JSON.parse(r.json))
-      .filter((d) => (!status || d.status === status) && (!tier || d.tier === tier))
+  // Filters run in SQL on indexed columns, so a selective query never parses the rows it rejects.
+  function selectJson(table, filters) {
+    const where = [];
+    const args = [];
+    for (const [column, value] of Object.entries(filters)) {
+      if (value === undefined || value === null || value === '') continue;
+      const list = Array.isArray(value) ? value : [value];
+      where.push(`${column} IN (${marks(list)})`);
+      args.push(...list);
+    }
+    return db.prepare(`SELECT json FROM ${table}${where.length > 0 ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY rowid ASC`)
+      .all(...args).map(parseRow);
+  }
+
+  function listDecisions({ status, statuses, kind, tier, scope } = {}) {
+    return selectJson('decisions', { status: statuses ?? status, kind, tier })
       .filter((d) => !scope || d.scope.length === 0 || d.scope.some((s) => scope.includes(s) || s === '*'));
   }
 
@@ -355,6 +489,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     const p = normalizeProbe(input);
     db.prepare('INSERT INTO probes (id, surface, holdout, flaky, json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET surface=excluded.surface, holdout=excluded.holdout, flaky=excluded.flaky, json=excluded.json')
       .run(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p));
+    noteWrite();
     return p;
   }
 
@@ -380,19 +515,34 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     });
   }
 
-  function putClaim(input) {
+  /**
+   * Registering a claim is idempotent and never rewinds one: putting what is already stored writes
+   * nothing, and taking a LANDED, QUARANTINE or RETIRED claim back to work needs `allowAmend`.
+   */
+  function putClaim(input, { allowAmend = false } = {}) {
     const c = normalizeClaim(input);
-    // The budget check and the write are one unit, so a concurrent writer cannot slip between them.
+    // The checks and the write are one unit, so a concurrent writer cannot slip between them.
     return tx(() => {
       const existing = getClaim(c.id);
-      if (existing && c.repairBudgetRemaining > existing.repairBudgetRemaining) {
-        throw new Error(`Monotonic budget violation on ${c.id}: cannot replenish repairBudgetRemaining (${existing.repairBudgetRemaining} -> ${c.repairBudgetRemaining})`);
+      if (existing) {
+        if (input.createdAt == null) c.createdAt = existing.createdAt;
+        if (canonicalJson(normalizeClaim(existing)) === canonicalJson(c)) return existing;
+        if (c.repairBudgetRemaining > existing.repairBudgetRemaining) {
+          throw new Error(`Monotonic budget violation on ${c.id}: cannot replenish repairBudgetRemaining (${existing.repairBudgetRemaining} -> ${c.repairBudgetRemaining})`);
+        }
+      }
+      const rewind = Boolean(existing) && REWIND_GUARDED.has(existing.state) && REWIND_TARGETS.has(c.state);
+      if (rewind && !allowAmend) {
+        throw new Error(`Cannot rewind terminal claim ${c.id} from ${existing.state} to ${c.state} without allowAmend`);
       }
       db.prepare(`
         INSERT INTO claims (id, state, cluster, repair_budget, tokens_used, handoffs_used, json)
         VALUES (?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET state=excluded.state, cluster=excluded.cluster, repair_budget=excluded.repair_budget, tokens_used=excluded.tokens_used, handoffs_used=excluded.handoffs_used, json=excluded.json
       `).run(c.id, c.state, c.rootCauseCluster, c.repairBudgetRemaining, c.tokensUsed, c.handoffsUsed, JSON.stringify(c));
+      if (existing && allowAmend) appendEvent('claim.amended', { id: c.id, fromState: existing.state, toState: c.state });
+      // Reopened work is new work: a breaker tripped by the claim's old form must not hold it back.
+      if (rewind) advanceDispatchEpoch({ claimId: c.id, reason: 'amend' });
       return c;
     });
   }
@@ -402,10 +552,8 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     return row ? JSON.parse(row.json) : null;
   }
 
-  function listClaims({ state, cluster } = {}) {
-    return db.prepare('SELECT json FROM claims ORDER BY rowid ASC').all()
-      .map((r) => JSON.parse(r.json))
-      .filter((c) => (!state || c.state === state) && (!cluster || c.rootCauseCluster === cluster));
+  function listClaims({ state, states, cluster } = {}) {
+    return selectJson('claims', { state: states ?? state, cluster });
   }
 
   /**
@@ -420,6 +568,9 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       if (cur.state === 'QUARANTINE' && nextState !== 'QUARANTINE' && caller !== 'owner') {
         throw new Error(`Monotonic FSM violation: quarantined claim ${id} cannot re-enter ${nextState} without owner reset`);
       }
+      // RETIRED absorbs: a kernel verdict that arrives late (its change is promoted, or evicted) is
+      // about a goal nobody holds any more, and must neither fail that promotion nor revive the claim.
+      if (cur.state === 'RETIRED' && nextState !== 'RETIRED' && caller !== 'owner') return cur;
       let nextBudget = patch.repairBudgetRemaining ?? cur.repairBudgetRemaining;
       const charged = nextState === 'REPAIR' && spendBudget !== false;
       if (charged) {
@@ -439,6 +590,8 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       if (why) event.cause = why;
       if (spendBudget === false) event.spendBudget = false;
       appendEvent('claim.transition', event);
+      // An owner who sends an isolated claim back to work also lifts the breaker its old attempts tripped.
+      if (caller === 'owner' && REWIND_GUARDED.has(cur.state) && REWIND_TARGETS.has(nextState)) advanceDispatchEpoch({ claimId: id, reason: 'owner' });
       return updated;
     });
   }
@@ -447,6 +600,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     const ch = normalizeChange(input);
     db.prepare('INSERT INTO changes (id, claim_id, head_commit, json) VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET head_commit=excluded.head_commit, json=excluded.json')
       .run(ch.id, ch.claimId, ch.headCommit, JSON.stringify(ch));
+    noteWrite();
     return ch;
   }
 
@@ -463,6 +617,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     const r = normalizeReceipt(input, KERNEL_MINT);
     db.prepare('INSERT INTO receipts (id, evidence_key, commit_sha, probe_id, passed, json) VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET passed=excluded.passed, json=excluded.json')
       .run(r.id, r.evidenceKey, r.commitSha, r.probeId, r.passed ? 1 : 0, JSON.stringify(r));
+    noteWrite();
     return r;
   }
 
@@ -541,9 +696,16 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     return row?.seq ? Number(row.seq) : 0;
   }
 
+  // Every admission at or below this seq is behind the verified head. The persisted watermark keeps
+  // that true when the journal row the verified head was inferred from is gone (compacted away, or
+  // the head was published without one): an old admission must never come back as unpromoted.
+  function settledSeq() {
+    return Math.max(promotedSeq(getMeta('verified_head', null)), Number(getMeta('settled_admission_seq', 0)) || 0);
+  }
+
   /** `unpromotedOnly`: the admissions after the one that produced the verified head (all, if none did). */
   function listAdmissions({ afterSeq = 0, unpromotedOnly = false } = {}) {
-    const floor = Math.max(Number(afterSeq) || 0, unpromotedOnly ? promotedSeq(getMeta('verified_head', null)) : 0);
+    const floor = Math.max(Number(afterSeq) || 0, unpromotedOnly ? settledSeq() : 0);
     return db.prepare('SELECT * FROM admissions WHERE seq > ? ORDER BY seq ASC').all(floor).map(toAdmission);
   }
 
@@ -560,6 +722,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       const removed = Number(db.prepare('DELETE FROM admissions WHERE seq > ?').run(promotedSeq(verifiedHead)).changes);
       const rows = survivors.map(insertAdmission);
       if (newCandidateHead && newCandidateHead !== current) setMetaCas('candidate_head', newCandidateHead, current);
+      setMeta('settled_admission_seq', settledSeq()); // the verified head may now be one of the survivors
       appendEvent('admissions.replaced', {
         verifiedHead,
         removed,
@@ -601,11 +764,13 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   function releaseLease(resourceId, workerId, generation) {
     const res = db.prepare("UPDATE leases SET expires_at = 0, worker_id = '' WHERE resource_id = ? AND worker_id = ? AND generation = ? AND expires_at > 0")
       .run(resourceId, workerId, generation);
+    noteWrite();
     return res.changes > 0;
   }
 
   function reapExpiredLeases(nowMs = Date.now()) {
     const res = db.prepare("UPDATE leases SET expires_at = 0, worker_id = '' WHERE expires_at > 0 AND expires_at <= ?").run(nowMs);
+    noteWrite();
     return Number(res.changes);
   }
 
@@ -634,23 +799,99 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     });
   }
 
-  /** `tokens: null` records an agent call whose usage was not measured; it is never estimated. */
-  function recordTokenUsage({ claimId = null, role, vendor, model, tokens = null, cacheHitTokens = 0, durationMs = 0 }) {
+  // ---- Dispatch epochs: a persistent circuit breaker. A (claim, role, strategy) slot buys at most ----
+  // ---- `maxAttempts` dispatches per epoch, however often the process restarts, and only progress ----
+  // ---- opens a new epoch. The claim's epoch and the milestones behind it live on the CLAIM_SLOT row. ----
+
+  function epochRow(claimId, role, strategy) {
+    return db.prepare('SELECT epoch, attempts, milestones_json FROM dispatch_epochs WHERE claim_id = ? AND role = ? AND strategy = ?')
+      .get(claimId, role, strategy);
+  }
+
+  function saveEpochRow(claimId, role, strategy, { epoch, attempts = 0, milestones = [], fingerprint = null }) {
+    db.prepare(`
+      INSERT INTO dispatch_epochs (claim_id, role, strategy, epoch, attempts, milestones_json, last_fingerprint, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(claim_id, role, strategy) DO UPDATE SET epoch=excluded.epoch, attempts=excluded.attempts,
+        milestones_json=excluded.milestones_json, last_fingerprint=excluded.last_fingerprint, updated_at=excluded.updated_at
+    `).run(claimId, role, strategy, epoch, attempts, JSON.stringify(milestones), fingerprint, new Date().toISOString());
+  }
+
+  /** Check and take in one step. `fingerprint` (what the dispatch was built from) is kept for diagnosis only. */
+  function claimDispatchSlot({ claimId, role, strategy, fingerprint = null, maxAttempts = 1 }) {
+    return tx(() => {
+      const epoch = Number(epochRow(claimId, CLAIM_SLOT, CLAIM_SLOT)?.epoch ?? 0);
+      const slot = epochRow(claimId, role, strategy);
+      // Attempts counted in an earlier epoch are history, not a debt.
+      const used = slot && Number(slot.epoch) === epoch ? Number(slot.attempts) : 0;
+      if (used >= maxAttempts) return { allowed: false, epoch, attempts: used, reason: 'epoch-exhausted' };
+      saveEpochRow(claimId, role, strategy, { epoch, attempts: used + 1, fingerprint });
+      return { allowed: true, epoch, attempts: used + 1 };
+    });
+  }
+
+  /**
+   * A milestone opens a new epoch the first time it is reached and never again, so a claim that
+   * alternates between two states (A, B, A, ...) stops earning attempts. `milestone: null` is the
+   * explicit reset (a changed requirement or probe, an owner retry, a recovered adapter): it always
+   * advances and forgets the milestones.
+   */
+  function advanceDispatchEpoch({ claimId, milestone = null, reason = 'progress' }) {
+    return tx(() => {
+      const row = epochRow(claimId, CLAIM_SLOT, CLAIM_SLOT);
+      const epoch = Number(row?.epoch ?? 0);
+      const seen = row ? JSON.parse(row.milestones_json) : [];
+      const key = milestone === null ? null : String(milestone);
+      if (key !== null && seen.includes(key)) return { advanced: false, epoch, reason: 'milestone-seen' };
+      saveEpochRow(claimId, CLAIM_SLOT, CLAIM_SLOT, { epoch: epoch + 1, milestones: key === null ? [] : [...seen, key].slice(-MAX_MILESTONES) });
+      appendEvent('dispatch.epoch_advanced', { claimId, epoch: epoch + 1, milestone: key, reason });
+      return { advanced: true, epoch: epoch + 1 };
+    });
+  }
+
+  /** What a blind prober answered for exactly these inputs; the same question is not bought twice. */
+  function getProberCache({ claimId, baseSha, probesDigest }) {
+    const row = db.prepare('SELECT json FROM prober_memo WHERE claim_id = ? AND base_sha = ? AND probes_digest = ?').get(claimId, baseSha, probesDigest);
+    return row ? JSON.parse(row.json) : null;
+  }
+
+  function putProberCache({ claimId, baseSha, probesDigest, result }) {
+    db.prepare(`
+      INSERT INTO prober_memo (claim_id, base_sha, probes_digest, json, updated_at) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(claim_id, base_sha, probes_digest) DO UPDATE SET json=excluded.json, updated_at=excluded.updated_at
+    `).run(claimId, baseSha, probesDigest, JSON.stringify(result ?? null), new Date().toISOString());
+    noteWrite();
+    return result ?? null;
+  }
+
+  /**
+   * `tokens: null` records an agent call whose usage was not measured; it is never estimated.
+   * `attemptId` makes the call one ledger row: a placeholder written before the dispatch is filled
+   * in by the report that follows, and a report that arrives twice counts once.
+   */
+  function recordTokenUsage({ claimId = null, role, vendor, model, tokens = null, cacheHitTokens = 0, durationMs = 0, attemptId = null }) {
     const whole = (n) => (Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0);
     const measured = typeof tokens === 'number' && Number.isFinite(tokens) ? Math.max(0, Math.floor(tokens)) : null;
     return tx(() => {
-      db.prepare(`
-        INSERT INTO token_ledger (claim_id, role, vendor, model, tokens, cache_hit_tokens, duration_ms, recorded_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(claimId, role, vendor, model, measured, whole(cacheHitTokens), whole(durationMs), new Date().toISOString());
-      if (claimId) {
-        const c = getClaim(claimId);
-        if (c) {
-          const updated = { ...c, tokensUsed: c.tokensUsed + (measured ?? 0), handoffsUsed: c.handoffsUsed + 1 };
-          db.prepare('UPDATE claims SET tokens_used=?, handoffs_used=?, json=? WHERE id=?')
-            .run(updated.tokensUsed, updated.handoffsUsed, JSON.stringify(updated), claimId);
-        }
+      const prior = attemptId ? db.prepare('SELECT id, tokens FROM token_ledger WHERE attempt_id = ?').get(attemptId) : null;
+      if (prior && (prior.tokens !== null || measured === null)) return { deduped: true };
+      if (prior) {
+        db.prepare('UPDATE token_ledger SET vendor=?, model=?, tokens=?, cache_hit_tokens=?, duration_ms=? WHERE id=?')
+          .run(vendor, model, measured, whole(cacheHitTokens), whole(durationMs), prior.id);
+      } else {
+        db.prepare(`
+          INSERT INTO token_ledger (claim_id, role, vendor, model, tokens, cache_hit_tokens, duration_ms, recorded_at, attempt_id)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).run(claimId, role, vendor, model, measured, whole(cacheHitTokens), whole(durationMs), new Date().toISOString(), attemptId);
       }
+      const c = claimId ? getClaim(claimId) : null;
+      if (c) {
+        // The handoff was counted with the placeholder; only the tokens are new.
+        const updated = { ...c, tokensUsed: c.tokensUsed + (measured ?? 0), handoffsUsed: c.handoffsUsed + (prior ? 0 : 1) };
+        db.prepare('UPDATE claims SET tokens_used=?, handoffs_used=?, json=? WHERE id=?')
+          .run(updated.tokensUsed, updated.handoffsUsed, JSON.stringify(updated), claimId);
+      }
+      return { deduped: false };
     });
   }
 
@@ -672,16 +913,16 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   }
 
   function statusSnapshot() {
-    const claims = listClaims();
-    const byState = {};
-    for (const c of claims) byState[c.state] = (byState[c.state] ?? 0) + 1;
+    const byState = Object.fromEntries(db.prepare('SELECT state, COUNT(*) AS n FROM claims GROUP BY state').all().map((r) => [r.state, Number(r.n)]));
     // Verified means on the verified head. PROVEN is only admitted to the candidate head.
-    const landed = claims.filter((c) => c.state === 'LANDED');
+    const landed = db.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(handoffs_used), 0) AS handoffs FROM claims WHERE state = 'LANDED'").get();
+    const landedCount = Number(landed.n);
     const tokRow = db.prepare(`
       SELECT COALESCE(SUM(tokens),0) AS totalTokens,
              COALESCE(SUM(CASE WHEN tokens IS NOT NULL THEN cache_hit_tokens ELSE 0 END),0) AS cacheTokens,
              COUNT(*) AS calls,
-             COALESCE(SUM(CASE WHEN tokens IS NULL THEN 1 ELSE 0 END),0) AS unmeasured
+             COALESCE(SUM(CASE WHEN tokens IS NULL THEN 1 ELSE 0 END),0) AS unmeasured,
+             COUNT(DISTINCT CASE WHEN tokens IS NOT NULL THEN claim_id END) AS measuredClaims
       FROM token_ledger
     `).get();
     const savRow = db.prepare('SELECT COUNT(*) AS count, COALESCE(SUM(estimated_tokens_saved),0) AS tokensSaved FROM savings_ledger').get();
@@ -690,22 +931,31 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     const totalTokens = Number(tokRow.totalTokens);
     const cacheTokens = Number(tokRow.cacheTokens);
     const agentCalls = Number(tokRow.calls);
-    const unmeasuredAgentCalls = Number(tokRow.unmeasured);
+    const unmeasuredCalls = Number(tokRow.unmeasured);
+    const measuredCalls = agentCalls - unmeasuredCalls;
+    const measuredClaims = Number(tokRow.measuredClaims);
     return {
       frontier: getFrontier(),
-      totalClaims: claims.length,
+      ...getPolicyState(),
+      totalClaims: Object.values(byState).reduce((sum, n) => sum + n, 0),
       byState,
-      verifiedCount: landed.length,
+      verifiedCount: landedCount,
       provenCount: byState.PROVEN ?? 0,
       contestedCount: byState.CONTESTED ?? 0,
       quarantinedCount: byState.QUARANTINE ?? 0,
       mootCount: byState.MOOT ?? 0,
+      retiredCount: byState.RETIRED ?? 0,
       agentCalls,
-      measuredAgentCalls: agentCalls - unmeasuredAgentCalls,
-      unmeasuredAgentCalls,
+      measuredCalls,
+      unmeasuredCalls,
+      measuredAgentCalls: measuredCalls,
+      unmeasuredAgentCalls: unmeasuredCalls,
       totalTokens,
-      tokensPerVerifiedClaim: landed.length > 0 ? Math.round(totalTokens / landed.length) : 0,
-      avgHandoffsPerVerifiedClaim: landed.length > 0 ? Number((landed.reduce((s, c) => s + c.handoffsUsed, 0) / landed.length).toFixed(2)) : 0,
+      // `totalTokens` only sums what was measured, so the honest per-claim cost divides by the claims
+      // that were measured; there is no such number while nothing was.
+      tokensPerMeasuredClaim: measuredCalls > 0 && measuredClaims > 0 ? Math.round(totalTokens / measuredClaims) : null,
+      tokensPerVerifiedClaim: landedCount > 0 ? Math.round(totalTokens / landedCount) : 0,
+      avgHandoffsPerVerifiedClaim: landedCount > 0 ? Number((Number(landed.handoffs) / landedCount).toFixed(2)) : 0,
       promptCacheHitRate: totalTokens > 0 ? Number((cacheTokens / totalTokens).toFixed(3)) : 0,
       duplicateWorkSavedCount: Number(savRow.count),
       estimatedTokensSaved: Number(savRow.tokensSaved),
@@ -714,6 +964,153 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       contestedChallenges: challengeStats.CONTESTED ?? 0,
       TERMINAL_OR_ISOLATED: [...TERMINAL_OR_ISOLATED],
     };
+  }
+
+  // ---- Retention: everything that grows with the number of rounds is cut back to what the ----
+  // ---- frontier, the open work and a short history window still need.                      ----
+
+  function rotateEvents(maxLines, maxBytes) {
+    let size = 0;
+    try {
+      size = fs.statSync(eventsPath).size;
+    } catch {
+      return false;
+    }
+    if (size <= maxBytes) return false;
+    const lines = fs.readFileSync(eventsPath, 'utf8').split('\n').filter(Boolean);
+    const keep = Math.max(1, Math.floor(maxLines));
+    if (lines.length <= keep) return false;
+    // Two gzip segments at most: the older one is overwritten, so the log's disk use is bounded.
+    const segment = (n) => path.join(rootDir, `events.${n}.jsonl.gz`);
+    if (fs.existsSync(segment(1))) fs.renameSync(segment(1), segment(2));
+    fs.writeFileSync(segment(1), zlib.gzipSync(`${lines.slice(0, lines.length - keep).join('\n')}\n`));
+    fs.writeFileSync(`${eventsPath}.tmp`, `${lines.slice(lines.length - keep).join('\n')}\n`);
+    fs.renameSync(`${eventsPath}.tmp`, eventsPath);
+    return true;
+  }
+
+  // Unreferenced logs go; logs kept only as history go oldest-first once they exceed the byte budget.
+  function pruneWitnessFiles({ pinned, referenced, witnessByteBudget, witnessGraceMs }) {
+    const witnessDir = path.join(rootDir, 'witness');
+    let names = [];
+    try {
+      names = fs.readdirSync(witnessDir).filter((name) => /^rcpt-.*\.log$/.test(name));
+    } catch {
+      return 0;
+    }
+    const now = Date.now();
+    const history = [];
+    let removed = 0;
+    const unlink = (file) => {
+      try {
+        fs.unlinkSync(file);
+        removed++;
+      } catch { /* already gone */ }
+    };
+    for (const name of names) {
+      if (pinned.has(name)) continue;
+      const file = path.join(witnessDir, name);
+      const stat = fs.statSync(file, { throwIfNoEntry: false });
+      if (!stat) continue;
+      if (referenced.has(name)) history.push({ file, size: stat.size, mtimeMs: stat.mtimeMs });
+      // A log is written just before its receipt: a young orphan may belong to another process's next row.
+      else if (now - stat.mtimeMs >= witnessGraceMs) unlink(file);
+    }
+    let bytes = history.reduce((sum, entry) => sum + entry.size, 0);
+    for (const entry of history.sort((a, b) => a.mtimeMs - b.mtimeMs)) {
+      if (bytes <= witnessByteBudget) break;
+      unlink(entry.file);
+      bytes -= entry.size;
+    }
+    return removed;
+  }
+
+  /**
+   * Runs by itself: after a promotion (rows only) and in full every COMPACT_EVERY_WRITES writes.
+   * Kept: receipts on the two heads, on the candidates of open claims, and the newest
+   * `maxReceiptsPerProbe` of every probe (what flaky detection compares against); unpromoted
+   * admissions and their changes; the latest change of every open claim; a HISTORY_WINDOW of
+   * settled admissions and losing changes. `store.compacted` reports what was trimmed since the
+   * last report, so the quiet passes after promotions are accounted for too.
+   */
+  function compact({
+    maxReceiptsPerProbe = 2, maxEventsLines = 2000, maxEventsBytes = 2 * 1024 * 1024,
+    witnessByteBudget = 4 * 1024 * 1024, witnessGraceMs = 60_000, walTruncateMinBytes = 0, report = true,
+  } = {}) {
+    if (txDepth > 0) throw new Error('compact() cannot run inside a transaction');
+    if (compacting) return null;
+    compacting = true;
+    compactDue = false;
+    compactedAt = writes;
+    const stats = { admissions: 0, changes: 0, receipts: 0, proberMemos: 0, witnessFiles: 0, eventsRotated: false, walTruncated: false };
+    try {
+      const deleted = (sql, ...args) => Number(db.prepare(sql).run(...args).changes);
+      const baseName = (file) => path.basename(String(file));
+      let pinned;
+      let referenced;
+      tx(() => {
+        const { verifiedHead, candidateHead } = getFrontier();
+        const heads = [verifiedHead ?? '', candidateHead ?? ''];
+        const settled = settledSeq();
+        if (settled !== Number(getMeta('settled_admission_seq', 0))) setMeta('settled_admission_seq', settled);
+        const cut = db.prepare('SELECT seq FROM admissions WHERE seq <= ? ORDER BY seq DESC LIMIT 1 OFFSET ?').get(settled, HISTORY_WINDOW);
+        // The rows the heads are inferred from stay, whatever their age.
+        if (cut) stats.admissions = deleted('DELETE FROM admissions WHERE seq <= ? AND integrated_sha NOT IN (?, ?)', cut.seq, ...heads);
+        stats.changes = deleted(`
+          DELETE FROM changes
+          WHERE rowid NOT IN (SELECT rowid FROM changes ORDER BY rowid DESC LIMIT ?)
+            AND id NOT IN (SELECT change_id FROM admissions)
+            AND rowid NOT IN (
+              SELECT MAX(ch.rowid) FROM changes ch JOIN claims cl ON cl.id = ch.claim_id
+              WHERE cl.state IN (${marks(ACTIVE_STATES)}) GROUP BY ch.claim_id)
+        `, HISTORY_WINDOW, ...ACTIVE_STATES);
+        stats.receipts = deleted(`
+          DELETE FROM receipts
+          WHERE commit_sha NOT IN (?, ?)
+            AND commit_sha NOT IN (
+              SELECT ch.head_commit FROM changes ch JOIN claims cl ON cl.id = ch.claim_id WHERE cl.state IN (${marks(ACTIVE_STATES)}))
+            AND rowid NOT IN (
+              SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY probe_id ORDER BY rowid DESC) AS nth FROM receipts)
+              WHERE nth <= ?)
+        `, ...heads, ...ACTIVE_STATES, Math.max(1, Math.floor(maxReceiptsPerProbe)));
+        // A memo answers one (claim, base, probes) question; only claims still being worked on ask again.
+        stats.proberMemos = deleted(`
+          DELETE FROM prober_memo
+          WHERE claim_id NOT IN (SELECT id FROM claims WHERE state IN (${marks([...REWIND_TARGETS])}))
+             OR rowid NOT IN (
+              SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER (PARTITION BY claim_id ORDER BY rowid DESC) AS nth FROM prober_memo)
+              WHERE nth <= 2)
+        `, ...REWIND_TARGETS);
+        // Decide what the witness directory still owes, in the same snapshot as the deletes above.
+        const witnessHolders = [...ACTIVE_STATES, 'QUARANTINE'];
+        pinned = new Set(db.prepare(`SELECT json_extract(json, '$.lastWitnessPath') AS file FROM claims WHERE state IN (${marks(witnessHolders)})`)
+          .all(...witnessHolders).filter((row) => row.file).map((row) => baseName(row.file)));
+        referenced = new Set(db.prepare("SELECT json_extract(json, '$.witnessPath') AS file FROM receipts").all()
+          .filter((row) => row.file).map((row) => baseName(row.file)));
+      });
+      stats.witnessFiles = pruneWitnessFiles({ pinned, referenced, witnessByteBudget, witnessGraceMs });
+      stats.eventsRotated = rotateEvents(maxEventsLines, maxEventsBytes);
+      for (const key of Object.keys(unreported)) unreported[key] += stats[key];
+      if (stats.eventsRotated || (report && Object.values(unreported).some((n) => n > 0))) {
+        appendEvent('store.compacted', { ...unreported, eventsRotated: stats.eventsRotated });
+        for (const key of Object.keys(unreported)) unreported[key] = 0;
+      }
+      const walBytes = fs.statSync(`${dbPath}-wal`, { throwIfNoEntry: false })?.size ?? 0;
+      if (walBytes > 0 && walBytes >= walTruncateMinBytes) {
+        try {
+          // A reader holding a snapshot blocks a TRUNCATE checkpoint: do not wait for it, do not fail on it.
+          db.exec('PRAGMA busy_timeout = 0');
+          stats.walTruncated = Number(db.prepare('PRAGMA wal_checkpoint(TRUNCATE)').get()?.busy) === 0;
+        } catch {
+          // someone else is writing; the next compaction truncates
+        } finally {
+          db.exec(`PRAGMA busy_timeout = ${busyMs}`);
+        }
+      }
+      return stats;
+    } finally {
+      compacting = false;
+    }
   }
 
   function close() {
@@ -729,7 +1126,9 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     appendEvent,
     getFrontier,
     setCandidateHead: (sha, expected) => setMetaCas('candidate_head', sha, expected),
-    setVerifiedHead: (sha, expected) => setMetaCas('verified_head', sha, expected),
+    setVerifiedHead,
+    getPolicyState,
+    markNorthStarClean,
     putDecision,
     getDecision,
     listDecisions,
@@ -761,10 +1160,16 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     getLease,
     listActiveLeases,
     reapOrphanedRacingClaims,
+    claimDispatchSlot,
+    advanceDispatchEpoch,
+    getProberCache,
+    putProberCache,
     recordTokenUsage,
     recordDuplicateSaved,
     listSavings,
     statusSnapshot,
+    summary: statusSnapshot,
+    compact,
     close,
   };
 }

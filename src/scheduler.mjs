@@ -2,7 +2,8 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { sha256 } from './schema.mjs';
+import { sha256, cleanGitEnv, mapLimit } from './schema.mjs';
+import { compileContextPack } from './pack.mjs';
 import { scoreRisk } from './risk.mjs';
 import { measureMutationStrength } from './strength.mjs';
 import { admitToCandidateTrain, advanceVerifiedTrain } from './train.mjs';
@@ -14,6 +15,8 @@ const MUTABLE_SOURCE = /\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/;
 const TEST_SOURCE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const WORKER_ID = /^warp:(.+):(\d+):[0-9a-z]+$/;
 const OVERFIT_WITNESS = 'OVERFIT_DETECTED: a hidden holdout probe is red while every visible probe is green';
+const STANDING_STATES = ['MOOT', 'LANDED', 'PROVEN']; // what a promotion has to keep green
+const ISOLATED_STATES = new Set(['QUARANTINE', 'RETIRED']); // a late result never moves these
 
 const processWorkerId = `warp:${os.hostname()}:${process.pid}:${Math.random().toString(36).slice(2, 8)}`;
 
@@ -21,26 +24,10 @@ function resolveHeadSha(repoDir, store) {
   const frontier = store.getFrontier();
   if (frontier.candidateHead) return frontier.candidateHead;
   if (frontier.verifiedHead) return frontier.verifiedHead;
-  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8' }).trim();
+  const head = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: repoDir, encoding: 'utf8', env: cleanGitEnv() }).trim();
   store.setVerifiedHead(head, null);
   store.setCandidateHead(head, null);
   return head;
-}
-
-function fallbackCompilePack({ store, claim, role }) {
-  const decisions = store.listDecisions({ status: 'live', scope: claim.scope });
-  const stablePrefix = decisions.map((d) => `[${d.kind.toUpperCase()}] (${d.id}): ${d.text}`).join('\n') || 'KERNEL_DEFAULT_CONTRACT';
-  const visibleProbes = claim.requiredProbeIds
-    .map((pid) => store.getProbe(pid))
-    .filter((p) => p && !p.flaky && (role !== 'builder' || !p.holdout));
-  const dynamicTask = `CLAIM ${claim.id}: ${claim.title}\nSCOPE: ${claim.scope.join(', ') || '*'}\nPROBES: ${visibleProbes.map((p) => p.id).join(', ')}`;
-  return {
-    prefixHash: sha256(stablePrefix),
-    stablePrefix,
-    dynamicTask,
-    visibleProbes,
-    totalEstimatedTokens: Math.ceil((stablePrefix.length + dynamicTask.length) / 4) + 120,
-  };
 }
 
 function processAlive(pid) {
@@ -67,19 +54,10 @@ function recoverCrashedWork(store, nowMs = Date.now()) {
   return store.reapOrphanedRacingClaims(nowMs);
 }
 
-async function mapLimit(items, limit, fn) {
-  const results = new Array(items.length);
-  let next = 0;
-  const worker = async () => {
-    for (let i = next++; i < items.length; i = next++) results[i] = await fn(items[i], i);
-  };
-  await Promise.all(Array.from({ length: Math.max(1, Math.min(Number(limit) || 1, items.length)) }, worker));
-  return results;
-}
-
 const failedIdsOf = (ev) => ev?.failedProbeIds ?? (ev?.receipts ?? []).filter((r) => r && r.passed === false).map((r) => r.probeId);
-// A three-valued oracle may answer UNKNOWN (missing or flaky probe): that is not a red probe.
-const isUnknown = (ev) => ev?.outcome === 'UNKNOWN';
+// A three-valued oracle may answer UNKNOWN (missing, flaky or timed-out probe): that is not a red probe.
+const isUnknown = (ev) => ev?.outcome === 'UNKNOWN' || ev?.verdict === 'UNKNOWN';
+const verdictOf = (ev) => (ev?.passed === true ? 'PASS' : isUnknown(ev) ? 'UNKNOWN' : 'FAIL');
 
 /** What the next builder is told. A holdout probe is never named and its output never quoted. */
 function describeFailure(store, ev) {
@@ -97,7 +75,7 @@ function describeFailure(store, ev) {
 }
 
 function changedLinesOf(repoDir, baseSha, headSha, file) {
-  const diff = execFileSync('git', ['diff', '-U0', '--no-renames', baseSha, headSha, '--', file], { cwd: repoDir, encoding: 'utf8' });
+  const diff = execFileSync('git', ['diff', '-U0', '--no-renames', baseSha, headSha, '--', file], { cwd: repoDir, encoding: 'utf8', env: cleanGitEnv() });
   const lines = [];
   for (const hunk of diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
     const start = Number(hunk[1]);
@@ -129,7 +107,7 @@ async function measureArenaKillRates({ repoDir, store, claim, candidates, maxMut
   for (const cand of candidates) {
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-arena-'));
     try {
-      execFileSync('sh', ['-c', 'git archive "$1" | tar -x -C "$2"', 'sh', cand.headCommit, workDir], { cwd: repoDir, stdio: 'ignore' });
+      execFileSync('sh', ['-c', 'git archive "$1" | tar -x -C "$2"', 'sh', cand.headCommit, workDir], { cwd: repoDir, stdio: 'ignore', env: cleanGitEnv() });
       for (const dep of ['node_modules', '.venv']) {
         const src = path.join(repoDir, dep);
         const dst = path.join(workDir, dep);
@@ -163,7 +141,7 @@ export async function runKernelTick({
   const evaluateProbeFn = hooks.evaluateProbe;
   const evaluateClaimProbesFn = hooks.evaluateClaimProbes;
   const adjudicateChallengeFn = hooks.adjudicateChallenge;
-  const compileContextPackFn = hooks.compileContextPack ?? fallbackCompilePack;
+  const compileContextPackFn = hooks.compileContextPack ?? compileContextPack;
   const buildFailureMatrixFn = hooks.buildFailureMatrix;
   const sweepCollateralFixesFn = hooks.sweepCollateralFixes;
   const checkClaimSatisfiedFn = hooks.checkClaimSatisfied;
@@ -174,10 +152,13 @@ export async function runKernelTick({
   const leaseTtlMs = config.leaseTtlMs ?? DEFAULT_LEASE_TTL_MS;
   const jobs = config.jobs ?? 1;
   const failureWitnessMap = config.failureWitnessMap ?? new Map();
-  // Per-run memory: how many free (rebase / infra) retries a claim has had, which claims are parked
-  // for this run, and the candidate head at which a claim was last seen red.
-  const run = config.runState ?? { freeRetries: new Map(), parked: new Set(), redAt: new Map() };
-  const maxFreeRetries = config.maxFreeRetries ?? DEFAULT_FREE_RETRIES;
+  // Per-run memory: which claims are parked for this run, and the candidate head at which a claim was
+  // last seen red. How often a claim may be dispatched is not remembered here but in the store, so a
+  // restart cannot buy it again.
+  const run = config.runState ?? { parked: new Set(), redAt: new Map() };
+  const maxDispatches = 1 + (config.maxFreeRetries ?? DEFAULT_FREE_RETRIES);
+  // Rebuilding on a base the claim was never built on is progress; flipping between two bases is not.
+  const rebased = (claimId) => store.advanceDispatchEpoch({ claimId, milestone: `base:${store.getFrontier().candidateHead}`, reason: 'rebase' });
 
   const reaped = recoverCrashedWork(store);
   const baseSha = resolveHeadSha(repoDir, store);
@@ -304,36 +285,43 @@ export async function runKernelTick({
         declaredRisk,
       });
 
+      const strategies = plan.kCandidates >= 2
+        ? ['arena_primary', plan.includeSubtractionCandidate ? 'arena_lubricate' : 'arena_primary']
+        : [priorFailures > 0 ? 'repair' : 'direct'];
+      // Circuit breaker, checked before anything is bought. A requirement or probe definition the
+      // claim was never dispatched under opens a new epoch; the same one again does not.
+      const probesDigest = sha256(claim.requiredProbeIds.map((id) => store.getProbe(id) ?? { id }));
+      store.advanceDispatchEpoch({ claimId: claim.id, milestone: `req:${probesDigest}`, reason: 'requirement' });
+      const slot = store.claimDispatchSlot({
+        claimId: claim.id, role: 'builder', strategy: strategies[0], fingerprint: sha256({ baseSha, probesDigest }), maxAttempts: maxDispatches,
+      });
+      if (!slot.allowed) return { claim, kind: 'parked' };
+
       if (claim.state === 'ARMED') store.transitionClaim(claim.id, 'RACING');
       summary.executed.push({ id: claim.id, tier: plan.tier, kCandidates: plan.kCandidates });
 
       const failureWitness = failureWitnessMap.get(claim.id) ?? '';
-      const builderPack = compileContextPackFn({ store, repoDir, claim, role: 'builder', failureWitness: failureWitness || null });
-      const strategies = plan.kCandidates >= 2
-        ? ['arena_primary', plan.includeSubtractionCandidate ? 'arena_lubricate' : 'arena_primary']
-        : [priorFailures > 0 ? 'repair' : 'direct'];
+      // Packs are read from the commit the builders are checked out at, never from a dirty working tree.
+      const builderPack = compileContextPackFn({ store, repoDir, claim, role: 'builder', failureWitness: failureWitness || null, baseSha });
 
       // Launch K builders AND (when risk-priced) 1 cross-vendor Blind Prober concurrently!
       const builderPromises = strategies.map(async (strategy, idx) => {
         const spec = runner.selectBuilderSpec(plan.modelTier, idx);
         const wt = workPool.acquire(`${claim.id}-${strategy}-${idx}`, baseSha);
         try {
-          let runRes;
-          try {
-            runRes = await runner.runBuilder({
-              claim,
-              strategy,
-              modelTier: plan.modelTier,
-              candidateIndex: idx,
-              wtDir: wt.wtDir,
-              contextPack: builderPack,
-              failureWitness,
-            });
-          } catch (err) {
-            // The call happened and was billed; its usage is unknown, not zero.
-            store.recordTokenUsage({ claimId: claim.id, role: 'builder', vendor: spec?.vendor ?? 'unknown', model: spec?.model ?? 'unknown', tokens: null });
-            throw err;
-          }
+          // One ledger row per call, written before it: if the call dies (or this process does), it
+          // was still billed and its usage is unknown, not zero. The report below fills the row in.
+          const attemptId = `${claim.id}:${strategy}:${idx}:e${slot.epoch}a${slot.attempts}`;
+          store.recordTokenUsage({ claimId: claim.id, role: 'builder', vendor: spec?.vendor ?? 'unknown', model: spec?.model ?? 'unknown', tokens: null, attemptId });
+          const runRes = await runner.runBuilder({
+            claim,
+            strategy,
+            modelTier: plan.modelTier,
+            candidateIndex: idx,
+            wtDir: wt.wtDir,
+            contextPack: builderPack,
+            failureWitness,
+          });
           store.recordTokenUsage({
             claimId: claim.id,
             role: 'builder',
@@ -342,6 +330,7 @@ export async function runKernelTick({
             tokens: runRes.tokensUsed,
             cacheHitTokens: runRes.cacheHitTokens,
             durationMs: runRes.durationMs,
+            attemptId,
           });
           const diff = workPool.extractDiff(wt, `warp(${claim.id}): ${strategy}`);
           if (!diff.changed) {
@@ -374,15 +363,23 @@ export async function runKernelTick({
         }
       });
 
-      // The prober pack is only compiled for claims that are priced for a prober.
+      // The prober pack is only compiled for claims that are priced for a prober, and a blind prober
+      // sees the claim, the base and the probes only: what it said about exactly those is not bought twice.
       const proberPromise = plan.runBlindProber
-        ? (async () => runner.runBlindProber({
-            claim,
-            primaryVendor: runner.selectBuilderSpec(plan.modelTier, 0).vendor,
-            baseSha,
-            repoDir,
-            contextPack: compileContextPackFn({ store, repoDir, claim, role: 'prober' }),
-          }))()
+        ? (async () => {
+            const memoKey = { claimId: claim.id, baseSha, probesDigest };
+            const memo = store.getProberCache(memoKey);
+            if (memo) return { ...memo, cached: true };
+            const out = await runner.runBlindProber({
+              claim,
+              primaryVendor: runner.selectBuilderSpec(plan.modelTier, 0).vendor,
+              baseSha,
+              repoDir,
+              contextPack: compileContextPackFn({ store, repoDir, claim, role: 'prober', baseSha }),
+            });
+            if (out && !out.skipped) store.putProberCache({ ...memoKey, result: { vendor: out.vendor, model: out.model, challenges: out.challenges ?? [] } });
+            return out;
+          })()
         : Promise.resolve(null);
 
       // allSettled: one builder timing out must not discard a sibling that finished.
@@ -391,7 +388,7 @@ export async function runKernelTick({
       const builderErrors = builderResults.filter((r) => r.status === 'rejected').map((r) => String(r.reason?.message ?? r.reason));
       const proberOut = proberResult[0].status === 'fulfilled' ? proberResult[0].value : null;
 
-      if (proberOut && !proberOut.skipped) {
+      if (proberOut && !proberOut.skipped && !proberOut.cached) {
         store.recordTokenUsage({
           claimId: claim.id,
           role: 'prober',
@@ -502,6 +499,14 @@ export async function runKernelTick({
       const { winner } = selectWinningCandidate(candidates, evalMap);
       if (winner) return { claim: refreshedClaim, kind: 'winner', winner };
       const evaluations = candidates.map((cand) => evalMap.get(cand.id));
+      if (priorFailures > 0 && evaluateClaimProbesFn) {
+        // A repair that turned a probe green which was red on its base moved forward, once per probe.
+        const redOnBase = new Set(failedIdsOf(await observe(refreshedClaim, baseSha)));
+        const nowGreen = evaluations.flatMap((ev) => ev.receipts ?? []).filter((r) => r?.passed === true && redOnBase.has(r.probeId));
+        for (const probeId of new Set(nowGreen.map((r) => r.probeId))) {
+          store.advanceDispatchEpoch({ claimId: claim.id, milestone: `green:${probeId}`, reason: 'progress' });
+        }
+      }
       if (evaluations.every(isUnknown)) return { claim: refreshedClaim, kind: 'infra', detail: 'probe outcome UNKNOWN' };
       // Repair against the candidate that came closest.
       const closest = evaluations.filter((ev) => !isUnknown(ev)).sort((a, b) => failedIdsOf(a).length - failedIdsOf(b).length)[0];
@@ -513,18 +518,49 @@ export async function runKernelTick({
       ? result.value
       : { claim: selected[index].claim, kind: 'infra', detail: String(result.reason?.message ?? result.reason) }));
 
-    // A retry that is nobody's fault is free, but not unlimited within one run.
+    // A retry that is nobody's fault costs no budget. It is not unlimited either: the next dispatch
+    // has to get a slot, and those only come back with progress.
     const freeRetry = (claim, cause, bucket) => {
       const latest = store.getClaim(claim.id);
-      const used = (run.freeRetries.get(claim.id) ?? 0) + 1;
-      run.freeRetries.set(claim.id, used);
       // A repair attempt stays a repair attempt; anything else goes back to ARMED.
       store.transitionClaim(claim.id, latest.state === 'REPAIR' ? 'REPAIR' : 'ARMED', {}, { spendBudget: false, cause });
+      if (cause === 'rebase') rebased(claim.id);
       bucket.push(claim.id);
-      if (used >= maxFreeRetries) {
-        run.parked.add(claim.id);
-        summary.parked.push(claim.id);
-      }
+    };
+
+    // The candidate head, its journal row and the claim's PROVEN state move in one transaction, so a
+    // crash cannot leave an admitted change whose claim would be dispatched again. `onAdmitTx` is
+    // offered to a train that runs it itself; either way it runs once, with the head.
+    const admitProven = async (claim, change, trunkChanges) => {
+      let proven = false;
+      const onAdmitTx = () => {
+        if (proven) return;
+        const { state } = store.getClaim(claim.id);
+        if (ISOLATED_STATES.has(state)) throw new Error(`claim is ${state}: its candidate is not admitted`);
+        store.transitionClaim(claim.id, 'PROVEN');
+        proven = true;
+      };
+      const setCandidateHead = (sha, expected) => store.tx(() => {
+        const head = store.setCandidateHead(sha, expected);
+        onAdmitTx();
+        return head;
+      });
+      const adm = await admitToCandidateTrainFn({
+        store: { ...store, setCandidateHead },
+        repoDir,
+        change,
+        trunkChanges,
+        // Every real merge is observed on the merged tree before it becomes the candidate head.
+        alwaysVerifyMerge: true,
+        recordJournal: true,
+        onAdmitTx,
+        verifyRebasedFn: async ({ commitSha }) => {
+          if (!evaluateClaimProbesFn) return true;
+          return (await observe(claim, commitSha)).passed === true;
+        },
+      });
+      if (adm.admitted) onAdmitTx(); // a train that moved no head of its own
+      return adm;
     };
 
     // Only a red probe spends the single dispute budget (1 -> 0 -> QUARANTINE).
@@ -565,25 +601,17 @@ export async function runKernelTick({
         // Fencing: if the lease lapsed and someone else took the claim, this result is void.
         if (!holdsLease(lease)) continue;
 
-        if (outcome.kind === 'winner') {
+        if (outcome.kind === 'parked') {
+          run.parked.add(claim.id);
+          summary.parked.push(claim.id);
+        } else if (ISOLATED_STATES.has(store.getClaim(claim.id)?.state)) {
+          // Quarantined or retired while its builders ran: whatever they produced is not admitted.
+        } else if (outcome.kind === 'winner') {
           const { winner } = outcome;
-          const adm = await admitToCandidateTrainFn({
-            store,
-            repoDir,
-            change: winner,
-            trunkChanges,
-            // Every real merge is observed on the merged tree before it becomes the candidate head.
-            alwaysVerifyMerge: true,
-            recordJournal: true,
-            verifyRebasedFn: async ({ commitSha }) => {
-              if (!evaluateClaimProbesFn) return true;
-              return (await observe(claim, commitSha)).passed === true;
-            },
-          });
+          const adm = await admitProven(claim, winner, trunkChanges);
           if (adm.admitted) {
             trunkChanges.push(winner);
             newlyAdmittedChanges.push(winner);
-            store.transitionClaim(claim.id, 'PROVEN');
             summary.proven.push(claim.id);
             failureWitnessMap.delete(claim.id);
             if (config.eagerCollateralSweep !== false && sweepCollateralFixesFn && evaluateProbeFn) {
@@ -639,6 +667,63 @@ export async function runKernelTick({
     for (const { lease } of selected) releaseLease(lease);
   }
 
+  /**
+   * What a promotion has to keep true: every standing obligation, not only the claims of the changes
+   * being promoted. A change can be green for its own claim and break one that landed long ago.
+   * Only a verdict that got worse is the train's doing: what the verified head already fails, or
+   * cannot answer, is older than the batch. UNKNOWN is never red: nobody is blamed and no budget is
+   * spent for it; the promotion waits (cause: infra) and the journal keeps everything.
+   */
+  const standingVerifier = (pending) => {
+    const standing = store.listClaims({ states: STANDING_STATES }).filter((claim) => claim.requiredProbeIds.length > 0);
+    const pendingClaims = new Set(pending.map((ch) => ch.claimId));
+    const pendingChangeIds = new Set(pending.map((ch) => ch.id));
+    const provenBy = new Map(store.listSavings().map((saving) => [saving.claimId, saving.savedByChangeId]));
+    const { verifiedHead } = store.getFrontier();
+    const baseline = new Map(); // claim id -> its verdict on the verified head, observed at most once
+    const brokenBy = new Map(); // change id -> the standing failure seen in the last red trial it was part of
+    const defer = (sha, claimIds) => {
+      store.appendEvent('promotion.deferred', { commitSha: sha, claimIds, cause: 'infra', spendBudget: false });
+      throw new Error(`Promotion deferred (infra): UNKNOWN on ${String(sha).slice(0, 10)}${claimIds.length > 0 ? ` for ${claimIds.join(', ')}` : ''}`);
+    };
+    const verify = async (batch, sha) => {
+      if (hooks.certifyStanding) {
+        const res = await hooks.certifyStanding({ store, repoDir, commitSha: sha, changes: batch, pendingChanges: pending, jobs });
+        const verdict = typeof res === 'boolean' ? (res ? 'PASS' : 'FAIL') : res?.verdict ?? verdictOf(res);
+        if (verdict === 'UNKNOWN') defer(sha, res?.unknownClaimIds ?? []);
+        return verdict === 'PASS';
+      }
+      if (!evaluateClaimProbesFn) return true;
+      const batchClaims = new Set(batch.map((ch) => ch.claimId));
+      const batchChanges = new Set(batch.map((ch) => ch.id));
+      // A PROVEN claim is owed only by a trial that contains the change that proved it.
+      const owed = standing.filter((claim) => claim.state !== 'PROVEN' || !(
+        (pendingClaims.has(claim.id) && !batchClaims.has(claim.id))
+        || (pendingChangeIds.has(provenBy.get(claim.id)) && !batchChanges.has(provenBy.get(claim.id)))));
+      let red = null;
+      const unknown = [];
+      await mapLimit(owed, jobs, async (claim) => {
+        if (red) return;
+        const ev = await observe(claim, sha);
+        const verdict = verdictOf(ev);
+        if (verdict === 'PASS') return;
+        if (claim.state !== 'PROVEN') {
+          if (!baseline.has(claim.id)) baseline.set(claim.id, verifiedHead ? verdictOf(await observe(claim, verifiedHead)) : 'PASS');
+          if (baseline.get(claim.id) !== 'PASS') return;
+        }
+        if (verdict === 'UNKNOWN') unknown.push(claim.id);
+        else red ??= { claimId: claim.id, ...describeFailure(store, ev) };
+      });
+      if (red) {
+        for (const change of batch) brokenBy.set(change.id, red);
+        return false;
+      }
+      if (unknown.length > 0) defer(sha, unknown);
+      return true;
+    };
+    return Object.assign(verify, { brokenBy });
+  };
+
   // Phase 5: Advance Verified Frontier. The admissions journal, not this tick's memory, says what is
   // pending, so admissions stranded by an earlier crash are promoted too.
   const journal = store.listAdmissions({ unpromotedOnly: true });
@@ -646,6 +731,7 @@ export async function runKernelTick({
   const pendingChanges = journaled.length === journal.length && journaled.length > 0 ? journaled : newlyAdmittedChanges;
   if (pendingChanges.length > 0) {
     try {
+      const batchVerifierFn = config.batchVerifierFn ?? standingVerifier(pendingChanges);
       const adv = await advanceVerifiedTrainFn({
         store,
         repoDir,
@@ -653,29 +739,26 @@ export async function runKernelTick({
         isolationMode: config.isolationMode ?? 'ddmin',
         // Evicted changes leave the candidate head too, so the next builder starts from a clean base.
         syncCandidate: pendingChanges === journaled,
-        batchVerifierFn: config.batchVerifierFn ?? (async (_changes, sha) => {
-          if (!evaluateClaimProbesFn) return true;
-          for (const ch of _changes) {
-            const cl = store.getClaim(ch.claimId);
-            const res = await observe(cl, sha);
-            if (!res.passed) return false;
-          }
-          return true;
-        }),
+        batchVerifierFn,
       });
       summary.promotedToVerified.push(...(adv.promotedIds ?? []));
       summary.quarantined.push(...(adv.quarantinedIds ?? []).map((changeId) => store.getChange(changeId)?.claimId ?? changeId));
+      // A change evicted for breaking someone else's claim is green on its own probes: its repair
+      // (or, once quarantined, its owner) has to be told what it broke, or the same thing is built again.
+      for (const changeId of (adv.conflicts ?? []).filter((c) => c.reason === 'verification-failed').flatMap((c) => c.changeIds)) {
+        const broke = batchVerifierFn.brokenBy?.get(changeId);
+        const claimId = store.getChange(changeId)?.claimId;
+        const claim = broke && claimId ? store.getClaim(claimId) : null;
+        if (!['REPAIR', 'QUARANTINE'].includes(claim?.state)) continue;
+        const patch = { lastFailureSummary: `Promotion rejected: with this change claim ${broke.claimId} is red. ${broke.summary}`, lastWitnessPath: broke.witnessPath };
+        store.transitionClaim(claim.id, claim.state, patch, { spendBudget: false, cause: 'standing-regression' });
+        if (claim.state === 'REPAIR') failureWitnessMap.set(claim.id, patch.lastFailureSummary);
+      }
       for (const changeId of adv.deferredRebaseIds ?? []) {
-        // Handed back for a rebase: free, but counted like every other free retry of this run.
+        // Handed back for a rebase, free of charge; its next dispatch still has to get a slot.
         const claimId = store.getChange(changeId)?.claimId;
         summary.deferredRebase.push(claimId ?? changeId);
-        if (!claimId) continue;
-        const used = (run.freeRetries.get(claimId) ?? 0) + 1;
-        run.freeRetries.set(claimId, used);
-        if (used >= maxFreeRetries && !run.parked.has(claimId)) {
-          run.parked.add(claimId);
-          summary.parked.push(claimId);
-        }
+        if (claimId) rebased(claimId);
       }
     } catch (err) {
       // The journal still holds everything; the next tick promotes again.
@@ -697,6 +780,7 @@ export async function runKernelTick({
       } else if (!isUnknown(ok) && frontier.candidateHead === frontier.verifiedHead) {
         // Its proof left the train with an evicted change: back to work, at no cost.
         store.transitionClaim(pc.id, 'ARMED', {}, { spendBudget: false, cause: 'rebase' });
+        rebased(pc.id);
         summary.deferredRebase.push(pc.id);
       }
     }
@@ -709,7 +793,7 @@ export async function runKernelTick({
 
 export async function runUntilIdle({ store, repoDir, runner, workPool, hooks = {}, config = {}, maxTicks = 20 }) {
   const ticks = [];
-  const runState = { freeRetries: new Map(), parked: new Set(), redAt: new Map() };
+  const runState = { parked: new Set(), redAt: new Map() };
   const mergedConfig = { ...config, failureWitnessMap: config.failureWitnessMap ?? new Map(), runState };
 
   for (let i = 0; i < maxTicks; i++) {
