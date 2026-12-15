@@ -23,12 +23,12 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
 - `src/intent.mjs` (L1): `compareDecisions`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `reconcileInterpretations`, `renderNorthStar`, `syncNorthStarFile`
 - `src/pack.mjs` (L1): `SELFCHECK_MANIFEST_FILENAME`, `compileContextPack`, `estimateTokens`, `writeSelfcheckManifest`
 - `src/risk.mjs` (L1): `scoreRisk`
-- `src/cluster.mjs` (L2): `buildFailureMatrix`, `checkClaimSatisfied`, `sweepCollateralFixes`
-- `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `evaluateClaimProbes`, `evaluateProbe`, `materializeCommit`, `runShellCommand`
+- `src/cluster.mjs` (L2): `buildFailureMatrix`, `checkClaimSatisfied`, `runFailureMatrix`, `sweepCollateralFixes`
+- `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `certifyStanding`, `evaluateClaimProbes`, `evaluateProbe`, `materializeCommit`, `runShellCommand`
 - `src/strength.mjs` (L2): `evaluateSessionCorpus`, `generateConeMutants`, `maskNonCode`, `measureMutationStrength`
 - `src/twin.mjs` (L2): `TwinMissError`, `TwinTimeoutError`, `createTwinReplayer`, `detectTwinDrift`, `loadCassette`, `recordTwinInteraction`, `twinRequestKey`
 - `src/runners.mjs` (L3): `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `pickIndependentVendor`, `selectWinningCandidate`
-- `src/train.mjs` (L3): `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkOccCompatibility`, `ddminFaults`
+- `src/train.mjs` (L3): `admitCandidate`, `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkOccCompatibility`, `ddminFaults`, `settleProvisionalClaims`
 - `src/scheduler.mjs` (L4): `runKernelTick`, `runUntilIdle`
 - `src/cli.mjs` (L5): `CLI_COMMANDS`, `renderGeneratedDocBlocks`, `runCli`, `syncGeneratedDocs`
 <!-- /warp:module-contracts -->
