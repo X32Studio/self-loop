@@ -4,9 +4,90 @@ export const DECISION_KINDS = new Set(['goal', 'non-goal', 'invariant', 'journey
 export const DECISION_TIERS = new Set(['owner_directive', 'approved_principle', 'derived_policy', 'hypothesis']);
 export const DECISION_STATUSES = new Set(['live', 'assumed', 'superseded']);
 export const PROBE_SURFACES = new Set(['cli', 'http', 'ui', 'lib', 'corpus', 'static']);
-export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT', 'CONTESTED']);
+export const PROBE_VERDICTS = new Set(['PASS', 'FAIL', 'UNKNOWN']);
+export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT', 'CONTESTED', 'RETIRED']);
 export const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
 export const KERNEL_MINT = Symbol.for('self-loop-v3.kernel-mint');
+
+const SCRUBBED_GIT_ENV_KEYS = [
+  'GIT_DIR',
+  'GIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_NAMESPACE',
+  'GIT_PREFIX',
+  'GIT_SUPER_PREFIX',
+];
+
+export function cleanGitEnv(extraEnv = {}) {
+  const env = { ...process.env, GIT_TERMINAL_PROMPT: '0' };
+  for (const key of SCRUBBED_GIT_ENV_KEYS) delete env[key];
+  for (const [k, v] of Object.entries(extraEnv || {})) {
+    if (v === undefined || v === null) delete env[k];
+    else env[k] = String(v);
+  }
+  return env;
+}
+
+export function normalizeScopePath(raw) {
+  const s = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  if (!s || s === '.' || s === '*' || s === '**' || s === '**/*') return '*';
+  return s.replace(/\/+\*\*$/, '').replace(/\/+\*$/, '').replace(/\/+$/, '') || '*';
+}
+
+export function scopeCovers(pattern, targetPath) {
+  const rawPat = String(pattern ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const normPat = normalizeScopePath(rawPat);
+  const normTarget = normalizeScopePath(targetPath);
+  if (normPat === '*') return true;
+  if (normTarget === '*') return false;
+  if (rawPat.includes('*')) {
+    const escaped = rawPat
+      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*\//g, '(?:.+/)?')
+      .replace(/\*\*/g, '.*')
+      .replace(/\*/g, '[^/]*');
+    if (new RegExp(`^${escaped}$`).test(normTarget)) return true;
+  }
+  return normTarget === normPat || normTarget.startsWith(`${normPat}/`);
+}
+
+export function scopesIntersect(scopeA = [], scopeB = []) {
+  const listA = Array.isArray(scopeA) ? scopeA : [scopeA];
+  const listB = Array.isArray(scopeB) ? scopeB : [scopeB];
+  if (listA.length === 0 || listB.length === 0) return false;
+  for (const a of listA) {
+    for (const b of listB) {
+      if (scopeCovers(a, b) || scopeCovers(b, a)) return true;
+    }
+  }
+  return false;
+}
+
+export async function mapLimit(items, limit, workerFn) {
+  const list = Array.from(items);
+  if (list.length === 0) return [];
+  const concurrency = Math.max(1, Math.min(list.length, Math.floor(Number(limit) || 1)));
+  const results = new Array(list.length);
+  let nextIdx = 0;
+  let firstErr = null;
+  const workers = Array.from({ length: concurrency }, async () => {
+    while (firstErr === null) {
+      const idx = nextIdx++;
+      if (idx >= list.length) break;
+      try {
+        results[idx] = await workerFn(list[idx], idx);
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+      }
+    }
+  });
+  await Promise.allSettled(workers);
+  if (firstErr !== null) throw firstErr;
+  return results;
+}
 
 export function canonicalJson(value) {
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
@@ -106,10 +187,14 @@ export function normalizeProbe(input) {
     cwd: input.cwd ? String(input.cwd).trim() : '.',
     reads: cleanArray(input.reads),
     pure: input.pure !== false,
+    shareable: Boolean(input.shareable),
+    exclusive: Boolean(input.exclusive),
     holdout: Boolean(input.holdout),
     flaky: Boolean(input.flaky),
     timeoutMs,
     twinCassette: input.twinCassette ? String(input.twinCassette).trim() : null,
+    pinnedOracleSha: input.pinnedOracleSha ? String(input.pinnedOracleSha).trim() : null,
+    pinnedPaths: cleanArray(input.pinnedPaths),
   };
 }
 
@@ -137,6 +222,8 @@ export function normalizeClaim(input) {
     riskBreakdown: input.riskBreakdown && typeof input.riskBreakdown === 'object' ? { ...input.riskBreakdown } : {},
     state,
     rootCauseCluster: input.rootCauseCluster ? String(input.rootCauseCluster).trim() : null,
+    provisionalAt: input.provisionalAt ? String(input.provisionalAt).trim() : null,
+    allowOracleUpdate: Boolean(input.allowOracleUpdate),
     repairBudgetRemaining: repairBudget,
     tokenBudget: Number.isFinite(input.tokenBudget) && input.tokenBudget > 0 ? Math.floor(input.tokenBudget) : 80_000,
     tokensUsed: Number.isFinite(input.tokensUsed) && input.tokensUsed >= 0 ? Math.floor(input.tokensUsed) : 0,
@@ -168,7 +255,7 @@ export function normalizeChange(input) {
     contractHashes: input.contractHashes && typeof input.contractHashes === 'object' ? { ...input.contractHashes } : {},
     model: input.model ? String(input.model).trim() : 'unknown',
     vendor: input.vendor ? String(input.vendor).trim() : 'unknown',
-    tokensUsed: Math.max(0, Math.floor(input.tokensUsed ?? 0)),
+    tokensUsed: input.tokensUsed === null ? null : Math.max(0, Math.floor(input.tokensUsed ?? 0)),
     durationMs: Math.max(0, Math.floor(input.durationMs ?? 0)),
     createdAt: input.createdAt ?? new Date().toISOString(),
   };
@@ -183,15 +270,23 @@ export function normalizeReceipt(input, mintToken) {
   const commitSha = assertNonEmpty(input.commitSha, 'receipt.commitSha');
   const probeId = assertNonEmpty(input.probeId, 'receipt.probeId');
   const exitCode = Number.isInteger(input.exitCode) ? input.exitCode : 1;
+  const timedOut = Boolean(input.timedOut);
+  const passed = !timedOut && exitCode === 0 && input.passed !== false;
+  const verdict = PROBE_VERDICTS.has(input.verdict)
+    ? input.verdict
+    : (timedOut ? 'UNKNOWN' : (passed ? 'PASS' : 'FAIL'));
   return {
     id,
     evidenceKey,
     commitSha,
     probeId,
     exitCode,
-    passed: exitCode === 0 && input.passed !== false,
+    timedOut,
+    passed,
+    verdict,
     durationMs: Math.max(0, Math.floor(input.durationMs ?? 0)),
     stdoutDigest: input.stdoutDigest ? String(input.stdoutDigest) : sha256(''),
+    stdoutPreview: typeof input.stdoutPreview === 'string' ? input.stdoutPreview.slice(0, 500) : '',
     stderrPreview: typeof input.stderrPreview === 'string' ? input.stderrPreview.slice(0, 500) : '',
     inputClosureHash: assertNonEmpty(input.inputClosureHash ?? 'untracked', 'receipt.inputClosureHash'),
     envHash: input.envHash ? String(input.envHash).trim() : 'default',
