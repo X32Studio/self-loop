@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { cleanGitEnv, scopesIntersect, sha256 } from './schema.mjs';
+import { checkWriteFences } from './intent.mjs';
 import { certifyStanding } from './probe.mjs';
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
@@ -91,15 +92,33 @@ function integrate(repoDir, base, changes) {
   return tip;
 }
 
+// Every path whose content, mode or type differs between two commits, byte-exact and with a move on
+// both sides: the same tree comparison as `runners.collectChangedFiles`, which this layer cannot import.
+function changedPaths(repoDir, fromSha, toSha) {
+  if (fromSha === toSha) return [];
+  return execFileSync('git', ['diff-tree', '-r', '-z', '--no-renames', '--ignore-submodules=none', '--name-only', fromSha, toSha],
+    { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: 'pipe', maxBuffer: 2 ** 28 }).split('\0').filter(Boolean);
+}
+
 /**
  * Merge first, judge second. Overlapping declared write sets are only a hint: the change is refused
  * as `write-conflict` when git cannot merge it, and re-verified when the hint (or `alwaysVerifyMerge`
  * on any real merge) says the merged tree was never observed.
+ *
+ * Write fences are judged here too, on what the admission really adds to the candidate head: the
+ * tree delta `parentSha -> integratedSha`, never the write set a change declares for itself. A range
+ * of several commits, a merge inside it, an understated `writes` or a merge that carries an edit
+ * along a rename cannot put a fenced path there. `policyCheck({ change, parentSha, integratedSha,
+ * writes })` returns the violations (synchronously; none admits); by default it is the store's live
+ * `denyWrites` decisions and the claim's `writeScope`, and `policyCheck: null` turns it off. A refusal
+ * is `fence-violation` with the `violations`; `mergeOnly` says the change's own range crosses nothing
+ * and only the merge onto a moved head does, which is a rebase and not the builder's fault.
  */
 export async function admitToCandidateTrain({
   store, repoDir, change, trunkChanges = [], verifyRebasedFn, alwaysVerifyMerge = false, onAdmitTx, recordJournal = Boolean(onAdmitTx),
+  policyCheck,
 }) {
-  const reject = reason => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason });
+  const reject = (reason, detail = {}) => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason, ...detail });
   const blocked = () => ['QUARANTINE', 'RETIRED'].includes(store.getClaim(change.claimId)?.state);
   if (blocked()) return reject('claim-ineligible');
   const occ = checkOccCompatibility({ trunkChanges, candidateChange: change });
@@ -108,6 +127,26 @@ export async function admitToCandidateTrain({
   const parentSha = candidateHead ?? baseSha;
   const commitSha = applyRange(repoDir, parentSha, baseSha, headSha, change.id);
   if (!commitSha) return reject('write-conflict');
+
+  const fenced = policyCheck !== null && policyCheck !== false
+    && (typeof policyCheck === 'function' || typeof store.listDecisions === 'function');
+  const crossings = writes => {
+    const violations = typeof policyCheck === 'function'
+      ? policyCheck({ change, parentSha, integratedSha: commitSha, writes })
+      : checkWriteFences(store, store.getClaim(change.claimId), writes);
+    if (violations?.then) throw new TypeError('policyCheck must be synchronous');
+    return violations ?? [];
+  };
+  const integratedWrites = fenced ? changedPaths(repoDir, parentSha, commitSha) : [];
+  const refuseFenced = violations => reject('fence-violation', {
+    violations,
+    mergeOnly: commitSha !== headSha && crossings(changedPaths(repoDir, baseSha, headSha)).length === 0,
+  });
+  // Boundaries first: they are certain and cost no probe run.
+  if (fenced) {
+    const violations = crossings(integratedWrites);
+    if (violations.length) return refuseFenced(violations);
+  }
   const mustVerify = !occ.fastPath || (alwaysVerifyMerge && commitSha !== headSha);
   if (mustVerify) {
     const conflicts = [...new Set([...occ.readConflicts, ...occ.writeConflicts, ...occ.contractConflicts])].sort();
@@ -118,6 +157,9 @@ export async function admitToCandidateTrain({
   return store.tx(() => {
     // Recheck eligibility under the write lock after any asynchronous merge verification.
     if (blocked()) return reject('claim-ineligible');
+    // ... and the fences: one recorded while the merge was being verified binds this admission too.
+    const violations = fenced ? crossings(integratedWrites) : [];
+    if (violations.length) return refuseFenced(violations);
     store.setCandidateHead(commitSha, candidateHead);
     const admission = journal && store.recordAdmission({
       changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha,

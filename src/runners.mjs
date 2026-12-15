@@ -36,14 +36,28 @@ function countExportDelta(diffText) {
   return added - removed;
 }
 
+/**
+ * Every path whose content, mode or type differs between two commits: what a write fence is checked
+ * against. The trees are compared by plumbing, so nothing a builder can configure hides a path:
+ * `-z` keeps it byte-exact (spaces, tabs, quotes, newlines, non-ASCII names), `--no-renames` lists
+ * a move on both sides (the path it left is written too), a mode-only or type change is a change,
+ * and `--ignore-submodules=none` overrides an in-tree `.gitmodules` that says `ignore = all`, which
+ * would otherwise drop a moved submodule pointer from every porcelain diff.
+ */
+export function collectChangedFiles(repoDir, baseCommit, headCommit) {
+  if ([baseCommit, headCommit].some((ref) => !ref || String(ref).startsWith('-'))) throw new RangeError('collectChangedFiles requires two commits');
+  return gitRaw(repoDir, ['diff-tree', '-r', '-z', '--no-renames', '--ignore-submodules=none', '--name-only', `${baseCommit}^{commit}`, `${headCommit}^{commit}`])
+    .split('\0').filter(Boolean);
+}
+
 export function inspectCommitDiff(repoDir, baseCommit, headCommit) {
   const fullBase = git(repoDir, ['rev-parse', `${baseCommit}^{commit}`]);
   const fullHead = git(repoDir, ['rev-parse', `${headCommit}^{commit}`]);
   const rawDiff = git(repoDir, ['diff', '--no-renames', fullBase, fullHead]);
-  // `-z` keeps a path byte-exact (no quoting of spaces, tabs, quotes or non-ASCII names) and
-  // `--no-renames` keeps every record in the one shape "added<TAB>deleted<TAB>path<NUL>".
+  // The write set is the tree comparison; the porcelain diff only counts lines, in records of the
+  // one shape "added<TAB>deleted<TAB>path<NUL>".
+  const writes = collectChangedFiles(repoDir, fullBase, fullHead);
   const numstat = gitRaw(repoDir, ['diff', '--numstat', '-z', '--no-renames', fullBase, fullHead]);
-  const writes = [];
   let diffLinesAdded = 0;
   let diffLinesDeleted = 0;
   for (const row of numstat.split('\0')) {
@@ -52,8 +66,6 @@ export function inspectCommitDiff(repoDir, baseCommit, headCommit) {
     if (first < 0 || second < 0) continue;
     const added = row.slice(0, first);
     const deleted = row.slice(first + 1, second);
-    const file = row.slice(second + 1);
-    if (file) writes.push(file);
     if (added !== '-') diffLinesAdded += Number(added) || 0;
     if (deleted !== '-') diffLinesDeleted += Number(deleted) || 0;
   }
