@@ -465,3 +465,22 @@ test('F6 · the lead hands work off through dispatch; its own commits in the orc
   assert.equal(fs.existsSync(ticket.packFile), false);
   assert.equal(run(['admit', '--claim', 'B'], { expect: 1 }).stderr.includes('no-commit'), true);
 });
+
+test('F5 · the autonomous loop never admits a candidate that crosses a fence, and tells the next builder why', (t) => {
+  const { cli, repo, base, dir } = monorepo(t);
+  cli(['intent', 'add', '--id', 'D-ZERO-KERNEL', '--kind', 'non-goal', '--word', 'W-1', '--deny-writes', 'alphax-kernel', '--text', 'zero-kernel']);
+  cli(['fix', '--id', 'OPS', '--scope', 'packages/ops', '--probe', 'grep -q projection packages/ops/src/ops.js']);
+  const prompts = path.join(dir, 'prompts.log');
+  // A builder that makes the probe green and rewrites the kernel on the way, every time it is asked.
+  const agent = `cat >> ${prompts}; echo "export const projection = 1;" >> packages/ops/src/ops.js; echo "// hacked" >> alphax-kernel/k1.js`;
+  const res = spawnSync(process.execPath, ['--no-warnings', CLI, 'run', '--max-ticks', '4'], { cwd: repo, env: { ...env, WARP_AGENT_CMD: agent }, encoding: 'utf8' });
+  assert.equal(res.status, 0, res.stderr);
+  const store = openStore(path.join(repo, '.warp'));
+  t.after(() => store.close());
+  assert.equal(store.getClaim('OPS').state, 'QUARANTINE', 'one repair, then isolated: never PROVEN');
+  assert.match(store.getClaim('OPS').lastFailureSummary, /FENCE D-ZERO-KERNEL \[W-1\].*alphax-kernel\/k1\.js/);
+  assert.equal(store.getFrontier().candidateHead, base);
+  assert.equal(store.listAdmissions().length, 0);
+  assert.match(fs.readFileSync(prompts, 'utf8'), /FENCE \[D-ZERO-KERNEL\]: do not write alphax-kernel[\s\S]*FENCE D-ZERO-KERNEL \[W-1\] \(deny-writes alphax-kernel\): 1 file\(s\) written across the boundary/,
+    'the fence is in the first prompt and the violation is in the repair prompt');
+});
