@@ -63,7 +63,20 @@ self-loop probe add --id P-STREAM --cmd 'self-loop watch --max-gap-ms 350 --for-
 self-loop intent add --id D-STREAM --kind invariant --word W-<id> --probes P-STREAM --text "<owner's words>"
 self-loop fix --id WORK-VARA --decisions D-STREAM,D-ZERO-KERNEL --probe "<acceptance cmd>" --scope packages/vara
 ```
-A claim owes the probes of every decision it serves. A probe must be **RED before the change**: `admit` refuses a claim whose probes were all green on its base (`vacuous-claim`).
+A claim owes the probes of every decision it serves. If a change modifies nothing any probe reads (identical `evidenceKey` on base and head), `admit` refuses it as `vacuous-claim`; if probes were already green on the base for a refactor or a commit adding both test and code, `admit` records it under non-blocking `attention`.
+
+**Register an entire 3–4-slice feature DAG in one call (`self-loop wave --file plan.json`):**
+```json
+{
+  "probe": { "timeoutMs": 120000, "gitRefs": ["refs/tags/*"], "setup": [{ "id": "contracts", "command": "npm run build -w @acme/contracts", "reads": ["packages/contracts", "package-lock.json"], "outputs": ["packages/contracts/dist"] }] },
+  "denyWrites": ["alphax-kernel/**"],
+  "claims": [
+    { "id": "WORK-WIRE", "title": "Shared wire contract", "probe": "npm test -w @acme/contracts" },
+    { "id": "WORK-OPS", "after": ["WORK-WIRE"], "probe": "npm test -w @acme/ops" },
+    { "id": "WORK-VARA", "after": ["WORK-WIRE"], "probe": "npm test -w @acme/vara" }
+  ]
+}
+```
 
 ### Step 3 · Run `Failure Matrix` First (Eliminate Work Before Spawning Builders!)
 ```bash

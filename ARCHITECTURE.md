@@ -1,4 +1,4 @@
-# Self-Loop v3.2 (Warp Kernel) · Architecture & Seam Contracts
+# Self-Loop v3.3 (Warp Kernel) · Architecture & Seam Contracts
 
 Progressive-disclosure architecture map. Strict forward-only 6-group execution DAG (`L0 -> L1 -> L2 -> L3 -> L4 -> L5`, grouped conceptually into 4 tiers).
 
@@ -7,8 +7,9 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
   1. Only Kernel observes green (`Receipt` minted from isolated checkout with `objects/info/alternates` + private `refs`; 3-valued `PASS | FAIL | UNKNOWN`).
   2. Schema has NO prose blocker field (`Challenge` blocks ONLY via witnessed reproducible failing public-surface `Probe`).
   3. Monotonic dispute FSM (`repairBudgetRemaining` starts at `1`, strictly non-increasing; `UNKNOWN`/infra/rebase never deducts budget; exhausted -> `QUARANTINE`; superseded decisions -> `RETIRED`).
-  4. Merge-first base-relative `OCC` + atomic SQLite admission journal + red-first fail-fast prefix bisection / `ddmin`.
-  5. Owner provenance isolation (`owner_directive` / `approved_principle` immutable to agents; subagent envelopes rejected).
+  4. Merge-first base-relative `OCC` + atomic SQLite admission journal + red-first fail-fast prefix bisection / `ddmin` + standing `Decision` probe ratchet at `promote`.
+  5. Owner provenance isolation (`owner_directive` / `approved_principle` immutable to agents; subagent envelopes rejected; deterministic `denyWrites` / `writeScope` fences enforced before probe execution).
+  6. Zero-leak Monorepo probe isolation (per-entry shadow `node_modules` rewriting workspace symlinks into the clean checkout, projected-`reads` bounded `setup` cache with per-trial cold `promote` rebuilds, private reachable-tag + `shallow` Git snapshot, and `K=4` fixed-frontier receipt window).
 - **Flexible Model Intelligence (0% arbitrary numeric code blocks)**:
   - No `<500L` file caps, no `0-comment` refusals, no mechanical hunk-stripping, no fixed rigid workflow for every task.
   - Continuous risk pricing (`T0_DIRECT` 1-shot 0-Critic -> `T1_BLIND_PROBE` parallel -> `T2_ARENA` K-way race with lubrication/subtraction candidate) + persistent SQLite progress-epoch circuit-breaker minimizes total tokens (`W-ebefe66c61`, `W-51b350e053`).
@@ -36,19 +37,19 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
 ## 3. Generated CLI Command Registry (`self-loop` / `warp`)
 
 <!-- warp:cli-commands -->
-- `self-loop init [--repo <dir>]` — Initialize .warp store & auto-detect agent CLIs
+- `self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>]` — Initialize .warp store & auto-detect agent CLIs
 - `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle]` — Register bug/feature claim + probe in one step
 - `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend]` — Register or amend a behavioral claim
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout]` — Register an executable probe
 - `self-loop intent [add|show] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>]` — Record authentic Owner decision cards & render NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
 - `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), claims (fix flags + after), probe profile
-- `self-loop dispatch --claim <id> [--role builder|prober]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
+- `self-loop dispatch --claim <id> [--role builder|prober] [--reset]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
 - `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack (hides holdouts)
 - `self-loop selfcheck --claim <id> [--manifest <path>]` — Run visible probes on the current worktree via private Git index
 - `self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]` — Measure diff-targeted JS/TS mutation strength
 - `self-loop twin record|replay|drift --cassette <path> ...` — Record, replay, and drift-check boundary twins
-- `self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] -- <cmd>` — Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound
+- `self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] [--require-full-window] -- <cmd>` — Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound
 - `self-loop verify --claim <id> [--commit <sha>] [--json]` — Clean-checkout Kernel observation + holdout check
 - `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
