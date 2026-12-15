@@ -24,6 +24,7 @@ const FRAME_SHARE = 0.4;
 const FRAME_RADIUS = 7;
 const MAX_FRAMES = 8;
 const BLOCK_LINES = 12;
+const MAX_PINNED_CONTRACTS = 8; // CONTRACT lines in a task head
 const RANGE_OVERHEAD = 14; // one more range in a file's header, and its separator
 const ROLE_RULES = [
   '# WARP CONTEXT',
@@ -492,8 +493,8 @@ export function compileContextPack({
   const decisions = active
     .filter((d) => unscoped || d.scope.length === 0 || scopesIntersect(d.scope, claimScope))
     .sort((a, b) => byCodeUnit(String(a.createdAt), String(b.createdAt)) || byCodeUnit(a.id, b.id));
-  const contracts = store
-    .listContracts()
+  const allContracts = store.listContracts?.() ?? [];
+  const contracts = allContracts
     .filter((c) => unscoped || claimScope.includes(c.id) || scopesIntersect(c.owns, claimScope))
     .sort((a, b) => byCodeUnit(a.id, b.id));
   const policy = renderStablePrefix(decisions, contracts, Math.floor(budgetChars * POLICY_SHARE), page);
@@ -522,6 +523,18 @@ export function compileContextPack({
   const fences = active.filter((d) => d.status === 'live' && (d.denyWrites ?? []).length > 0);
   for (const d of fences.slice(0, 8)) head.push(clip(`FENCE [${d.id}]: do not write ${d.denyWrites.join(', ')} (a change that does is refused, green or not)`, MAX_LINE_CHARS));
   if ((claim.writeScope ?? []).length > 0) head.push(clip(`WRITE-SCOPE: write only ${claim.writeScope.join(', ')}`, MAX_LINE_CHARS));
+  // The contracts this claim builds against, pinned by hash in the task itself: the prefix can cap a
+  // surface out, and every parallel builder has to see the same boundary. Cited ones come first.
+  const cited = new Set((claim.contracts ?? []).map(String));
+  const pinned = allContracts
+    .filter((c) => c && (cited.has(String(c.id)) || scopesIntersect(c.owns ?? [], claimScope)))
+    .sort((a, b) => Number(cited.has(String(b.id))) - Number(cited.has(String(a.id))) || byCodeUnit(String(a.id), String(b.id)));
+  for (const c of pinned.slice(0, MAX_PINNED_CONTRACTS)) {
+    const frozen = c.frozen === false ? '' : ', frozen';
+    const exported = (c.exports ?? []).length ? ` · exports ${c.exports.slice(0, 12).join(', ')}` : '';
+    head.push(clip(`CONTRACT [${c.id}] (${String(c.hash).slice(0, 10)}${frozen}): owns ${(c.owns ?? []).join(', ')}${exported}`, MAX_LINE_CHARS));
+  }
+  if (pinned.length > MAX_PINNED_CONTRACTS) head.push(`[+${pinned.length - MAX_PINNED_CONTRACTS} more pinned contracts not shown]`);
   // The count changes with every new card; in the prefix it would end the cache hit one line early.
   if (policy.moreDecisions > 0) head.push(`[+${policy.moreDecisions} more decisions; use --page ${page + 1}]`);
   if (policy.moreContracts > 0) head.push(`[+${policy.moreContracts} more contract surfaces not shown]`);

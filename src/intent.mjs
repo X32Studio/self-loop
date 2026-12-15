@@ -2,7 +2,7 @@
 // differential compilation of multi-vendor interpretations into decision cards.
 import fs from 'node:fs';
 import path from 'node:path';
-import { DECISION_KINDS, scopeCovers, sha256 } from './schema.mjs';
+import { CLAIM_STATES, DECISION_KINDS, scopeCovers, sha256 } from './schema.mjs';
 
 // Envelopes that only machines produce. Each one was observed verbatim in recorded "owner" words
 // that were in fact agent-to-agent traffic.
@@ -124,6 +124,56 @@ function oneLine(text) {
   return String(text).replace(/\s+/g, ' ').trim();
 }
 
+// ---- What makes a decision executable: a probe that can run, or a fence the kernel enforces. ----
+
+/** The card's probe ids that name a registered probe (all of them when nothing can look them up). */
+function validProbeIds(d, probeLookup) {
+  const ids = [...(d.probeIds ?? [])].sort(byCodeUnit);
+  return typeof probeLookup === 'function' ? ids.filter((id) => Boolean(probeLookup(id))) : ids;
+}
+
+/** `denyWrites` is checked on every admitted change (`checkWriteFences`), so it needs no probe. */
+function fencesOf(d) {
+  return Array.isArray(d.denyWrites) ? d.denyWrites : [];
+}
+
+function isExecutable(d, probeLookup) {
+  return validProbeIds(d, probeLookup).length > 0 || fencesOf(d).length > 0;
+}
+
+const HARD_KINDS = new Set(['invariant', 'non-goal']);
+
+/**
+ * Quantity 2, the intent channel: how much of what the owner decided is enforced by something that
+ * runs. Counts only, read from the store as it is: no clock, no order dependence.
+ *   executable   a live decision with a registered probe or a write fence
+ *   unchecked    a live decision with neither: prose that a builder may or may not honor
+ *   hard         an invariant or a non-goal; an unchecked one is a boundary nothing defends
+ *   assumed      a hypothesis still waiting for one owner bit (`resolveIntentQuestion`)
+ */
+export function measureIntentBitrate(store) {
+  const decisions = store.listDecisions() ?? [];
+  const contracts = store.listContracts?.() ?? [];
+  const probeLookup = typeof store.getProbe === 'function' ? (id) => store.getProbe(id) : null;
+  const live = decisions.filter((d) => d && d.status === 'live');
+  const probeBacked = live.filter((d) => validProbeIds(d, probeLookup).length > 0);
+  const fenceBacked = live.filter((d) => fencesOf(d).length > 0);
+  const unchecked = live.filter((d) => !isExecutable(d, probeLookup));
+  const executableDecisions = live.length - unchecked.length;
+  return {
+    liveDecisions: live.length,
+    assumedDecisions: decisions.filter((d) => d && d.status === 'assumed').length,
+    probeBackedDecisions: probeBacked.length,
+    fenceBackedDecisions: fenceBacked.length,
+    executableDecisions,
+    uncheckedDecisions: unchecked.length,
+    uncheckedHardDecisions: unchecked.filter((d) => HARD_KINDS.has(d.kind)).length,
+    executableIntentRatio: live.length > 0 ? Number((executableDecisions / live.length).toFixed(4)) : 1,
+    pinnedContracts: contracts.length,
+    frozenContracts: contracts.filter((c) => c && c.frozen !== false).length,
+  };
+}
+
 /** Pure function of the decision set: no clock, no input-order dependence. */
 export function renderNorthStar(decisions, { probeLookup = null } = {}) {
   const active = (decisions ?? []).filter((d) => d && (d.status === 'live' || d.status === 'assumed'));
@@ -132,10 +182,7 @@ export function renderNorthStar(decisions, { probeLookup = null } = {}) {
     '',
     '> Rendered deterministically from live and assumed decision cards. Do not edit by hand.',
   ];
-  const validProbesOf = (d) => {
-    const ids = [...(d.probeIds ?? [])].sort(byCodeUnit);
-    return typeof probeLookup === 'function' ? ids.filter((id) => Boolean(probeLookup(id))) : ids;
-  };
+  const validProbesOf = (d) => validProbeIds(d, probeLookup);
   for (const [title, kinds] of NORTH_STAR_SECTIONS) {
     lines.push('', `## ${title}`);
     const cards = active.filter((d) => kinds.includes(d.kind)).sort(compareDecisions);
@@ -149,14 +196,18 @@ export function renderNorthStar(decisions, { probeLookup = null } = {}) {
       if (d.status === 'assumed') tags.push('ASSUMED, pending owner confirmation');
       const verifiedIds = validProbesOf(d);
       const rawIds = [...(d.probeIds ?? [])].sort(byCodeUnit);
-      const probes = verifiedIds.length > 0
-        ? `probes: ${verifiedIds.join(', ')}`
-        : (rawIds.length > 0 ? `unresolved-probes: ${rawIds.join(', ')}` : 'unchecked');
+      const fences = fencesOf(d);
+      // A fence is named beside whatever the probes say; alone, it is what checks the card.
+      const checks = [];
+      if (verifiedIds.length > 0) checks.push(`probes: ${verifiedIds.join(', ')}`);
+      else if (rawIds.length > 0) checks.push(`unresolved-probes: ${rawIds.join(', ')}`);
+      if (fences.length > 0) checks.push(`fences: ${fences.join(', ')}`);
+      const probes = checks.length > 0 ? checks.join(' · ') : 'unchecked';
       lines.push(`- **${d.id}** ${oneLine(d.text)} [${d.sourceWordId ?? 'no-source-word'}] _(${tags.join(' · ')} · ${probes})_`);
     }
   }
   const live = active.filter((d) => d.status === 'live');
-  const unchecked = live.filter((d) => validProbesOf(d).length === 0).length;
+  const unchecked = live.filter((d) => !isExecutable(d, probeLookup)).length;
   const percent = live.length > 0 ? Math.round((unchecked / live.length) * 100) : 0;
   lines.push('', '---', `Unchecked Intent Ratio: ${unchecked}/${live.length} (${percent}%)`, '');
   return lines.join('\n');
@@ -300,4 +351,88 @@ export function reconcileInterpretations(store, { wordId, rawText, interpretatio
     }
   });
   return { admitted, assumed, questions, rejected };
+}
+
+const RESOLUTIONS = new Map([
+  ['confirm', 'confirm'], ['a', 'confirm'],
+  ['override', 'override'], ['b', 'override'],
+  ['reject', 'reject'],
+]);
+
+// Stricter than the store's own rule, which retires standing claims only and leaves work in flight
+// to its lifecycle: an owner who turns a branch down ends the spending on it, whatever state it is in.
+function retireOrphanedWork(store, decisionId) {
+  if (typeof store.listClaims !== 'function') return;
+  const states = [...CLAIM_STATES].filter((state) => state !== 'RETIRED');
+  for (const claim of store.listClaims({ states })) {
+    const goals = claim.goalDecisionIds ?? [];
+    if (!goals.includes(decisionId)) continue;
+    if (!goals.every((id) => store.getDecision(id)?.status === 'superseded')) continue; // another goal still wants it
+    store.transitionClaim(claim.id, 'RETIRED', {}, { caller: 'owner', spendBudget: false, cause: 'decision-superseded' });
+  }
+}
+
+/**
+ * One owner bit on an open question. `reconcileInterpretations` keeps work moving on an `assumed`
+ * hypothesis and raises an A/B question about it; the owner's answer turns the outcome into policy:
+ *   confirm | A    the hypothesis becomes a live owner directive in place, so the claims that were
+ *                  built on it keep the goal they serve
+ *   override | B   a new live owner directive (`optionText`, else the owner's own words) supersedes it
+ *   reject         a live owner non-goal supersedes it: the branch is not wanted at all
+ * Superseding retires every claim all of whose goals are now superseded. `probeIds` and `denyWrites`
+ * bind the resolved card to something that runs; left out, a confirmed card keeps its own.
+ * One transaction, and the same answer given twice changes nothing.
+ */
+export function resolveIntentQuestion(store, {
+  decisionId, wordId, rawText, choice = 'confirm', optionText = null, probeIds = undefined, denyWrites = undefined, meta = {},
+} = {}) {
+  const verdict = isAuthenticOwnerInput(rawText, meta);
+  if (!verdict.ok) {
+    throw new Error(`Rejected answer ${wordId ?? '(no word)'} to ${decisionId ?? '(no decision)'}: not authentic owner input (${verdict.reason})`);
+  }
+  if (typeof decisionId !== 'string' || decisionId.trim() === '') throw new TypeError('resolveIntentQuestion requires decisionId');
+  if (typeof wordId !== 'string' || wordId.trim() === '') throw new TypeError('resolveIntentQuestion requires wordId');
+  const resolution = RESOLUTIONS.get(String(choice).trim().toLowerCase());
+  if (!resolution) throw new RangeError(`Unsupported choice: ${choice} (expected confirm | A | override | B | reject)`);
+
+  const id = decisionId.trim();
+  const word = wordId.trim();
+  const answer = { tier: 'owner_directive', status: 'live', sourceWordId: word, sourceSha256: sha256(rawText) };
+  const atomically = typeof store.tx === 'function' ? (fn) => store.tx(fn) : (fn) => fn();
+  return atomically(() => {
+    const target = store.getDecision(id);
+    if (!target) throw new Error(`Unknown decision: ${id}`);
+
+    if (resolution === 'confirm') {
+      if (target.status === 'superseded') {
+        throw new Error(`Decision ${id} is superseded and cannot be confirmed: record a new directive instead`);
+      }
+      const resolvedDecision = store.putDecision({
+        ...target,
+        ...answer,
+        ...(probeIds == null ? {} : { probeIds }),
+        ...(denyWrites == null ? {} : { denyWrites }),
+      }, { caller: 'owner' });
+      return { resolvedDecision, supersededId: null };
+    }
+
+    // One word answering one question yields one card, so a replayed answer lands on the same id.
+    const successorId = `D-${sha256({ wordId: word, resolves: id, choice: resolution }).slice(0, 10)}`;
+    if (target.status === 'superseded' && store.getDecision(successorId)?.supersedes !== id) {
+      throw new Error(`Decision ${id} is already superseded: the question is closed`);
+    }
+    const option = typeof optionText === 'string' && optionText.trim() !== '' ? optionText.trim() : null;
+    const resolvedDecision = store.putDecision({
+      ...answer,
+      id: successorId,
+      kind: resolution === 'reject' ? 'non-goal' : target.kind,
+      text: option ?? (resolution === 'reject' ? `Rejected by the owner: ${oneLine(target.text)}` : verdict.cleanText),
+      scope: target.scope ?? [],
+      probeIds: probeIds ?? [],
+      denyWrites: denyWrites ?? [],
+      supersedes: id,
+    }, { caller: 'owner' });
+    retireOrphanedWork(store, id);
+    return { resolvedDecision, supersededId: id };
+  });
 }
