@@ -38,5 +38,5 @@ jobs:
           ./bin/self-loop check --repo . --docs
           ./bin/self-loop debt --repo .
 
-      - name: Run full 114-test kernel, 20k-round steady-state, liveness, arena & 25-ticket benchmark suite
+      - name: Run full 164-test kernel, monorepo isolation, 20k-round steady-state, fence & 25-ticket benchmark suite
         run: npm test

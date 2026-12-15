@@ -21,14 +21,14 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
 - `src/store.mjs` (L0): `openStore`
 - `src/debt.mjs` (L1): `PONYTAIL_LADDER_PROMPT`, `countManifestDependencyDelta`, `harvestShortcuts`
 - `src/graph.mjs` (L1): `SELF_LOOP_LAYERS`, `checkLayerViolations`, `computeInputClosureHash`, `dependencyCone`, `detectGitRenames`, `diffArchitectureRatchet`, `extractContractSurface`, `findStronglyConnectedComponents`, `scanCommitGraph`, `scanModuleGraph`
-- `src/intent.mjs` (L1): `checkWriteFences`, `compareDecisions`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `reconcileInterpretations`, `renderNorthStar`, `syncNorthStarFile`
+- `src/intent.mjs` (L1): `buildStandingDecisionClaims`, `checkWriteFences`, `compareDecisions`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `reconcileInterpretations`, `renderNorthStar`, `syncNorthStarFile`
 - `src/pack.mjs` (L1): `SELFCHECK_MANIFEST_FILENAME`, `compileContextPack`, `estimateTokens`, `writeSelfcheckManifest`
 - `src/risk.mjs` (L1): `scoreRisk`
 - `src/cluster.mjs` (L2): `buildFailureMatrix`, `checkClaimSatisfied`, `runFailureMatrix`, `sweepCollateralFixes`
 - `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `certifyStanding`, `evaluateClaimProbes`, `evaluateProbe`, `evictSetupCache`, `materializeCommit`, `probeProfile`, `publishSetupEntry`, `runShellCommand`
 - `src/strength.mjs` (L2): `evaluateSessionCorpus`, `generateConeMutants`, `maskNonCode`, `measureMutationStrength`
 - `src/twin.mjs` (L2): `TwinMissError`, `TwinTimeoutError`, `createTwinReplayer`, `detectTwinDrift`, `loadCassette`, `recordTwinInteraction`, `twinRequestKey`
-- `src/runners.mjs` (L3): `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `pickIndependentVendor`, `selectWinningCandidate`
+- `src/runners.mjs` (L3): `collectChangedFiles`, `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `pickIndependentVendor`, `selectWinningCandidate`
 - `src/train.mjs` (L3): `admitCandidate`, `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkOccCompatibility`, `ddminFaults`, `settleProvisionalClaims`
 - `src/scheduler.mjs` (L4): `runKernelTick`, `runUntilIdle`
 - `src/cli.mjs` (L5): `CLI_COMMANDS`, `renderCommandHelp`, `renderGeneratedDocBlocks`, `runCli`, `syncGeneratedDocs`
