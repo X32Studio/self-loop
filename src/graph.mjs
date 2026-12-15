@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cleanGitEnv, sha256 } from './schema.mjs';
+import { cleanGitEnv, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
 
 const jsExtensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
 const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
@@ -332,10 +332,7 @@ export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = 
   }
   const available = new Set(blobByFile.keys());
   const selected = files
-    ? [...available].filter((f) => files.some((p) => {
-        const rel = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
-        return !rel || rel === '.' || f === rel || f.startsWith(`${rel}/`);
-      }))
+    ? [...available].filter(file => files.some(pattern => scopeCovers(pattern, file)))
     : [...available];
 
   const neededShas = new Set();
@@ -392,6 +389,80 @@ export function extractContractSurface(repoDir, files) {
   const { nodes } = scanModuleGraph(repoDir, files);
   const exports = Object.fromEntries([...nodes].map(([file, node]) => [file, node.exports]));
   return { exports, hash: sha256(exports) };
+}
+
+export function extractCommitContractSurface(repoDir, commitSha, files = null) {
+  // scanCommitGraph visits files in order and sorts and deduplicates each node's exports.
+  const { nodes } = scanCommitGraph(repoDir, commitSha, { files });
+  const exports = Object.fromEntries([...nodes].map(([file, node]) => [file, node.exports]));
+  const flatExports = sorted(Object.entries(exports).flatMap(([file, names]) => names.map(name => `${file}:${name}`)));
+  return { exports, flatExports, hash: sha256(exports) };
+}
+
+export function analyzeWorkGraphWidth(claims, contracts = []) {
+  const active = claims.filter(c => ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN'].includes(c.state));
+  const wave = active.length ? active : claims;
+  const totalClaims = wave.length;
+  const completed = new Set(claims.filter(c => ['LANDED', 'MOOT'].includes(c.state)).map(c => c.id));
+  const dependents = new Map(wave.map(c => [c.id, []]));
+  const remaining = new Map();
+  const blocked = new Set();
+  for (const claim of wave) {
+    let count = 0;
+    for (const prerequisite of new Set(claim.after ?? [])) {
+      if (dependents.has(prerequisite)) {
+        dependents.get(prerequisite).push(claim.id);
+        count++;
+      } else if (!completed.has(prerequisite)) {
+        blocked.add(claim.id);
+      }
+    }
+    remaining.set(claim.id, count);
+  }
+
+  // Drain even the missing-prerequisite branches, passing their block downstream.
+  // Only a cycle can leave edges undrained, and blocked nodes never contribute width.
+  const levels = [];
+  let frontier = [...remaining.keys()].filter(id => remaining.get(id) === 0);
+  while (frontier.length) {
+    const level = frontier.filter(id => !blocked.has(id)).sort();
+    if (level.length) levels.push(level);
+    const next = [];
+    for (const id of frontier) {
+      remaining.delete(id);
+      for (const child of dependents.get(id)) {
+        if (blocked.has(id)) blocked.add(child);
+        const count = remaining.get(child) - 1;
+        remaining.set(child, count);
+        if (!count) next.push(child);
+      }
+    }
+    frontier = next;
+  }
+  const blockedIds = sorted([...blocked, ...remaining.keys()]);
+  const scheduledCount = totalClaims - blockedIds.length;
+  const criticalPathDepth = levels.length;
+  const frozen = contracts.filter(c => c.frozen !== false);
+  let covered = 0;
+  const serialBottlenecks = [];
+  for (const claim of wave) {
+    const scope = claim.scope ?? [];
+    const owned = frozen.some(c => scopesIntersect(c.owns, scope));
+    if (owned || frozen.some(c => claim.contracts?.includes(c.id))) covered++;
+    const dependentsCount = dependents.get(claim.id).length;
+    if (dependentsCount >= 2 && !owned) {
+      serialBottlenecks.push({ claimId: claim.id, dependentsCount, suggestedContractScope: scope });
+    }
+  }
+  return {
+    hasCycle: remaining.size > 0, blockedIds, levels, totalClaims,
+    maxParallelWidth: levels.reduce((m, level) => Math.max(m, level.length), 0),
+    criticalPathDepth,
+    parallelismRatio: criticalPathDepth > 0 ? Number((scheduledCount / criticalPathDepth).toFixed(4)) : 1,
+    readyNowIds: levels[0] ?? [],
+    contractCoverageRatio: totalClaims ? Number((covered / totalClaims).toFixed(4)) : 0,
+    serialBottlenecks,
+  };
 }
 
 export function computeInputClosureHash(repoDir, reads, graph) {

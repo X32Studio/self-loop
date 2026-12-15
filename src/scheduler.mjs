@@ -188,6 +188,13 @@ function prerequisiteBlocks(store, claims) {
   return blocks;
 }
 
+function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [] }) {
+  const changes = [];
+  if (removedExports.length) changes.push(`removed ${removedExports.join(', ')}`);
+  if (addedExports.length) changes.push(`added ${addedExports.join(', ')}`);
+  return `Contract drift on ${contractId} (${owns.join(', ')}): ${changes.join(', ') || 'exported files changed'}`;
+}
+
 export async function runKernelTick({
   store,
   repoDir,
@@ -248,6 +255,7 @@ export async function runKernelTick({
     clusterRefuted: [],
     clusterDeferred: [],
     fenceRefused: [],
+    contractRefused: [],
     regressedDecisions: [],
   };
 
@@ -702,7 +710,7 @@ export async function runKernelTick({
           const { winner } = outcome;
           const adm = await admitProven(claim, winner, trunkChanges);
           if (adm.admitted) {
-            trunkChanges.push(winner);
+            trunkChanges.push(store.getChange(winner.id) ?? winner);
             newlyAdmittedChanges.push(winner);
             summary.proven.push(claim.id);
             failureWitnessMap.delete(claim.id);
@@ -733,9 +741,12 @@ export async function runKernelTick({
           } else if (adm.reason === 'write-conflict') {
             // Git could not merge it onto the moved head: rebuild on the new head, at no cost.
             freeRetry(claim, 'rebase', summary.rebaseRetried);
-          } else if (adm.reason === 'fence-violation') {
-            const witness = { summary: (adm.violations ?? []).map(describeFenceViolationFn).join('\n') || 'The change crosses a write fence once merged onto the candidate head', witnessPath: null };
-            summary.fenceRefused.push(claim.id);
+          } else if (adm.reason === 'fence-violation' || adm.reason === 'contract-drift') {
+            const drift = adm.reason === 'contract-drift';
+            const describe = drift ? describeContractDrift : describeFenceViolationFn;
+            const fallback = drift ? 'Contract drift on the candidate head' : 'The change crosses a write fence once merged onto the candidate head';
+            const witness = { summary: (adm.violations ?? []).map(describe).join('\n') || fallback, witnessPath: null };
+            (drift ? summary.contractRefused : summary.fenceRefused).push(claim.id);
             if (adm.mergeOnly) {
               // Its own range crosses nothing; only the merge onto the moved head does. That is a
               // rebase, not a red probe: rebuild on the new head, told where the boundary is.
@@ -791,6 +802,7 @@ export async function runKernelTick({
    * observed green on the verified head, so a red one is a regression by the batch, whoever cites it.
    */
   const standingVerifier = (pending, decisionClaims = []) => {
+    const session = hooks.createCertificationSession?.();
     const standing = [
       ...store.listClaims({ states: STANDING_STATES }).filter((claim) => claim.requiredProbeIds.length > 0),
       ...decisionClaims,
@@ -814,6 +826,7 @@ export async function runKernelTick({
       if (hooks.certifyStanding) {
         const isPrefix = batch.length < pending.length;
         const res = await hooks.certifyStanding({
+          session,
           store,
           repoDir,
           commitSha: sha,

@@ -1,5 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import { cleanGitEnv, scopesIntersect, sha256 } from './schema.mjs';
+import { extractCommitContractSurface } from './graph.mjs';
 import { checkWriteFences } from './intent.mjs';
 import { certifyStanding } from './probe.mjs';
 
@@ -100,6 +101,38 @@ function changedPaths(repoDir, fromSha, toSha) {
     { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: 'pipe', maxBuffer: 2 ** 28 }).split('\0').filter(Boolean);
 }
 
+// Admission can reuse scans of immutable Git objects and retain the matching surfaces
+// for OCC and pin updates. Contract policy itself is always read live.
+export function checkContractSurfaces({ store, repoDir, claim, parentSha, integratedSha, writes },
+  { readSurface = extractCommitContractSurface, matched } = {}) {
+  const contracts = typeof store?.listContracts === 'function' ? store.listContracts() : [];
+  if (!contracts.length) return { violations: [], contractHashes: {} };
+  const violations = [];
+  const hashes = new Map();
+  for (const c of contracts) {
+    const written = scopesIntersect(c.owns, writes);
+    if (!written && !claim?.contracts?.includes(c.id)) continue;
+    const after = readSurface(repoDir, integratedSha, c.owns);
+    hashes.set(c.id, after.hash);
+    const baseExports = written && (c.frozen !== false || claim?.allowContractUpdate)
+      ? c.surfaceExports ?? readSurface(repoDir, c.pinnedSha ?? parentSha, c.owns).exports
+      : null;
+    const expectedHash = baseExports && sha256(baseExports);
+    const changed = baseExports !== null && after.hash !== expectedHash;
+    matched?.set(c.id, { contract: c, after, changed });
+    if (!changed || claim?.allowContractUpdate) continue;
+
+    const before = new Set(Object.entries(baseExports).flatMap(([file, names]) => names.map(name => `${file}:${name}`)));
+    const actual = new Set(after.flatExports);
+    violations.push({
+      contractId: c.id, owns: c.owns, expectedHash, actualHash: after.hash,
+      removedExports: [...before].filter(name => !actual.has(name)).sort(),
+      addedExports: after.flatExports.filter(name => !before.has(name)),
+    });
+  }
+  return { violations, contractHashes: Object.fromEntries(hashes) };
+}
+
 /**
  * Merge first, judge second. Overlapping declared write sets are only a hint: the change is refused
  * as `write-conflict` when git cannot merge it, and re-verified when the hint (or `alwaysVerifyMerge`
@@ -121,15 +154,15 @@ export async function admitToCandidateTrain({
   const reject = (reason, detail = {}) => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason, ...detail });
   const blocked = () => ['QUARANTINE', 'RETIRED'].includes(store.getClaim(change.claimId)?.state);
   if (blocked()) return reject('claim-ineligible');
-  const occ = checkOccCompatibility({ trunkChanges, candidateChange: change });
   const { candidateHead } = store.getFrontier();
   const { baseSha, headSha } = resolveChange(repoDir, change);
   const parentSha = candidateHead ?? baseSha;
   const commitSha = applyRange(repoDir, parentSha, baseSha, headSha, change.id);
   if (!commitSha) return reject('write-conflict');
 
-  const fenced = policyCheck !== null && policyCheck !== false
-    && (typeof policyCheck === 'function' || typeof store.listDecisions === 'function');
+  const policyEnabled = policyCheck !== null && policyCheck !== false;
+  const checkContracts = policyEnabled && typeof store?.listContracts === 'function';
+  const fenced = policyEnabled && (typeof policyCheck === 'function' || typeof store.listDecisions === 'function');
   const crossings = writes => {
     const violations = typeof policyCheck === 'function'
       ? policyCheck({ change, parentSha, integratedSha: commitSha, writes })
@@ -137,7 +170,7 @@ export async function admitToCandidateTrain({
     if (violations?.then) throw new TypeError('policyCheck must be synchronous');
     return violations ?? [];
   };
-  const integratedWrites = fenced ? changedPaths(repoDir, parentSha, commitSha) : [];
+  const integratedWrites = fenced || checkContracts ? changedPaths(repoDir, parentSha, commitSha) : [];
   const refuseFenced = violations => reject('fence-violation', {
     violations,
     mergeOnly: commitSha !== headSha && crossings(changedPaths(repoDir, baseSha, headSha)).length === 0,
@@ -147,6 +180,48 @@ export async function admitToCandidateTrain({
     const violations = crossings(integratedWrites);
     if (violations.length) return refuseFenced(violations);
   }
+
+  const scans = new Map();
+  const readSurface = (repo, sha, owns) => {
+    const key = JSON.stringify([sha, owns]);
+    if (!scans.has(key)) scans.set(key, extractCommitContractSurface(repo, sha, owns));
+    return scans.get(key);
+  };
+  const inspectContracts = () => {
+    const matched = new Map();
+    if (!checkContracts) return { matched, contractHashes: {} };
+    const claim = store.getClaim(change.claimId);
+    const { violations, contractHashes } = checkContractSurfaces({
+      store, repoDir, claim, parentSha, integratedSha: commitSha, writes: integratedWrites,
+    }, { readSurface, matched });
+    if (violations.length) {
+      const mergeOnly = parentSha !== baseSha && checkContractSurfaces({
+        store, repoDir, claim, parentSha: baseSha, integratedSha: headSha, writes: changedPaths(repoDir, baseSha, headSha),
+      }, { readSurface }).violations.length === 0;
+      return { refusal: reject('contract-drift', { violations, mergeOnly }) };
+    }
+    return { claim, matched, contractHashes };
+  };
+  const checked = inspectContracts();
+  if (checked.refusal) return checked.refusal;
+
+  // The builder observed headSha. Comparing two copies of the integrated hash would
+  // miss a provider update, especially when trunkChanges has only path information.
+  const observed = { ...checked.contractHashes, ...change.contractHashes };
+  const moved = new Map();
+  if (parentSha !== baseSha) {
+    for (const [id, { contract, after }] of checked.matched) {
+      const original = readSurface(repoDir, headSha, contract.owns).hash;
+      if (original !== after.hash) {
+        observed[id] = original;
+        moved.set(id, after.hash);
+      }
+    }
+  }
+  const occ = checkOccCompatibility({
+    trunkChanges: moved.size ? [...trunkChanges, { contractHashes: Object.fromEntries(moved) }] : trunkChanges,
+    candidateChange: { ...change, contractHashes: observed },
+  });
   const mustVerify = !occ.fastPath || (alwaysVerifyMerge && commitSha !== headSha);
   if (mustVerify) {
     const conflicts = [...new Set([...occ.readConflicts, ...occ.writeConflicts, ...occ.contractConflicts])].sort();
@@ -160,7 +235,20 @@ export async function admitToCandidateTrain({
     // ... and the fences: one recorded while the merge was being verified binds this admission too.
     const violations = fenced ? crossings(integratedWrites) : [];
     if (violations.length) return refuseFenced(violations);
+    const live = inspectContracts();
+    if (live.refusal) return live.refusal;
     store.setCandidateHead(commitSha, candidateHead);
+    if (live.claim?.allowContractUpdate) {
+      for (const { contract, after, changed } of live.matched.values()) {
+        if (changed) store.putContract({ ...contract, pinnedSha: commitSha, surfaceExports: after.exports, hash: after.hash });
+      }
+    }
+    if (live.matched.size) {
+      const stored = store.getChange?.(change.id);
+      if (stored && typeof store.putChange === 'function') {
+        store.putChange({ ...stored, contractHashes: { ...stored.contractHashes, ...live.contractHashes } });
+      }
+    }
     const admission = journal && store.recordAdmission({
       changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha,
     });

@@ -172,7 +172,12 @@ export function normalizeContract(input) {
     severity: c.severity === 'soft' ? 'soft' : 'hard',
   }));
   const hash = input.hash ?? sha256({ id, owns, exports: exportsList, clauses, depends });
-  return { id, owns, exports: exportsList, clauses, depends, hash };
+  return {
+    id, owns, exports: exportsList, clauses, depends, hash,
+    frozen: input.frozen !== false,
+    pinnedSha: input.pinnedSha ? String(input.pinnedSha).trim() : null,
+    surfaceExports: input.surfaceExports && typeof input.surfaceExports === 'object' ? input.surfaceExports : null,
+  };
 }
 
 export function normalizeProbe(input) {
@@ -246,6 +251,8 @@ export function normalizeClaim(input) {
     scope: cleanArray(input.scope),
     writeScope: cleanArray(input.writeScope),
     after: cleanArray(input.after),
+    contracts: cleanArray(input.contracts),
+    allowContractUpdate: Boolean(input.allowContractUpdate),
     risk,
     declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
     lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,
