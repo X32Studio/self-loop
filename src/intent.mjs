@@ -1,5 +1,7 @@
 // Layer 1 · Intent ledger: strict owner-origin filter, deterministic NORTH_STAR.md and
 // differential compilation of multi-vendor interpretations into decision cards.
+import fs from 'node:fs';
+import path from 'node:path';
 import { DECISION_KINDS, sha256 } from './schema.mjs';
 
 // Envelopes that only machines produce. Each one was observed verbatim in recorded "owner" words
@@ -68,13 +70,17 @@ function oneLine(text) {
 }
 
 /** Pure function of the decision set: no clock, no input-order dependence. */
-export function renderNorthStar(decisions) {
+export function renderNorthStar(decisions, { probeLookup = null } = {}) {
   const active = (decisions ?? []).filter((d) => d && (d.status === 'live' || d.status === 'assumed'));
   const lines = [
     '# NORTH STAR',
     '',
     '> Rendered deterministically from live and assumed decision cards. Do not edit by hand.',
   ];
+  const validProbesOf = (d) => {
+    const ids = [...(d.probeIds ?? [])].sort(byCodeUnit);
+    return typeof probeLookup === 'function' ? ids.filter((id) => Boolean(probeLookup(id))) : ids;
+  };
   for (const [title, kinds] of NORTH_STAR_SECTIONS) {
     lines.push('', `## ${title}`);
     const cards = active.filter((d) => kinds.includes(d.kind)).sort(compareDecisions);
@@ -86,15 +92,33 @@ export function renderNorthStar(decisions) {
       const tags = [d.tier];
       if (kinds.length > 1) tags.unshift(d.kind);
       if (d.status === 'assumed') tags.push('ASSUMED, pending owner confirmation');
-      const probes = (d.probeIds ?? []).length > 0 ? `probes: ${[...d.probeIds].sort(byCodeUnit).join(', ')}` : 'unchecked';
+      const verifiedIds = validProbesOf(d);
+      const rawIds = [...(d.probeIds ?? [])].sort(byCodeUnit);
+      const probes = verifiedIds.length > 0
+        ? `probes: ${verifiedIds.join(', ')}`
+        : (rawIds.length > 0 ? `unresolved-probes: ${rawIds.join(', ')}` : 'unchecked');
       lines.push(`- **${d.id}** ${oneLine(d.text)} [${d.sourceWordId ?? 'no-source-word'}] _(${tags.join(' · ')} · ${probes})_`);
     }
   }
   const live = active.filter((d) => d.status === 'live');
-  const unchecked = live.filter((d) => (d.probeIds ?? []).length === 0).length;
+  const unchecked = live.filter((d) => validProbesOf(d).length === 0).length;
   const percent = live.length > 0 ? Math.round((unchecked / live.length) * 100) : 0;
   lines.push('', '---', `Unchecked Intent Ratio: ${unchecked}/${live.length} (${percent}%)`, '');
   return lines.join('\n');
+}
+
+export function syncNorthStarFile(store, stateDir) {
+  if (!store || !stateDir) return null;
+  fs.mkdirSync(stateDir, { recursive: true });
+  const nsPath = path.join(stateDir, 'NORTH_STAR.md');
+  const content = renderNorthStar(store.listDecisions(), {
+    probeLookup: typeof store.getProbe === 'function' ? (id) => store.getProbe(id) : null,
+  });
+  const tmpPath = `${nsPath}.tmp.${process.pid}.${Date.now()}`;
+  fs.writeFileSync(tmpPath, content, 'utf8');
+  fs.renameSync(tmpPath, nsPath);
+  if (typeof store.markNorthStarClean === 'function') store.markNorthStarClean();
+  return nsPath;
 }
 
 const POLARITY_ALIASES = new Map([

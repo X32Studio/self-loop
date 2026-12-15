@@ -1,10 +1,11 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { sha256 } from './schema.mjs';
+import { execFileSync, spawnSync } from 'node:child_process';
+import { cleanGitEnv, sha256 } from './schema.mjs';
 
 const jsExtensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
 const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
-const layers = [
+export const SELF_LOOP_LAYERS = [
   ['schema', 'store'],
   ['graph', 'intent', 'pack', 'risk', 'debt'],
   ['probe', 'twin', 'strength', 'cluster'],
@@ -12,6 +13,9 @@ const layers = [
   ['scheduler'],
   ['cli'],
 ];
+const SELF_LOOP_MODULE_TO_LAYER = new Map(
+  SELF_LOOP_LAYERS.flatMap((group, idx) => group.map((name) => [`src/${name}.mjs`, idx])),
+);
 const sorted = values => [...new Set(values)].sort();
 
 function relative(root, file) {
@@ -27,7 +31,7 @@ function* walk(root, file, entry, regularOnly = false) {
     return;
   }
   for (const child of fs.readdirSync(absolute, { withFileTypes: true })) {
-    if (child.name === '.git' || child.name === 'node_modules') continue;
+    if (child.name === '.git' || child.name === 'node_modules' || child.name === '.warp') continue;
     yield* walk(root, path.posix.join(file, child.name), child, regularOnly);
   }
 }
@@ -225,34 +229,70 @@ function foreign(t, file, ext, files, imports, goModule) {
   }
 }
 
-export function scanModuleGraph(repoDir, files) {
-  const available = new Set(walk(repoDir, '.', undefined, true));
-  const selected = files ? files.flatMap(f => [...walk(repoDir, relative(repoDir, f))]) : [...available];
+function isSelfLoopKernelTree(available) {
+  let kernelCount = 0;
+  for (const f of available) {
+    if (/^src\/[^/]+\.mjs$/.test(f)) {
+      if (!SELF_LOOP_MODULE_TO_LAYER.has(f)) return false;
+      kernelCount++;
+    } else if (f.startsWith('src/')) {
+      return false;
+    }
+  }
+  return kernelCount > 0;
+}
+
+function resolveJsSpecifier(file, spec, available) {
+  if (!spec?.startsWith('.')) return null;
+  const base = path.posix.join(path.posix.dirname(file), spec.split(/[?#]/)[0]);
+  const candidates = [base];
+  if (/\.[cm]?js$/.test(base)) candidates.push(base.replace(/js$/, 'ts'), base.replace(/js$/, 'tsx'));
+  for (const prefix of [base, base + '/index']) {
+    for (const suffix of [...jsExtensions, '.json']) candidates.push(prefix + suffix);
+  }
+  return candidates.find(candidate => available.has(candidate)) ?? null;
+}
+
+function buildGraphFromReader({ available, selected, readSource, blobShaOf = null, blobCache = null }) {
   const nodes = new Map();
   const reverse = new Map();
-  const goModule = available.has('go.mod') && fs.readFileSync(path.join(repoDir, 'go.mod'), 'utf8').match(/^module\s+(\S+)/m)?.[1];
+  const goModule = available.has('go.mod') && readSource('go.mod').match(/^module\s+(\S+)/m)?.[1];
+  const useSelfLoopKernelLayers = isSelfLoopKernelTree(available);
+
   for (const file of sorted(selected)) {
     const ext = path.posix.extname(file);
     if (!available.has(file) || !extensions.has(ext)) continue;
-    const tokens = lex(fs.readFileSync(path.join(repoDir, file), 'utf8'), ext);
+    const blobSha = blobShaOf ? blobShaOf(file) : null;
+    const cached = blobSha && blobCache ? blobCache.get(`${ext}:${blobSha}`) : null;
     const imports = [];
-    const names = [];
+    let names = [];
     if (jsExtensions.includes(ext)) {
-      javascript(tokens, spec => {
-        if (!spec?.startsWith('.')) return;
-        const base = path.posix.join(path.posix.dirname(file), spec.split(/[?#]/)[0]);
-        const candidates = [base];
-        if (/\.[cm]?js$/.test(base)) candidates.push(base.replace(/js$/, 'ts'), base.replace(/js$/, 'tsx'));
-        for (const prefix of [base, base + '/index']) {
-          for (const suffix of [...jsExtensions, '.json']) candidates.push(prefix + suffix);
-        }
-        const hit = candidates.find(candidate => available.has(candidate));
+      let specs;
+      if (cached) {
+        ({ specs, names } = cached);
+      } else {
+        specs = [];
+        names = [];
+        const tokens = lex(readSource(file), ext);
+        javascript(tokens, (spec) => { if (spec) specs.push(spec); }, names);
+        if (blobSha && blobCache) blobCache.set(`${ext}:${blobSha}`, { specs, names });
+      }
+      for (const spec of specs) {
+        const hit = resolveJsSpecifier(file, spec, available);
         if (hit) imports.push(hit);
-      }, names);
-    } else foreign(tokens, file, ext, available, imports, goModule);
-    const layer = layers.findIndex(group => group.includes(path.posix.basename(file, ext)));
+      }
+    } else {
+      const tokens = cached?.tokens ?? lex(readSource(file), ext);
+      if (!cached && blobSha && blobCache) blobCache.set(`${ext}:${blobSha}`, { tokens });
+      foreign(tokens, file, ext, available, imports, goModule);
+    }
+    const kernelLayer = useSelfLoopKernelLayers ? (SELF_LOOP_MODULE_TO_LAYER.get(file) ?? -1) : -1;
     const inferred = file.match(/(?:^|\/)(?:layer[-_]?|l)(\d+)(?:[/_.-]|$)/i);
-    nodes.set(file, { imports: sorted(imports), exports: sorted(names.filter(Boolean)), layer: inferred ? +inferred[1] : layer });
+    nodes.set(file, {
+      imports: sorted(imports),
+      exports: sorted(names.filter(Boolean)),
+      layer: inferred ? +inferred[1] : kernelLayer,
+    });
     if (!reverse.has(file)) reverse.set(file, []);
     for (const target of nodes.get(file).imports) {
       if (!reverse.has(target)) reverse.set(target, []);
@@ -260,6 +300,79 @@ export function scanModuleGraph(repoDir, files) {
     }
   }
   return { nodes, reverse };
+}
+
+export function scanModuleGraph(repoDir, files) {
+  const available = new Set(walk(repoDir, '.', undefined, true));
+  const selected = files ? files.flatMap(f => [...walk(repoDir, relative(repoDir, f))]) : [...available];
+  return buildGraphFromReader({
+    available,
+    selected,
+    readSource: (file) => fs.readFileSync(path.join(repoDir, file), 'utf8'),
+  });
+}
+
+const defaultBlobParseCache = new Map();
+
+export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = defaultBlobParseCache } = {}) {
+  const env = cleanGitEnv();
+  const rawTree = execFileSync('git', ['ls-tree', '-r', '-z', commitSha], {
+    cwd: repoDir, env, encoding: 'utf8', maxBuffer: 64 * 1024 * 1024,
+  });
+  const blobByFile = new Map();
+  for (const entry of rawTree.split('\0')) {
+    if (!entry) continue;
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, type, sha] = entry.slice(0, tab).trim().split(/\s+/);
+    const file = entry.slice(tab + 1);
+    if (type !== 'blob' || mode === '120000') continue;
+    if (file.startsWith('.warp/') || file.startsWith('node_modules/') || file.includes('/node_modules/')) continue;
+    blobByFile.set(file, sha);
+  }
+  const available = new Set(blobByFile.keys());
+  const selected = files
+    ? [...available].filter((f) => files.some((p) => {
+        const rel = p.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+        return !rel || rel === '.' || f === rel || f.startsWith(`${rel}/`);
+      }))
+    : [...available];
+
+  const neededShas = new Set();
+  for (const file of selected) {
+    const ext = path.posix.extname(file);
+    if (file !== 'go.mod' && !extensions.has(ext)) continue;
+    const sha = blobByFile.get(file);
+    if (file === 'go.mod' || !blobCache?.has(`${ext}:${sha}`)) neededShas.add(sha);
+  }
+  const contentsBySha = new Map();
+  if (neededShas.size > 0) {
+    const req = [...neededShas].join('\n') + '\n';
+    const proc = spawnSync('git', ['cat-file', '--batch'], {
+      cwd: repoDir, env, input: req, maxBuffer: 128 * 1024 * 1024,
+    });
+    if (proc.status !== 0) throw new Error(`git cat-file --batch failed on ${commitSha}`);
+    const buf = proc.stdout;
+    let offset = 0;
+    while (offset < buf.length) {
+      const nl = buf.indexOf(10, offset);
+      if (nl < 0) break;
+      const header = buf.subarray(offset, nl).toString('utf8');
+      offset = nl + 1;
+      const [sha, type, sizeStr] = header.split(' ');
+      if (type === 'missing') continue;
+      const size = Number(sizeStr);
+      contentsBySha.set(sha, buf.subarray(offset, offset + size).toString('utf8'));
+      offset += size + 1; // trailing LF
+    }
+  }
+  return buildGraphFromReader({
+    available,
+    selected,
+    blobShaOf: (file) => blobByFile.get(file),
+    blobCache,
+    readSource: (file) => contentsBySha.get(blobByFile.get(file)) ?? '',
+  });
 }
 
 function reachable(seeds, neighbors) {
@@ -310,15 +423,152 @@ export function checkLayerViolations(graph, layerRules = {}) {
       ?? graph.nodes.get(file)?.layer ?? -1;
   }
   const violations = [];
+  let totalEdges = 0;
+  let coveredEdges = 0;
   for (const [from, node] of graph.nodes) {
     const fromLayer = layer(from);
     for (const to of node.imports) {
+      totalEdges++;
       const toLayer = layer(to);
+      if (fromLayer >= 0 && toLayer >= 0) coveredEdges++;
       if (fromLayer >= 0 && toLayer > 0 && toLayer >= fromLayer) {
         violations.push({ from, to, fromLayer, toLayer,
           fixHint: 'Remove the import of ' + to + ' from ' + from + ' and inject the dependency from a higher layer.' });
       }
     }
   }
-  return { ok: violations.length === 0, violations };
+  return { ok: violations.length === 0, violations, coveredEdges, totalEdges };
+}
+
+/**
+ * Iterative 2-pass Kosaraju Strongly Connected Components.
+ * Zero JS recursion: O(V + E) time and stack-safe at 20,000+ nodes.
+ */
+export function findStronglyConnectedComponents(graph) {
+  const allNodes = sorted([...graph.nodes.keys()]);
+  const visited = new Set();
+  const order = [];
+  for (const start of allNodes) {
+    if (visited.has(start)) continue;
+    visited.add(start);
+    const stack = [[start, 0]];
+    while (stack.length > 0) {
+      const frame = stack[stack.length - 1];
+      const neighbors = graph.nodes.get(frame[0])?.imports ?? [];
+      if (frame[1] < neighbors.length) {
+        const next = neighbors[frame[1]++];
+        if (graph.nodes.has(next) && !visited.has(next)) {
+          visited.add(next);
+          stack.push([next, 0]);
+        }
+      } else {
+        order.push(frame[0]);
+        stack.pop();
+      }
+    }
+  }
+
+  const assigned = new Set();
+  const components = [];
+  const cycleComponents = [];
+  const sccSizeByNode = new Map();
+  const compIdByNode = new Map();
+  for (let i = order.length - 1; i >= 0; i--) {
+    const root = order[i];
+    if (assigned.has(root)) continue;
+    const comp = [];
+    const queue = [root];
+    assigned.add(root);
+    while (queue.length > 0) {
+      const curr = queue.pop();
+      comp.push(curr);
+      for (const prev of graph.reverse.get(curr) ?? []) {
+        if (graph.nodes.has(prev) && !assigned.has(prev)) {
+          assigned.add(prev);
+          queue.push(prev);
+        }
+      }
+    }
+    comp.sort();
+    const cid = components.length;
+    components.push(comp);
+    const isCyclic = comp.length > 1 || Boolean(graph.nodes.get(comp[0])?.imports.includes(comp[0]));
+    if (isCyclic) cycleComponents.push(comp);
+    for (const node of comp) {
+      compIdByNode.set(node, isCyclic ? cid : -1);
+      sccSizeByNode.set(node, isCyclic ? comp.length : 0);
+    }
+  }
+
+  const intraCycleEdges = [];
+  for (const [from, node] of graph.nodes) {
+    const cid = compIdByNode.get(from);
+    if (cid === undefined || cid < 0) continue;
+    for (const to of node.imports) {
+      if (compIdByNode.get(to) === cid) intraCycleEdges.push({ from, to });
+    }
+  }
+  return { components, cycleComponents, sccSizeByNode, intraCycleEdges };
+}
+
+export function detectGitRenames(repoDir, baseSha, headSha) {
+  const renames = new Map();
+  if (!repoDir || !baseSha || !headSha || baseSha === headSha) return renames;
+  try {
+    const out = execFileSync('git', ['diff', '--find-renames', '-M', '--diff-filter=R', '--name-status', '-z', baseSha, headSha], {
+      cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+    });
+    const parts = out.split('\0').filter(Boolean);
+    for (let i = 0; i + 2 < parts.length; i += 3) {
+      if (parts[i].startsWith('R')) renames.set(parts[i + 2], parts[i + 1]);
+    }
+  } catch {
+    // Non-git or unresolvable refs; treat as empty rename map
+  }
+  return renames;
+}
+
+export function diffArchitectureRatchet(baseGraph, headGraph, { renames = new Map(), layerRules = {}, strict = false } = {}) {
+  const baseScc = findStronglyConnectedComponents(baseGraph);
+  const headScc = findStronglyConnectedComponents(headGraph);
+  const layerCheck = checkLayerViolations(headGraph, layerRules);
+  const mapToBase = (headFile) => renames.get(headFile) ?? headFile;
+
+  const grownCycleModules = [];
+  for (const [file, headSize] of headScc.sccSizeByNode) {
+    if (headSize === 0) continue;
+    const baseFile = mapToBase(file);
+    const baseSize = baseScc.sccSizeByNode.get(baseFile) ?? 0;
+    if (headSize > baseSize) {
+      grownCycleModules.push({ file, baseFile, baseCycleSize: baseSize, headCycleSize: headSize });
+    }
+  }
+
+  const baseCycleEdgeSet = new Set(baseScc.intraCycleEdges.map((e) => `${e.from}\0${e.to}`));
+  const newCycleEdges = headScc.intraCycleEdges.filter(
+    (e) => !baseCycleEdgeSet.has(`${mapToBase(e.from)}\0${mapToBase(e.to)}`),
+  );
+
+  const removedExports = [];
+  for (const [headFile, headNode] of headGraph.nodes) {
+    const baseFile = mapToBase(headFile);
+    const baseNode = baseGraph.nodes.get(baseFile);
+    if (!baseNode) continue;
+    const headSet = new Set(headNode.exports);
+    const missing = baseNode.exports.filter((name) => !headSet.has(name));
+    if (missing.length > 0) removedExports.push({ file: headFile, baseFile, missing });
+  }
+
+  const ok = layerCheck.ok && (!strict || grownCycleModules.length === 0);
+  return {
+    ok,
+    coveredEdges: layerCheck.coveredEdges,
+    totalEdges: layerCheck.totalEdges,
+    violations: layerCheck.violations,
+    baseCycles: baseScc.cycleComponents.length,
+    headCycles: headScc.cycleComponents.length,
+    grownCycleModules,
+    newCycleEdges,
+    removedExports,
+  };
 }
