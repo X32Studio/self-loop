@@ -66,6 +66,8 @@ self-loop run --concurrency 6 --target dev
 - `self-loop selfcheck --claim <ID>` — Run visible probes against uncommitted worktree edits via a private Git index.
 - `self-loop strength --claim <ID> [--max-mutants 12]` — Measure changed-cone JS/TS mutation kill rate and zero-rent probes.
 - `self-loop twin <record|replay|drift> --cassette <path> ...` — Record, replay, and drift-check process/HTTP boundary twins.
-- `self-loop status` — Live scoreboard (`Verified (LANDED)` vs `Candidate (PROVEN)`, `Tokens/Claim`, `Collateral Tasks Saved`, `Contested/Quarantined`).
-- `self-loop check` — `< 50ms` forward-layer architectural DAG check with 1-line fix hints.
+- `self-loop status` — Live scoreboard (`Verified (LANDED)` vs `Candidate (PROVEN)`, honest `Tokens/Claim` (`n/a` when unmeasured), `Collateral Tasks Saved`, `Contested/Quarantined`).
+- `self-loop check [--strict] [--docs]` — `< 50ms` forward-layer architectural DAG, 20,000-node iterative Kosaraju SCC rename-aware cycle ratchet, and generated documentation drift check.
+- `self-loop docs [--check|--sync]` — Synchronize or verify deterministic module/CLI blocks in `ARCHITECTURE.md`.
+- `self-loop gc` — Trigger frontier & byte-ring `.warp` compaction (also runs automatically on promotion and every 256 writes).
 - `self-loop debt` — `< 15ms` whole-repo harvester for `shortcut:` and `lubricate:` tags.

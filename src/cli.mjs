@@ -410,68 +410,26 @@ async function promote(store, repoDir, flags) {
   const tip = candidateHead ?? verifiedHead;
   if (!tip) throw new Error('Initialize the train before promotion');
   const expected = flags.target ? branchTip(repoDir, flags.target) : null;
-  const standing = store.listClaims().filter(c => ['MOOT', 'LANDED', 'PROVEN'].includes(c.state));
-  const journal = typeof store.listAdmissions === 'function' ? store.listAdmissions({ unpromotedOnly: true }) : [];
+  const standing = store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] });
+  const journal = store.listAdmissions({ unpromotedOnly: true });
   const pendingChanges = journal.map(row => {
     const change = store.getChange(row.changeId);
     if (!change) throw new Error('Missing admitted change ' + row.changeId);
     return change;
   });
-  const pendingIds = new Set(pendingChanges.map(ch => ch.claimId));
-  const savedByClaim = new Map(
-    (typeof store.listSavings === 'function' ? store.listSavings() : []).map(s => [s.claimId, s.savedByChangeId]),
-  );
 
-  const runCertify = async (batch, commitSha, context = {}) => {
+  const runCertify = (batch, commitSha, context = {}) => {
     const isPrefix = batch.length < pendingChanges.length;
-    const includedChangeIds = new Set(batch.map(ch => ch.id));
-    if (typeof probeMod.certifyStanding === 'function') {
-      return probeMod.certifyStanding({
-        store, repoDir, commitSha, claims: standing,
-        pendingChanges,
-        includedChangeIds: isPrefix ? includedChangeIds : null,
-        verifyCmd: flags['verify-cmd'] || null,
-        jobs: flags.jobs,
-        forceRun: true,
-        preferClaimIds: context.preferClaimIds ?? null,
-        failFast: Boolean(context.failFast ?? isPrefix),
-      });
-    }
-    const includedClaims = new Set(batch.map(ch => ch.claimId));
-    const prefer = new Set(context.preferClaimIds ?? []);
-    const ordered = [...standing].sort((a, b) => Number(prefer.has(b.id)) - Number(prefer.has(a.id)));
-    const failedClaimIds = [];
-    const unknownClaimIds = [];
-    for (const claim of ordered) {
-      if (isPrefix) {
-        if (claim.state === 'PROVEN' && pendingIds.has(claim.id) && !includedClaims.has(claim.id)) continue;
-        if (claim.state === 'PROVEN' && !pendingIds.has(claim.id)) {
-          const saver = savedByClaim.get(claim.id);
-          if (claim.provisionalAt || (saver && !includedChangeIds.has(saver))) continue;
-        }
-        if (claim.state === 'MOOT' && claim.provisionalAt) continue;
-      }
-      const ev = await probeMod.evaluateClaimProbes({
-        store, repoDir, commitSha, claim, requireComplete: true, jobs: flags.jobs, forceRun: true,
-      });
-      if (!ev.passed) {
-        if (isUnknownEvaluation(ev)) unknownClaimIds.push(claim.id);
-        else {
-          failedClaimIds.push(claim.id);
-          if (context.failFast ?? isPrefix) break;
-        }
-      }
-    }
-    if (flags['verify-cmd'] && (!isPrefix || failedClaimIds.length === 0)) {
-      const probe = { id: 'P-GLOBAL-VERIFY-CMD', command: flags['verify-cmd'], pure: false, exclusive: true };
-      const { receipt } = await probeMod.evaluateProbe({ store, repoDir, commitSha, probe, forceRun: true });
-      if (!receipt.passed) {
-        if (receipt.verdict === 'UNKNOWN' || receipt.timedOut) unknownClaimIds.push('P-GLOBAL-VERIFY-CMD');
-        else failedClaimIds.push('P-GLOBAL-VERIFY-CMD');
-      }
-    }
-    const verdict = failedClaimIds.length > 0 ? 'FAIL' : (unknownClaimIds.length > 0 ? 'UNKNOWN' : 'PASS');
-    return { passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds };
+    return probeMod.certifyStanding({
+      store, repoDir, commitSha, claims: standing,
+      pendingChanges,
+      includedChangeIds: isPrefix ? new Set(batch.map(ch => ch.id)) : null,
+      verifyCmd: flags['verify-cmd'] || null,
+      jobs: flags.jobs ? Number(flags.jobs) : 1,
+      forceRun: true,
+      preferClaimIds: context.preferClaimIds ?? null,
+      failFast: Boolean(context.failFast ?? isPrefix),
+    });
   };
 
   const tipEval = await runCertify(pendingChanges, tip, { phase: 'tip', failFast: false });
@@ -514,31 +472,7 @@ async function promote(store, repoDir, flags) {
     }
   }
   if (result.advancedTo) {
-    if (typeof trainMod.settleProvisionalClaims === 'function') {
-      await trainMod.settleProvisionalClaims({ store, repoDir, advancedTo: result.advancedTo, jobs: flags.jobs });
-    } else {
-      const promotedSet = new Set(result.promotedIds ?? []);
-      for (const c of standing) {
-        const cur = store.getClaim(c.id);
-        if (!cur || !['PROVEN', 'MOOT'].includes(cur.state)) continue;
-        const isCollateral = cur.state === 'PROVEN' && (!pendingIds.has(c.id) || ![...promotedSet].some(cid => store.getChange(cid)?.claimId === c.id));
-        const isProvisionalMoot = cur.state === 'MOOT' && Boolean(cur.provisionalAt);
-        if (!isCollateral && !isProvisionalMoot) continue;
-        if (result.advancedTo === tip && tipEval.passed) {
-          if (cur.state === 'PROVEN') store.transitionClaim(c.id, 'LANDED', { provisionalAt: null });
-          else if (cur.provisionalAt) store.putClaim({ ...cur, provisionalAt: null }, { allowAmend: true });
-        } else {
-          const ev = await probeMod.evaluateClaimProbes({
-            store, repoDir, commitSha: result.advancedTo, claim: cur, requireComplete: true, jobs: flags.jobs, forceRun: true,
-          });
-          if (ev.passed) {
-            if (cur.state === 'PROVEN') store.transitionClaim(c.id, 'LANDED', { provisionalAt: null });
-          } else {
-            store.transitionClaim(c.id, 'ARMED', { provisionalAt: null }, { spendBudget: false, cause: 'provisional-evicted' });
-          }
-        }
-      }
-    }
+    await trainMod.settleProvisionalClaims({ store, repoDir, advancedTo: result.advancedTo, jobs: flags.jobs ? Number(flags.jobs) : 1 });
     for (const c of standing) {
       if (c.state === 'PROVEN' && store.getClaim(c.id)?.state === 'PROVEN') {
         store.transitionClaim(c.id, 'LANDED', { provisionalAt: null });

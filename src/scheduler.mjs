@@ -686,11 +686,40 @@ export async function runKernelTick({
       store.appendEvent('promotion.deferred', { commitSha: sha, claimIds, cause: 'infra', spendBudget: false });
       throw new Error(`Promotion deferred (infra): UNKNOWN on ${String(sha).slice(0, 10)}${claimIds.length > 0 ? ` for ${claimIds.join(', ')}` : ''}`);
     };
-    const verify = async (batch, sha) => {
+    const verify = async (batch, sha, ctx = {}) => {
       if (hooks.certifyStanding) {
-        const res = await hooks.certifyStanding({ store, repoDir, commitSha: sha, changes: batch, pendingChanges: pending, jobs });
+        const isPrefix = batch.length < pending.length;
+        const res = await hooks.certifyStanding({
+          store,
+          repoDir,
+          commitSha: sha,
+          claims: standing,
+          changes: batch,
+          pendingChanges: pending,
+          includedChangeIds: isPrefix ? batch.map((ch) => ch.id) : null,
+          preferClaimIds: ctx.preferClaimIds ?? null,
+          failFast: Boolean(ctx.failFast ?? isPrefix),
+          jobs,
+        });
         const verdict = typeof res === 'boolean' ? (res ? 'PASS' : 'FAIL') : res?.verdict ?? verdictOf(res);
         if (verdict === 'UNKNOWN') defer(sha, res?.unknownClaimIds ?? []);
+        if (verdict !== 'PASS' && typeof res === 'object' && res !== null) {
+          let realFailure = null;
+          for (const cid of res.failedClaimIds ?? []) {
+            const cl = store.getClaim(cid);
+            if (cl && cl.state !== 'PROVEN' && evaluateClaimProbesFn && verifiedHead) {
+              if (!baseline.has(cid)) baseline.set(cid, verdictOf(await observe(cl, verifiedHead)));
+              if (baseline.get(cid) !== 'PASS') continue;
+            }
+            const receipts = res.receiptsByClaim?.[cid] ?? [];
+            const failedProbeIds = receipts.filter((r) => !r.passed).map((r) => r.probeId);
+            realFailure ??= { claimId: cid, ...describeFailure(store, { receipts, failedProbeIds }) };
+          }
+          if (!realFailure && (res.failedClaimIds?.length ?? 0) > 0 && !res.globalReceipt) return true;
+          if (realFailure) {
+            for (const change of batch) brokenBy.set(change.id, realFailure);
+          }
+        }
         return verdict === 'PASS';
       }
       if (!evaluateClaimProbesFn) return true;

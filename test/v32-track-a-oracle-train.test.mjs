@@ -248,7 +248,7 @@ test('admission rolls back callback, journal and frontier and refuses ineligible
   }
   assert.equal(store.getFrontier().candidateHead, base);
   assert.deepEqual(store.listAdmissions(), []);
-  claim('c', [], 'RACING');
+  store.putClaim({ id: 'c', requiredProbeIds: [], state: 'RACING' }, { allowAmend: true });
   assert.ok((await admit(prove)).admitted);
   assert.equal(store.getClaim('c').state, 'PROVEN');
 });
