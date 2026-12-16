@@ -170,7 +170,9 @@ test('an authorized provider re-pins atomically and forces OCC verification of a
   assert.equal((await admit(provider)).zeroRetest, true);
   const surfaceExports = { 'wire.mjs': ['ack', 'publish'] };
   const hash = sha256(surfaceExports);
-  assert.deepEqual(store.getContract('C-WIRE'), { ...initial, pinnedSha: provider.headCommit, surfaceExports, hash });
+  assert.deepEqual(store.getContract('C-WIRE'), {
+    ...initial, pinnedSha: provider.headCommit, surfaceExports, hash, exports: ['wire.mjs:ack', 'wire.mjs:publish'],
+  });
   assert.deepEqual(store.getChange(provider.id).contractHashes, { 'C-WIRE': hash });
   assert.equal((await admit(unrelated, { trunkChanges: [provider] })).zeroRetest, true);
 

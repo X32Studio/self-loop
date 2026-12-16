@@ -1,8 +1,8 @@
 import { execFileSync } from 'node:child_process';
-import { cleanGitEnv, scopesIntersect, sha256 } from './schema.mjs';
+import { cleanGitEnv, collectCommitChangedPaths, normalizeScopePath, scopesIntersect, sha256 } from './schema.mjs';
 import { extractCommitContractSurface } from './graph.mjs';
 import { checkWriteFences } from './intent.mjs';
-import { certifyStanding } from './probe.mjs';
+import { certifyStanding, detectLockfileEpochFloor, probeProfile } from './probe.mjs';
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
   const writes = trunkChanges.flatMap(change => change.writes ?? []);
@@ -93,14 +93,6 @@ function integrate(repoDir, base, changes) {
   return tip;
 }
 
-// Every path whose content, mode or type differs between two commits, byte-exact and with a move on
-// both sides: the same tree comparison as `runners.collectChangedFiles`, which this layer cannot import.
-function changedPaths(repoDir, fromSha, toSha) {
-  if (fromSha === toSha) return [];
-  return execFileSync('git', ['diff-tree', '-r', '-z', '--no-renames', '--ignore-submodules=none', '--name-only', fromSha, toSha],
-    { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: 'pipe', maxBuffer: 2 ** 28 }).split('\0').filter(Boolean);
-}
-
 // Admission can reuse scans of immutable Git objects and retain the matching surfaces
 // for OCC and pin updates. Contract policy itself is always read live.
 export function checkContractSurfaces({ store, repoDir, claim, parentSha, integratedSha, writes },
@@ -170,10 +162,10 @@ export async function admitToCandidateTrain({
     if (violations?.then) throw new TypeError('policyCheck must be synchronous');
     return violations ?? [];
   };
-  const integratedWrites = fenced || checkContracts ? changedPaths(repoDir, parentSha, commitSha) : [];
+  const integratedWrites = fenced || checkContracts ? collectCommitChangedPaths(repoDir, parentSha, commitSha) : [];
   const refuseFenced = violations => reject('fence-violation', {
     violations,
-    mergeOnly: commitSha !== headSha && crossings(changedPaths(repoDir, baseSha, headSha)).length === 0,
+    mergeOnly: commitSha !== headSha && crossings(collectCommitChangedPaths(repoDir, baseSha, headSha)).length === 0,
   });
   // Boundaries first: they are certain and cost no probe run.
   if (fenced) {
@@ -196,7 +188,7 @@ export async function admitToCandidateTrain({
     }, { readSurface, matched });
     if (violations.length) {
       const mergeOnly = parentSha !== baseSha && checkContractSurfaces({
-        store, repoDir, claim, parentSha: baseSha, integratedSha: headSha, writes: changedPaths(repoDir, baseSha, headSha),
+        store, repoDir, claim, parentSha: baseSha, integratedSha: headSha, writes: collectCommitChangedPaths(repoDir, baseSha, headSha),
       }, { readSurface }).violations.length === 0;
       return { refusal: reject('contract-drift', { violations, mergeOnly }) };
     }
@@ -241,12 +233,7 @@ export async function admitToCandidateTrain({
     if (live.claim?.allowContractUpdate) {
       for (const { contract, after, changed } of live.matched.values()) {
         if (!changed) continue;
-        // A legacy SHA-only pin has no published export list on its first surface capture.
-        const pinOnly = contract.pinnedSha && !contract.surfaceExports && !contract.exports?.length;
-        store.putContract({
-          ...contract, pinnedSha: commitSha, surfaceExports: after.exports, hash: after.hash,
-          exports: pinOnly ? contract.exports : after.flatExports,
-        });
+        store.putContract({ ...contract, pinnedSha: commitSha, surfaceExports: after.exports, hash: after.hash, exports: after.flatExports });
       }
     }
     if (live.matched.size) {
@@ -446,14 +433,26 @@ function journaledChain(store, frontier, pendingChanges) {
   return parent === frontier.candidateHead ? chain : null;
 }
 
+// Thrown by the verifier wrapper: it aborts every nested trial before settle can move a frontier or charge any claim.
+const VERIFICATION_UNKNOWN = new Error('verification-unknown');
+
 /**
  * Ordered prefix bisection. Every prefix of the admission order is a state the candidate head
  * really went through, so it always integrates and contains whatever a later change was stacked
  * on. One red train costs about log2(N) verifier runs and evicts one change: the first whose
  * arrival turns a green prefix red. Changes that only stop applying because of an eviction are
  * handed back for a rebase without blame, and a train with no green prefix at all blames nobody.
+ *
+ * The tip is certified in full; a prefix is only searched for what the tip was red on (`redTip`,
+ * kept by the verifier wrapper). The two verdicts answer different questions, so every tree that
+ * gets promoted is one a tip certification passed. Two things narrow the search before it halves:
+ * the lockfile epoch of the host install is its floor (below it nothing can be observed, so a red
+ * floor blocks the train without blaming anyone), and the change that owns or writes what the red
+ * witnesses read is tried first, with its predecessor: two runs convict it.
  */
-async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifierFn, syncCandidate }) {
+async function advanceByBisection({
+  store, repoDir, pendingChanges, batchVerifierFn, syncCandidate, redTip = { claimIds: [], failures: [] }, epochFloor = null,
+}) {
   const frontier = store.getFrontier();
   const conflicts = [];
   const culprits = [];
@@ -478,23 +477,79 @@ async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifie
     }
   }
 
-  // A prefix SHA fixes both the tree and the changes in it, so a verdict is reusable across rounds.
+  const admissionConflicts = [...conflicts];
+  // A prefix SHA fixes both the tree and the changes in it, so a verdict is reusable across rounds:
+  // for the question it answered. A prefix verdict is about one red set and never certifies a tip.
   const verdicts = new Map();
   async function green(length, phase = 'prefix') {
     if (length === 0) return true; // the verified head itself
     const sha = chain[length - 1].sha;
-    if (!verdicts.has(sha)) {
-      verdicts.set(sha, await batchVerifierFn(chain.slice(0, length).map(entry => entry.change), sha, phase));
+    const key = [phase, phase === 'tip' ? '' : JSON.stringify([...redTip.claimIds].sort()), sha].join('\0');
+    if (!verdicts.has(key)) {
+      verdicts.set(key, await batchVerifierFn(chain.slice(0, length).map(entry => entry.change), sha, phase));
     }
-    return verdicts.get(sha);
+    return verdicts.get(key);
   }
 
-  let known = 0; // chain[0, known) is green
+  // The newest change in chain(lo, hi] that owns a red claim, else the newest whose tree delta
+  // touches what the red witnesses declare: the claims' scope and the reads of their red probes.
+  function suspect(lo, hi) {
+    const red = new Set(redTip.claimIds);
+    for (let s = hi; s > lo; s--) if (red.has(chain[s - 1].change.claimId)) return s;
+    const closure = [...red].flatMap(id => {
+      const claim = store.getClaim?.(id);
+      const witnessed = redTip.failures.filter(failure => failure.claimId === id).map(failure => failure.probeId);
+      const probeIds = witnessed.length ? witnessed : claim?.requiredProbeIds ?? [];
+      return [...(claim?.scope ?? []), ...probeIds.flatMap(probeId => store.getProbe?.(probeId)?.reads ?? [])];
+    }).filter(pattern => normalizeScopePath(pattern) !== '*'); // the whole tree singles out nobody
+    if (!closure.length) return 0;
+    for (let s = hi; s > lo; s--) {
+      const { parentSha, sha } = chain[s - 1];
+      if (scopesIntersect(closure, collectCommitChangedPaths(repoDir, parentSha, sha))) return s;
+    }
+    return 0;
+  }
+
+  let known = 0; // chain[0, known) was green for the red set of the round that found it
+  let floor = null;
   let baseObserved = false;
-  while (chain.length > known) {
+  while (chain.length) {
     if (await green(chain.length, 'tip')) break; // the first check is the candidate head itself
-    let lo = known;
     let hi = chain.length;
+    let lo = 0;
+    // A bound found for another red set says nothing about this one: ask again (answered from memory for the same set).
+    if (known > 0 && known < hi) {
+      if (await green(known)) lo = known;
+      else hi = known;
+    }
+    floor ??= Math.max(0, Math.min(chain.length, Math.floor(
+      epochFloor ?? detectLockfileEpochFloor(repoDir, chain, { ownedRoots: probeProfile(store).setup.flatMap(setup => setup.outputs) }).floorIndex)));
+    if (floor > lo) {
+      // Below the floor the host install belongs to another lockfile: nothing observed there is evidence.
+      const observable = floor < chain.length && await green(floor).catch((err) => {
+        if (err !== VERIFICATION_UNKNOWN) throw err;
+        return false;
+      });
+      if (!observable) {
+        return {
+          advancedTo: null, infraBlocked: true, lockfileEpochBlocked: true, epochFloorIndex: floor,
+          promotedIds: [], quarantinedIds: [], deferredRebaseIds: [], tipFailures: redTip.failures,
+          conflicts: [...admissionConflicts, { changeIds: chain.slice(0, floor).map(entry => entry.change.id), reason: 'environment-drift' }],
+        };
+      }
+      lo = floor;
+    }
+    if (hi - lo > 2 && redTip.claimIds.length) {
+      const s = suspect(lo, hi);
+      if (s && s < hi && await green(s)) lo = s; // not this one: it and everything before it are cleared
+      else if (s) {
+        hi = s;
+        if (s - 1 > lo) {
+          if (await green(s - 1)) lo = s - 1;
+          else hi = s - 1;
+        }
+      }
+    }
     while (hi - lo > 1) {
       const mid = (lo + hi) >> 1;
       if (await green(mid)) lo = mid;
@@ -567,39 +622,60 @@ async function advanceByBisection({ store, repoDir, pendingChanges, batchVerifie
   };
 }
 
+// A verifier answers with a boolean or with a certification: `{ verdict, passed, failedClaimIds, failures, unknownClaimIds }`.
+function verdictOf(result) {
+  if (result?.verdict != null) return result.verdict === 'PASS' || result.verdict === 'FAIL' ? result.verdict : 'UNKNOWN';
+  if (result?.passed === true) return 'PASS';
+  return result?.passed === false && (result.failedClaimIds?.length || !result.unknownClaimIds?.length) ? 'FAIL' : 'UNKNOWN';
+}
+
 /**
  * `isolationMode: 'ddmin'` (default) minimises a failing subset and rejects all of it.
- * `isolationMode: 'bisect'` walks the admission order instead (see advanceByBisection).
+ * `isolationMode: 'bisect'` walks the admission order instead (see advanceByBisection); `epochFloor`
+ * overrides the lockfile epoch floor it detects (0: none).
  * `syncCandidate` also moves the candidate head and the admissions journal onto the surviving chain.
+ *
+ * `batchVerifierFn(batch, sha, context)` is told the `phase` ('tip', 'prefix' or 'base'), the claims
+ * the last tip was red on (`preferClaimIds`) and `failFast` on a prefix. A bisection prefix also
+ * carries `context.onlyClaimIds`: the red set to search for, or null when the tip named no claim.
+ * The result carries `tipFailures`, the witnesses of a tip that was left red.
  */
 export async function advanceVerifiedTrain({
-  store, repoDir, pendingChanges, batchVerifierFn, isolationMode = 'ddmin', syncCandidate = false,
+  store, repoDir, pendingChanges, batchVerifierFn, isolationMode = 'ddmin', syncCandidate = false, epochFloor = null,
 }) {
   if (!['bisect', 'ddmin'].includes(isolationMode)) throw new RangeError('Unsupported isolationMode: ' + isolationMode);
-  const advance = isolationMode === 'bisect' ? advanceByBisection : advanceByDdmin;
-  let preferClaimIds = [];
-  // Abort even nested ddmin trials before settle can move a frontier or charge any claim.
-  const unknown = new Error('verification-unknown');
+  const bisect = isolationMode === 'bisect';
+  const tip = { claimIds: [], failures: [] }; // what the last tip certification was red on
   async function verify(batch, sha, phase) {
-    const result = await batchVerifierFn(batch, sha, { phase, preferClaimIds, failFast: phase === 'prefix' });
+    const context = { phase, preferClaimIds: tip.claimIds, failFast: phase === 'prefix' };
+    // v3.2 pinned the enumerable shape of this context. The red set is read by name and a spread
+    // does not carry it. ddmin memoizes a subset for both phases, so it never narrows a trial.
+    if (bisect && phase === 'prefix') Object.defineProperty(context, 'onlyClaimIds', { value: tip.claimIds.length ? tip.claimIds : null });
+    const result = await batchVerifierFn(batch, sha, context);
     if (typeof result === 'boolean') return result;
-    if (result?.verdict !== 'PASS' && result?.verdict !== 'FAIL') {
+    const verdict = verdictOf(result);
+    if (verdict === 'UNKNOWN') {
       store.appendEvent?.('train.verification_unknown', {
         phase, sha, unknownClaimIds: result?.unknownClaimIds ?? [], spendBudget: false, cause: 'infra',
       });
-      throw unknown;
+      throw VERIFICATION_UNKNOWN;
     }
-    if (phase === 'tip') preferClaimIds = result.failedClaimIds ?? [];
-    return result.verdict === 'PASS';
+    if (phase === 'tip') {
+      tip.claimIds = result.failedClaimIds ?? [];
+      tip.failures = result.failures ?? [];
+    }
+    return verdict === 'PASS';
   }
+  const withWitnesses = result => (tip.failures.length ? { ...result, tipFailures: tip.failures } : result);
   try {
-    return await advance({ store, repoDir, pendingChanges, batchVerifierFn: verify, syncCandidate });
+    const advance = bisect ? advanceByBisection : advanceByDdmin;
+    return withWitnesses(await advance({ store, repoDir, pendingChanges, batchVerifierFn: verify, syncCandidate, redTip: tip, epochFloor }));
   } catch (err) {
-    if (err !== unknown) throw err;
-    return {
+    if (err !== VERIFICATION_UNKNOWN) throw err;
+    return withWitnesses({
       advancedTo: null, infraBlocked: true, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
       conflicts: [{ changeIds: [], reason: 'verification-unknown' }],
-    };
+    });
   }
 }
 
@@ -609,7 +685,8 @@ export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs
   const pending = pendingIds();
   const claims = advancedTo ? store.listClaims().filter(c =>
     (c.state === 'PROVEN' && !pending.has(c.id)) || (c.state === 'MOOT' && c.provisionalAt)) : [];
-  const { failedClaimIds, unknownClaimIds } = await certifyStanding({ store, repoDir, commitSha: advancedTo, claims, jobs });
+  // Landing a claim takes all of its proof, whatever tier its probes are re-certified at afterwards.
+  const { failedClaimIds, unknownClaimIds } = await certifyStanding({ store, repoDir, commitSha: advancedTo, claims, jobs, includeDemoted: true });
   const landedClaimIds = [], retainedMootClaimIds = [], evictedClaimIds = [];
   store.tx(() => {
     // A claim can be edited or admitted while its probes run. Leave changed obligations for the next pass.

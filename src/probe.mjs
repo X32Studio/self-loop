@@ -203,8 +203,7 @@ async function dependencies(repo, sha) {
         const memoKey = [file, stat.mtimeMs, stat.size, entry.oid].join('\0');
         if (!driftMemo.has(memoKey)) {
           const host = fs.readFileSync(file);
-          const oid = crypto.createHash(entry.oid.length === 64 ? 'sha256' : 'sha1').update(`blob ${host.length}\0`).update(host).digest('hex');
-          memoSet(driftMemo, memoKey, oid !== entry.oid
+          memoSet(driftMemo, memoKey, blobOid(host, entry.oid) !== entry.oid
             && lockView(name, host.toString()) !== lockView(name, await git(repo, ['cat-file', 'blob', entry.oid])));
         }
         if (driftMemo.get(memoKey)) drift.push([rel, dir + name]);
@@ -225,6 +224,105 @@ function lockView(name, text) {
     return JSON.stringify(Object.keys(packages).filter(key => key.includes('node_modules/') && !packages[key].link).sort()
       .map(key => [key, packages[key].version, packages[key].resolved, packages[key].integrity]));
   } catch { return text; }
+}
+
+// The id Git gives these bytes as a blob, in the object format of the id it is compared with.
+function blobOid(data, like) {
+  return crypto.createHash(like.length === 64 ? 'sha256' : 'sha1').update(`blob ${data.length}\0`).update(data).digest('hex');
+}
+
+// Every lockfile with the host installs that are a function of it. Only an install the kernel links
+// into a checkout can drift from a commit: `node_modules` and `.venv` (see `dependencies`). A native
+// build (napi, maturin) is installed into either, so Cargo.lock binds both.
+const EPOCH_LOCKFILES = [
+  ...LOCKFILES.map(name => [name, ['node_modules']]),
+  ['Cargo.lock', ['node_modules', '.venv']],
+  ['uv.lock', ['.venv']],
+];
+
+/**
+ * Where the lockfile epoch of the host install begins in an ordered chain of commits. `entries` are
+ * commit SHAs or `{ sha, parentSha }` rows, oldest first. `floorIndex` is the shortest prefix length
+ * `k` such that every prefix from `k` up to the tip carries the lockfiles the host install was made
+ * from while the prefix before it (the base when `k` is 1) carried another: below `k` the linked
+ * install is not evidence, so neither green nor red can be observed there. It is 0 when the whole
+ * chain and its base agree with the host, when the host has no install to drift from, and when the
+ * tip itself disagrees (`hostMatchedAtTip: false`: no prefix can be vouched for from here).
+ *
+ * A lockfile whose install a setup builds per commit (`ownedRoots`, the setup outputs) cannot drift:
+ * `owned` says nothing else was left to compare. Blobs are read from Git objects; no tree is checked
+ * out. "Carries the same lockfile" is the kernel's own drift rule: the same install view, and a
+ * commit that does not track the lockfile at all is not held against the host.
+ */
+export function detectLockfileEpochFloor(repoDir, entries, { ownedRoots = [] } = {}) {
+  const repo = path.resolve(repoDir);
+  const owned = new Set(ownedRoots.map(root => String(root).replaceAll('\\', '/').replace(/^\.\//, '').replace(/\/+$/, '')));
+  const settled = (floorIndex, lockfiles = [], hostMatchedAtTip = true) => ({
+    floorIndex, lockfiles, hostMatchedAtTip, owned: lockfiles.length === 0 && (owned.has('node_modules') || owned.has('.venv')),
+  });
+  const revs = entries.map(entry => (typeof entry === 'string' ? entry : entry?.sha));
+  if (revs.some(rev => typeof rev !== 'string' || !rev || rev.startsWith('-') || /\s/.test(rev))) {
+    throw new TypeError('detectLockfileEpochFloor requires commit SHAs');
+  }
+  if (!revs.length) return settled(0);
+  const gitSync = (args, input) => execFileSync('git', ['-C', repo, ...args], {
+    env: cleanGitEnv(), encoding: 'utf8', input, stdio: ['pipe', 'pipe', 'ignore'], maxBuffer: 512 * 1024 * 1024,
+  });
+  // Dependencies are installed in a working tree: this one, else the primary worktree.
+  let homes;
+  try {
+    homes = [...new Set([
+      gitSync(['rev-parse', '--show-toplevel']).trim(),
+      gitSync(['worktree', 'list', '--porcelain']).split('\n')[0].replace(/^worktree /, ''),
+    ])];
+  } catch { return settled(0); }
+  const isDir = dir => fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory();
+  const locks = [];
+  for (const [name, roots] of EPOCH_LOCKFILES) {
+    const home = homes.find(dir => roots.some(root => !owned.has(root) && isDir(path.join(dir, root))));
+    const file = home && path.join(home, name);
+    if (file && fs.statSync(file, { throwIfNoEntry: false })?.isFile()) locks.push({ name, host: fs.readFileSync(file) });
+  }
+  if (!locks.length) return settled(0);
+
+  // One Git process names the lockfile blob of the base and of every entry.
+  const first = entries[0];
+  const base = typeof first === 'object' && first.parentSha ? String(first.parentSha) : `${revs[0]}^1`;
+  const points = [base, ...revs];
+  const rows = gitSync(['cat-file', '--batch-check'], points.flatMap(rev => locks.map(lock => `${rev}:${lock.name}\n`)).join('')).split('\n');
+  const views = new Map();
+  const agrees = (lock, row) => {
+    const [oid, type] = row.split(' ');
+    if (type !== 'blob') return true; // not tracked here
+    if (oid === (lock.oid ??= blobOid(lock.host, oid))) return true;
+    if (!views.has(oid)) views.set(oid, lockView(lock.name, gitSync(['cat-file', 'blob', oid])));
+    return views.get(oid) === (lock.view ??= lockView(lock.name, lock.host.toString()));
+  };
+  const matches = point => locks.every((lock, i) => agrees(lock, rows[point * locks.length + i] ?? ''));
+  const lockfiles = locks.map(lock => lock.name);
+  if (!matches(revs.length)) return settled(0, lockfiles, false);
+  let floorIndex = revs.length;
+  while (floorIndex > 0 && matches(floorIndex - 1)) floorIndex--;
+  return settled(floorIndex, lockfiles);
+}
+
+/**
+ * The install a repository's lockfile implies, for a setup that builds it per commit: `owns` is the
+ * root such a setup takes over from the host (its `outputs`, and the `ownedRoots` above).
+ */
+export function defaultLockfileSetup(repoDir) {
+  const has = name => fs.existsSync(path.join(repoDir, name));
+  const [lock, cmd] = [
+    ['pnpm-lock.yaml', 'pnpm install --frozen-lockfile --prefer-offline'],
+    ['yarn.lock', has('.yarnrc.yml') ? 'yarn install --immutable' : 'yarn install --frozen-lockfile --prefer-offline'],
+    ['package-lock.json', 'npm ci --prefer-offline --no-audit --no-fund'],
+  ].find(([name]) => has(name)) ?? [];
+  if (!lock) return null;
+  // A setup runs in a projection of its reads: a workspace install also needs every member manifest.
+  let workspaces = has('pnpm-workspace.yaml');
+  try { workspaces ||= Boolean(JSON.parse(fs.readFileSync(path.join(repoDir, 'package.json'), 'utf8')).workspaces); } catch { /* no manifest */ }
+  const reads = [lock, 'package.json', ...(has('pnpm-workspace.yaml') ? ['pnpm-workspace.yaml'] : []), ...(workspaces ? ['**/package.json'] : [])];
+  return { id: 'deps', cmd, reads, owns: ['node_modules'] };
 }
 
 const homesMemo = new Map();
@@ -1152,7 +1250,7 @@ export async function evaluateClaimProbes(options) {
   }, batch)));
 }
 
-async function observeClaim({ store, claim, includeHoldout = true, requireComplete = false, jobs = 1 }, observe) {
+async function observeClaim({ store, claim, includeHoldout = true, requireComplete = false, jobs = 1, owed = null }, observe) {
   const missingProbeIds = [];
   const skippedFlakyIds = [];
   const visible = [];
@@ -1160,6 +1258,7 @@ async function observeClaim({ store, claim, includeHoldout = true, requireComple
   let hasHoldouts = false;
   for (const id of claim?.requiredProbeIds ?? []) {
     const probe = store.getProbe(id);
+    if (probe && owed && !owed(probe)) continue;
     if (probe?.holdout) {
       if (!includeHoldout) continue;
       hasHoldouts = true;
@@ -1238,13 +1337,39 @@ function trialClaims(store, claims, pendingChanges, includedChangeIds) {
   });
 }
 
+const GLOBAL_VERIFY_CLAIM = 'global:verify-cmd';
+const offDuty = probe => probe?.tier === 'demoted' || probe?.tier === 'soak';
+
+/**
+ * Certify the standing obligations at one commit.
+ *
+ * `onlyClaimIds` (array or set) narrows the trial to those claims: the red set a bisection is
+ * searching for. The global `verifyCmd` then runs only if `'global:verify-cmd'` is among them.
+ * A `demoted` or `soak` probe is owed only with `includeDemoted`. A claim left with no probe owed
+ * is not part of a routine certification; asked for by name it is observed on the probes it has,
+ * so a named claim is never passed for want of evidence.
+ * `onFailure({ claimId, probeId, verdict, diagnostic, summary, witnessPath, durationMs })` is called
+ * the moment an observation ends anything but PASS; the same records are returned as `failures`.
+ */
 export async function certifyStanding(options) {
   const startedAt = performance.now();
-  const { session = null, store, claims = null, pendingChanges = [], includedChangeIds = null, verifyCmd } = options;
+  const {
+    session = null, store, claims = null, pendingChanges = [], includedChangeIds = null, verifyCmd,
+    onlyClaimIds = null, includeDemoted = false,
+  } = options;
   const active = session ? initCertificationSession(session) : createCertificationSession();
-  const trial = trialClaims(store, claims, pendingChanges, includedChangeIds);
-  const count = trial.reduce((n, claim) => n + (claim.requiredProbeIds?.length ?? 0), verifyCmd ? 1 : 0);
-  const run = () => withProbeBatch(count, batch => certifyTrial(options, active.setupTrial, trial, batch));
+  const only = onlyClaimIds == null ? null : new Set(onlyClaimIds);
+  const dormant = new Set(); // named claims whose every probe is demoted or soak
+  const trial = trialClaims(store, claims, pendingChanges, includedChangeIds).filter(claim => {
+    if (only && !only.has(claim.id)) return false;
+    if (includeDemoted || !claim.requiredProbeIds?.length || !claim.requiredProbeIds.every(id => offDuty(store.getProbe(id)))) return true;
+    if (only) dormant.add(claim.id);
+    return Boolean(only);
+  });
+  const owed = includeDemoted ? null : claim => (dormant.has(claim.id) ? null : probe => !offDuty(probe));
+  const scoped = { ...options, verifyCmd: only && !only.has(GLOBAL_VERIFY_CLAIM) ? null : verifyCmd };
+  const count = trial.reduce((n, claim) => n + (claim.requiredProbeIds?.length ?? 0), scoped.verifyCmd ? 1 : 0);
+  const run = () => withProbeBatch(count, batch => certifyTrial(scoped, active.setupTrial, trial, batch, owed));
   try {
     const result = session ? await run() : await withFreshSetups(run, active.setupTrial);
     const durationMs = performance.now() - startedAt;
@@ -1260,13 +1385,34 @@ export async function certifyStanding(options) {
   }
 }
 
+// What a red or unknown observation tells its listener. A holdout's output is never quoted.
+function failureRecord(claimId, probe, receipt, flakyQuarantined = false) {
+  const verdict = flakyQuarantined ? 'UNKNOWN' : receipt.verdict;
+  const diagnostic = probe.holdout ? '' : flakyQuarantined ? FLAKY_REASON : receipt.diagnostic;
+  return {
+    claimId, probeId: probe.id, verdict, diagnostic,
+    summary: probe.holdout ? 'Holdout failed'
+      : `Probe ${probe.id} ${verdict === 'FAIL' ? 'failed' : 'is unknown'} (exit ${receipt.exitCode}): ${diagnostic || receipt.stderrPreview || receipt.stdoutPreview}`,
+    witnessPath: probe.holdout ? null : receipt.witnessPath,
+    durationMs: receipt.durationMs,
+  };
+}
+
 async function certifyTrial({
   store, repoDir, commitSha, pendingChanges = [], includedChangeIds = null, session = null,
   verifyCmd = null, verifyTimeoutMs = undefined, jobs = 4, forceRun = true, preferClaimIds = null, failFast = false,
-}, setupTrial, trial, batch) {
+  onFailure = null,
+}, setupTrial, trial, batch, owed = null) {
   const stageProvisionals = store.beginCertification?.(commitSha);
   const preferred = new Set(preferClaimIds);
   if (preferred.size) trial.sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)));
+  const failures = [];
+  const report = (claimId, probe, { receipt, flakyQuarantined }) => {
+    if (receipt.verdict === 'PASS' && !flakyQuarantined) return;
+    const failure = failureRecord(claimId, probe, receipt, flakyQuarantined);
+    failures.push(failure);
+    onFailure?.(failure);
+  };
 
   const observations = new Map();
   let probeRuns = 0;
@@ -1298,10 +1444,12 @@ async function certifyTrial({
     if (stopped) return;
     const probes = [];
     const { verdict, receipts } = await observeClaim(
-      { store, claim, requireComplete: true, jobs: jobs / width },
-      probe => {
+      { store, claim, requireComplete: true, jobs: jobs / width, owed: owed?.(claim) },
+      async probe => {
         probes.push(probe);
-        return observe(probe, Boolean(claim.allowOracleUpdate));
+        const result = await observe(probe, Boolean(claim.allowOracleUpdate));
+        report(claim.id, probe, result);
+        return result;
       },
     );
     if (failFast && verdict === 'FAIL') stopped = true;
@@ -1316,6 +1464,7 @@ async function certifyTrial({
     const probe = { id: 'P-GLOBAL-VERIFY-CMD', command: verifyCmd, pure: false, exclusive: true, timeoutMs: verifyTimeoutMs };
     ({ receipt: globalReceipt } = await observeProbe({ store, repoDir, commitSha, probe, forceRun: true, freshSetup: true, setupTrial }, batch));
     probeRuns++;
+    report(GLOBAL_VERIFY_CLAIM, probe, { receipt: globalReceipt });
   }
   const verdict = failedClaimIds.length || globalReceipt?.verdict === 'FAIL' ? 'FAIL'
     : unknownClaimIds.length || globalReceipt?.verdict === 'UNKNOWN' ? 'UNKNOWN' : 'PASS';
@@ -1325,7 +1474,7 @@ async function certifyTrial({
       claim.provisionalAt && ['PROVEN', 'MOOT'].includes(claim.state) && !admitted.has(claim.id)));
   }
   return {
-    passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds, probeRuns, sessionCacheHits, globalReceipt,
+    passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds, failures, probeRuns, sessionCacheHits, globalReceipt,
     evaluatedClaimIds: evaluated.map(r => r.id),
     receiptsByClaim: Object.fromEntries(evaluated.map(r => [r.id, r.receipts])),
   };

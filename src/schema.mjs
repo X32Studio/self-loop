@@ -1,11 +1,14 @@
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 
 export const DECISION_KINDS = new Set(['goal', 'non-goal', 'invariant', 'journey', 'preference', 'threat']);
 export const DECISION_TIERS = new Set(['owner_directive', 'approved_principle', 'derived_policy', 'hypothesis']);
 export const DECISION_STATUSES = new Set(['live', 'assumed', 'superseded']);
 export const PROBE_SURFACES = new Set(['cli', 'http', 'ui', 'lib', 'corpus', 'static']);
 export const PROBE_VERDICTS = new Set(['PASS', 'FAIL', 'UNKNOWN']);
+// How often a probe is owed: `active` at every certification, `demoted` and `soak` only when asked for.
+export const PROBE_TIERS = Object.freeze(['active', 'demoted', 'soak']);
 export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT', 'CONTESTED', 'RETIRED']);
 export const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
 export const KERNEL_MINT = Symbol.for('self-loop-v3.kernel-mint');
@@ -31,6 +34,32 @@ export function cleanGitEnv(extraEnv = {}) {
     else env[k] = String(v);
   }
   return env;
+}
+
+/**
+ * Every path whose content, mode or type differs between two commits: what a write fence, a contract
+ * surface and a bisection suspect are judged on. The trees are compared by plumbing, so nothing a
+ * builder can configure hides a path: `-z` keeps it byte-exact (spaces, tabs, quotes, newlines,
+ * non-ASCII names), `--no-renames` lists a move on both sides (the path it left is written too), a
+ * mode-only or type change is a change, and `--ignore-submodules=none` overrides an in-tree
+ * `.gitmodules` that says `ignore = all`, which would otherwise drop a moved submodule pointer.
+ * Without `fromSha` the commit is compared with its first parent, and a root commit with nothing.
+ */
+export function collectCommitChangedPaths(repoDir, fromSha, toSha) {
+  const from = fromSha ? String(fromSha) : null;
+  const to = toSha ? String(toSha) : '';
+  if (!to || to.startsWith('-') || from?.startsWith('-')) throw new RangeError('collectCommitChangedPaths requires a commit to compare');
+  if (from === to) return [];
+  const git = (args, stdio = 'pipe') => execFileSync('git', args, {
+    cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', stdio], maxBuffer: 64 * 1024 * 1024,
+  });
+  let parent = from;
+  if (!parent) {
+    try { parent = git(['rev-parse', '--verify', '--quiet', `${to}^1^{commit}`], 'ignore').trim(); } catch { parent = null; }
+  }
+  const trees = parent ? [`${parent}^{commit}`, `${to}^{commit}`] : ['--root', `${to}^{commit}`];
+  const out = git(['diff-tree', '-r', '--no-commit-id', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', ...trees]);
+  return [...new Set(out.split('\0').filter(Boolean))].sort();
 }
 
 export function normalizeScopePath(raw) {
@@ -200,6 +229,7 @@ export function normalizeProbe(input) {
     exclusive: Boolean(input.exclusive),
     holdout: Boolean(input.holdout),
     flaky: Boolean(input.flaky),
+    tier: PROBE_TIERS.includes(input.tier) ? input.tier : 'active',
     timeoutMs,
     gitRefs: cleanArray(input.gitRefs),
     twinCassette: input.twinCassette ? String(input.twinCassette).trim() : null,
@@ -253,6 +283,7 @@ export function normalizeClaim(input) {
     after: cleanArray(input.after),
     contracts: cleanArray(input.contracts),
     allowContractUpdate: Boolean(input.allowContractUpdate),
+    consolidate: Boolean(input.consolidate),
     risk,
     declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
     lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { cleanGitEnv, sha256 } from './schema.mjs';
+import { cleanGitEnv, collectCommitChangedPaths, sha256 } from './schema.mjs';
 import { PONYTAIL_LADDER_PROMPT, countManifestDependencyDelta } from './debt.mjs';
 import { SELFCHECK_MANIFEST_FILENAME, writeSelfcheckManifest } from './pack.mjs';
 
@@ -36,18 +36,10 @@ function countExportDelta(diffText) {
   return added - removed;
 }
 
-/**
- * Every path whose content, mode or type differs between two commits: what a write fence is checked
- * against. The trees are compared by plumbing, so nothing a builder can configure hides a path:
- * `-z` keeps it byte-exact (spaces, tabs, quotes, newlines, non-ASCII names), `--no-renames` lists
- * a move on both sides (the path it left is written too), a mode-only or type change is a change,
- * and `--ignore-submodules=none` overrides an in-tree `.gitmodules` that says `ignore = all`, which
- * would otherwise drop a moved submodule pointer from every porcelain diff.
- */
+/** The write set of a change: `schema.collectCommitChangedPaths`, which here always has both of its commits. */
 export function collectChangedFiles(repoDir, baseCommit, headCommit) {
   if ([baseCommit, headCommit].some((ref) => !ref || String(ref).startsWith('-'))) throw new RangeError('collectChangedFiles requires two commits');
-  return gitRaw(repoDir, ['diff-tree', '-r', '-z', '--no-renames', '--ignore-submodules=none', '--name-only', `${baseCommit}^{commit}`, `${headCommit}^{commit}`])
-    .split('\0').filter(Boolean);
+  return collectCommitChangedPaths(repoDir, baseCommit, headCommit);
 }
 
 export function inspectCommitDiff(repoDir, baseCommit, headCommit) {
