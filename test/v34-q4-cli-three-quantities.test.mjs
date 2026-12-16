@@ -235,10 +235,10 @@ test('Q4 · intent reconcile raises one A/B question; intent resolve --choice B 
     [3, 0, 1, 1, 1, 0.6667]);
 });
 
-test('Q4 · metrics --json measures the three quantities from what the kernel did, and status keeps every line', (t) => {
+test('Q4 · metrics --json measures the three quantities from what the kernel did beside a clean fourth, and status keeps every line', (t) => {
   const { run, cli, build, metrics, stateDir } = makeRepo(t, { 'api.mjs': 'export const api = 1;\n', 'a.txt': '0\n', 'b.txt': '0\n', 'c.txt': '0\n' });
   const empty = metrics();
-  assert.deepEqual(Object.keys(empty), ['verificationThroughput', 'intentBitrate', 'contractGraphWidth']);
+  assert.deepEqual(Object.keys(empty), ['verificationThroughput', 'intentBitrate', 'contractGraphWidth', 'cleanliness']);
   assert.deepEqual(empty.verificationThroughput, {
     totalReceipts: 0, passReceipts: 0, failReceipts: 0, unknownReceipts: 0, flakyProbes: 0, medianProbeMs: 0, totalProbeMs: 0,
     probesPerSec: 0, totalAdmissions: 0, occZeroRetestAdmissions: 0, occZeroRetestRate: 0,
@@ -305,19 +305,20 @@ test('Q4 · metrics --json measures the three quantities from what the kernel di
   assert.ok(retained < compacted.totalReceipts, `${retained} retained of ${compacted.totalReceipts} minted`);
   assert.deepEqual([compacted.totalReceipts, compacted.failReceipts, compacted.flakyProbes], [after.totalReceipts, 3, 1]);
 
-  // Text: three numbered quantities, and one Physics line under the status lines that were there before.
+  // Text: the numbered quantities, and one Physics line under the status lines that were there before.
   const text = run(['metrics'], { expect: 0 }).stdout;
-  assert.match(text, /^=== Self-Loop v3\.4 \(Warp Kernel\) · Three First-Principles Quantities ===$/m);
+  assert.match(text, /^=== Self-Loop v3\.5 \(Warp Kernel\) · Four First-Principles Quantities ===$/m);
   assert.match(text, /^1\. Verification Throughput : \d+ receipt\(s\) \(\d+ pass \| 3 fail \| 0 unknown\).*OCC zero-retest 1\/3 \(33\.3%\)$/m);
   assert.match(text, /^2\. Intent Channel Bitrate  : 2\/2 live decision\(s\) executable \(100\.0%\).*prompt cache 25\.0%$/m);
   assert.match(text, /^3\. Contract Graph Width    : max width \d+ .*1 frozen contract\(s\), coverage 100\.0%/m);
+  assert.match(text, /^4\. Cleanliness \(Anti-Rot\)  : score 100\.0% \(3\/3 anchored, \d+ active \/ 0 demoted probe\(s\), 0 dup block\(s\), 0 dead export\(s\)\)$/m);
   const status = run(['status'], { expect: 0 }).stdout.trimEnd().split('\n');
   assert.deepEqual(status.map((line) => line.split(':')[0].trim()),
-    ['=== Self-Loop v3.4 (Warp Kernel) ===', 'Verified Head', 'Candidate Head', 'Claims', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'Physics (3Q)']);
-  assert.match(status.at(-1), /^Physics \(3Q\)    : verify [\d.]+ probes\/s \(median \d+ms, zero-retest 33\.3%\) \| intent 100\.0% executable \(0 assumed\) \| width \d+ \(1 frozen contract\(s\)\)$/);
+    ['=== Self-Loop v3.5 (Warp Kernel) ===', 'Verified Head', 'Candidate Head', 'Claims', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'Physics (4Q)']);
+  assert.match(status.at(-1), /^Physics \(4Q\)    : verify [\d.]+ probes\/s \(median \d+ms, zero-retest 33\.3%\) \| intent 100\.0% executable \(0 assumed\) \| width \d+ \(1 frozen contract\(s\)\) \| clean 100\.0% \(0 dup, 0 demoted\)$/);
   const snapshot = cli(['status'], { expect: 0 });
   assert.deepEqual([snapshot.verifiedCount, snapshot.totalClaims, snapshot.promptCacheHitRate, snapshot.frontier.verifiedHead], [3, 3, 0.25, promoted.advancedTo]);
-  assert.equal(run(['help'], { expect: 0 }).stdout.split('\n')[0], 'Self-Loop v3.4 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine');
+  assert.equal(run(['help'], { expect: 0 }).stdout.split('\n')[0], 'Self-Loop v3.5 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine');
   for (const cmd of ['contract', 'metrics']) assert.match(run([cmd, '--help'], { expect: 0 }).stdout, new RegExp(`^self-loop ${cmd} `));
   assert.match(run(['metrics', '--frobnicate'], { expect: 2 }).stderr, /Unknown flag for 'metrics': --frobnicate/);
 });

@@ -1,6 +1,6 @@
-# Self-Loop v3.4 (Warp Kernel) · Architecture & Seam Contracts
+# Self-Loop v3.5 (Warp Kernel) · Architecture & Seam Contracts
 
-Progressive-disclosure architecture map. Strict forward-only 6-group execution DAG (`L0 -> L1 -> L2 -> L3 -> L4 -> L5`, grouped conceptually into 4 tiers).
+The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 10,752 LOC, with 10,732 LOC in 15 source modules and 20 in two launchers. The test runner discovers 230 tests across 23 files.
 
 ## 1. Constitutional Law (Rigid-vs-Flexible Dichotomy · `W-f771d50ed6`)
 - **Hard Code Physics (100% invariant, 0% false refusal)**:
@@ -15,29 +15,48 @@ Progressive-disclosure architecture map. Strict forward-only 6-group execution D
   - No `<500L` file caps, no `0-comment` refusals, no mechanical hunk-stripping, no fixed rigid workflow for every task.
   - Continuous risk pricing (`T0_DIRECT` 1-shot 0-Critic -> `T1_BLIND_PROBE` parallel -> `T2_ARENA` K-way race with lubrication/subtraction candidate) + persistent SQLite progress-epoch circuit-breaker minimizes total tokens (`W-ebefe66c61`, `W-51b350e053`).
 
-## 2. The Three First-Principles Quantities (`self-loop metrics` · `D-FIRST-PRINCIPLES-3Q`)
+## 2. Four First-Principles Quantities (4Q) · `D-FIRST-PRINCIPLES-4Q`
 
-Once code generation is free, three quantities bound the system. Each has one seam that moves it and one meter that reads it from the store:
+`self-loop status` summarizes the four quantities on the `Physics (4Q)` line. `self-loop metrics --json` returns the following objects.
 
-| Quantity | Seam | Meter (`self-loop metrics --json`) |
+| Quantity | Source | Interpretation |
 | :--- | :--- | :--- |
-| **1. Verification Throughput** | `probe.createCertificationSession()` is created once per `promote` and passed to every `certifyStanding` trial: evidence observed cold once in a promotion answers each bisection / `ddmin` prefix whose probes read the same content | `verificationThroughput` from `store.oracleMetrics()`: lifetime `totalReceipts` / `pass` / `fail` / `unknown` and `totalProbeMs` kept by the `receipts_minted` trigger on table `oracle_telemetry` (untouched by retention), `medianProbeMs` of the retained receipts, `flakyProbes`, `totalAdmissions` (journaled) and `occZeroRetestAdmissions` (the train's `zeroRetest` verdict) |
-| **2. Intent Channel Bitrate** | `intent.reconcileInterpretations()` stores a disputed reading as an `assumed` hypothesis and raises one impact-ranked A/B question; `intent.resolveIntentQuestion()` turns one owner bit into a live `owner_directive` and retires the claims built only on the rejected reading | `intentBitrate` from `intent.measureIntentBitrate()`: `executableIntentRatio` (live decisions with a registered probe or a `denyWrites` fence), `uncheckedHardDecisions`, `assumedDecisions`, plus the ledger's `promptCacheHitRate` |
-| **3. Contract Graph Width** | `graph.extractCommitContractSurface()` + `train.checkContractSurfaces()`: a frozen surface replaces an `after` edge, so consumers build beside their provider | `contractGraphWidth` from `graph.analyzeWorkGraphWidth()`: `maxParallelWidth` (largest antichain level), `criticalPathDepth`, `parallelismRatio`, `contractCoverageRatio` and the `serialBottlenecks` a new contract would remove |
+| **1. Verification Throughput** | `verificationThroughput` from `store.oracleMetrics()` | The `receipts_minted` trigger preserves lifetime receipt counts and probe time across compaction. `probesPerSec` uses that time, while `medianProbeMs` uses retained receipts. `occZeroRetestRate` measures admissions that reused evidence. |
+| **2. Intent Channel Bitrate** | `intentBitrate` from `intent.measureIntentBitrate()` and the token ledger | `executableIntentRatio` counts the fraction of live decisions with a registered probe or write fence. `assumedDecisions` counts unresolved interpretations. The owner's A/B answer can retire claims tied only to the rejected reading. |
+| **3. Contract Graph Width** | `contractGraphWidth` from `graph.analyzeWorkGraphWidth()` | `maxParallelWidth`, `criticalPathDepth` and `serialBottlenecks` show where a frozen contract could replace an ordering edge. `contractCoverageRatio` measures coverage. |
+| **4. Cleanliness / Full-Lifecycle Anti-Entropy** | `cleanliness` from `debt.measureCleanliness()` | `cleanlinessScore` averages the anchored claim ratio, scoped decision ratio, a score for duplicates and dead exports, and a check for zero dead command references. The report also lists probe tier counts and demotion candidates. |
+
+### Context compilation and lookup
+
+`self-loop pack` and `self-loop dispatch` use `graph.compileSeamMap()` on the selected snapshot. The `@SEAMS` section maps the claim's dependencies and inbound callers. `pack.compileContextPack()` places it in the dynamic task so the shared prefix and its hash stay stable. `self-loop where compileContextPack --base HEAD` uses `graph.lookupSymbolWhere()` to join definitions and callers with contracts, claims, probes and decisions. Queries also accept claim or probe IDs. The default builder role redacts holdouts.
+
+### Promotion and evidence reuse
+
+`self-loop promote` starts one `probe.createCertificationSession()` for the entire promotion. The tip runs in parallel, with `--jobs` defaulting to the CPU count capped at eight. Each failed or unknown observation triggers immediate `TIP FAIL` output on stderr in text mode. In JSON mode the result carries the witnesses as `tipFailures`, including the claim, probe, diagnostic and witness path.
+
+For a failing tip, `train.advanceVerifiedTrain()` bisects journal prefixes for the red set of failing claims. It reuses evidence for unchanged inputs and limits the search to the lockfile epoch identified by `probe.detectLockfileEpochFloor()`. If the earliest observable prefix cannot establish a green baseline, the train reports `lockfileEpochBlocked` and `environment-drift` without charging a repair. A surviving tip must pass the full set of applicable obligations before the frontier advances.
+
+### Probe lifecycle and consolidation
+
+The probe `tier` is `active | demoted | soak`. Routine standing certification selects active probes. `self-loop promote --full-sweep` includes the other two tiers. The SQLite `probe_rent` ledger stores runs, elapsed time, catches, unique kills and consecutive green promotions. A catch resets the streak and reactivates a demoted probe in the same transaction.
+
+`self-loop consolidate` returns a plan from `debt.planConsolidation()`. Only `--apply` demotes eligible probes. They must be active, unbound to live decisions, have no catches or unique kills and meet the green streak threshold (`--min-promotes`, default 5).
+
+For a test-only claim registered with `--consolidate`, `self-loop admit` rejects changes under `src/`. The kill-set dominance gate in `strength.verifyConsolidationDominance()` requires every mutant killed before consolidation to remain killed afterwards. The result identifies lost kills. If no mutant can be generated, admission reports the missing measurement in `attention`.
 
 ## 3. Generated Module Surface (`self-loop docs --sync` · 0-Byte Drift Gate)
 
 <!-- warp:module-contracts -->
-- `src/schema.mjs` (L0): `CHANGE_STRATEGIES`, `CLAIM_STATES`, `DECISION_KINDS`, `DECISION_STATUSES`, `DECISION_TIERS`, `DIAGNOSTICS`, `KERNEL_MINT`, `NOISE`, `PROBE_SURFACES`, `PROBE_VERDICTS`, `canonicalJson`, `cleanGitEnv`, `computeEvidenceKey`, `computeIssueKey`, `diagnosticRank`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `scopeCovers`, `scopesIntersect`, `sha256`
+- `src/schema.mjs` (L0): `CHANGE_STRATEGIES`, `CLAIM_STATES`, `DECISION_KINDS`, `DECISION_STATUSES`, `DECISION_TIERS`, `DIAGNOSTICS`, `KERNEL_MINT`, `NOISE`, `PROBE_SURFACES`, `PROBE_TIERS`, `PROBE_VERDICTS`, `canonicalJson`, `cleanGitEnv`, `collectCommitChangedPaths`, `computeEvidenceKey`, `computeIssueKey`, `diagnosticRank`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `scopeCovers`, `scopesIntersect`, `sha256`
 - `src/store.mjs` (L0): `openStore`
-- `src/debt.mjs` (L1): `PONYTAIL_LADDER_PROMPT`, `countManifestDependencyDelta`, `harvestShortcuts`
-- `src/graph.mjs` (L1): `SELF_LOOP_LAYERS`, `analyzeWorkGraphWidth`, `checkLayerViolations`, `computeInputClosureHash`, `dependencyCone`, `detectGitRenames`, `diffArchitectureRatchet`, `extractCommitContractSurface`, `extractContractSurface`, `findStronglyConnectedComponents`, `scanCommitGraph`, `scanModuleGraph`
-- `src/intent.mjs` (L1): `buildStandingDecisionClaims`, `checkWriteFences`, `compareDecisions`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `measureIntentBitrate`, `reconcileInterpretations`, `renderNorthStar`, `resolveIntentQuestion`, `syncNorthStarFile`
+- `src/debt.mjs` (L1): `PONYTAIL_LADDER_PROMPT`, `countManifestDependencyDelta`, `harvestShortcuts`, `measureCleanliness`, `planConsolidation`, `scanStructuralCleanliness`
+- `src/graph.mjs` (L1): `SELF_LOOP_LAYERS`, `analyzeWorkGraphWidth`, `checkLayerViolations`, `compileSeamMap`, `computeInputClosureHash`, `dependencyCone`, `detectCrossChangeSeams`, `detectGitRenames`, `diffArchitectureRatchet`, `extractCommitContractSurface`, `extractContractSurface`, `findStronglyConnectedComponents`, `lookupSymbolWhere`, `scanCommitGraph`, `scanModuleGraph`
+- `src/intent.mjs` (L1): `buildStandingDecisionClaims`, `checkWriteFences`, `compareDecisions`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `measureIntentBitrate`, `reconcileInterpretations`, `renderNorthStar`, `resolveIntentQuestion`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`
 - `src/pack.mjs` (L1): `SELFCHECK_MANIFEST_FILENAME`, `compileContextPack`, `estimateTokens`, `writeSelfcheckManifest`
 - `src/risk.mjs` (L1): `scoreRisk`
 - `src/cluster.mjs` (L2): `buildFailureMatrix`, `checkClaimSatisfied`, `runFailureMatrix`, `sweepCollateralFixes`
-- `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `certifyStanding`, `createCertificationSession`, `evaluateClaimProbes`, `evaluateProbe`, `evictSetupCache`, `materializeCommit`, `probeProfile`, `publishSetupEntry`, `runShellCommand`
-- `src/strength.mjs` (L2): `evaluateSessionCorpus`, `generateConeMutants`, `maskNonCode`, `measureMutationStrength`
+- `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `certifyStanding`, `createCertificationSession`, `defaultLockfileSetup`, `detectLockfileEpochFloor`, `evaluateClaimProbes`, `evaluateProbe`, `evictSetupCache`, `materializeCommit`, `probeProfile`, `publishSetupEntry`, `runShellCommand`
+- `src/strength.mjs` (L2): `evaluateSessionCorpus`, `generateConeMutants`, `maskNonCode`, `measureMutationStrength`, `verifyConsolidationDominance`
 - `src/twin.mjs` (L2): `TwinMissError`, `TwinTimeoutError`, `createTwinReplayer`, `detectTwinDrift`, `loadCassette`, `recordTwinInteraction`, `twinRequestKey`
 - `src/runners.mjs` (L3): `collectChangedFiles`, `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `pickIndependentVendor`, `selectWinningCandidate`
 - `src/train.mjs` (L3): `admitCandidate`, `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkContractSurfaces`, `checkOccCompatibility`, `ddminFaults`, `settleProvisionalClaims`
@@ -48,16 +67,17 @@ Once code generation is free, three quantities bound the system. Each has one se
 ## 4. Generated CLI Command Registry (`self-loop` / `warp`)
 
 <!-- warp:cli-commands -->
-- `self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>]` — Initialize .warp store & auto-detect agent CLIs
-- `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle]` — Register bug/feature claim + probe in one step
-- `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend]` — Register or amend a behavioral claim
-- `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout]` — Register an executable probe
+- `self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>] [--auto-setup]` — Initialize .warp store & auto-detect agent CLIs
+- `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--consolidate]` — Register bug/feature claim + probe in one step
+- `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--consolidate]` — Register or amend a behavioral claim
+- `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
 - `self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]` — Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
 - `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
 - `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile
 - `self-loop dispatch --claim <id> [--role builder|prober] [--reset]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
-- `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack (hides holdouts)
+- `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)
+- `self-loop where <query> [--base <sha>] [--role builder|prober|lead] [--json]` — Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions
 - `self-loop selfcheck --claim <id> [--manifest <path>]` — Run visible probes on the current worktree via private Git index
 - `self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]` — Measure diff-targeted JS/TS mutation strength
 - `self-loop twin record|replay|drift --cassette <path> ...` — Record, replay, and drift-check boundary twins
@@ -65,13 +85,14 @@ Once code generation is free, three quantities bound the system. Each has one se
 - `self-loop verify --claim <id> [--commit <sha>] [--json]` — Clean-checkout Kernel observation + holdout check
 - `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
-- `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--json]` — Certify standing obligations, red-first bisect & advance Verified Head
+- `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks
 - `self-loop gc [--json]` — Trigger bounded frontier & byte-ring .warp compaction
 - `self-loop debt [--json]` — Harvest deliberate shortcut: and lubricate: tags
-- `self-loop metrics [--json]` — Measure the three first-principles quantities: verification throughput, intent bitrate & contract graph width
+- `self-loop consolidate [--apply] [--min-promotes <n>] [--json]` — Plan anti-rot consolidation: unanchored claims, zero-rent probes, duplicate blocks, dead exports & stale docs
+- `self-loop metrics [--json]` — Measure the four first-principles quantities: verification throughput, intent bitrate, contract graph width & cleanliness
 - `self-loop status [--json]` — Display live kernel frontier, claim states & honest token ledger
 <!-- /warp:cli-commands -->
 

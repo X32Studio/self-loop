@@ -100,12 +100,19 @@ fi
 # Install SKILL.md into existing agent skill directories as a regular file. A symlink into
 # $INSTALL_DIR is outside what an agent sandbox grants to its skills directory (Permission denied).
 # Re-running install.sh refreshes the copy; an older symlink is removed first, never written through.
+# The `warp` copy is an alias: it takes its own name and is invoked by the user only, so an agent
+# sees one skill to choose, not the same skill twice.
 for base in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills"; do
   if [ -d "$(dirname "$base")" ]; then
     for name in self-loop warp; do
       mkdir -p "$base/$name"
       tmp="$base/$name/.SKILL.md.tmp.$$"
-      install -m 0644 "$INSTALL_DIR/SKILL.md" "$tmp"
+      if [ "$name" = "warp" ]; then
+        awk 'NR<=5 && $0=="name: self-loop" { print "name: warp"; print "disable-model-invocation: true"; next } { print }' "$INSTALL_DIR/SKILL.md" > "$tmp"
+        chmod 0644 "$tmp"
+      else
+        install -m 0644 "$INSTALL_DIR/SKILL.md" "$tmp"
+      fi
       mv -f "$tmp" "$base/$name/SKILL.md"
     done
   fi

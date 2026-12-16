@@ -4,13 +4,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { cleanGitEnv, sha256 } from './schema.mjs';
-import { measureMutationStrength } from './strength.mjs';
+import { PROBE_TIERS, cleanGitEnv, sha256 } from './schema.mjs';
+import { measureMutationStrength, verifyConsolidationDominance } from './strength.mjs';
 import { createTwinReplayer, detectTwinDrift, recordTwinInteraction } from './twin.mjs';
 import { openStore } from './store.mjs';
 import { createWorktreePool, createAgentRunner, detectDefaultModelPool, inspectCommitDiff } from './runners.mjs';
 import { runUntilIdle } from './scheduler.mjs';
-import { harvestShortcuts } from './debt.mjs';
+import { harvestShortcuts, measureCleanliness, planConsolidation } from './debt.mjs';
 import * as probeMod from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
 import * as trainMod from './train.mjs';
@@ -62,6 +62,7 @@ const PROBE_FLAGS = {
   'reads <f,..>': 'Files the probe depends on (its cache key); default: the whole tree',
   'shareable': 'One run may serve several claims', 'exclusive': 'Never run concurrently with another probe',
   'pin-sha <sha>': 'Commit the oracle files are restored from', 'pin-paths <f,..>': 'Oracle files restored before the probe runs',
+  'tier <t>': 'active (owed at every promote; default, or the tier the probe already has) | demoted | soak (owed only at promote --full-sweep and when its claim lands)',
 };
 const CLAIM_FLAGS = {
   'id <id>': 'Claim id', 'title "<t>"': 'One-line statement of the behavior', 'scope <f,..>': 'Files/dirs the work is expected in (context cone; not a fence)',
@@ -72,16 +73,18 @@ const CLAIM_FLAGS = {
   'allow-oracle-update': 'The change may edit pinned oracle files', 'allow-amend': 'Re-open a LANDED / QUARANTINE / RETIRED claim',
   'contracts <C,..>': 'Frozen contracts the work builds against: pinned in its pack, and a provider update re-verifies it at admit',
   'allow-contract-update': 'This claim is the provider: it may change a frozen exported surface, which admit then re-pins',
+  'consolidate': 'Test-only consolidation: admit refuses a product edit, and a mutant the standing probes killed that the consolidated ones no longer kill',
 };
 export const CLI_COMMANDS = [
-  { cmd: 'init', usage: 'self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>]', summary: 'Initialize .warp store & auto-detect agent CLIs',
-    flags: { 'concurrency <k>': 'Default builder concurrency', 'timeout-ms <n>': 'Default probe timeout in .warp/config.json', 'git-refs <glob,..>': 'Default private Git ref patterns (default: refs/tags/*)' } },
-  { cmd: 'fix', usage: 'self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle]', summary: 'Register bug/feature claim + probe in one step',
+  { cmd: 'init', usage: 'self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>] [--auto-setup]', summary: 'Initialize .warp store & auto-detect agent CLIs',
+    flags: { 'concurrency <k>': 'Default builder concurrency', 'timeout-ms <n>': 'Default probe timeout in .warp/config.json', 'git-refs <glob,..>': 'Default private Git ref patterns (default: refs/tags/*)',
+      'auto-setup': 'Write the install the lockfile implies (npm ci | pnpm | yarn) into probe.setup: node_modules is then built per commit, never linked from the host' } },
+  { cmd: 'fix', usage: 'self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--consolidate]', summary: 'Register bug/feature claim + probe in one step',
     flags: { ...CLAIM_FLAGS, 'probe "<cmd>"': 'Acceptance command: RED before the change, GREEN after', 'holdout-probe "<cmd>"': 'Hidden probe of the same behavior (never shown to builders)',
       'probe-id <id>': 'Probe id (default P-<claim id>)', 'pin-oracle': 'Pin --reads (or --pin-paths) to the verified head', ...PROBE_FLAGS } },
-  { cmd: 'claim', usage: 'self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend]', summary: 'Register or amend a behavioral claim',
+  { cmd: 'claim', usage: 'self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--consolidate]', summary: 'Register or amend a behavioral claim',
     flags: { ...CLAIM_FLAGS, 'probes <P,..>': 'Required probe ids' } },
-  { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout]', summary: 'Register an executable probe',
+  { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]', summary: 'Register an executable probe',
     flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache its receipts', ...PROBE_FLAGS } },
   { cmd: 'intent', usage: 'self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]',
     summary: 'Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md',
@@ -99,8 +102,10 @@ export const CLI_COMMANDS = [
     flags: { 'file <plan.json>': '{ "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
     flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly' } },
-  { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack (hides holdouts)',
+  { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)',
     flags: { 'claim <id>': 'Claim', 'role <r>': 'builder | prober', 'base <sha>': 'Snapshot commit', 'page <n>': 'Decision card page', 'budget <tokens>': 'Token budget', 'worktree': 'Read the working tree instead of a commit', 'manifest [path]': 'Also write the selfcheck manifest' } },
+  { cmd: 'where', usage: 'self-loop where <query> [--base <sha>] [--role builder|prober|lead] [--json]', summary: 'Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions',
+    flags: { 'query <q>': 'Symbol name, claim id or probe id (same as the positional <query>)', 'base <sha>': 'Read this commit instead of the working tree', 'role <r>': 'builder (default: a holdout probe is redacted) | prober | lead' } },
   { cmd: 'selfcheck', usage: 'self-loop selfcheck --claim <id> [--manifest <path>]', summary: 'Run visible probes on the current worktree via private Git index', flags: { 'claim <id>': 'Claim', 'manifest <path>': 'Manifest written by pack/dispatch', 'jobs <n>': 'Parallel probes' } },
   { cmd: 'strength', usage: 'self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]', summary: 'Measure diff-targeted JS/TS mutation strength', flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Commit to mutate', 'base <sha>': 'Diff base', 'max-mutants <n>': 'Mutant budget' } },
   { cmd: 'twin', usage: 'self-loop twin record|replay|drift --cassette <path> ...', summary: 'Record, replay, and drift-check boundary twins',
@@ -115,14 +120,17 @@ export const CLI_COMMANDS = [
     flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Builder commit (default: the HEAD of the worktree `dispatch` created)', 'base <sha>': 'Commit the builder started from', 'tokens <n>': 'Measured tokens',
       'solo': 'The lead wrote this change itself in the orchestrator checkout (recorded as vendor=lead)', 'allow-green-base': 'Admit although every probe was already green on the base (behavior-preserving change)',
       'change-id <id>': 'Change id', 'strategy <s>': 'direct | repair | arena_*', 'reads <f,..>': 'OCC read set', 'vendor <v>': 'Builder vendor', 'model <m>': 'Builder model', 'cache-tokens <n>': 'Cache-hit tokens', 'sweep': 'Sweep every open claim, not only the cluster', 'jobs <n>': 'Parallel probes' } },
-  { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--json]', summary: 'Certify standing obligations, red-first bisect & advance Verified Head',
-    flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward', 'jobs <n>': 'Parallel probes' } },
+  { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--json]', summary: 'Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head',
+    flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward',
+      'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'full-sweep': 'Also certify demoted and soak probes' } },
   { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
   { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]', summary: 'Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate', flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs' } },
   { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks', flags: { 'check': 'Exit 1 on drift', 'sync': 'Rewrite the generated blocks' } },
   { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
   { cmd: 'debt', usage: 'self-loop debt [--json]', summary: 'Harvest deliberate shortcut: and lubricate: tags', flags: {} },
-  { cmd: 'metrics', usage: 'self-loop metrics [--json]', summary: 'Measure the three first-principles quantities: verification throughput, intent bitrate & contract graph width', flags: {} },
+  { cmd: 'consolidate', usage: 'self-loop consolidate [--apply] [--min-promotes <n>] [--json]', summary: 'Plan anti-rot consolidation: unanchored claims, zero-rent probes, duplicate blocks, dead exports & stale docs',
+    flags: { 'apply': 'Demote the zero-rent probes (reversible: a later red re-activates one; nothing else is changed)', 'min-promotes <n>': 'Green promotions in a row, with no catch and no unique mutant kill, before a probe is zero-rent (default 5)' } },
+  { cmd: 'metrics', usage: 'self-loop metrics [--json]', summary: 'Measure the four first-principles quantities: verification throughput, intent bitrate, contract graph width & cleanliness', flags: {} },
   { cmd: 'status', usage: 'self-loop status [--json]', summary: 'Display live kernel frontier, claim states & honest token ledger', flags: {} },
   { cmd: 'help', usage: 'self-loop help [<command>]', summary: 'Show CLI command reference', flags: {} },
 ];
@@ -147,6 +155,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
+const BANNER = 'Self-Loop v3.5 (Warp Kernel)';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -325,6 +334,43 @@ const probeEnv = (flags, cfg) => ({
   gitRefs: flags['git-refs'] ? String(flags['git-refs']).split(',') : [],
 });
 
+// `--tier`, else the tier the probe already has: registering a probe again never undoes a demotion.
+function probeTier(store, flags, probeId) {
+  if (flags.tier === undefined) return store.getProbe(probeId)?.tier;
+  if (!PROBE_TIERS.includes(flags.tier)) throw new Error(`Invalid --tier: ${flags.tier} (expected ${PROBE_TIERS.join(' | ')})`);
+  return flags.tier;
+}
+
+/** The pack's `@SEAMS` map: which exports of the claim's scope are used where, read from the tree the pack is pinned to. */
+function seamLinesFor(repoDir, claim, baseSha) {
+  const graph = baseSha ? graphMod.scanCommitGraph(repoDir, baseSha) : graphMod.scanModuleGraph(repoDir);
+  return graphMod.compileSeamMap(graph, claim.scope ?? []).lines;
+}
+
+/** `where` for a reader with no context to spare: every list is capped and says how much it cut, under 150 tokens in all. */
+function renderWhere(res, role) {
+  if (!res.found) return `WHERE ${res.query}: not found (no symbol, claim or probe matches)`;
+  if (res.redactedHoldout) return `WHERE ${res.query} [probe]: holdout probe, redacted for role ${role}`;
+  const clip = (text, max) => (text.length > max ? text.slice(0, max - 1) + '…' : text);
+  const render = (cap) => {
+    const list = (items) => (items.length ? items.slice(0, cap).map((item) => clip(item, 48)).join(', ') + (items.length > cap ? ` +${items.length - cap}` : '') : '-');
+    const [first, ...others] = res.definitions;
+    return [
+      `WHERE ${clip(String(res.query), 60)} [${res.kind}]`,
+      `DEF: ${first ? `${first.file}:${first.line} ${clip(first.signature, 72)}${others.length ? ` | ${list(others.map((d) => `${d.file}:${d.line}`))}` : ''}` : '-'}`,
+      `CALLERS: ${list(res.callers.map((c) => `${c.file}:${c.line}`))}`,
+      `CONTRACTS: ${list(res.contracts)}`,
+      `CLAIMS/PROBES: ${list(res.claims)} / ${list(res.probes.map((pr) => (pr.holdout ? `${pr.id} (holdout)` : pr.id)))}`,
+      `DECISIONS: ${list(res.decisions)}`,
+    ].join('\n');
+  };
+  for (let cap = 4; cap > 1; cap--) {
+    const text = render(cap);
+    if (packMod.estimateTokens(text) < 150) return text;
+  }
+  return clip(render(1), 596);
+}
+
 // A claim that serves a decision owes that decision's probes: an invariant with a probe is never prose.
 const decisionProbes = (store, decisionIds) => decisionIds
   .flatMap((id) => store.getDecision(id)?.probeIds ?? []).filter((id) => store.getProbe(id));
@@ -364,11 +410,13 @@ function contractDrift(repoDir, contract, commitSha) {
 }
 
 /**
- * The three quantities that bound the work once writing code costs nothing, read from the store:
- * how fast the oracle verifies, how much of the owner's intent something executable enforces, and
- * how wide the frozen contracts let the claim graph run in parallel.
+ * The four quantities that bound the work once writing code costs nothing: how fast the oracle
+ * verifies, how much of the owner's intent something executable enforces, how wide the frozen
+ * contracts let the claim graph run in parallel, and how clean the repository stays while it does
+ * (obligations anchored to a decision or contract, probes that pay rent, no duplicate or dead code).
+ * The first three are read from the store; cleanliness also reads the working tree.
  */
-function threeQuantities(store) {
+function fourQuantities(store, repoDir) {
   const o = store.oracleMetrics();
   const ratio = (n, d, digits = 4) => (d > 0 ? Number((n / d).toFixed(digits)) : 0);
   return {
@@ -382,16 +430,21 @@ function threeQuantities(store) {
     },
     intentBitrate: { ...intentMod.measureIntentBitrate(store), promptCacheHitRate: store.statusSnapshot().promptCacheHitRate },
     contractGraphWidth: graphMod.analyzeWorkGraphWidth(store.listClaims(), store.listContracts()),
+    cleanliness: measureCleanliness(cleanlinessInputs(store, repoDir)),
   };
 }
 
+// One reading for `metrics`, `status` and `consolidate`. The scan only asks the graph for the exports of src/.
+const cleanlinessInputs = (store, repoDir) => ({ store, repoDir, graph: graphMod.scanModuleGraph(repoDir, ['src']), knownCommands: CLI_COMMANDS.map((c) => c.cmd) });
+
 const percent = (r) => `${(r * 100).toFixed(1)}%`;
-function renderThreeQuantities({ verificationThroughput: v, intentBitrate: i, contractGraphWidth: w }) {
+function renderFourQuantities({ verificationThroughput: v, intentBitrate: i, contractGraphWidth: w, cleanliness: c }) {
   return [
-    '=== Self-Loop v3.4 (Warp Kernel) · Three First-Principles Quantities ===',
+    `=== ${BANNER} · Four First-Principles Quantities ===`,
     `1. Verification Throughput : ${v.totalReceipts} receipt(s) (${v.passReceipts} pass | ${v.failReceipts} fail | ${v.unknownReceipts} unknown) | median ${v.medianProbeMs}ms | ${v.probesPerSec} probes/s | ${v.flakyProbes} flaky probe(s) | OCC zero-retest ${v.occZeroRetestAdmissions}/${v.totalAdmissions} (${percent(v.occZeroRetestRate)})`,
     `2. Intent Channel Bitrate  : ${i.executableDecisions}/${i.liveDecisions} live decision(s) executable (${percent(i.executableIntentRatio)}) | ${i.probeBackedDecisions} probe-backed | ${i.fenceBackedDecisions} fenced | ${i.uncheckedDecisions} unchecked (${i.uncheckedHardDecisions} hard) | ${i.assumedDecisions} assumed, awaiting one owner bit | prompt cache ${percent(i.promptCacheHitRate)}`,
     `3. Contract Graph Width    : max width ${w.maxParallelWidth} | depth ${w.criticalPathDepth} | parallelism ${w.parallelismRatio} | ready now: ${w.readyNowIds.join(', ') || '-'} | ${i.frozenContracts} frozen contract(s), coverage ${percent(w.contractCoverageRatio)} | ${w.serialBottlenecks.length} serial bottleneck(s)${w.hasCycle ? ' | CYCLE' : ''}`,
+    `4. Cleanliness (Anti-Rot)  : score ${percent(c.cleanlinessScore)} (${c.anchoredClaims}/${c.anchoredClaims + c.unanchoredClaims} anchored, ${c.activeStandingProbes} active / ${c.demotedProbes} demoted probe(s), ${c.duplicateBlockCount} dup block(s), ${c.deadExportCount} dead export(s))`,
     ...w.serialBottlenecks.map((b) => `   WIDEN: ${b.claimId} holds back ${b.dependentsCount} claim(s); freeze its surface: self-loop contract freeze --id <C> --owns ${b.suggestedContractScope.join(',') || '<f,..>'}`),
     ...(w.blockedIds.length ? [`   BLOCKED: ${w.blockedIds.join(', ')}`] : []),
   ].join('\n');
@@ -718,6 +771,23 @@ function rejectClaim(store, claim, reason, evaluation) {
   });
 }
 
+/**
+ * What each probe cost and caught in one promotion, for `consolidate`. The tip certification is the
+ * observation (one run per probe, a FAIL is a catch); a probe that is green on the tree that was
+ * promoted (`promotedEval`, null when nothing was) is credited one more green promotion in a row.
+ */
+function recordPromotionRent(store, tipEval, promotedEval) {
+  const receiptsOf = (ev) => new Map(Object.values(ev?.receiptsByClaim ?? {}).flat().map((r) => [r.probeId, r]));
+  const observed = receiptsOf(tipEval);
+  const promoted = receiptsOf(promotedEval);
+  store.tx(() => {
+    for (const [probeId, r] of observed) store.recordProbeRent({ probeId, durationMs: r.durationMs ?? 0, caught: r.verdict === 'FAIL' });
+    for (const [probeId, r] of promoted) {
+      if (r.verdict === 'PASS' && observed.get(probeId)?.verdict !== 'FAIL') store.recordProbeRent({ probeId, promotedGreen: true });
+    }
+  });
+}
+
 async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(repoDir, '.warp')) {
   const { candidateHead, verifiedHead } = store.getFrontier();
   const tip = candidateHead ?? verifiedHead;
@@ -745,6 +815,16 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   // One session for the tip and every bisection prefix: evidence observed cold once in this
   // promotion answers each later trial whose probes read the same content.
   const session = probeMod.createCertificationSession();
+  const jobs = flags.jobs ? Number(flags.jobs) : Math.max(1, Math.min(os.cpus().length, 8));
+  // A red or unknown tip observation is said the moment it ends, not when the bisection after it
+  // returns. stderr, so stdout stays the result; the result repeats them all as `tipFailures`.
+  const tipFailures = [];
+  const tipFailLine = (f) => `  TIP FAIL [${f.claimId}/${f.probeId}]: ${f.diagnostic || f.summary} (${f.witnessPath ?? 'no witness'})`;
+  const onTipFailure = (failure) => {
+    if (tipFailures.some((f) => f.claimId === failure.claimId && f.probeId === failure.probeId && f.witnessPath === failure.witnessPath)) return;
+    tipFailures.push(failure);
+    if (!flags.json) process.stderr.write(tipFailLine(failure) + '\n');
+  };
   const runCertify = (batch, commitSha, context = {}) => {
     const isPrefix = batch.length < pendingChanges.length;
     return probeMod.certifyStanding({
@@ -753,10 +833,14 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
       includedChangeIds: isPrefix ? new Set(batch.map(ch => ch.id)) : null,
       verifyCmd: flags['verify-cmd'] || null,
       verifyTimeoutMs: msFlag(flags, 'verify-timeout-ms', cfg.probe?.timeoutMs),
-      jobs: flags.jobs ? Number(flags.jobs) : 1,
+      jobs,
       forceRun: true,
       preferClaimIds: context.preferClaimIds ?? null,
+      // The red set a bisection prefix is searched for; a tip is always certified in full.
+      onlyClaimIds: context.onlyClaimIds ?? null,
+      includeDemoted: Boolean(flags['full-sweep']),
       failFast: Boolean(context.failFast ?? isPrefix),
+      onFailure: context.phase === 'tip' ? onTipFailure : null,
     });
   };
 
@@ -765,25 +849,31 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     const result = {
       advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
       infraBlocked: true, conflicts: [{ changeIds: [], reason: 'verification-unknown', unknownClaimIds: tipEval.unknownClaimIds }],
-      certificationStats: session.stats,
+      tipFailures, certificationStats: session.stats,
     };
-    console.log(flags.json ? JSON.stringify(result, null, 2) : 'PROMOTION DEFERRED (UNKNOWN / INFRA)');
+    recordPromotionRent(store, tipEval, null);
+    console.log(flags.json ? JSON.stringify(result, null, 2) : ['PROMOTION DEFERRED (UNKNOWN / INFRA)', ...tipFailures.map(tipFailLine)].join('\n'));
     return 1;
   }
 
   let result;
+  let promotedEval = tipEval; // the certification of the tree that ends up promoted
   if (pendingChanges.length) {
     if (store.getFrontier().candidateHead !== candidateHead) throw new Error('Candidate changed during promotion');
     result = await trainMod.advanceVerifiedTrain({
       store, repoDir, pendingChanges, isolationMode: 'bisect', syncCandidate: true,
+      // The train is handed the whole certification, so it knows which claims the tip was red on
+      // and searches the prefixes for those alone (`ctx.onlyClaimIds` is non-enumerable: read by name).
       batchVerifierFn: async (batch, sha, ctx = {}) => {
-        if (sha === tip) return tipEval.passed;
+        if (sha === tip && !ctx.onlyClaimIds) return tipEval;
         const ev = await runCertify(batch, sha, {
-          ...ctx,
+          phase: ctx.phase,
           preferClaimIds: ctx.preferClaimIds ?? tipEval.failedClaimIds,
+          onlyClaimIds: ctx.onlyClaimIds ?? null,
           failFast: ctx.failFast ?? true,
         });
-        return ev.verdict === 'UNKNOWN' ? ev : ev.passed;
+        if (ctx.phase === 'tip') promotedEval = ev;
+        return ev;
       },
     });
   } else {
@@ -801,8 +891,9 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     }
   }
   reapTickets(store, repoDir, stateDir);
+  recordPromotionRent(store, tipEval, result.advancedTo ? promotedEval : null);
   if (result.advancedTo) {
-    await trainMod.settleProvisionalClaims({ store, repoDir, advancedTo: result.advancedTo, jobs: flags.jobs ? Number(flags.jobs) : 1 });
+    await trainMod.settleProvisionalClaims({ store, repoDir, advancedTo: result.advancedTo, jobs });
     for (const c of standing) {
       if (c.state === 'PROVEN' && store.getClaim(c.id)?.state === 'PROVEN') {
         store.transitionClaim(c.id, 'LANDED', { provisionalAt: null });
@@ -815,9 +906,11 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   }
   result.regressedDecisions = tipEval.failedClaimIds.filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
   result.attention = unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`);
+  result.tipFailures = tipFailures;
   result.certificationStats = session.stats;
   const status = result.advancedTo ? 'PROMOTED ' + result.advancedTo : 'PROMOTION REFUSED';
   console.log(flags.json ? JSON.stringify(result, null, 2) : [status + (result.syncDeferred ? ' | target deferred: ' + result.reason : ''),
+    ...tipFailures.map(tipFailLine),
     ...result.regressedDecisions.map((id) => `  REGRESSED: decision ${id} was green on Verified Head and is red on the candidate`),
     ...result.attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
   return result.advancedTo && !result.syncDeferred ? 0 : 1;
@@ -847,7 +940,7 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (cmd === 'help' || flags.help) {
     console.log([
-      'Self-Loop v3.4 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine',
+      `${BANNER} — Deterministic Oracle & Incremental Behavioral Claim Engine`,
       'Commands (`self-loop` or `warp`); `self-loop <command> --help` lists every flag:',
       ...CLI_COMMANDS.map((c) => `  ${c.usage.padEnd(76)} ${c.summary}`),
     ].join('\n'));
@@ -947,6 +1040,15 @@ export async function runCli(argv = process.argv.slice(2)) {
       const probeCfg = { gitRefs: ['refs/tags/*'], ...cfg.probe };
       if (flags['timeout-ms'] !== undefined) probeCfg.timeoutMs = msFlag(flags, 'timeout-ms');
       if (flags['git-refs'] !== undefined) probeCfg.gitRefs = String(flags['git-refs']).split(',').map((s) => s.trim()).filter(Boolean);
+      // The install the lockfile implies. Written only when asked for: a setup runs `npm ci` in a
+      // clean checkout, which a repository without a reachable registry or offline cache cannot do.
+      const lockSetup = probeMod.defaultLockfileSetup(repoDir);
+      const suggestedSetup = lockSetup && { id: lockSetup.id, command: lockSetup.cmd, reads: lockSetup.reads, outputs: lockSetup.owns };
+      const declared = (probeCfg.setup ?? []).filter((entry) => entry.id !== suggestedSetup?.id);
+      // A setup that already builds the same root keeps it: two owners of node_modules would overwrite each other.
+      const setupApplied = Boolean(flags['auto-setup'] && suggestedSetup
+        && !declared.some((entry) => (entry.outputs ?? []).some((root) => suggestedSetup.outputs.includes(root))));
+      if (setupApplied) probeCfg.setup = [...declared, suggestedSetup];
       // Tags of the commit's own history are visible to probes of a repository set up here (git describe).
       const written = { ...cfg, models, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6), probe: probeCfg };
       fs.writeFileSync(cfgPath, JSON.stringify(written, null, 2) + '\n', 'utf8');
@@ -957,8 +1059,11 @@ export async function runCli(argv = process.argv.slice(2)) {
         if (!front.candidateHead) store.setCandidateHead(head, null);
       } catch {}
       const snap = store.statusSnapshot();
-      const out = { ok: true, repoDir, stateDir, models: written.models, frontier: snap.frontier };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : `Initialized Warp v3 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`);
+      const out = { ok: true, repoDir, stateDir, models: written.models, frontier: snap.frontier,
+        ...(suggestedSetup ? { suggestedSetup } : {}), ...(flags['auto-setup'] ? { setupApplied } : {}) };
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Warp v3 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
+        ...(setupApplied ? [`  probe.setup: ${suggestedSetup.id} = ${suggestedSetup.command} (builds ${suggestedSetup.outputs.join(', ')} per commit)`]
+          : flags['auto-setup'] ? [`  probe.setup unchanged: ${suggestedSetup ? `a declared setup already builds ${suggestedSetup.outputs.join(', ')}` : 'no pnpm-lock.yaml, yarn.lock or package-lock.json here'}`] : [])].join('\n'));
       return 0;
     }
 
@@ -1064,6 +1169,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         holdout: Boolean(flags.holdout),
         pinnedOracleSha: flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : null,
         pinnedPaths: flags['pin-paths'] ? String(flags['pin-paths']).split(',') : [],
+        tier: probeTier(store, flags, flags.id),
         ...probeEnv(flags, cfg),
       });
       console.log(flags.json ? JSON.stringify(p, null, 2) : `Registered Probe ${p.id}`);
@@ -1084,6 +1190,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         allowOracleUpdate: Boolean(flags['allow-oracle-update']),
         contracts: claimContracts(store, flags),
         allowContractUpdate: Boolean(flags['allow-contract-update']),
+        consolidate: Boolean(flags.consolidate),
       }, { allowAmend: Boolean(flags['allow-amend']) });
       console.log(flags.json ? JSON.stringify(c, null, 2) : `Registered Claim ${c.id}`);
       return 0;
@@ -1109,6 +1216,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       requiredProbeIds.push(...decisionProbes(store, goalDecisionIds));
       const env = probeEnv(flags, cfg);
       const contracts = claimContracts(store, flags);
+      const tiers = requiredProbeIds.slice(0, flags['holdout-probe'] ? 2 : 1).map((id) => probeTier(store, flags, id));
       let c;
       store.tx(() => {
         store.putProbe({
@@ -1122,6 +1230,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           holdout: false,
           pinnedOracleSha: pinSha,
           pinnedPaths: pinPaths,
+          tier: tiers[0],
           ...env,
         });
         if (flags['holdout-probe']) {
@@ -1136,6 +1245,7 @@ export async function runCli(argv = process.argv.slice(2)) {
             holdout: true,
             pinnedOracleSha: pinSha,
             pinnedPaths: pinPaths,
+            tier: tiers[1],
             ...env,
           });
         }
@@ -1151,6 +1261,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           allowOracleUpdate: Boolean(flags['allow-oracle-update']),
           contracts,
           allowContractUpdate: Boolean(flags['allow-contract-update']),
+          consolidate: Boolean(flags.consolidate),
         }, { allowAmend });
       });
       console.log(flags.json ? JSON.stringify({ claim: c, requiredProbeIds }, null, 2) : `Registered Claim ${c.id} with probe(s) ${requiredProbeIds.join(', ')}`);
@@ -1186,6 +1297,16 @@ export async function runCli(argv = process.argv.slice(2)) {
       return await strength(store, repoDir, claim, flags);
     }
 
+    if (cmd === 'where') {
+      const query = typeof flags.query === 'string' ? flags.query : sub;
+      if (!query) throw new Error('where requires a <query>: a symbol name, a claim id or a probe id');
+      const role = flags.role === undefined || flags.role === true ? 'builder' : String(flags.role).trim().toLowerCase();
+      if (!['builder', 'prober', 'lead'].includes(role)) throw new Error(`Invalid --role: ${flags.role} (expected builder, prober or lead)`);
+      const res = graphMod.lookupSymbolWhere(repoDir, query, { commitSha: flags.base ? gitSha(repoDir, flags.base) : null, store, role });
+      console.log(flags.json ? JSON.stringify(res, null, 2) : renderWhere(res, role));
+      return res.found ? 0 : 1;
+    }
+
     if (cmd === 'pack') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
@@ -1194,6 +1315,9 @@ export async function runCli(argv = process.argv.slice(2)) {
       if (!baseSha) {
         try { baseSha = gitSha(repoDir, 'HEAD'); } catch { baseSha = undefined; }
       }
+      // The compiler reads the page and the tree to read from `options`, beside the seam map.
+      const packOptions = { preferWorktree: Boolean(flags.worktree), decisionPage: flags.page ? Number(flags.page) : 0 };
+      const seamLines = seamLinesFor(repoDir, claim, flags.worktree ? null : baseSha);
       const pack = packMod.compileContextPack({
         store,
         repoDir,
@@ -1201,8 +1325,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         role: flags.role ?? 'builder',
         tokenBudget: flags.budget ? Number(flags.budget) : 3000,
         baseSha,
-        preferWorktree: Boolean(flags.worktree),
-        decisionPage: flags.page ? Number(flags.page) : 0,
+        options: { ...packOptions, seamLines },
       });
       if (flags.manifest) writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes, stateDir);
       console.log(flags.json ? JSON.stringify(pack, null, 2) : `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
@@ -1296,7 +1419,10 @@ export async function runCli(argv = process.argv.slice(2)) {
       const baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
       const green = role === 'builder' && (await probeMod.evaluateClaimProbes({ store, repoDir, commitSha: baseSha, claim, includeHoldout: false })).verdict === 'PASS';
       const wt = workPool.acquire(claim.id, baseSha);
-      const pack = packMod.compileContextPack({ store, repoDir, claim, role, baseSha, tokenBudget: flags.budget ? Number(flags.budget) : 3000 });
+      const pack = packMod.compileContextPack({
+        store, repoDir, claim, role, baseSha, tokenBudget: flags.budget ? Number(flags.budget) : 3000,
+        options: { seamLines: seamLinesFor(repoDir, claim, baseSha) },
+      });
       const packFile = ticketFile(stateDir, claim.id).replace(/\.json$/, `.${role}.md`);
       fs.mkdirSync(path.dirname(packFile), { recursive: true });
       fs.writeFileSync(packFile, `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
@@ -1439,6 +1565,25 @@ export async function runCli(argv = process.argv.slice(2)) {
         const { violations } = trainMod.checkContractSurfaces({ store, repoDir, claim, parentSha: baseSha, integratedSha: headSha, writes: diff.writes });
         if (violations.length) return refuseDrift({ violations });
       }
+      // A consolidation claim merges or removes tests. It changes no product file, and the probes
+      // that stand after it kill every mutant the probes standing before it killed.
+      const refuseConsolidation = (dom) => {
+        const missed = (dom.witnessResults ?? []).filter((w) => w.status === 'missed').map((w) => w.id);
+        const summary = dom.modifiedSourceFiles?.length ? `Consolidation claim ${claim.id} is test-only, but the change edits ${dom.modifiedSourceFiles.join(', ')}`
+          : dom.lostKills?.length ? `Consolidation lost ${dom.lostKills.length} of ${dom.beforeKills.length} mutant kill(s) the standing probes had: ${dom.lostKills.slice(0, 5).join(', ')}`
+          : `Consolidated probes no longer catch ${missed.join(', ') || 'what the standing probes caught'}`;
+        const updated = store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', { lastFailureSummary: summary, lastWitnessPath: null });
+        return refuse(dom.reason ?? 'consolidation-dominance-failed', {
+          modifiedSourceFiles: dom.modifiedSourceFiles ?? [], lostKills: dom.lostKills ?? [], missedWitnesses: missed,
+          state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining,
+          hint: `${summary}\nKeep the product files as they are and keep an assertion for every behavior the removed tests checked, or register the work without --consolidate.`,
+        });
+      };
+      if (claim.consolidate) {
+        // Certain from the diff alone, so it is said before any probe or mutant runs.
+        const modifiedSourceFiles = diff.writes.filter((file) => file.startsWith('src/'));
+        if (modifiedSourceFiles.length) return refuseConsolidation({ reason: 'source-modified-in-test-consolidation', modifiedSourceFiles });
+      }
       const ev = await verify(headSha);
       if (!ev.passed) {
         const updated = rejectClaim(store, claim, 'probe-red', ev);
@@ -1465,19 +1610,64 @@ export async function runCli(argv = process.argv.slice(2)) {
           });
         }
       }
+      let consolidation = null;
+      if (claim.consolidate) {
+        const live = (probe) => probe && !probe.flaky && (probe.tier ?? 'active') === 'active';
+        const standingIds = new Set([
+          ...store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] }).filter((c) => c.id !== claim.id).flatMap((c) => c.requiredProbeIds),
+          ...store.listDecisions({ statuses: ['live'] }).flatMap((d) => d.probeIds ?? []),
+        ]);
+        const beforeProbes = [...standingIds].map((id) => store.getProbe(id)).filter(live);
+        const afterProbes = [...beforeProbes, ...claim.requiredProbeIds.filter((id) => !standingIds.has(id)).map((id) => store.getProbe(id)).filter((probe) => probe && !probe.flaky)];
+        const dom = await verifyConsolidationDominance({ repoDir, baseSha, commitSha: headSha, beforeProbes, afterProbes, allowSourceEdits: false });
+        if (!dom.ok) return refuseConsolidation(dom);
+        consolidation = { dominated: true, totalMutants: dom.totalMutants, beforeKills: dom.beforeKills.length, afterKills: dom.afterKills.length, gainedKills: dom.gainedKills.length, zeroRentProbeIds: dom.zeroRentProbeIds };
+      }
+
+      // Cross-change seams. A sibling admission that is not promoted yet may use an export this
+      // change alters, or alter one this change uses, with both claims green on their own probes.
+      // The sibling's probes are observed again on the tree that would become the candidate head.
+      let brokenSeam = null;
+      const seamChecked = [];
+      const verifySeams = async (commitSha) => {
+        for (const row of store.listAdmissions({ unpromotedOnly: true })) {
+          const sibling = store.getChange(row.changeId) ?? { claimId: row.claimId, baseCommit: row.baseSha, headCommit: row.integratedSha };
+          const other = store.getClaim(sibling.claimId);
+          if (sibling.claimId === claim.id || !other || !['MOOT', 'LANDED', 'PROVEN'].includes(other.state)) continue;
+          let seams = null; // stays null when the commits cannot be compared: a seam is then not ruled out
+          try {
+            // An admission carried over from an earlier train may predate the builder's base.
+            const commonBase = sibling.baseCommit === baseSha ? baseSha : git(repoDir, ['merge-base', baseSha, sibling.baseCommit]).trim();
+            ({ seams } = graphMod.detectCrossChangeSeams(repoDir, commonBase, headSha, sibling.headCommit));
+          } catch { /* observe the sibling */ }
+          if (seams && !seams.length) continue;
+          seamChecked.push(other.id);
+          const observed = await probeMod.evaluateClaimProbes({ store, repoDir, commitSha, claim: other, requireComplete: true, jobs: flags.jobs });
+          if (!observed.passed) {
+            brokenSeam = { claimId: other.id, seams: seams ?? [], outcome: observed.verdict };
+            return false;
+          }
+        }
+        return true;
+      };
+      const refuseSeam = () => {
+        const { claimId, seams, outcome } = brokenSeam;
+        const summary = `Seam regression: ${claimId} is ${outcome === 'FAIL' ? 'red' : 'unknown'} on the tree this change integrates into (${seams.slice(0, 3).map((seam) => `${seam.providerFile}:${seam.symbol} used by ${seam.consumerFile}`).join('; ') || 'the two changes could not be compared'})`;
+        // Like a merge conflict it is nobody's single fault: re-armed, no budget spent.
+        const updated = store.transitionClaim(claim.id, 'ARMED', { lastFailureSummary: summary, lastWitnessPath: null }, { spendBudget: false, cause: 'rebase' });
+        return refuse('seam-regression', { brokenSibling: claimId, seams, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining,
+          hint: `${summary}\nKeep the export compatible with its consumer, or rebuild on the current candidate head: self-loop dispatch --claim ${claim.id} --reset` });
+      };
+      // On an unmoved head the train verifies nothing more: the builder's head is the trial tree.
+      if ((store.getFrontier().candidateHead ?? baseSha) === baseSha && !(await verifySeams(headSha))) return refuseSeam();
+
       const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
       const change = store.putChange({
+        ...diff, // both commits, the diff hash, its line and export counts and the write set
         id: flags['change-id'] ?? `chg-${claim.id}-${Date.now()}`,
         claimId: claim.id,
         strategy: flags.strategy ?? 'direct',
-        baseCommit: diff.baseCommit,
-        headCommit: diff.headCommit,
-        diffSha256: diff.diffSha256,
-        diffLinesAdded: diff.diffLinesAdded,
-        diffLinesDeleted: diff.diffLinesDeleted,
-        publicSymbolsDelta: diff.publicSymbolsDelta,
         reads: flags.reads ? String(flags.reads).split(',') : (claim.scope.length ? claim.scope : diff.writes),
-        writes: diff.writes,
         vendor: flags.vendor ?? (flags.solo || onLeadHead ? 'lead' : 'subagent'),
         model: flags.model ?? 'default',
         tokensUsed: measuredTokens,
@@ -1494,12 +1684,13 @@ export async function runCli(argv = process.argv.slice(2)) {
       let rebased;
       const adm = await admitChange(store, repoDir, change, async ({ commitSha }) => {
         rebased = await verify(commitSha);
-        return rebased.passed;
+        return rebased.passed && (commitSha === headSha || await verifySeams(commitSha));
       }, () => {
         store.transitionClaim(claim.id, 'PROVEN');
       });
       if (!adm.admitted) {
         if (adm.reason === 'contract-drift') return refuseDrift(adm);
+        if (brokenSeam) return refuseSeam();
         const updated = rejectClaim(store, claim, adm.reason, rebased);
         console.log(flags.json ? JSON.stringify({ ...adm, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining }, null, 2) : `ADMIT CONFLICT (${adm.reason}) -> ${updated.state}`);
         return 1;
@@ -1546,8 +1737,9 @@ export async function runCli(argv = process.argv.slice(2)) {
       else if (onLeadHead && store.listClaims({ states: UNFINISHED }).length >= 2) attention.push('written in the orchestrator checkout with other claims in flight (ledger: vendor=lead); hand work out with self-loop dispatch');
       const dirty = leadEdits(store, repoDir);
       if (dirty.length) attention.push(`orchestrator checkout has ${dirty.length} uncommitted tracked edit(s): ${dirty.slice(0, 5).join(', ')}`);
+      if (consolidation && consolidation.totalMutants === 0) attention.push('consolidation: no mutant could be made under src/*.mjs, so dominance over the standing probes is unmeasured');
       const out = { admitted: true, changeId: change.id, newCandidateHead: adm.newCandidateHead, zeroRetest: adm.zeroRetest, collateralSaved: sweep.satisfiedClaimIds,
-        clusterRefuted: clusterRefuted.map((c) => c.id), attention };
+        clusterRefuted: clusterRefuted.map((c) => c.id), ...(consolidation ? { consolidation } : {}), ...(seamChecked.length ? { seamChecked } : {}), attention };
       console.log(flags.json ? JSON.stringify(out, null, 2) : [`ADMITTED ${claim.id} -> Candidate ${adm.newCandidateHead.slice(0, 10)} (zeroRetest=${adm.zeroRetest}, collateralSaved=${sweep.canceledCount})`,
         ...out.clusterRefuted.map((id) => `  NOT FIXED BY THIS CHANGE (left the cluster, dispatch it): ${id}`), ...attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
       return 0;
@@ -1564,6 +1756,24 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cmd === 'debt') {
       const items = harvestShortcuts(repoDir);
       console.log(flags.json ? JSON.stringify({ count: items.length, items }, null, 2) : items.length === 0 ? 'SHORTCUT LEDGER: 0 deliberate shortcuts' : items.map((x) => `${x.file}:${x.line} [${x.kind}] ${x.note}`).join('\n'));
+      return 0;
+    }
+
+    if (cmd === 'consolidate') {
+      const minGreenPromotes = flags['min-promotes'] === undefined ? 5 : Number(flags['min-promotes']);
+      if (!Number.isInteger(minGreenPromotes) || minGreenPromotes < 1) throw new Error(`Invalid --min-promotes: ${flags['min-promotes']} (expected a positive integer)`);
+      const plan = planConsolidation({ ...cleanlinessInputs(store, repoDir), minGreenPromotes });
+      // The plan is read-only. `--apply` takes the one step that is safe to automate: a demoted
+      // probe still runs at `promote --full-sweep` and when its claim lands, and a red re-activates it.
+      const out = flags.apply ? { ...plan, demotedProbeIds: store.demoteZeroRentProbes({ minGreenPromotes, dryRun: false }).demotedProbeIds } : plan;
+      const target = (t) => (typeof t === 'string' ? t : t.symbol ? `${t.file}:${t.symbol}` : t.command ? `${t.file}: ${t.command}`
+        : t.locations ? t.locations.map((at) => `${at.file}:${at.startLine}`).join(' = ') : `${t.file}:${t.line}`);
+      const c = plan.cleanliness;
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [
+        `CONSOLIDATION ${plan.needed ? 'NEEDED' : 'CLEAN'}: ${plan.proposals.length} proposal(s) | cleanliness ${percent(c.cleanlinessScore)} | ${c.zeroRentCandidateCount} zero-rent probe(s) after ${minGreenPromotes} green promotion(s)`,
+        ...plan.proposals.map((pr) => `  [${pr.severity}] ${pr.kind} (${pr.targets.length}): ${pr.summary}: ${pr.targets.slice(0, 4).map(target).join(', ')}${pr.targets.length > 4 ? ` +${pr.targets.length - 4}` : ''}`),
+        ...(flags.apply ? [`  DEMOTED: ${out.demotedProbeIds.join(', ') || 'none'}`] : []),
+      ].join('\n'));
       return 0;
     }
 
@@ -1592,8 +1802,8 @@ export async function runCli(argv = process.argv.slice(2)) {
     }
 
     if (cmd === 'metrics') {
-      const quantities = threeQuantities(store);
-      console.log(flags.json ? JSON.stringify(quantities, null, 2) : renderThreeQuantities(quantities));
+      const quantities = fourQuantities(store, repoDir);
+      console.log(flags.json ? JSON.stringify(quantities, null, 2) : renderFourQuantities(quantities));
       return 0;
     }
 
@@ -1601,20 +1811,20 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (flags.json) {
       console.log(JSON.stringify(snap, null, 2));
     } else {
-      const { verificationThroughput: vt, intentBitrate: ib, contractGraphWidth: gw } = threeQuantities(store);
+      const { verificationThroughput: vt, intentBitrate: ib, contractGraphWidth: gw, cleanliness: cl } = fourQuantities(store, repoDir);
       const hasMeasuredTokens = (snap.measuredCalls ?? (snap.totalTokens > 0 ? 1 : 0)) > 0;
       const tokPerClaimLabel = hasMeasuredTokens
         ? `${snap.tokensPerMeasuredClaim ?? snap.tokensPerVerifiedClaim} tokens/claim`
         : 'n/a tokens/claim (unmeasured)';
       console.log([
-        `=== Self-Loop v3.4 (Warp Kernel) ===`,
+        `=== ${BANNER} ===`,
         `Verified Head   : ${snap.frontier.verifiedHead ?? '-'}`,
         `Candidate Head  : ${snap.frontier.candidateHead ?? '-'}`,
         `Claims          : ${snap.totalClaims} total | ${snap.verifiedCount} verified | ${snap.mootCount} moot | ${snap.quarantinedCount} quarantined`,
         `Efficiency      : ${tokPerClaimLabel} | ${snap.avgHandoffsPerVerifiedClaim} handoffs/claim | cache ${(snap.promptCacheHitRate * 100).toFixed(1)}%`,
         `Work Eliminated : ${snap.duplicateWorkSavedCount} redundant tasks canceled (~${snap.estimatedTokensSaved} tokens saved)`,
         `Anti-Nitpick    : ${snap.nitpickNotesIgnored} unbacked prose notes ignored | ${snap.blockingChallengesProven} live repro blocks`,
-        `Physics (3Q)    : verify ${vt.probesPerSec} probes/s (median ${vt.medianProbeMs}ms, zero-retest ${percent(vt.occZeroRetestRate)}) | intent ${percent(ib.executableIntentRatio)} executable (${ib.assumedDecisions} assumed) | width ${gw.maxParallelWidth} (${ib.frozenContracts} frozen contract(s))`,
+        `Physics (4Q)    : verify ${vt.probesPerSec} probes/s (median ${vt.medianProbeMs}ms, zero-retest ${percent(vt.occZeroRetestRate)}) | intent ${percent(ib.executableIntentRatio)} executable (${ib.assumedDecisions} assumed) | width ${gw.maxParallelWidth} (${ib.frozenContracts} frozen contract(s)) | clean ${percent(cl.cleanlinessScore)} (${cl.duplicateBlockCount} dup, ${cl.demotedProbes} demoted)`,
         ...(leadEdits(store, repoDir).length ? [`LEAD GUARD      : ${leadEdits(store, repoDir).length} uncommitted tracked edit(s) in the orchestrator checkout while >1 claim is in flight: ${leadEdits(store, repoDir).slice(0, 5).join(', ')}`] : []),
       ].join('\n'));
     }

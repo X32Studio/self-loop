@@ -1,11 +1,11 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.5 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v3.5 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
 
-**Self-Loop v3 (Warp Kernel)** (`self-loop` / `warp`) replaces multi-stage prose handoffs and review courtrooms with **kernel-minted clean-checkout receipts (`Claim` + `Probe` -> `Receipt`)**, **`Failure Matrix` root-cause deduplication**, **Dual-Frontier `OCC + ddmin` Merge Train**, and **Ponytail 6-Rung Minimalism**.
+Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.5 runtime has 10,752 LOC (10,732 LOC in `src/*.mjs` and 20 in `bin/*`). Its suite contains 230 tests across 23 files.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -41,7 +41,7 @@ Every probe runs in a clean checkout of the commit: no `dist/`, no host files. D
                  "outputs": ["packages/contracts/dist"] } ] } }
 ```
 - `setup` runs **in a clean checkout, never in your working tree**; its `outputs` are cached by the content of `reads` and copied into every probe. A build script that forgets an artifact still fails every probe that needs it.
-- `node_modules` is linked from the checkout that has it (also when you run from a worktree). Never put `npm ci` in a probe.
+- By default, probes use a shadow of the host install. Use `self-loop init --auto-setup` to configure the install inferred from a supported lockfile when probes need dependencies built per commit.
 - `gitRefs` lets probes read tags/branches (`git describe`) from a private snapshot. `--timeout-ms` overrides the default per probe.
 - Unsure of a flag? `self-loop <command> --help` lists every one. Unknown flags are errors.
 
@@ -110,6 +110,8 @@ A claim owes the probes of every decision it serves. If a change modifies nothin
 - Only the provider may change the surface: register that claim with `--allow-contract-update` (`"allowContractUpdate": true` in a wave). Its admission re-pins the contract, and consumers admitted after it are re-verified on the merged tree.
 - Outside a wave: `self-loop contract freeze --id C-WIRE --owns <f,..>`, `self-loop contract verify` (exit 1 on drift), `self-loop contract list`.
 
+**Probe lifecycle.** Set the probe `tier` (`active | demoted | soak`) via `--tier` on `self-loop fix` or `self-loop probe add`. New probes default to active. Routine promotion checks active standing probes. A full sweep includes demoted and soak probes.
+
 ### Step 3 · Run `Failure Matrix` First (Eliminate Work Before Spawning Builders!)
 ```bash
 self-loop matrix --json
@@ -119,6 +121,8 @@ self-loop matrix --json
 - Claims under `unknownClaimIds` timed out or could not start. That is the probe environment (Step 1b), not a root cause.
 
 ### Step 4A · Mode 1 — Coordinator + Parallel Subagents (Paseo / Claude Code / Codex / Antigravity)
+Use `self-loop where BUG-01` to inspect the claim or supply a symbol or probe ID. Add `--base HEAD` to pin the lookup. In the compiled context, `@SEAMS` shows which definitions and callers cross the claim boundary. The map lives in the task section so the shared prompt prefix stays stable.
+
 For each cluster representative:
 1. Hand it off. The kernel creates the isolated worktree, the pack file (holdouts hidden, fences listed) and the selfcheck manifest, and prints the exact subagent prompt:
    ```bash
@@ -130,11 +134,11 @@ For each cluster representative:
    self-loop admit --claim BUG-01 --json
    ```
    Read `attention` in the result: it is what this green does **not** show (no independent probe, a decision nothing checks). On a risk >= 0.5 claim, close it with `--holdout-probe` or a prober + `self-loop challenge`.
-4. Certify all standing `MOOT + PROVEN + LANDED` obligations at the exact `candidateHead` SHA and promote to **`Verified Head`** ($O(\log N)$ ordered journal prefix bisection automatically evicts any regressed change and reconciles `refs/warp/candidate` while promoting healthy survivors via CAS):
+4. Certify the candidate tip and publish the verified result.
    ```bash
-   self-loop promote --verify-cmd "<full-build-or-e2e-cmd>" --target dev --json
+   self-loop promote --jobs 4 --verify-cmd "npm test" --target dev
    ```
-   One certification session serves the tip and every bisection prefix: `certificationStats` reports `probeRuns` against `sessionCacheHits` (give probes `--reads` so unchanged content is never re-run).
+   Watch stderr for immediate `TIP FAIL` witnesses. For automation, add `--json` and read `tipFailures` and `certificationStats` from the final result. Promotion bisects the red set of failing claims within the current lockfile epoch and checks the surviving tip in full. If `lockfileEpochBlocked` is true, check the dependency setup before assigning a repair.
 
 ### Step 4B · Mode 2 — Autonomous Single-Command Loop
 When `codex` or `claude` CLI is authenticated on the host, let the kernel manage worktrees, risk-tiered routing (`T0` 1-shot -> `T1` parallel blind prober -> `T2` K-way Arena), OCC train, and promotion automatically:
@@ -147,10 +151,52 @@ self-loop run --concurrency 6 --target dev
 - `self-loop watch --max-gap-ms <n> [--for-ms <n>] -- <cmd>` — Kernel-timed liveness: fails when the command's output goes silent longer than the bound.
 - `self-loop strength --claim <ID> [--max-mutants 12]` — Measure changed-cone JS/TS mutation kill rate and zero-rent probes.
 - `self-loop twin <record|replay|drift> --cassette <path> ...` — Record, replay, and drift-check process/HTTP boundary twins.
-- `self-loop status` — Live scoreboard (`Verified (LANDED)` vs `Candidate (PROVEN)`, honest `Tokens/Claim` (`n/a` when unmeasured), `Collateral Tasks Saved`, `Contested/Quarantined`, one-line `Physics (3Q)`).
-- `self-loop metrics [--json]` — The three first-principles quantities, measured: `verificationThroughput` (lifetime receipts, median probe ms, `OCC` zero-retest rate), `intentBitrate` (`executableIntentRatio`, `assumedDecisions` awaiting one owner bit) and `contractGraphWidth` (`maxParallelWidth`, `serialBottlenecks` a contract would remove). Read it when a wave feels slow: it says which of the three is the limit.
-- `self-loop contract [freeze|verify|list]` — Pin, check and list commit-pinned exported surfaces (see Step 2).
-- `self-loop check [--strict] [--docs]` — `< 50ms` forward-layer architectural DAG, 20,000-node iterative Kosaraju SCC rename-aware cycle ratchet, and generated documentation drift check.
-- `self-loop docs [--check|--sync]` — Synchronize or verify deterministic module/CLI blocks in `ARCHITECTURE.md`.
-- `self-loop gc` — Trigger frontier & byte-ring `.warp` compaction (also runs automatically on promotion and every 256 writes).
-- `self-loop debt` — `< 15ms` whole-repo harvester for `shortcut:` and `lubricate:` tags.
+- `self-loop check --strict --docs` checks the import layers, cycle ratchet and generated documentation.
+- `self-loop docs --sync` refreshes the generated blocks in `ARCHITECTURE.md` and `SKILL.md`. Verify with `self-loop docs --check`.
+
+## 4. Four First-Principles Quantities (4Q)
+
+Read `Physics (4Q)` in `self-loop status` for a summary. Inspect `self-loop metrics --json` to decide what to do next.
+
+1. **Verification Throughput** (`verificationThroughput`). Check median probe duration and the OCC zero-retest rate. Declare accurate probe reads so unchanged inputs can reuse evidence.
+2. **Intent Channel Bitrate** (`intentBitrate`). Review unchecked decisions and resolve assumptions with the owner. Bind decisions to probes or write fences.
+3. **Contract Graph Width** (`contractGraphWidth`). Check `serialBottlenecks` for ordering edges a frozen contract could replace.
+4. **Cleanliness / Full-Lifecycle Anti-Entropy** (`cleanliness`). Review unanchored claims, zero-rent probes, duplicate blocks, dead exports and obsolete commands.
+
+### Review cleanup before applying it
+
+Run `self-loop consolidate --json` to review proposals. The `probe_rent` ledger records runs, duration, catches, unique kills and green streaks. `self-loop consolidate --apply` only demotes active probes with no live decision binding, catches or unique kills after five consecutive green promotions by default. Run `self-loop promote --full-sweep` to check all tiers. A demoted probe that catches a failure becomes active again.
+
+For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-loop claim add`. The kill-set dominance gate at admission rejects edits under `src/` and any lost mutant kill. Restore the missing assertion if `lostKills` is nonempty. Check `attention` for cases where no mutant could be generated.
+
+## 5. CLI reference
+
+<!-- warp:cli-commands -->
+- `self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>] [--auto-setup]` — Initialize .warp store & auto-detect agent CLIs
+- `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--consolidate]` — Register bug/feature claim + probe in one step
+- `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--consolidate]` — Register or amend a behavioral claim
+- `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
+- `self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]` — Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md
+- `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
+- `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
+- `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile
+- `self-loop dispatch --claim <id> [--role builder|prober] [--reset]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
+- `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)
+- `self-loop where <query> [--base <sha>] [--role builder|prober|lead] [--json]` — Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions
+- `self-loop selfcheck --claim <id> [--manifest <path>]` — Run visible probes on the current worktree via private Git index
+- `self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]` — Measure diff-targeted JS/TS mutation strength
+- `self-loop twin record|replay|drift --cassette <path> ...` — Record, replay, and drift-check boundary twins
+- `self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] [--require-full-window] -- <cmd>` — Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound
+- `self-loop verify --claim <id> [--commit <sha>] [--json]` — Clean-checkout Kernel observation + holdout check
+- `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
+- `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
+- `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
+- `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
+- `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
+- `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks
+- `self-loop gc [--json]` — Trigger bounded frontier & byte-ring .warp compaction
+- `self-loop debt [--json]` — Harvest deliberate shortcut: and lubricate: tags
+- `self-loop consolidate [--apply] [--min-promotes <n>] [--json]` — Plan anti-rot consolidation: unanchored claims, zero-rent probes, duplicate blocks, dead exports & stale docs
+- `self-loop metrics [--json]` — Measure the four first-principles quantities: verification throughput, intent bitrate, contract graph width & cleanliness
+- `self-loop status [--json]` — Display live kernel frontier, claim states & honest token ledger
+<!-- /warp:cli-commands -->
