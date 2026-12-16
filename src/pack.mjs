@@ -19,6 +19,7 @@ const POLICY_SHARE = 0.3; // the stable prefix (rules, decisions, contracts) tak
 const CONTRACT_SHARE = 1 / 3; // ... and contracts at most this much of that
 const WITNESS_SHARE = 0.25;
 const WITNESS_MAX_CHARS = 2400;
+const DOC_SHARE = 0.1; // in mixed cones, implementation gets at least 90% of the excerpt budget
 const OUTLINE_SHARE = 0.3; // of the code budget left for the files that do not fit whole
 const FRAME_SHARE = 0.4;
 const FRAME_RADIUS = 7;
@@ -322,11 +323,34 @@ function termsOf(text) {
 function declarationsOf(lines) {
   const found = [];
   lines.forEach((line, i) => {
-    if (DECLARATION.test(line) || (MEMBER.test(line) && !CONTROL.test(line))) {
-      found.push(`L${i + 1}: ${clip(line.trim().replace(/\s*[{:]\s*$/, ''), 100)}`);
-    }
+    if (!DECLARATION.test(line) && !(MEMBER.test(line) && !CONTROL.test(line))) return;
+    const variable = /^(?:export\s+)?(?:declare\s+)?(?:const|let|var|static)\b/.test(line);
+    const callable = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function|class|def|fn|func)\b/.test(line);
+    const rank = variable ? 3 : callable ? Number(!line.startsWith('export ')) : 2;
+    const text = clip(line.trim().replace(/\s*[{:]\s*$/, ''), 100);
+    found.push({ i, rank, text });
   });
-  return found;
+  return found.sort((a, b) => a.rank - b.rank);
+}
+
+// Reserve room before selecting excerpts. Fill it again afterwards, skipping constants shown in full.
+function renderOutline(entry) {
+  const header = `### ${entry.file} (${entry.lines.length} lines)`;
+  let room = entry.outlineBudget - header.length - 24;
+  const rows = [];
+  const seen = new Set();
+  let omitted = 0;
+  for (const { i, rank, text } of entry.declarations) {
+    if ((rank === 3 && entry.shown[i]) || seen.has(text)) continue;
+    seen.add(text);
+    const row = `L${i + 1}: ${text}`;
+    if (row.length + 1 > room) { omitted++; continue; }
+    rows.push(row);
+    room -= row.length + 1;
+  }
+  if (!rows.length) return '';
+  if (omitted) rows.push(`… +${omitted} more declarations`);
+  return [header, ...rows].join('\n');
 }
 
 /** Marks lines [from, to) of a file as shown while they fit in `room`; returns the characters that took. */
@@ -370,10 +394,17 @@ function renderFile(entry) {
 }
 
 function renderCode({ source, cone, charBudget, queryText, witness }) {
-  const loaded = loadFiles(source, cone);
+  const all = loadFiles(source, cone);
+  const isDoc = entry => /\.(?:md|markdown)$/i.test(entry.file);
+  const code = all.filter(entry => !isDoc(entry));
+  const docs = code.length ? all.filter(isDoc) : [];
+  const loaded = code.length ? code : all;
+  // Docs cannot win relevance scoring or a whole-file allocation against implementation.
+  let docRoom = Math.min(Math.floor(charBudget * DOC_SHARE),
+    docs.reduce((n, entry) => n + entry.content.length + entry.overhead, 0));
   // Water-fill smallest first, so small files stay whole. The first file that exceeds its share ends
   // that: it and every larger one split what is left by relevance, not by which happens to be last.
-  let pool = charBudget;
+  let pool = charBudget - docRoom;
   const partial = [];
   const bySize = [...loaded].sort((a, b) => a.content.length - b.content.length || byCodeUnit(a.file, b.file));
   bySize.forEach((entry, idx) => {
@@ -384,23 +415,19 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
   partial.sort((a, b) => byCodeUnit(a.file, b.file));
 
   // 1. A line map of every file that is not shown whole, so each edit site has an exact address.
-  const outline = [];
   let outlineRoom = Math.floor(pool * OUTLINE_SHARE);
   partial.forEach((entry, idx) => {
-    const declarations = declarationsOf(entry.lines);
-    const header = `### ${entry.file} (${entry.lines.length} lines)`;
-    const share = Math.floor(outlineRoom / (partial.length - idx)) - header.length - 24;
-    let count = 0;
-    for (let used = 0; count < declarations.length && used + declarations[count].length + 1 <= share; count++) used += declarations[count].length + 1;
-    if (count === 0) return;
-    const more = count < declarations.length ? [`… +${declarations.length - count} more declarations`] : [];
-    outline.push([header, ...declarations.slice(0, count), ...more].join('\n'));
-    outlineRoom -= outline.at(-1).length + 1;
-    pool -= outline.at(-1).length + 1;
+    entry.declarations = declarationsOf(entry.lines);
+    entry.outlineBudget = Math.floor(outlineRoom / (partial.length - idx));
+    const outline = renderOutline(entry);
+    const reserved = outline ? outline.length + 1 : 0;
+    outlineRoom -= reserved;
+    pool -= reserved;
   });
 
   // 2. The lines around every place the failure witness points at.
-  const byPath = new Map(loaded.map((entry) => [entry.file, entry]));
+  for (const doc of docs) doc.shown = new Uint8Array(doc.lines.length);
+  const byPath = new Map(all.map((entry) => [entry.file, entry]));
   let frameRoom = Math.floor(pool * FRAME_SHARE);
   for (const { file, line } of witnessFrames(source, witness, byPath)) {
     if (!byPath.has(file)) {
@@ -410,6 +437,10 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
     }
     const entry = byPath.get(file);
     if (entry.whole || line > entry.lines.length) continue;
+    if (docs.length && isDoc(entry)) {
+      docRoom -= take(entry, line - 1 - FRAME_RADIUS, line + FRAME_RADIUS, docRoom);
+      continue;
+    }
     const spent = take(entry, line - 1 - FRAME_RADIUS, line + FRAME_RADIUS, frameRoom);
     frameRoom -= spent;
     pool -= spent;
@@ -432,16 +463,37 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
     block.score = [...block.tf].reduce((sum, [term, n]) => sum + (1 + Math.log(n)) * Math.log(1 + (blocks.length - df.get(term) + 0.5) / (df.get(term) + 0.5)), 0);
   }
   blocks.sort((a, b) => b.score - a.score || a.start - b.start || a.order - b.order);
+  // In a mixed cone give each implementation file a first block before any gets a second.
+  if (docs.length) {
+    const pending = new Set(partial.filter(entry => !entry.opened));
+    for (const { entry, start } of blocks) {
+      if (!pending.size) break;
+      if (!pending.has(entry)) continue;
+      pool -= take(entry, start, start + BLOCK_LINES, Math.floor(pool / pending.size));
+      if (entry.opened) pending.delete(entry);
+    }
+  }
   for (const { entry, start } of blocks) {
     const end = Math.min(entry.lines.length, start + BLOCK_LINES);
     pool -= take(entry, start, end, pool);
     if (!entry.shown[end - 1]) break; // the budget ran out inside this block
   }
 
+  for (const doc of docs) {
+    const cost = doc.content.length + doc.overhead;
+    if (!doc.opened && cost <= docRoom) {
+      doc.whole = true;
+      docRoom -= cost;
+    } else {
+      docRoom -= take(doc, 0, doc.lines.length, docRoom);
+    }
+  }
+  const outline = partial.map(renderOutline).filter(Boolean);
   const sections = [];
   const included = [];
   const omitted = [];
-  for (const entry of [...loaded, ...[...byPath.values()].filter((file) => file.outside)]) {
+  const entries = [...loaded, ...docs, ...[...byPath.values()].filter(entry => entry.outside)];
+  for (const entry of entries.sort((a, b) => Number(isDoc(a)) - Number(isDoc(b)))) {
     const rendered = renderFile(entry);
     if (!rendered) {
       if (!entry.outside) omitted.push(entry.file);
@@ -478,6 +530,7 @@ export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], state
  * directory never reaches a prompt; without one, or outside a git repository, `repoDir` is read as
  * it is. `options.decisionPage` selects which page of decision cards the prefix carries, and
  * `options.preferWorktree` reads the working directory even when a commit is given.
+ * `options.seamLines` adds a caller-supplied architecture map to the dynamic task only.
  */
 export function compileContextPack({
   store, repoDir, claim, role = 'builder', tokenBudget = 3000, coneFiles = null, failureWitness = null,
@@ -503,9 +556,10 @@ export function compileContextPack({
 
   const roleName = String(role).trim().toLowerCase();
   const holdoutCleared = HOLDOUT_CLEARED_ROLES.has(roleName);
-  const visibleProbes = (claim.requiredProbeIds ?? [])
+  const roleProbes = (claim.requiredProbeIds ?? [])
     .map((id) => store.getProbe(id))
-    .filter((p) => p && p.flaky !== true && (holdoutCleared || !p.holdout));
+    .filter((p) => p && (holdoutCleared || !p.holdout));
+  const visibleProbes = roleProbes.filter(p => p.flaky !== true);
   const source = (options.preferWorktree === true ? null : snapshotSource(repoDir, baseSha ?? snapshotSha)) ?? worktreeSource(repoDir);
 
   const head = [
@@ -548,17 +602,22 @@ export function compileContextPack({
   }
   if (!holdoutCleared) {
     head.push('The Kernel may also run hidden holdout probes of the same behavior: implement the behavior, not these literal cases.');
+    if (roleProbes.length > visibleProbes.length) {
+      head.push(`Self-check skips quarantined probes. \`warp check --claim ${claim.id}\` is invalid.`);
+    }
   }
   const fullWitness = resolveFailureWitness({ store, repoDir, claim, failureWitness, holdoutCleared });
   const witness = clipWitness(fullWitness, Math.min(WITNESS_MAX_CHARS, Math.floor(budgetChars * WITNESS_SHARE)));
   if (witness) {
     head.push('', '## Latest Failure Witness', 'The last attempt at this claim was rejected with:', '```', witness, '```');
   }
+  if (Array.isArray(options.seamLines) && options.seamLines.length > 0) {
+    head.push('', '## Architecture Seams (@SEAMS)', ...options.seamLines);
+  }
   const foot = [
     '',
     '## Self-check',
     `Run \`self-loop selfcheck --claim ${claim.id}\` before you report done: it runs the probes listed above on your working tree. Only Kernel receipts from a clean checkout of your commit count as green.`,
-    `(This replaces the v3.0 instruction \`warp check --claim ${claim.id}\`, which only checked import layers and never ran a probe.)`,
     '',
   ];
 

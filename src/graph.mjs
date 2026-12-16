@@ -42,6 +42,11 @@ function lex(source, ext) {
   const python = ext === '.py';
   const js = jsExtensions.includes(ext);
   const tokens = [];
+  const offsets = [];
+  function emit(token, offset) {
+    tokens.push(token);
+    offsets.push(offset);
+  }
   const word = /[\p{ID_Start}_$][\p{ID_Continue}$]*/uy;
   let i = 0;
   function scan(interpolation = false) {
@@ -67,7 +72,7 @@ function lex(source, ext) {
       }
       if (js && c === '/' && (!tokens.length || /^(?:[=:,(!?;\[{&|>]|return|=>)$/.test(tokens.at(-1)))) {
         const regex = /^\/(?:\\.|[^\n/\\[]|\[(?:\\.|[^\]\\])*\])+\/[a-z]*/.exec(source.slice(i));
-        if (regex) { i += regex[0].length; tokens.push('/regex/'); continue; }
+        if (regex) { i += regex[0].length; emit('/regex/', start); continue; }
       }
       if (ext === '.rs' && c === "'" && /[a-z_]/i.test(source[i + 1]) && source[i + 2] !== "'") {
         i++; // Rust lifetime
@@ -81,39 +86,39 @@ function lex(source, ext) {
           if (js && c === '`' && source.startsWith('${', i)) {
             dynamic = true;
             i += 2;
-            tokens.push('{');
+            emit('{', i - 1);
             scan(true);
-            tokens.push('}');
+            emit('}', i - 1);
           } else if (source[i] === '\\' && !(ext === '.go' && c === '`')) i += 2;
           else i++;
         }
         i += quote.length;
-        tokens.push(dynamic ? '<template>' : source.slice(start, i));
+        emit(dynamic ? '<template>' : source.slice(start, i), dynamic ? i - 1 : start);
         continue;
       }
       word.lastIndex = i;
       const match = word.exec(source);
-      if (match) { tokens.push(match[0]); i = word.lastIndex; continue; }
+      if (match) { emit(match[0], start); i = word.lastIndex; continue; }
       i++;
       if (c === '{') depth++;
       if (c === '}' && --depth < 0 && interpolation) return;
-      tokens.push(c);
+      emit(c, start);
     }
   }
   scan();
-  return tokens;
+  return { tokens, offsets };
 }
 
 const literal = token => /^['"`]/.test(token ?? '') ? token.slice(1, -1) : null;
 
-function javascript(t, add, names) {
+function javascript(t, add, expose) {
   for (let i = 0; i < t.length; i++) {
     const op = t[i];
     if (t[i - 1] === '.') continue;
     if (op === 'exports' || (op === 'module' && t[i + 1] === '.' && t[i + 2] === 'exports')) {
       const j = op === 'module' ? i + 3 : i + 1;
-      if (t[j] === '.' && t[j + 2] === '=') names.push(t[j + 1]);
-      if (op === 'module' && t[j] === '=') names.push('default');
+      if (t[j] === '.' && t[j + 2] === '=') expose(j + 1);
+      if (op === 'module' && t[j] === '=') expose(j - 1, 'default');
     }
     if (!['require', 'import', 'export'].includes(op)) continue;
     let j = i + 1;
@@ -126,12 +131,17 @@ function javascript(t, add, names) {
     const exporting = op === 'export';
     if (exporting) {
       while (['async', 'declare', 'abstract'].includes(t[j])) j++;
-      if (t[j] === 'default') { names.push('default'); continue; }
+      if (t[j] === 'default') {
+        let k = j + 1;
+        while (['async', 'function', '*', 'class'].includes(t[k])) k++;
+        expose(j, 'default', t[k]);
+        continue;
+      }
       if (['const', 'let', 'var'].includes(t[j])) {
         let depth = 0;
         for (let k = j + 1; k < t.length; k++) {
           if (!depth && [';', 'export', 'import'].includes(t[k])) break;
-          if (!depth && (k === j + 1 || t[k - 1] === ',') && /^[\p{ID_Start}_$]/u.test(t[k])) names.push(t[k]);
+          if (!depth && (k === j + 1 || t[k - 1] === ',') && /^[\p{ID_Start}_$]/u.test(t[k])) expose(k);
           if (['(', '[', '{'].includes(t[k])) depth++;
           if ([')', ']', '}'].includes(t[k]) && --depth < 0) break;
         }
@@ -139,30 +149,33 @@ function javascript(t, add, names) {
       }
       if (['function', 'class', 'interface', 'enum', 'namespace'].includes(t[j])
           || (t[j] === 'type' && !['{', '*'].includes(t[j + 1]))) {
-        names.push(t[j + (t[j + 1] === '*' ? 2 : 1)]);
+        expose(j + (t[j + 1] === '*' ? 2 : 1));
         continue;
       }
     }
+    const aliases = [];
     if (t[j] === 'type') j++;
     if (!exporting && !['{', '*'].includes(t[j])) {
+      aliases.push({ name: 'default', local: t[j] });
       j++;
       if (t[j] === ',') j++;
     }
     if (t[j] === '*') {
       j++;
       if (t[j] === 'as') {
-        if (exporting) names.push(t[j + 1]);
+        if (exporting) expose(j + 1);
         j += 2;
-      } else if (exporting) names.push('*');
+      } else if (exporting) expose(j - 1);
     } else if (t[j] === '{') {
       while (++j < t.length && t[j] !== '}') {
+        if (!exporting && t[j + 1] === 'as') aliases.push({ name: t[j], local: t[j + 2] });
         if (exporting && [',', '}'].includes(t[j + 1]) && t[j] !== ',') {
-          names.push(literal(t[j]) ?? t[j]);
+          expose(j, literal(t[j]) ?? t[j], t[j - 1] === 'as' ? t[j - 2] : t[j]);
         }
       }
       j++;
     }
-    if (t[j] === 'from') add(literal(t[j + 1]));
+    if (t[j] === 'from') add(literal(t[j + 1]), aliases);
   }
 }
 
@@ -229,6 +242,91 @@ function foreign(t, file, ext, files, imports, goModule) {
   }
 }
 
+const IDENTIFIER = /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u;
+const KEYWORDS = new Set(('break case catch class const continue debugger default delete do else export extends false finally '
+  + 'for function if import in instanceof let new null return super switch this throw true try typeof var void while with yield').split(' '));
+
+// Stop at the body, not at a destructured argument or a default value in the parameter list.
+function declarationSignature(source, tokens, offsets, start, nameAt, kind) {
+  let depth = 0;
+  let end = nameAt;
+  for (let i = nameAt + 1; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!depth) {
+      if (token === ';' || token === ',' || token === '}') break;
+      if (token === ':' && ['def', 'class'].includes(tokens[nameAt - 1])) break;
+      if (token === '{' && (kind !== 'const' || tokens[i - 1] === '>')) break;
+      if (kind === 'function' && tokens[i - 1] === ')' && token !== ':') break;
+      if (kind === 'const' && source.slice(offsets[i - 1] + tokens[i - 1].length, offsets[i]).includes('\n')
+          && !['=', '>', '.'].includes(tokens[i - 1])) break;
+    }
+    if (['(', '[', '{'].includes(token)) depth++;
+    if ([')', ']', '}'].includes(token)) depth--;
+    end = i;
+  }
+  return source.slice(offsets[start], offsets[end] + tokens[end].length).replace(/\s+/g, ' ').trim();
+}
+
+// Both readers use this index. Only the specifiers, never their path resolutions, are cached by blob.
+function parseModule(source, ext) {
+  const { tokens, offsets } = lex(source, ext);
+  const specs = jsExtensions.includes(ext) ? [] : null;
+  const exposed = new Map();
+  if (specs) javascript(tokens, (spec, aliases = []) => { if (spec) specs.push({ spec, aliases }); },
+    (at, name = tokens[at], local = name) => { if (name) exposed.set(name, { at, local }); });
+
+  const lines = source.split(/\r?\n/);
+  const declaration = specs ? /^(?:function|class|const|let|var)$/ : /^(?:class|const|let|var|def|fn|func)$/;
+  const declarations = [];
+  const referenceSites = new Map();
+  const bindings = new Set();
+  const lineAt = new Uint32Array(tokens.length);
+  let line = 1;
+  let newline = source.indexOf('\n');
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    while (newline !== -1 && newline < offsets[i]) {
+      line++;
+      newline = source.indexOf('\n', newline + 1);
+    }
+    lineAt[i] = line;
+    const token = tokens[i];
+    if (token === '{') depth++;
+    if (token === '}') depth--;
+    if (!IDENTIFIER.test(token)) continue;
+    if (!depth && tokens[i - 1] !== '.' && declaration.test(token)) {
+      const at = i + (tokens[i + 1] === '*' ? 2 : 1);
+      const name = tokens[at];
+      if (IDENTIFIER.test(name ?? '')) {
+        const kind = /^(const|let|var)$/.test(token) ? 'const' : token === 'class' ? 'class' : 'function';
+        let start = i;
+        while (['export', 'default', 'async', 'abstract', 'declare', 'pub'].includes(tokens[start - 1])) start--;
+        const signature = declarationSignature(source, tokens, offsets, start, at, kind);
+        declarations.push({ name, kind, line: lineAt[start], signature, exported: exposed.has(name) || tokens[start] === 'export' });
+        bindings.add(at);
+      }
+    }
+    if (bindings.has(i) || (specs && KEYWORDS.has(token))) continue;
+    const call = tokens[i + 1] === '(' || (tokens[i + 1] === '?' && tokens[i + 2] === '.' && tokens[i + 3] === '(');
+    if (!referenceSites.has(token)) referenceSites.set(token, []);
+    const sites = referenceSites.get(token);
+    if (sites.at(-1)?.line === line) sites.at(-1).call ||= call;
+    else sites.push({ line, text: lines[line - 1].trim(), call });
+  }
+
+  // Explicit export lists, aliases, re-exports, TS types and CommonJS assignments.
+  const locals = new Map(declarations.map(d => [d.name, d]));
+  for (const [name, { at, local }] of exposed) {
+    if (locals.has(name)) continue;
+    const line = lineAt[at];
+    const target = locals.get(local);
+    const signature = target ? target.signature + ' as ' + name : lines[line - 1].trim();
+    declarations.push({ name, kind: 'export', line, signature, exported: true });
+  }
+  return { specs, tokens: specs ? null : tokens, exports: sorted(exposed.keys()), declarations,
+    defaultName: exposed.get('default')?.local, references: sorted(referenceSites.keys()), referenceSites };
+}
+
 function isSelfLoopKernelTree(available) {
   let kernelCount = 0;
   for (const f of available) {
@@ -256,6 +354,7 @@ function resolveJsSpecifier(file, spec, available) {
 function buildGraphFromReader({ available, selected, readSource, blobShaOf = null, blobCache = null }) {
   const nodes = new Map();
   const reverse = new Map();
+  const importedAliases = [];
   const goModule = available.has('go.mod') && readSource('go.mod').match(/^module\s+(\S+)/m)?.[1];
   const useSelfLoopKernelLayers = isSelfLoopKernelTree(available);
 
@@ -265,32 +364,28 @@ function buildGraphFromReader({ available, selected, readSource, blobShaOf = nul
     const blobSha = blobShaOf ? blobShaOf(file) : null;
     const cached = blobSha && blobCache ? blobCache.get(`${ext}:${blobSha}`) : null;
     const imports = [];
-    let names = [];
-    if (jsExtensions.includes(ext)) {
-      let specs;
-      if (cached) {
-        ({ specs, names } = cached);
-      } else {
-        specs = [];
-        names = [];
-        const tokens = lex(readSource(file), ext);
-        javascript(tokens, (spec) => { if (spec) specs.push(spec); }, names);
-        if (blobSha && blobCache) blobCache.set(`${ext}:${blobSha}`, { specs, names });
-      }
-      for (const spec of specs) {
+    const parsed = cached ?? parseModule(readSource(file), ext);
+    if (!cached && blobSha && blobCache) blobCache.set(`${ext}:${blobSha}`, parsed);
+    if (parsed.specs) {
+      for (const { spec, aliases } of parsed.specs) {
         const hit = resolveJsSpecifier(file, spec, available);
-        if (hit) imports.push(hit);
+        if (!hit) continue;
+        imports.push(hit);
+        for (const { name, local } of aliases) importedAliases.push({ file, hit, name, local });
       }
     } else {
-      const tokens = cached?.tokens ?? lex(readSource(file), ext);
-      if (!cached && blobSha && blobCache) blobCache.set(`${ext}:${blobSha}`, { tokens });
-      foreign(tokens, file, ext, available, imports, goModule);
+      foreign(parsed.tokens, file, ext, available, imports, goModule);
     }
     const kernelLayer = useSelfLoopKernelLayers ? (SELF_LOOP_MODULE_TO_LAYER.get(file) ?? -1) : -1;
     const inferred = file.match(/(?:^|\/)(?:layer[-_]?|l)(\d+)(?:[/_.-]|$)/i);
     nodes.set(file, {
       imports: sorted(imports),
-      exports: sorted(names.filter(Boolean)),
+      exports: parsed.exports,
+      declarations: parsed.declarations,
+      references: parsed.references,
+      referenceSites: new Map(parsed.referenceSites),
+      defaultName: parsed.defaultName,
+      blobSha,
       layer: inferred ? +inferred[1] : kernelLayer,
     });
     if (!reverse.has(file)) reverse.set(file, []);
@@ -298,6 +393,13 @@ function buildGraphFromReader({ available, selected, readSource, blobShaOf = nul
       if (!reverse.has(target)) reverse.set(target, []);
       reverse.get(target).push(file);
     }
+  }
+  // Link alias uses after all providers are known. Keep blob entries independent of this tree.
+  for (const { file, hit, name, local } of importedAliases) {
+    const original = name === 'default' ? nodes.get(hit)?.defaultName : name;
+    const sites = nodes.get(file).referenceSites;
+    if (!original || !IDENTIFIER.test(original) || original === local || !sites.has(local)) continue;
+    sites.set(original, [...(sites.get(original) ?? []), ...sites.get(local)]);
   }
   return { nodes, reverse };
 }
@@ -370,6 +472,164 @@ export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = 
     blobCache,
     readSource: (file) => contentsBySha.get(blobByFile.get(file)) ?? '',
   });
+}
+
+const BUILTINS = new Set(('Array ArrayBuffer BigInt Boolean Buffer Date Error Function JSON Map Math Number Object Promise '
+  + 'Proxy Reflect RegExp Set String Symbol TypeError URL WeakMap WeakSet console globalThis process require module exports '
+  + 'undefined constructor prototype toString valueOf hasOwnProperty').split(' '));
+
+function seamLine({ symbol, direction, defFile, defLine, signature, sites }) {
+  const consumers = sites.slice(0, 3).join(', ') + (sites.length > 3 ? ` +${sites.length - 3}` : '');
+  const definition = `${defFile}:L${defLine} ${symbol}`;
+  const params = signature.match(/\([^\n]{0,70}\)/)?.[0] ?? (signature.includes('(') ? '(...)' : '');
+  const line = direction === 'inbound' ? `IN  ${definition} <- ${consumers}`
+    : `OUT ${consumers} -> ${definition}${params}`;
+  return line.split(/\s+/).length < 40 ? line : line.split(/\s+/).slice(0, 38).join(' ') + '…';
+}
+
+/** Join module exports to named imports, calls and injected references without adding DAG edges. */
+export function compileSeamMap(graph, focalFiles = [], { maxSeams = 12 } = {}) {
+  if (graph?.graph && !graph.nodes) ({ graph, focalFiles = [], maxSeams = 12 } = graph);
+  const prefixes = focalFiles.filter(Boolean).map(file => path.posix.normalize(file.replaceAll('\\', '/')));
+  const focal = new Set([...graph.nodes.keys()].filter(file =>
+    prefixes.some(prefix => file.startsWith(prefix) || scopeCovers(prefix, file))));
+  if (!focal.size || maxSeams <= 0) return { seams: [], lines: [] };
+  const providers = new Map();
+  for (const [defFile, node] of graph.nodes) {
+    for (const { name: symbol, line: defLine, signature, exported } of node.declarations) {
+      if (!exported || symbol.length < 3 || BUILTINS.has(symbol) || KEYWORDS.has(symbol)) continue;
+      if (!providers.has(symbol)) providers.set(symbol, []);
+      providers.get(symbol).push({ symbol, defFile, defLine, signature });
+    }
+  }
+  const ranked = new Map();
+  for (const [file, node] of graph.nodes) {
+    const direction = focal.has(file) ? 'outbound' : 'inbound';
+    for (const symbol of node.referenceSites?.keys() ?? node.references) {
+      const matches = providers.get(symbol);
+      if (!matches) continue;
+      const direct = matches.filter(d => node.imports.includes(d.defFile));
+      for (const def of direct.length ? direct : matches) {
+        if (def.defFile === file || (direction === 'inbound' && !focal.has(def.defFile))) continue;
+        const called = node.referenceSites?.get(symbol)?.some(site => site.call) ?? false;
+        const score = Number(called) * 3 + Number(direct.length > 0) * 2;
+        const key = direction + ':' + def.defFile + ':' + symbol;
+        if (!ranked.has(key)) ranked.set(key, { score, seam: { ...def, direction, sites: [] } });
+        const entry = ranked.get(key);
+        entry.score = Math.max(entry.score, score);
+        entry.seam.sites.push(file);
+      }
+    }
+  }
+  const seams = [...ranked.values()].sort((a, b) => b.score - a.score || b.seam.sites.length - a.seam.sites.length)
+    .slice(0, Math.max(0, maxSeams)).map(entry => entry.seam);
+  return { seams, lines: seams.map(seamLine) };
+}
+
+/** Resolve IDs before code names. Only public probe metadata leaves the store. */
+export function lookupSymbolWhere(repoDir, query, { commitSha = null, store = null, role = 'builder' } = {}) {
+  const claim = store?.getClaim?.(query);
+  const probe = claim ? null : store?.getProbe?.(query);
+  const kind = claim ? 'claim' : probe ? 'probe' : 'symbol';
+  const result = { found: Boolean(claim || probe), kind, query, definitions: [], callers: [],
+    contracts: [], claims: [], probes: [], decisions: [] };
+  const builder = String(role).trim().toLowerCase() === 'builder';
+  if (builder && probe?.holdout) {
+    return { ...result, redactedHoldout: true, probes: [{ id: probe.id, holdout: true, redacted: true }] };
+  }
+
+  const { nodes } = commitSha ? scanCommitGraph(repoDir, commitSha) : scanModuleGraph(repoDir);
+  const scope = claim ? [...(claim.scope ?? []), ...(claim.writeScope ?? [])] : probe?.reads ?? [];
+  const needle = String(query).trim().toLowerCase();
+  const matches = [];
+  for (const [file, node] of nodes) {
+    for (const d of node.declarations) {
+      if (kind === 'symbol' ? needle && d.name.toLowerCase().includes(needle) : d.exported && scopesIntersect(scope, [file])) {
+        matches.push({ file, ...d });
+      }
+    }
+  }
+  const exact = matches.filter(d => d.name === query);
+  const selected = kind === 'symbol' && exact.length ? exact : matches.sort((a, b) => Number(b.exported) - Number(a.exported));
+  if (!result.found && !selected.length) return result;
+  result.found = true;
+  const symbols = new Set();
+  for (const { file, name, line, signature, exported } of selected) {
+    result.definitions.push({ file, line, signature, exported });
+    symbols.add(name);
+  }
+  for (const [file, node] of nodes) {
+    const hits = new Map();
+    for (const name of symbols) {
+      for (const { line, text } of node.referenceSites.get(name) ?? []) hits.set(line, { file, line, text });
+    }
+    result.callers.push(...[...hits.values()].sort((a, b) => a.line - b.line));
+  }
+
+  const paths = sorted([...scope, ...selected.map(d => d.file)]);
+  const related = patterns => scopesIntersect(patterns ?? [], paths);
+  const contracts = (store?.listContracts?.() ?? []).filter(c => related(c.owns)
+    || c.exports?.some(item => symbols.has(item.split(':').at(-1))));
+  const claims = claim ? [claim] : (store?.listClaims?.() ?? []).filter(c => probe
+    ? c.requiredProbeIds?.includes(probe.id) : related(c.scope) || related(c.writeScope));
+  result.claims = sorted(claims.map(c => c.id));
+  result.contracts = sorted([...contracts.map(c => c.id), ...claims.flatMap(c => c.contracts ?? [])]);
+
+  const probes = new Map();
+  function include(p) {
+    if (p && !(builder && p.holdout)) probes.set(p.id, p);
+  }
+  if (probe) include(probe);
+  else {
+    for (const id of claims.flatMap(c => c.requiredProbeIds ?? [])) include(store?.getProbe?.(id));
+    for (const p of store?.listProbes?.({ includeHoldout: !builder }) ?? []) {
+      if (related(p.reads)) include(p);
+    }
+  }
+  result.probes = sorted(probes.keys()).map(id => {
+    const { surface, holdout } = probes.get(id);
+    return { id, surface, ...(holdout ? { holdout: true } : {}) };
+  });
+  const decisions = (store?.listDecisions?.({ statuses: ['live', 'assumed'] }) ?? [])
+    .filter(d => related(d.scope) || d.probeIds?.some(id => probes.has(id)));
+  result.decisions = sorted([...claims.flatMap(c => c.goalDecisionIds ?? []), ...decisions.map(d => d.id),
+    ...[...probes.values()].map(p => p.decisionId).filter(Boolean)]);
+  return result;
+}
+
+function exportedSignatures(node) {
+  return new Map((node?.declarations ?? []).filter(d => d.exported).map(d => [d.name, d.signature]));
+}
+
+/** Compare independent edits to the same base. An unchanged consumer on the other branch doesn't count. */
+export function detectCrossChangeSeams(repoDir, baseSha, changeASha, changeBSha) {
+  if (typeof repoDir === 'object' && repoDir !== null) ({ repoDir, baseSha, changeASha, changeBSha } = repoDir);
+  const base = scanCommitGraph(repoDir, baseSha).nodes;
+  const a = scanCommitGraph(repoDir, changeASha).nodes;
+  const b = scanCommitGraph(repoDir, changeBSha).nodes;
+  const seams = [];
+  function compare(provider, consumer, direction) {
+    const changed = [...consumer].filter(([file, node]) => base.get(file)?.blobSha !== node.blobSha);
+    for (const providerFile of sorted([...base.keys(), ...provider.keys()])) {
+      const before = base.get(providerFile);
+      const after = provider.get(providerFile);
+      if (before?.blobSha === after?.blobSha) continue;
+      const oldExports = exportedSignatures(before);
+      const newExports = exportedSignatures(after);
+      for (const symbol of sorted([...oldExports.keys(), ...newExports.keys()])) {
+        if (oldExports.get(symbol) === newExports.get(symbol)) continue;
+        for (const [consumerFile, node] of changed) {
+          if (consumerFile === providerFile) continue;
+          if (node.referenceSites.has(symbol) || (symbol === 'default' && node.imports.includes(providerFile))) {
+            seams.push({ symbol, providerFile, consumerFile, direction });
+          }
+        }
+      }
+    }
+  }
+  compare(a, b, 'A->B');
+  compare(b, a, 'B->A');
+  return { hasCrossSeam: seams.length > 0, seams };
 }
 
 function reachable(seeds, neighbors) {

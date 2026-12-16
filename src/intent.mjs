@@ -141,6 +141,51 @@ function isExecutable(d, probeLookup) {
   return validProbeIds(d, probeLookup).length > 0 || fencesOf(d).length > 0;
 }
 
+/** Audit provenance against the exact recorded bytes. Scope coverage is a metric, not a veto. */
+export function verifyDecisionLedgerIntegrity(store, { recordedWords = null } = {}) {
+  const violations = [];
+  const unscopedDecisionIds = [];
+  const deadProbeRefs = [];
+  let liveCount = 0;
+  let scopedOrExecutableCount = 0;
+  const active = store.listDecisions({ statuses: ['live', 'assumed'] });
+  for (const d of active) {
+    if (d.status !== 'live' && d.status !== 'assumed') continue;
+    if (d.tier === 'owner_directive') {
+      const report = reason => violations.push({ decisionId: d.id, reason });
+      const wordId = d.sourceWordId;
+      if (typeof wordId !== 'string' || !wordId.trim()) report('missing-sourceWordId');
+      const verdict = isAuthenticOwnerInput(d.text);
+      if (!verdict.ok) report(verdict.reason);
+      if (typeof d.text === 'string') {
+        const digest = sha256(d.text);
+        if (d.sourceSha256 != null && digest !== d.sourceSha256) report('sourceSha256-mismatch');
+        if (recordedWords != null) {
+          const raw = recordedWords instanceof Map ? recordedWords.get(wordId)
+            : Object.hasOwn(recordedWords, wordId) ? recordedWords[wordId] : undefined;
+          if (typeof raw !== 'string') report('missing-recorded-word');
+          else if (digest !== sha256(raw)) report('recorded-word-mismatch');
+        }
+      }
+    }
+    let executable = fencesOf(d).length > 0;
+    for (const probeId of new Set(d.probeIds ?? [])) {
+      if (store.getProbe(probeId)) executable = true;
+      else deadProbeRefs.push({ decisionId: d.id, probeId });
+    }
+    if (d.status !== 'live') continue;
+    liveCount++;
+    const scoped = d.scope?.some(s => s.trim()) && !d.scope.includes('*');
+    if (!scoped) unscopedDecisionIds.push(d.id);
+    if (scoped || executable) scopedOrExecutableCount++;
+  }
+  return {
+    ok: violations.length === 0 && deadProbeRefs.length === 0,
+    violations, unscopedDecisionIds, deadProbeRefs, liveCount, scopedOrExecutableCount,
+    page0ScopedRatio: liveCount ? scopedOrExecutableCount / liveCount : 1,
+  };
+}
+
 const HARD_KINDS = new Set(['invariant', 'non-goal']);
 
 /**
