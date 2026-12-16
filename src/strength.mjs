@@ -4,8 +4,8 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
-import { sha256 } from './schema.mjs';
+import { execFileSync, spawn } from 'node:child_process';
+import { cleanGitEnv, sha256 } from './schema.mjs';
 
 const REGEX_PRECEDING_WORDS = new Set([
   'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await',
@@ -349,6 +349,103 @@ export async function measureMutationStrength({
     probeKills,
     baselineFailedProbeIds,
     stillbornMutantIds: stillborn,
+  };
+}
+
+const isProbeFile = file => /^(?:test\/|(?:scripts\/)?probes?\/|(?:scripts\/)?(?:probe[-.]|[^/]+\.probe\.)[^/]+$)/.test(file);
+
+// Use a private index so a removed test can still judge today's product, and today's
+// consolidated tests can judge historical products even if those tests did not exist yet.
+async function withProbeTree(git, product, tests, visit) {
+  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'warp-dominance-'));
+  const tree = path.join(fs.realpathSync(root), 'tree');
+  const env = cleanGitEnv({ GIT_INDEX_FILE: path.join(root, 'index'), GIT_WORK_TREE: tree });
+  try {
+    fs.mkdirSync(tree);
+    git(['read-tree', product], { env });
+    if (tests && tests !== product) {
+      const paths = changedFiles(git, product, tests).filter(isProbeFile);
+      if (paths.length) {
+        git(['--literal-pathspecs', 'restore', '--staged', '--source', tests, '--pathspec-from-file=-', '--pathspec-file-nul'],
+          { env, input: paths.join('\0') + '\0' });
+      }
+    }
+    git(['checkout-index', '--all', '--prefix=' + tree + path.sep], { env });
+    return await visit(tree);
+  } finally {
+    await fs.promises.rm(root, { recursive: true, force: true });
+  }
+}
+
+function changedFiles(git, from, to) {
+  return git(['diff', '--no-renames', '--ignore-submodules=none', '--name-only', '-z', from, to, '--']).split('\0').filter(Boolean);
+}
+
+/** Compare kill identities on one immutable product revision, then replay real regressions. */
+export async function verifyConsolidationDominance({
+  repoDir, commitSha = 'HEAD', baseSha = null, targetFiles = null, beforeProbes = [], afterProbes = [],
+  historicalWitnesses = [], maxMutants = 20, concurrency = 4, allowSourceEdits = false, timeoutMs = 15000,
+}) {
+  const git = (args, opts) => execFileSync('git', args, {
+    cwd: repoDir, encoding: 'utf8', env: cleanGitEnv(), maxBuffer: 64 * 1024 * 1024, ...opts,
+  });
+  const resolve = ref => git(['rev-parse', '--verify', '--end-of-options', ref + '^{commit}']).trim();
+  const head = resolve(commitSha);
+  const base = baseSha && resolve(baseSha);
+  if (base && !allowSourceEdits) {
+    const modifiedSourceFiles = changedFiles(git, base, head).filter(file => !isProbeFile(file));
+    if (modifiedSourceFiles.length) return {
+      ok: false, dominated: false, reason: 'source-modified-in-test-consolidation', modifiedSourceFiles,
+      beforeKills: [], afterKills: [], lostKills: [], gainedKills: [], witnessResults: [],
+    };
+  }
+
+  const files = targetFiles ?? git(['ls-tree', '-r', '-z', head, '--', 'src'])
+    .split('\0').filter(entry => entry.startsWith('100')).map(entry => entry.slice(entry.indexOf('\t') + 1))
+    .filter(file => /^src\/[^/]+\.mjs$/.test(file));
+  const timed = probes => probes.map(p => {
+    const cwd = path.relative(repoDir, path.resolve(repoDir, p.cwd || '.'));
+    if (cwd) relativeInside(repoDir, cwd);
+    return { ...p, cwd, timeoutMs: Math.min(timeoutMs, p.timeoutMs ?? timeoutMs) };
+  });
+  const after = timed(afterProbes);
+  const measure = (probes, tests) => withProbeTree(git, head, tests, workDir => {
+    for (const file of files) {
+      const target = path.join(workDir, relativeInside(workDir, file));
+      if (fs.realpathSync(target) !== target) throw new RangeError(`Cannot mutate a symlink: ${file}`);
+    }
+    return measureMutationStrength({ workDir, targetFiles: files, probes, maxMutants, concurrency, computeZeroRent: true });
+  });
+  const beforeStrength = await measure(timed(beforeProbes), base);
+  const afterStrength = await measure(after, head);
+  const kills = strength => [...new Set(Object.values(strength.probeKills).flat())].sort();
+  const beforeKills = kills(beforeStrength);
+  const afterKills = kills(afterStrength);
+  const beforeSet = new Set(beforeKills);
+  const afterSet = new Set(afterKills);
+  const lostKills = beforeKills.filter(id => !afterSet.has(id));
+  const gainedKills = afterKills.filter(id => !beforeSet.has(id));
+
+  const replay = ref => withProbeTree(git, resolve(ref), head, async dir => {
+    for (const probe of after) {
+      if (probe.flaky) continue;
+      const cwd = path.join(dir, probe.cwd || '.');
+      const result = await runInGroup(probe.command, { cwd, timeoutMs: probe.timeoutMs });
+      if (result.exitCode !== 0) return false;
+    }
+    return true;
+  });
+  const witnessResults = [];
+  for (const { id, badSha, fixedParentSha } of historicalWitnesses) {
+    const expired = fixedParentSha && !(await replay(fixedParentSha));
+    const status = expired ? 'expired' : (await replay(badSha)) ? 'missed' : 'caught';
+    witnessResults.push({ id, status });
+  }
+  const dominated = lostKills.length === 0;
+  return {
+    ok: dominated && !witnessResults.some(w => w.status === 'missed'),
+    dominated, totalMutants: afterStrength.total, beforeKills, afterKills, lostKills, gainedKills,
+    zeroRentProbeIds: afterStrength.zeroRentProbeIds, witnessResults,
   };
 }
 

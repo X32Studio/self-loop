@@ -114,6 +114,16 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       flaky INTEGER NOT NULL DEFAULT 0,
       json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS probe_rent (
+      probe_id TEXT PRIMARY KEY,
+      runs INTEGER NOT NULL DEFAULT 0,
+      total_ms INTEGER NOT NULL DEFAULT 0,
+      catches INTEGER NOT NULL DEFAULT 0,
+      unique_kills INTEGER NOT NULL DEFAULT 0,
+      consecutive_green_promotes INTEGER NOT NULL DEFAULT 0,
+      last_red_at TEXT,
+      updated_at TEXT NOT NULL
+    );
     CREATE TABLE IF NOT EXISTS claims (
       id TEXT PRIMARY KEY,
       state TEXT NOT NULL,
@@ -546,10 +556,17 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
 
   function putProbe(input) {
     const p = normalizeProbe(input);
-    db.prepare('INSERT INTO probes (id, surface, holdout, flaky, json) VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET surface=excluded.surface, holdout=excluded.holdout, flaky=excluded.flaky, json=excluded.json')
-      .run(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p));
+    if (input.tier != null) p.tier = input.tier;
+    // Registration without an explicit tier must not undo a concurrent demotion or late red.
+    const row = db.prepare(`
+      INSERT INTO probes (id, surface, holdout, flaky, json) VALUES (?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET surface=excluded.surface, holdout=excluded.holdout, flaky=excluded.flaky,
+        json=CASE WHEN json_extract(excluded.json, '$.tier') IS NULL AND json_extract(probes.json, '$.tier') IS NOT NULL
+          THEN json_set(excluded.json, '$.tier', json_extract(probes.json, '$.tier')) ELSE excluded.json END
+      RETURNING json
+    `).get(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p));
     noteWrite();
-    return p;
+    return parseRow(row);
   }
 
   function getProbe(id) {
@@ -561,6 +578,63 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     return db.prepare('SELECT json FROM probes ORDER BY rowid ASC').all()
       .map((r) => JSON.parse(r.json))
       .filter((p) => (includeHoldout || !p.holdout) && (includeFlaky || !p.flaky));
+  }
+
+  const upsertRent = db.prepare(`
+    INSERT INTO probe_rent (probe_id, runs, total_ms, catches, unique_kills,
+      consecutive_green_promotes, last_red_at, updated_at)
+    VALUES (?, ?, ?, ?, coalesce(?, 0), ?, ?, ?)
+    ON CONFLICT(probe_id) DO UPDATE SET
+      runs = runs + excluded.runs,
+      total_ms = total_ms + excluded.total_ms,
+      catches = catches + excluded.catches,
+      unique_kills = coalesce(?, unique_kills),
+      consecutive_green_promotes = CASE WHEN excluded.catches THEN 0
+        ELSE consecutive_green_promotes + excluded.consecutive_green_promotes END,
+      last_red_at = coalesce(excluded.last_red_at, last_red_at),
+      updated_at = excluded.updated_at
+  `);
+  const setProbeTier = db.prepare("UPDATE probes SET json = json_set(json, '$.tier', ?) WHERE id = ?");
+
+  function recordProbeRent({ probeId, durationMs = 0, caught = false, uniqueKills = null, promotedGreen = false }) {
+    return tx(() => {
+      const now = new Date().toISOString();
+      const kills = typeof uniqueKills === 'number' ? uniqueKills : null;
+      // A promotion credits a streak without counting the underlying observation twice.
+      upsertRent.run(probeId, Number(durationMs >= 0 && !promotedGreen), Math.max(0, Math.round(durationMs)),
+        Number(caught), kills, Number(promotedGreen && !caught), caught ? now : null, now, kills);
+      if (caught && getProbe(probeId)?.tier === 'demoted') setProbeTier.run('active', probeId);
+      return getProbeRent(probeId);
+    });
+  }
+
+  function getProbeRent(probeId) {
+    return db.prepare('SELECT * FROM probe_rent WHERE probe_id = ?').get(probeId) ?? null;
+  }
+
+  function listProbeRents() {
+    return db.prepare('SELECT * FROM probe_rent ORDER BY probe_id').all();
+  }
+
+  function demoteZeroRentProbes({ minGreenPromotes = 5, dryRun = false } = {}) {
+    const select = () => {
+      const bound = new Set(listDecisions({ statuses: ['live'] }).flatMap(d => d.probeIds));
+      const rents = new Map(listProbeRents().map(r => [r.probe_id, r]));
+      return listProbes().filter(p => {
+        const r = rents.get(p.id);
+        return (p.tier ?? 'active') === 'active' && !bound.has(p.id) &&
+          r?.catches === 0 && r.unique_kills === 0 && r.consecutive_green_promotes >= minGreenPromotes;
+      }).map(p => p.id);
+    };
+    if (dryRun) return { demotedProbeIds: [], candidates: select() };
+    return tx(() => {
+      const candidates = select();
+      for (const probeId of candidates) {
+        setProbeTier.run('demoted', probeId);
+        appendEvent('probe.demoted', { probeId });
+      }
+      return { demotedProbeIds: [...candidates], candidates };
+    });
   }
 
   function markProbeFlaky(probeId, reason = '') {
@@ -1255,6 +1329,10 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     putProbe,
     getProbe,
     listProbes,
+    recordProbeRent,
+    getProbeRent,
+    listProbeRents,
+    demoteZeroRentProbes,
     markProbeFlaky,
     putClaim,
     getClaim,

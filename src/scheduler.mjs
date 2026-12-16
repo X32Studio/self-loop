@@ -4,6 +4,8 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { sha256, cleanGitEnv, mapLimit } from './schema.mjs';
 import { compileContextPack } from './pack.mjs';
+import * as graphMod from './graph.mjs';
+import { evaluateClaimProbes } from './probe.mjs';
 import { buildStandingDecisionClaims, checkWriteFences, describeFenceViolation } from './intent.mjs';
 import { scoreRisk } from './risk.mjs';
 import { measureMutationStrength } from './strength.mjs';
@@ -207,6 +209,9 @@ export async function runKernelTick({
   const evaluateClaimProbesFn = hooks.evaluateClaimProbes;
   const adjudicateChallengeFn = hooks.adjudicateChallenge;
   const compileContextPackFn = hooks.compileContextPack ?? compileContextPack;
+  const compileSeamMapFn = hooks.compileSeamMap ?? graphMod.compileSeamMap;
+  const detectCrossChangeSeamsFn = hooks.detectCrossChangeSeams ?? graphMod.detectCrossChangeSeams;
+  let baseGraph;
   const buildFailureMatrixFn = hooks.buildFailureMatrix;
   const sweepCollateralFixesFn = hooks.sweepCollateralFixes;
   const checkClaimSatisfiedFn = hooks.checkClaimSatisfied;
@@ -259,7 +264,9 @@ export async function runKernelTick({
     regressedDecisions: [],
   };
 
-  const observe = (claim, commitSha) => evaluateClaimProbesFn({ store, repoDir, commitSha, claim, includeHoldout: true });
+  const observe = (claim, commitSha) => (evaluateClaimProbesFn ?? evaluateClaimProbes)({
+    store, repoDir, commitSha, claim, includeHoldout: true,
+  });
 
   // Phase 1: Observe OPEN claims on baseSha -> MOOT already-satisfied claims (0 LLM tokens!) & cluster failures
   const openClaims = store.listClaims({ state: 'OPEN' });
@@ -392,7 +399,14 @@ export async function runKernelTick({
 
       const failureWitness = failureWitnessMap.get(claim.id) ?? claim.lastFailureSummary ?? '';
       // Packs are read from the commit the builders are checked out at, never from a dirty working tree.
-      const builderPack = compileContextPackFn({ store, repoDir, claim, role: 'builder', failureWitness: failureWitness || null, baseSha });
+      const packOptions = { ...config.packOptions };
+      if (typeof compileSeamMapFn === 'function') {
+        baseGraph ??= graphMod.scanCommitGraph(repoDir, baseSha);
+        const seamResult = compileSeamMapFn(baseGraph, claim.scope ?? []);
+        packOptions.seamLines = seamResult?.lines ?? [];
+      }
+      const packArgs = { store, repoDir, claim, baseSha, options: packOptions };
+      const builderPack = compileContextPackFn({ ...packArgs, role: 'builder', failureWitness: failureWitness || null });
 
       // Launch K builders AND (when risk-priced) 1 cross-vendor Blind Prober concurrently!
       const builderPromises = strategies.map(async (strategy, idx) => {
@@ -465,7 +479,7 @@ export async function runKernelTick({
               primaryVendor: runner.selectBuilderSpec(plan.modelTier, 0).vendor,
               baseSha,
               repoDir,
-              contextPack: compileContextPackFn({ store, repoDir, claim, role: 'prober', baseSha }),
+              contextPack: compileContextPackFn({ ...packArgs, role: 'prober' }),
             });
             if (out && !out.skipped) store.putProberCache({ ...memoKey, result: { vendor: out.vendor, model: out.model, challenges: out.challenges ?? [] } });
             return out;
@@ -629,6 +643,37 @@ export async function runKernelTick({
     // crash cannot leave an admitted change whose claim would be dispatched again. `onAdmitTx` is
     // offered to a train that runs it itself; either way it runs once, with the head.
     const admitProven = async (claim, change, trunkChanges) => {
+      let brokenSibling = null;
+      const verifySeams = async commitSha => {
+        if (typeof detectCrossChangeSeamsFn !== 'function') return true;
+        const pending = new Map(trunkChanges.map(c => [c.id, c]));
+        for (const row of store.listAdmissions({ unpromotedOnly: true })) {
+          pending.set(row.changeId, store.getChange(row.changeId) ?? {
+            claimId: row.claimId, baseCommit: row.baseSha, headCommit: row.integratedSha,
+          });
+        }
+        for (const sibling of pending.values()) {
+          if (sibling.claimId === claim.id) continue;
+          // An admission carried over from an earlier tick may predate the builder's base.
+          const commonBase = change.baseCommit === sibling.baseCommit ? change.baseCommit
+            : execFileSync('git', ['merge-base', change.baseCommit, sibling.baseCommit],
+              { cwd: repoDir, encoding: 'utf8', env: cleanGitEnv() }).trim();
+          const cross = await detectCrossChangeSeamsFn(repoDir, commonBase, change.headCommit, sibling.headCommit);
+          if (!cross?.hasCrossSeam) continue;
+          const other = store.getClaim(sibling.claimId);
+          if (!other || (await observe(other, commitSha)).passed !== true) {
+            brokenSibling = sibling.claimId;
+            return false;
+          }
+        }
+        return true;
+      };
+      // The train skips verifyRebasedFn on a fast-forward. The builder's head is
+      // already the exact trial tree in that case, even with earlier admissions pending.
+      const fastForward = store.getFrontier().candidateHead === change.baseCommit;
+      if (fastForward && !(await verifySeams(change.headCommit))) {
+        return { admitted: false, reason: 'seam-regression', brokenSibling };
+      }
       let proven = false;
       const onAdmitTx = () => {
         if (proven) return;
@@ -655,10 +700,12 @@ export async function runKernelTick({
         // own write set is what its builder's worktree reported, not what git integrated.
         policyCheck: ({ writes }) => checkWriteFencesFn(store, store.getClaim(claim.id), writes),
         verifyRebasedFn: async ({ commitSha }) => {
-          if (!evaluateClaimProbesFn) return true;
-          return (await observe(claim, commitSha)).passed === true;
+          if (evaluateClaimProbesFn && (await observe(claim, commitSha)).passed !== true) return false;
+          if (fastForward && commitSha === change.headCommit) return true;
+          return verifySeams(commitSha);
         },
       });
+      if (brokenSibling) return { admitted: false, reason: 'seam-regression', brokenSibling };
       if (adm.admitted) onAdmitTx(); // a train that moved no head of its own
       return adm;
     };
@@ -738,6 +785,10 @@ export async function runKernelTick({
               }
               summary.clusterDeferred.push(...(sweep.unknownClaimIds ?? []));
             }
+          } else if (adm.reason === 'seam-regression') {
+            const message = `Cross-change seam: claim ${adm.brokenSibling} did not pass on the integrated tree`;
+            freeRetry(claim, 'rebase', summary.rebaseRetried, { lastFailureSummary: message, lastWitnessPath: null });
+            failureWitnessMap.set(claim.id, message);
           } else if (adm.reason === 'write-conflict') {
             // Git could not merge it onto the moved head: rebuild on the new head, at no cost.
             freeRetry(claim, 'rebase', summary.rebaseRetried);
