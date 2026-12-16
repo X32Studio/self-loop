@@ -61,7 +61,8 @@ test('rent streaks spare live obligations, unique kills, catches and soak probes
   assert.equal(store.getProbeRent('unique').unique_kills, 1);
   assert.equal(store.getProbeRent('idle').consecutive_green_promotes, 5);
   assert.deepEqual(store.demoteZeroRentProbes({ dryRun: true }), { candidates: ['idle'], demotedProbeIds: [] });
-  assert.equal(store.getProbe('idle').tier, undefined);
+  assert.equal(store.getProbe('idle').tier, 'active');
+  assert.equal(store.putProbe({ id: 'soak', command: 'true', tier: null }).tier, 'soak');
   assert.deepEqual(store.demoteZeroRentProbes(), { candidates: ['idle'], demotedProbeIds: ['idle'] });
   assert.equal(store.getProbe('idle').tier, 'demoted');
   assert.equal(store.putProbe({ id: 'idle', command: 'true' }).tier, 'demoted');

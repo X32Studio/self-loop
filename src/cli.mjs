@@ -334,9 +334,9 @@ const probeEnv = (flags, cfg) => ({
   gitRefs: flags['git-refs'] ? String(flags['git-refs']).split(',') : [],
 });
 
-// `--tier`, else the tier the probe already has: registering a probe again never undoes a demotion.
-function probeTier(store, flags, probeId) {
-  if (flags.tier === undefined) return store.getProbe(probeId)?.tier;
+// Leave omitted tiers to the store's atomic upsert.
+function probeTier(flags) {
+  if (flags.tier === undefined) return undefined;
   if (!PROBE_TIERS.includes(flags.tier)) throw new Error(`Invalid --tier: ${flags.tier} (expected ${PROBE_TIERS.join(' | ')})`);
   return flags.tier;
 }
@@ -1169,7 +1169,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         holdout: Boolean(flags.holdout),
         pinnedOracleSha: flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : null,
         pinnedPaths: flags['pin-paths'] ? String(flags['pin-paths']).split(',') : [],
-        tier: probeTier(store, flags, flags.id),
+        tier: probeTier(flags),
         ...probeEnv(flags, cfg),
       });
       console.log(flags.json ? JSON.stringify(p, null, 2) : `Registered Probe ${p.id}`);
@@ -1216,7 +1216,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       requiredProbeIds.push(...decisionProbes(store, goalDecisionIds));
       const env = probeEnv(flags, cfg);
       const contracts = claimContracts(store, flags);
-      const tiers = requiredProbeIds.slice(0, flags['holdout-probe'] ? 2 : 1).map((id) => probeTier(store, flags, id));
+      const tier = probeTier(flags);
       let c;
       store.tx(() => {
         store.putProbe({
@@ -1230,7 +1230,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           holdout: false,
           pinnedOracleSha: pinSha,
           pinnedPaths: pinPaths,
-          tier: tiers[0],
+          tier,
           ...env,
         });
         if (flags['holdout-probe']) {
@@ -1245,7 +1245,7 @@ export async function runCli(argv = process.argv.slice(2)) {
             holdout: true,
             pinnedOracleSha: pinSha,
             pinnedPaths: pinPaths,
-            tier: tiers[1],
+            tier,
             ...env,
           });
         }

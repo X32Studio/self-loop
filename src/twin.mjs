@@ -25,7 +25,7 @@ export class TwinTimeoutError extends Error {
   }
 }
 
-export function twinRequestKey(boundary, request) {
+function twinRequestKey(boundary, request) {
   if (typeof boundary !== 'string' || boundary.trim() === '') throw new TypeError('Twin boundary must be a non-empty string');
   return sha256(canonicalJson({ boundary: boundary.trim(), request: request ?? null }));
 }
@@ -48,7 +48,7 @@ export function recordTwinInteraction(cassettePath, { boundary, request, respons
   return entry;
 }
 
-export function loadCassette(cassettePath) {
+function loadCassette(cassettePath) {
   if (!fs.existsSync(cassettePath)) return [];
   const entries = [];
   const lines = fs.readFileSync(cassettePath, 'utf8').split('\n');

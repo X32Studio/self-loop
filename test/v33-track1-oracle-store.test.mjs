@@ -1,39 +1,20 @@
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { certifyStanding, evaluateClaimProbes, evaluateProbe } from '../src/probe.mjs';
-import { cleanGitEnv, normalizeSetup } from '../src/schema.mjs';
+import { normalizeSetup } from '../src/schema.mjs';
 import { openStore } from '../src/store.mjs';
-
-function scratch(t) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-track1-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  return dir;
-}
+import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
+import { checkFixedHead } from './helpers/steady-state.mjs';
 
 function fixture(t) {
-  const dir = scratch(t);
-  const repoDir = path.join(dir, 'repo');
+  const { root: dir, repoDir, git, write, baseSha } = createTempGitRepoFixture(t, {
+    'src/value': 'clean', other: 'outside projection',
+  });
   const store = openStore(path.join(dir, 'state'));
   t.after(() => store.close());
-  const git = (...args) => execFileSync('git', args, { cwd: repoDir, encoding: 'utf8', env: cleanGitEnv() }).trim();
-  const write = (file, data) => {
-    fs.mkdirSync(path.dirname(path.join(repoDir, file)), { recursive: true });
-    fs.writeFileSync(path.join(repoDir, file), data);
-  };
-  write('src/value', 'clean');
-  write('other', 'outside projection');
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 'test');
-  git('config', 'user.email', 'test@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
-  git('add', '.');
-  git('commit', '-qm', 'base');
-  const options = { repoDir, store, commitSha: git('rev-parse', 'HEAD') };
+  const options = { repoDir, store, commitSha: baseSha };
   const setup = step => fs.writeFileSync(path.join(store.rootDir, 'config.json'),
     JSON.stringify({ probe: { setup: [{ id: 'build', reads: ['src'], ...step }] } }));
   const observe = (probe, extra) => evaluateProbe({ ...options, probe, ...extra });
@@ -203,31 +184,4 @@ test('compaction preserves the opposite verdict before quarantine and keeps a pi
   assert.equal((await observe(probe, { forceRun: true })).flakyQuarantined, true);
 });
 
-test('20,000 evidence keys on a fixed head stay bounded across short-lived handles and keep the newest comparator', t => {
-  const dir = scratch(t);
-  let store = openStore(dir);
-  const reader = new DatabaseSync(store.dbPath, { readOnly: true });
-  t.after(() => { reader.close(); store.close(); });
-  const count = reader.prepare('SELECT COUNT(*) AS n FROM receipts');
-  store.setCandidateHead('fixed', null);
-  store.setVerifiedHead('fixed', null);
-  store.putProbe({ id: 'probe', command: 'true', flaky: true });
-  let peak = 0;
-  for (let start = 1; start <= 20_000; start += 5) {
-    // Include all five uncommitted inserts in the upper bound, even on sweep boundaries.
-    peak = Math.max(peak, count.get().n + 5);
-    store.tx(() => {
-      for (let i = start; i < start + 5; i++) store.mintAndStoreReceipt({
-        id: 'r' + i, commitSha: 'fixed', probeId: 'probe', evidenceKey: 'env' + i,
-        exitCode: i === 7 || i === 105 ? 1 : 0, timedOut: i === 19_999,
-      });
-    });
-    if ((start + 4) % 25 === 0) { store.close(); store = openStore(dir); }
-  }
-  assert.ok(peak <= 64, `peak ${peak}`);
-  store.compact();
-  assert.ok(count.get().n <= 8);
-  assert.equal(store.getCachedReceipt('env7'), null);
-  assert.equal(store.getCachedReceipt('env105').verdict, 'FAIL');
-  assert.equal(store.getCachedReceipt('env20000').verdict, 'PASS');
-});
+test('400 evidence keys on a fixed head stay bounded across short-lived handles and keep the newest comparator', t => checkFixedHead(t, 400));

@@ -14,6 +14,7 @@
   },
   "scripts": {
     "test": "node --no-warnings --test test/*.test.mjs",
+    "test:soak": "node --no-warnings --test test/soak/*.soak.mjs",
     "benchmark": "node --no-warnings --test test/e2e-replay-benchmark.test.mjs",
     "check": "node --no-warnings src/cli.mjs check --repo . --docs"
   },

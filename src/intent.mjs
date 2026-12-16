@@ -116,7 +116,7 @@ function byCodeUnit(a, b) {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-export function compareDecisions(a, b) {
+function compareDecisions(a, b) {
   return (TIER_RANK[a.tier] ?? 9) - (TIER_RANK[b.tier] ?? 9) || byCodeUnit(a.id, b.id);
 }
 

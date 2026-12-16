@@ -1,6 +1,8 @@
 # Self-Loop v3.5 (Warp Kernel) · Architecture & Seam Contracts
 
-The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 10,752 LOC, with 10,732 LOC in 15 source modules and 20 in two launchers. The test runner discovers 230 tests across 23 files.
+The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 10,743 LOC, with 10,723 LOC in 15 source modules and 20 in two launchers.
+
+CI runs both test suites. `npm test` runs 231 fast tests across 23 files. Six of these exercise 400 rounds each. `npm run test:soak` runs the same six workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost and fixed-head receipt compaction.
 
 ## 1. Constitutional Law (Rigid-vs-Flexible Dichotomy · `W-f771d50ed6`)
 - **Hard Code Physics (100% invariant, 0% false refusal)**:
@@ -38,7 +40,7 @@ For a failing tip, `train.advanceVerifiedTrain()` bisects journal prefixes for t
 
 ### Probe lifecycle and consolidation
 
-The probe `tier` is `active | demoted | soak`. Routine standing certification selects active probes. `self-loop promote --full-sweep` includes the other two tiers. The SQLite `probe_rent` ledger stores runs, elapsed time, catches, unique kills and consecutive green promotions. A catch resets the streak and reactivates a demoted probe in the same transaction.
+The probe `tier` is `active | demoted | soak`. New probes default to `active`. Re-registering a probe without a tier preserves its current tier in the same SQLite statement. Routine standing certification selects active probes. `self-loop promote --full-sweep` includes the other two tiers. The SQLite `probe_rent` ledger stores runs, elapsed time, catches, unique kills and consecutive green promotions. A catch resets the streak and reactivates a demoted probe in the same transaction.
 
 `self-loop consolidate` returns a plan from `debt.planConsolidation()`. Only `--apply` demotes eligible probes. They must be active, unbound to live decisions, have no catches or unique kills and meet the green streak threshold (`--min-promotes`, default 5).
 
@@ -47,19 +49,19 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 ## 3. Generated Module Surface (`self-loop docs --sync` · 0-Byte Drift Gate)
 
 <!-- warp:module-contracts -->
-- `src/schema.mjs` (L0): `CHANGE_STRATEGIES`, `CLAIM_STATES`, `DECISION_KINDS`, `DECISION_STATUSES`, `DECISION_TIERS`, `DIAGNOSTICS`, `KERNEL_MINT`, `NOISE`, `PROBE_SURFACES`, `PROBE_TIERS`, `PROBE_VERDICTS`, `canonicalJson`, `cleanGitEnv`, `collectCommitChangedPaths`, `computeEvidenceKey`, `computeIssueKey`, `diagnosticRank`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `scopeCovers`, `scopesIntersect`, `sha256`
+- `src/schema.mjs` (L0): `CLAIM_STATES`, `DECISION_KINDS`, `DIAGNOSTICS`, `KERNEL_MINT`, `NOISE`, `PROBE_TIERS`, `canonicalJson`, `cleanGitEnv`, `collectCommitChangedPaths`, `computeEvidenceKey`, `diagnosticRank`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `scopeCovers`, `scopesIntersect`, `sha256`
 - `src/store.mjs` (L0): `openStore`
 - `src/debt.mjs` (L1): `PONYTAIL_LADDER_PROMPT`, `countManifestDependencyDelta`, `harvestShortcuts`, `measureCleanliness`, `planConsolidation`, `scanStructuralCleanliness`
-- `src/graph.mjs` (L1): `SELF_LOOP_LAYERS`, `analyzeWorkGraphWidth`, `checkLayerViolations`, `compileSeamMap`, `computeInputClosureHash`, `dependencyCone`, `detectCrossChangeSeams`, `detectGitRenames`, `diffArchitectureRatchet`, `extractCommitContractSurface`, `extractContractSurface`, `findStronglyConnectedComponents`, `lookupSymbolWhere`, `scanCommitGraph`, `scanModuleGraph`
-- `src/intent.mjs` (L1): `buildStandingDecisionClaims`, `checkWriteFences`, `compareDecisions`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `measureIntentBitrate`, `reconcileInterpretations`, `renderNorthStar`, `resolveIntentQuestion`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`
+- `src/graph.mjs` (L1): `analyzeWorkGraphWidth`, `checkLayerViolations`, `compileSeamMap`, `computeInputClosureHash`, `dependencyCone`, `detectCrossChangeSeams`, `detectGitRenames`, `diffArchitectureRatchet`, `extractCommitContractSurface`, `extractContractSurface`, `findStronglyConnectedComponents`, `lookupSymbolWhere`, `scanCommitGraph`, `scanModuleGraph`
+- `src/intent.mjs` (L1): `buildStandingDecisionClaims`, `checkWriteFences`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `measureIntentBitrate`, `reconcileInterpretations`, `renderNorthStar`, `resolveIntentQuestion`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`
 - `src/pack.mjs` (L1): `SELFCHECK_MANIFEST_FILENAME`, `compileContextPack`, `estimateTokens`, `writeSelfcheckManifest`
 - `src/risk.mjs` (L1): `scoreRisk`
-- `src/cluster.mjs` (L2): `buildFailureMatrix`, `checkClaimSatisfied`, `runFailureMatrix`, `sweepCollateralFixes`
-- `src/probe.mjs` (L2): `FLAKY_REASON`, `TIMEOUT_EXIT_CODE`, `adjudicateChallenge`, `certifyStanding`, `createCertificationSession`, `defaultLockfileSetup`, `detectLockfileEpochFloor`, `evaluateClaimProbes`, `evaluateProbe`, `evictSetupCache`, `materializeCommit`, `probeProfile`, `publishSetupEntry`, `runShellCommand`
+- `src/cluster.mjs` (L2): `buildFailureMatrix`, `checkClaimSatisfied`, `sweepCollateralFixes`
+- `src/probe.mjs` (L2): `FLAKY_REASON`, `adjudicateChallenge`, `certifyStanding`, `createCertificationSession`, `defaultLockfileSetup`, `detectLockfileEpochFloor`, `evaluateClaimProbes`, `evaluateProbe`, `evictSetupCache`, `materializeCommit`, `probeProfile`, `publishSetupEntry`, `runShellCommand`
 - `src/strength.mjs` (L2): `evaluateSessionCorpus`, `generateConeMutants`, `maskNonCode`, `measureMutationStrength`, `verifyConsolidationDominance`
-- `src/twin.mjs` (L2): `TwinMissError`, `TwinTimeoutError`, `createTwinReplayer`, `detectTwinDrift`, `loadCassette`, `recordTwinInteraction`, `twinRequestKey`
-- `src/runners.mjs` (L3): `collectChangedFiles`, `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `pickIndependentVendor`, `selectWinningCandidate`
-- `src/train.mjs` (L3): `admitCandidate`, `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkContractSurfaces`, `checkOccCompatibility`, `ddminFaults`, `settleProvisionalClaims`
+- `src/twin.mjs` (L2): `TwinMissError`, `TwinTimeoutError`, `createTwinReplayer`, `detectTwinDrift`, `recordTwinInteraction`
+- `src/runners.mjs` (L3): `collectChangedFiles`, `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `selectWinningCandidate`
+- `src/train.mjs` (L3): `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkContractSurfaces`, `checkOccCompatibility`, `ddminFaults`, `settleProvisionalClaims`
 - `src/scheduler.mjs` (L4): `runKernelTick`, `runUntilIdle`
 - `src/cli.mjs` (L5): `CLI_COMMANDS`, `renderCommandHelp`, `renderGeneratedDocBlocks`, `runCli`, `syncGeneratedDocs`
 <!-- /warp:module-contracts -->

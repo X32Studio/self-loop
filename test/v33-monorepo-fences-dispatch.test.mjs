@@ -8,12 +8,12 @@ import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { openStore } from '../src/store.mjs';
-import { evictSetupCache, publishSetupEntry } from '../src/probe.mjs';
 import { buildFailureMatrix, sweepCollateralFixes } from '../src/cluster.mjs';
 import { evaluateProbe } from '../src/probe.mjs';
 import { sha256 } from '../src/schema.mjs';
 import { checkWriteFences } from '../src/intent.mjs';
 import { CLI_COMMANDS, renderCommandHelp } from '../src/cli.mjs';
+import { checkSetupCache } from './helpers/steady-state.mjs';
 
 const CLI = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
 const env = (() => {
@@ -169,55 +169,7 @@ test('F1 · setup outputs are built once in a clean tree, restored into every pr
   assert.match(red.receipts[0].stderrPreview, /\[kernel\] setup contracts failed \(exit 2\)[\s\S]*TS1005/);
 });
 
-test('F1 · the setup cache stays inside its entry and byte budget over 20,000 rounds, at a flat cost per round', (t) => {
-  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-setup-cache-'));
-  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
-  const limits = { maxBytes: 64 * 1024, maxEntries: 12 };
-  const payload = 'x'.repeat(8 * 1024);
-  const windows = [];
-  let peakEntries = 0;
-  let peakBytes = 0;
-  let started = process.hrtime.bigint();
-  for (let round = 0; round < 20_000; round++) {
-    const key = 'k' + round.toString(16).padStart(8, '0');
-    const stage = path.join(cacheDir, `${key}.tmp-${process.pid}-${round}`);
-    fs.mkdirSync(path.join(stage, 'out', 'dist'), { recursive: true });
-    fs.writeFileSync(path.join(stage, 'out', 'dist', 'index.js'), payload);
-    const stats = publishSetupEntry(cacheDir, key, stage, { id: 'contracts' }, limits);
-    peakEntries = Math.max(peakEntries, stats.entries);
-    peakBytes = Math.max(peakBytes, stats.bytes);
-    if (round % 1000 === 999) {
-      const now = process.hrtime.bigint();
-      windows.push(Number(now - started) / 1e6);
-      started = now;
-      assert.ok(fs.readdirSync(cacheDir).length <= limits.maxEntries, `round ${round}: ${fs.readdirSync(cacheDir).length} directories on disk`);
-    }
-  }
-  assert.ok(peakEntries <= limits.maxEntries && peakBytes <= limits.maxBytes, `peak ${peakEntries} entries / ${peakBytes} bytes`);
-  // 8 KiB payload + meta: the byte budget, not the entry cap, is what binds here.
-  assert.ok(peakEntries <= 8);
-  const early = windows.slice(1, 4).reduce((a, b) => a + b, 0) / 3;
-  const late = windows.slice(-3).reduce((a, b) => a + b, 0) / 3;
-  assert.ok(late < early * 3 + 50, `cost per 1,000 rounds drifted: ${early.toFixed(0)}ms -> ${late.toFixed(0)}ms`);
-
-  // An entry a live process is linked into is never evicted; a dead owner's lease and staging dir are.
-  const [oldest] = fs.readdirSync(cacheDir).sort();
-  fs.writeFileSync(path.join(cacheDir, oldest, `lease-${process.pid}-1`), '');
-  fs.mkdirSync(path.join(cacheDir, 'dead.tmp-2147483646-1'));
-  for (let round = 0; round < 40; round++) {
-    const stage = path.join(cacheDir, `late${round}.tmp-${process.pid}-${round}`);
-    fs.mkdirSync(path.join(stage, 'out'), { recursive: true });
-    fs.writeFileSync(path.join(stage, 'out', 'f'), payload);
-    publishSetupEntry(cacheDir, 'late' + String(round).padStart(3, '0'), stage, { id: 'x' }, limits);
-  }
-  assert.ok(fs.existsSync(path.join(cacheDir, oldest, 'meta.json')), 'leased entry survived 40 evictions');
-  assert.ok(!fs.existsSync(path.join(cacheDir, 'dead.tmp-2147483646-1')), 'staging directory of a dead process is reaped');
-  fs.renameSync(path.join(cacheDir, oldest, `lease-${process.pid}-1`), path.join(cacheDir, oldest, 'lease-2147483646-1'));
-  const old = new Date(Date.now() - 3600_000);
-  fs.utimesSync(path.join(cacheDir, oldest), old, old);
-  evictSetupCache(cacheDir, limits);
-  assert.ok(!fs.existsSync(path.join(cacheDir, oldest)), 'a dead lease protects nothing');
-});
+test('F1 · the setup cache stays inside its entry and byte budget over 400 rounds', t => checkSetupCache(t, 400));
 
 test('F2 · runner noise is never a signature, unrelated modules never merge on it, and a timeout is not a symptom', async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-s3r1-matrix-'));
@@ -357,13 +309,19 @@ test('F4 · install.sh installs SKILL.md as a regular file an agent sandbox can 
   fs.mkdirSync(path.join(home, '.claude/skills/self-loop'), { recursive: true });
   fs.symlinkSync(path.join(home, '.warp-loop/SKILL.md'), path.join(home, '.claude/skills/self-loop/SKILL.md'));
   execFileSync('bash', ['-euo', 'pipefail', '-c', step], { env: { ...env, HOME: home, INSTALL_DIR: path.join(home, '.warp-loop') } });
+  // Both skill copies must remain readable with access to the install directory revoked.
+  fs.chmodSync(path.join(home, '.warp-loop'), 0o000);
   for (const dir of ['.gemini/config/skills/self-loop', '.claude/skills/self-loop']) {
     const file = path.join(home, dir, 'SKILL.md');
-    assert.equal(fs.lstatSync(file).isSymbolicLink(), false, file);
-    // the sandbox grants the skills directory, not the install directory
-    fs.chmodSync(path.join(home, '.warp-loop'), 0o000);
-    assert.match(fs.readFileSync(file, 'utf8'), /name: self-loop/);
-    fs.chmodSync(path.join(home, '.warp-loop'), 0o755);
+    assert.ok(fs.lstatSync(file).isFile(), file);
+    assert.match(fs.readFileSync(file, 'utf8'), /^---\nname: self-loop\n/);
+  }
+  for (const dir of ['.gemini/config/skills/warp', '.claude/skills/warp']) {
+    const file = path.join(home, dir, 'SKILL.md');
+    assert.ok(fs.lstatSync(file).isFile(), file);
+    const skill = fs.readFileSync(file, 'utf8');
+    assert.match(skill, /^---\nname: warp\ndisable-model-invocation: true\n/);
+    assert.doesNotMatch(skill, /^name: self-loop$/m);
   }
 });
 

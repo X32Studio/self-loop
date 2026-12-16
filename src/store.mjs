@@ -555,16 +555,16 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   }
 
   function putProbe(input) {
+    const hasExplicitTier = input?.tier != null;
     const p = normalizeProbe(input);
-    if (input.tier != null) p.tier = input.tier;
     // Registration without an explicit tier must not undo a concurrent demotion or late red.
     const row = db.prepare(`
       INSERT INTO probes (id, surface, holdout, flaky, json) VALUES (?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET surface=excluded.surface, holdout=excluded.holdout, flaky=excluded.flaky,
-        json=CASE WHEN json_extract(excluded.json, '$.tier') IS NULL AND json_extract(probes.json, '$.tier') IS NOT NULL
+        json=CASE WHEN ? = 0 AND json_extract(probes.json, '$.tier') IS NOT NULL
           THEN json_set(excluded.json, '$.tier', json_extract(probes.json, '$.tier')) ELSE excluded.json END
       RETURNING json
-    `).get(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p));
+    `).get(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p), hasExplicitTier ? 1 : 0);
     noteWrite();
     return parseRow(row);
   }

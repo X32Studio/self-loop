@@ -5,7 +5,7 @@ description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self
 
 # Self-Loop v3.5 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.5 runtime has 10,752 LOC (10,732 LOC in `src/*.mjs` and 20 in `bin/*`). Its suite contains 230 tests across 23 files.
+Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.5 runtime has 10,743 LOC (10,723 LOC in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 231 fast tests across 23 files and `npm run test:soak` for six steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -110,7 +110,7 @@ A claim owes the probes of every decision it serves. If a change modifies nothin
 - Only the provider may change the surface: register that claim with `--allow-contract-update` (`"allowContractUpdate": true` in a wave). Its admission re-pins the contract, and consumers admitted after it are re-verified on the merged tree.
 - Outside a wave: `self-loop contract freeze --id C-WIRE --owns <f,..>`, `self-loop contract verify` (exit 1 on drift), `self-loop contract list`.
 
-**Probe lifecycle.** Set the probe `tier` (`active | demoted | soak`) via `--tier` on `self-loop fix` or `self-loop probe add`. New probes default to active. Routine promotion checks active standing probes. A full sweep includes demoted and soak probes.
+**Probe lifecycle.** Set the probe `tier` (`active | demoted | soak`) via `--tier` on `self-loop fix` or `self-loop probe add`. New probes default to active. Omit `--tier` when re-registering a probe to keep its current tier. Routine promotion checks active standing probes. A full sweep includes demoted and soak probes.
 
 ### Step 3 · Run `Failure Matrix` First (Eliminate Work Before Spawning Builders!)
 ```bash

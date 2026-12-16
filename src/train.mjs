@@ -251,8 +251,6 @@ export async function admitToCandidateTrain({
   });
 }
 
-export { admitToCandidateTrain as admitCandidate };
-
 // Preserve input order. Support maps keyed by item or id, and id-keyed records.
 export async function ddminFaults(items, testBatchFn, dependsMap = {}) {
   const key = item => item.id ?? item;

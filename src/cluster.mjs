@@ -190,8 +190,6 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
   return { matrix: Object.fromEntries(rows), clusters, alreadySatisfiedClaimIds, unknownClaimIds };
 }
 
-export { buildFailureMatrix as runFailureMatrix };
-
 /**
  * After a change is admitted: which open claims did it also turn green (`satisfiedClaimIds`, proven
  * here at no agent cost), and what does that say about the primary's root-cause cluster? A cluster

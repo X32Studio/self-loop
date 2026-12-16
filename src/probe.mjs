@@ -9,7 +9,7 @@ import { spawn, execFile, execFileSync } from 'node:child_process';
 import { cleanGitEnv, computeEvidenceKey, diagnosticRank, mapLimit, normalizeChallenge, normalizeProbe, normalizeSetup, sha256 } from './schema.mjs';
 
 export const FLAKY_REASON = 'Non-deterministic outcome on identical input closure';
-export const TIMEOUT_EXIT_CODE = 124;
+const TIMEOUT_EXIT_CODE = 124;
 
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MEMO_LIMIT = 4096;

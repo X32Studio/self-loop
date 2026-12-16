@@ -7,7 +7,7 @@ import { execFileSync } from 'node:child_process';
 import { computeEvidenceKey, sha256 } from '../src/schema.mjs';
 import { openStore } from '../src/store.mjs';
 import { evaluateProbe, evaluateClaimProbes, adjudicateChallenge, FLAKY_REASON } from '../src/probe.mjs';
-import { recordTwinInteraction, createTwinReplayer, detectTwinDrift } from '../src/twin.mjs';
+import { recordTwinInteraction, createTwinReplayer, detectTwinDrift, TwinMissError, TwinTimeoutError } from '../src/twin.mjs';
 import { generateConeMutants, measureMutationStrength, evaluateSessionCorpus, maskNonCode } from '../src/strength.mjs';
 import { isAuthenticOwnerInput, ingestOwnerDirective, renderNorthStar, reconcileInterpretations } from '../src/intent.mjs';
 import { compileContextPack } from '../src/pack.mjs';
@@ -347,7 +347,8 @@ test('boundary twin: record, sequential multi-turn replay, fault injection and d
   assert.equal(twin.replay('http:jobs', { url: '/jobs/7', method: 'GET' }).body.state, 'queued');
   assert.equal(twin.replay('http:jobs', poll).body.state, 'done');
   assert.equal(twin.replay('http:jobs', poll).body.state, 'done', 'an exhausted sequence keeps answering with its last turn');
-  assert.throws(() => twin.replay('http:jobs', { method: 'DELETE', url: '/jobs/7' }), { code: 'TWIN_MISS' });
+  assert.throws(() => twin.replay('http:jobs', { method: 'DELETE', url: '/jobs/7' }),
+    err => err instanceof TwinMissError && err.code === 'TWIN_MISS');
   assert.throws(() => twin.replay('http:other', poll), { code: 'TWIN_MISS' }, 'the boundary is part of the key');
   assert.deepEqual(twin.stats(), { calls: 6, hits: 4, misses: 2, timeouts: 0, repeats: 1, recorded: 3, unused: 0 });
 
@@ -358,7 +359,8 @@ test('boundary twin: record, sequential multi-turn replay, fault injection and d
 
   // Simulated timeout: the first http call fails, the retry receives the recorded first turn.
   const lossy = createTwinReplayer(cassette, { faultInjection: { timeout: { boundary: 'http:jobs', calls: [1] } } });
-  assert.throws(() => lossy.replay('http:jobs', poll), { code: 'ETIMEDOUT' });
+  assert.throws(() => lossy.replay('http:jobs', poll),
+    err => err instanceof TwinTimeoutError && err.code === 'ETIMEDOUT');
   assert.equal(lossy.replay('process:git', { argv: ['git', 'rev-parse', 'HEAD'], cwd: '.' }).exitCode, 0);
   assert.equal(lossy.replay('http:jobs', poll).body.state, 'queued');
   assert.equal(lossy.stats().timeouts, 1);

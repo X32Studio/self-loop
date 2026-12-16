@@ -5,7 +5,7 @@ import { cleanGitEnv, scopeCovers, scopesIntersect, sha256 } from './schema.mjs'
 
 const jsExtensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
 const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
-export const SELF_LOOP_LAYERS = [
+const SELF_LOOP_LAYERS = [
   ['schema', 'store'],
   ['graph', 'intent', 'pack', 'risk', 'debt'],
   ['probe', 'twin', 'strength', 'cluster'],

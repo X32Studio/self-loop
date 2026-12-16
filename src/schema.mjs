@@ -3,14 +3,14 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
 export const DECISION_KINDS = new Set(['goal', 'non-goal', 'invariant', 'journey', 'preference', 'threat']);
-export const DECISION_TIERS = new Set(['owner_directive', 'approved_principle', 'derived_policy', 'hypothesis']);
-export const DECISION_STATUSES = new Set(['live', 'assumed', 'superseded']);
-export const PROBE_SURFACES = new Set(['cli', 'http', 'ui', 'lib', 'corpus', 'static']);
-export const PROBE_VERDICTS = new Set(['PASS', 'FAIL', 'UNKNOWN']);
+const DECISION_TIERS = new Set(['owner_directive', 'approved_principle', 'derived_policy', 'hypothesis']);
+const DECISION_STATUSES = new Set(['live', 'assumed', 'superseded']);
+const PROBE_SURFACES = new Set(['cli', 'http', 'ui', 'lib', 'corpus', 'static']);
+const PROBE_VERDICTS = new Set(['PASS', 'FAIL', 'UNKNOWN']);
 // How often a probe is owed: `active` at every certification, `demoted` and `soak` only when asked for.
 export const PROBE_TIERS = Object.freeze(['active', 'demoted', 'soak']);
 export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT', 'CONTESTED', 'RETIRED']);
-export const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
+const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
 export const KERNEL_MINT = Symbol.for('self-loop-v3.kernel-mint');
 
 const SCRUBBED_GIT_ENV_KEYS = [
@@ -139,11 +139,6 @@ export function computeEvidenceKey({
   assertNonEmpty(command, 'command');
   assertNonEmpty(inputClosureHash, 'inputClosureHash');
   return sha256({ v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash, cwd, timeoutMs, dependencyDigest });
-}
-
-export function computeIssueKey({ claimId, rootCauseCluster }) {
-  assertNonEmpty(claimId, 'claimId');
-  return sha256({ v: 3, claimId: String(claimId).trim(), rootCauseCluster: rootCauseCluster ? String(rootCauseCluster).trim() : null });
 }
 
 function assertNonEmpty(val, name) {

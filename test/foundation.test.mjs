@@ -10,6 +10,17 @@ import {
   normalizeChallenge,
 } from '../src/schema.mjs';
 import { openStore } from '../src/store.mjs';
+import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
+
+test('repository fixture starts clean and keeps the baseline pinned across commits', t => {
+  const { git, baseSha, commit } = createTempGitRepoFixture(t);
+  assert.equal(git('rev-parse', 'main'), baseSha);
+  assert.equal(git('ls-files'), '');
+  const tip = commit('add source', { 'src/value': 'one' });
+  assert.equal(git('rev-parse', 'HEAD^'), baseSha);
+  assert.equal(git('show', tip + ':src/value'), 'one');
+  assert.equal(git('status', '--porcelain'), '');
+});
 
 test('Layer 0 hard invariants: kernel-only receipt minting, zero-veto schema, monotonic repair budget, owner decision protection, leases & CAS', () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-l0-'));

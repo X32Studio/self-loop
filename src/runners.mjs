@@ -221,7 +221,7 @@ export function detectDefaultModelPool() {
   return pool;
 }
 
-export function pickIndependentVendor(primaryVendor, pool = []) {
+function pickIndependentVendor(primaryVendor, pool = []) {
   const alt = pool.find((p) => p.vendor !== primaryVendor);
   return alt ?? pool[0] ?? { vendor: 'independent', model: 'default', adapter: 'scripted' };
 }

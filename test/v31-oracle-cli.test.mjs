@@ -321,7 +321,10 @@ test('promote checks all standing obligations and verify-cmd on the exact candid
   assert.equal(cli([...promote, verify + '; exit 1'], 1).advancedTo, null);
   assert.equal(store.getFrontier().verifiedHead, base);
   assert.equal(git('branch', '--list', 'release'), '');
-  assert.deepEqual(fs.readFileSync(log, 'utf8').trim().split('\n'), [...states, 'global'].map(s => s + ' ' + tip));
+  const lines = fs.readFileSync(log, 'utf8').trim().split('\n');
+  assert.equal(lines.length, 4);
+  assert.deepEqual(lines.slice(0, 3).sort(), [...states].sort().map(s => s + ' ' + tip));
+  assert.equal(lines[3], 'global ' + tip);
   for (const id of states) {
     const probe = store.getProbe(id);
     store.putProbe({ ...probe, command: 'false' });

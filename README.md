@@ -3,11 +3,12 @@
 **Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering**
 
 [![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
-[![Tests](https://img.shields.io/badge/Tests-230-34D399.svg)](./test)
+[![Fast tests](https://img.shields.io/badge/Fast_tests-231-34D399.svg)](./test)
+[![20k soak tests](https://img.shields.io/badge/20k_soak_tests-6-34D399.svg)](./test/soak)
 [![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
-[![Kernel LOC](https://img.shields.io/badge/kernel-10%2C752%20LOC-0D1117.svg)](./src)
+[![Kernel LOC](https://img.shields.io/badge/kernel-10%2C743%20LOC-0D1117.svg)](./src)
 
 Self-Loop coordinates parallel software changes through executable claims. Agents propose commits and probes. The kernel checks each commit in isolation, records the evidence in SQLite and advances Verified Head when the standing obligations pass.
 
@@ -28,7 +29,8 @@ Requires **Node.js >= 22.5** (uses built-in `node:sqlite` and `node:test`) and *
 ```bash
 git clone https://github.com/X32Studio/self-loop.git
 cd self-loop
-npm test            # 230 tests across 23 files
+npm test            # 231 fast tests across 23 files
+npm run test:soak   # 6 steady-state tests at 20,000 rounds each
 npm run benchmark   # Replay the 25-ticket batch
 ./bin/self-loop check --repo . --strict --docs
 ```
@@ -59,9 +61,10 @@ Run these commands from the repository root. The first four rows use test fixtur
 | **4. Cleanliness / Full-Lifecycle Anti-Entropy** | `cleanliness` tracks claims linked to decisions or contracts, probe tiers, duplicates, unused exports and obsolete command examples. | `node --test test/v35-c4-*.test.mjs` |
 | Context compilation | Inspect the definition, callers and obligations for a symbol. | `./bin/self-loop where compileContextPack --json` |
 | Consolidation | Review cleanup proposals and check that `cleanliness.deadDocCommandCount` is zero. | `./bin/self-loop consolidate --json` |
-| Runtime | **10,752 LOC** across 15 source modules (**10,732 LOC**) and two launchers (20 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
+| Runtime | **10,743 LOC** across 15 source modules (**10,723 LOC**) and two launchers (20 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
 | Dependencies | Zero npm runtime dependencies. The kernel uses built-in `node:sqlite` and Git. | `cat package.json` |
-| Regression suite | 230 tests across 23 files, including the 25-ticket replay. | `npm test` |
+| Fast suite | 231 tests across 23 files, including the 25-ticket replay and 400-round checks. | `npm test` |
+| Soak suite | CI repeats the six steady-state checks at 20,000 rounds each to verify dispatch limits, retention, prefix stability and cache cost. | `npm run test:soak` |
 | Architecture and generated docs | Check import layers and require zero bytes of drift in generated blocks. | `./bin/self-loop check --repo . --strict --docs` |
 
 ---
