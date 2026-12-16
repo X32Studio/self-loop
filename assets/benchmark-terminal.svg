@@ -1,123 +1,61 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 468" width="100%" height="100%" role="img" aria-label="Self-Loop v3 Reproducible 25-Ticket Benchmark Terminal">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="488" viewBox="0 0 1120 488" role="img" aria-labelledby="terminal-title terminal-desc">
+  <title id="terminal-title">Self-Loop v3.5.0 · Reproducible test and benchmark summary</title>
+  <desc id="terminal-desc">231 fast tests and six 20,000-round soak tests pass. The 25-ticket replay promotes 19, skips four and isolates two wire-format conflicts. Metrics below are from a fresh store. The separate strict check verifies architecture and documentation.</desc>
   <defs>
-    <linearGradient id="termBg" x1="0%" y1="0%" x2="0%" y2="100%">
-      <stop offset="0%" stop-color="#0B0E14"/>
-      <stop offset="100%" stop-color="#080A0F"/>
-    </linearGradient>
-    <linearGradient id="barBg" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#141923"/>
-      <stop offset="100%" stop-color="#10151E"/>
+    <linearGradient id="replay" x2="1" y2="1">
+      <stop stop-color="#241F16"/>
+      <stop offset="1" stop-color="#131313"/>
     </linearGradient>
   </defs>
-
   <style>
-    .hdr { font: 600 12px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #94A3B8; }
-    .cmd { font: 600 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F8FAFC; }
-    .prompt { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #E5B869; }
-    .dim { font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #64748B; }
-    .txt { font: 400 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #CBD5E1; }
-    .ok { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #34D399; }
-    .gold { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F3CE85; }
-    .line { opacity: 0; animation: reveal 0.25s ease-out forwards; }
-    .l1 { animation-delay: 0.05s; }
-    .l2 { animation-delay: 0.25s; }
-    .l3 { animation-delay: 0.45s; }
-    .l4 { animation-delay: 0.65s; }
-    .l5 { animation-delay: 0.85s; }
-    .l6 { animation-delay: 1.05s; }
-    .l7 { animation-delay: 1.25s; }
-    .l8 { animation-delay: 1.45s; }
-    .l9 { animation-delay: 1.70s; }
-    .l10 { animation-delay: 1.95s; }
-    @keyframes reveal {
-      from { opacity: 0; transform: translateY(3px); }
-      to   { opacity: 1; transform: translateY(0); }
-    }
-    @media (prefers-reduced-motion: reduce) {
-      .line { opacity: 1; animation: none; }
-    }
+    text { font: 14px "DejaVu Sans Mono", Consolas, monospace; fill: #D2D9E5 }
+    .label { font-size: 13px; font-weight: 700; fill: #F9D58E }
+    .hint { font-size: 13px; fill: #AEB8C8 }
+    .command { font-size: 15px; fill: #F4F6F9 }
+    .prompt, .pass { fill: #FFDB91; font-weight: 700 }
+    .value { font: bold 30px Arial, "Liberation Sans", sans-serif; fill: #FFDB91 }
+    .meter { font-weight: 700; fill: #F4F6F9 }
   </style>
 
-  <!-- Terminal Window -->
-  <rect x="2" y="2" width="1116" height="464" rx="14" fill="url(#termBg)" stroke="#2A303D" stroke-width="1.5"/>
-  <path d="M2 16 Q2 2 16 2 H1104 Q1118 2 1118 16 V42 H2 Z" fill="url(#barBg)"/>
-  <line x1="2" y1="42" x2="1118" y2="42" stroke="#222834" stroke-width="1"/>
+  <rect x="1" y="1" width="1118" height="486" rx="13" fill="#080A0E" stroke="#353A43" stroke-width="2"/>
+  <path d="M2 14A12 12 0 0 1 14 2H1106A12 12 0 0 1 1118 14V42H2Z" fill="#171B22"/>
+  <circle cx="28" cy="22" r="5" fill="#F1CA81"/>
+  <circle cx="46" cy="22" r="5" fill="#A88248"/>
+  <circle cx="64" cy="22" r="5" fill="#675737"/>
+  <text x="560" y="27" text-anchor="middle" class="label">Self-Loop v3.5.0 · Warp Kernel</text>
+  <text x="1090" y="27" text-anchor="end" class="hint">TEST SUMMARY</text>
 
-  <!-- Window Controls -->
-  <circle cx="24" cy="22" r="5.5" fill="#EF4444" fill-opacity="0.85"/>
-  <circle cx="44" cy="22" r="5.5" fill="#F59E0B" fill-opacity="0.85"/>
-  <circle cx="64" cy="22" r="5.5" fill="#10B981" fill-opacity="0.85"/>
-  <text x="560" y="26" text-anchor="middle" class="hdr">self-loop — Zero-Intrusion Local Verification &amp; 25-Ticket Batch Replay</text>
+  <text x="28" y="73" class="command"><tspan class="prompt">$</tspan> git clone https://github.com/X32Studio/self-loop.git &amp;&amp; cd self-loop &amp;&amp; npm test &amp;&amp; npm run test:soak</text>
+  <path d="m30 100 4 4 8-9m-12 31 4 4 8-9" fill="none" stroke="#F9D58E" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>
+  <text x="55" y="105" class="pass">231/231 FAST PASS</text>
+  <text x="302" y="105">Clean receipts · lockfile isolation · intent · frozen contracts · test consolidation</text>
+  <text x="55" y="131" class="pass">6/6 20,000-ROUND SOAK PASS</text>
+  <text x="302" y="131">Dispatch limits · WAL retention · failed attempts · prefix stability · caches</text>
 
-  <!-- Command 1 -->
-  <g class="line l1">
-    <text x="28" y="74" class="prompt">$</text>
-    <text x="46" y="74" class="cmd">git clone https://github.com/X32Studio/self-loop.git &amp;&amp; cd self-loop &amp;&amp; npm test</text>
-  </g>
+  <rect x="28" y="157" width="1064" height="122" rx="8" fill="url(#replay)" stroke="#7A6033"/>
+  <text x="47" y="182" class="label">[25-Ticket Batch Replay — npm run benchmark]</text>
+  <text x="1072" y="182" class="hint" text-anchor="end">SCRIPTED AGENTS</text>
+  <path d="M48 194H1072M310 206v59M560 206v59M792 206v59" stroke="#51432B"/>
+  <text x="49" y="233" class="value">10 agent calls</text>
+  <text x="49" y="259">vs ~75+ estimated (-86.7%)</text>
+  <text x="334" y="233" class="value">19 promoted</text>
+  <text x="334" y="259">12 collateral fixes</text>
+  <text x="584" y="233" class="value">4 skipped</text>
+  <text x="584" y="259">Already fixed on HEAD</text>
+  <text x="816" y="233" class="value">2 isolated</text>
+  <text x="816" y="259">Wire-format conflicts</text>
 
-  <!-- Suite Lines -->
-  <g class="line l2">
-    <text x="28" y="104" class="ok">✔</text>
-    <text x="48" y="104" class="txt">test/foundation.test.mjs</text>
-    <text x="340" y="104" class="dim">SQLite WAL · Frontier CAS · Monotonic budget=1 FSM · Risk Pricing · Debt Scan</text>
-    <text x="1010" y="104" class="ok">1/1 PASS</text>
-  </g>
-
-  <g class="line l3">
-    <text x="28" y="130" class="ok">✔</text>
-    <text x="48" y="130" class="txt">test/oracle-intent.test.mjs</text>
-    <text x="340" y="130" class="dim">Clean-Index Receipt · 70/30 Holdout · Zero-Veto Challenge · 0% False Refusal</text>
-    <text x="994" y="130" class="ok">12/12 PASS</text>
-  </g>
-
-  <g class="line l4">
-    <text x="28" y="156" class="ok">✔</text>
-    <text x="48" y="156" class="txt">test/execution-train.test.mjs</text>
-    <text x="340" y="156" class="dim">Module Cone · Failure Matrix Clustering · OCC 0-Retest · ddmin A+B Isolation</text>
-    <text x="994" y="156" class="ok">11/11 PASS</text>
-  </g>
-
-  <g class="line l5">
-    <text x="28" y="182" class="ok">✔</text>
-    <text x="48" y="182" class="txt">test/kernel-scheduler.test.mjs</text>
-    <text x="340" y="182" class="dim">Worktree Pool · T0/T1/T2 Escalation · K-Way Arena · Monotonic Quarantine</text>
-    <text x="1010" y="182" class="ok">2/2 PASS</text>
-  </g>
-
-  <g class="line l6">
-    <text x="28" y="208" class="ok">✔</text>
-    <text x="48" y="208" class="txt">test/v31-oracle-cli.test.mjs + cli</text>
-    <text x="340" y="208" class="dim">Deps Stat · Private .git · selfcheck · strength · twin · Exact-Tip CAS Promote</text>
-    <text x="994" y="208" class="ok">18/18 PASS</text>
-  </g>
-
-  <g class="line l7">
-    <text x="28" y="234" class="ok">✔</text>
-    <text x="48" y="234" class="txt">test/v31-train-liveness + replay</text>
-    <text x="340" y="234" class="dim">40-Writer WAL · Admissions Journal · O(log N) Bisect · Green-Witness · T2 Mutants</text>
-    <text x="994" y="234" class="ok">25/25 PASS</text>
-  </g>
-
-  <!-- Benchmark Box -->
-  <g class="line l8">
-    <rect x="28" y="256" width="1064" height="114" rx="9" fill="#111722" stroke="#E5B869" stroke-opacity="0.45" stroke-width="1"/>
-    <text x="46" y="280" class="gold">[25-Ticket Batch Replay Telemetry — npm run benchmark]</text>
-    <text x="46" y="304" class="txt">• Work Eliminated Upfront : 4 pre-fixed claims -&gt; MOOT (0 tokens)  |  15 symptom bugs -&gt; 3 root-cause clusters (12 tasks saved)</text>
-    <text x="46" y="326" class="txt">• Anti-Nitpick &amp; Holdout  : 0% holdout leakage to builders         |  Prose-only style nitpicks -&gt; non-blocking NOTE (0 stalls)</text>
-    <text x="46" y="348" class="txt">• Merge Train &amp; ddmin     : 19/19 healthy claims promoted to HEAD  |  2 cross-file wire-format conflicts surgically quarantined</text>
-  </g>
-
-  <!-- Command 2: Architecture DAG check -->
-  <g class="line l9">
-    <text x="28" y="400" class="prompt">$</text>
-    <text x="46" y="400" class="cmd">./bin/self-loop check --repo . &amp;&amp; ./bin/self-loop debt --repo .</text>
-  </g>
-
-  <g class="line l10">
-    <text x="28" y="428" class="ok">WARP CHECK: CLEAN</text>
-    <text x="195" y="428" class="dim">|</text>
-    <text x="214" y="428" class="ok">SHORTCUT LEDGER: 0 deliberate shortcuts</text>
-    <text x="562" y="428" class="dim">|</text>
-    <text x="582" y="428" class="gold">69/69 tests passed · 25-ticket replay in ~2.3s (Node &gt;= 22.5 · 0 deps)</text>
-  </g>
+  <text x="28" y="315" class="command"><tspan class="prompt">$</tspan> ./bin/self-loop metrics &amp;&amp; ./bin/self-loop check --repo . --strict --docs</text>
+  <text x="28" y="346" class="label">Four First-Principles Quantities</text>
+  <text x="1090" y="346" text-anchor="end" class="hint">FRESH CHECKOUT · EMPTY STORE</text>
+  <path d="M28 357H1092" stroke="#333842"/>
+  <text x="28" y="383" class="meter">1. Verification Throughput</text>
+  <text x="304" y="383">0 receipts · 0 probes/s · median 0ms</text>
+  <text x="28" y="410" class="meter">2. Intent Channel Bitrate</text>
+  <text x="304" y="410">100.0% executable · 0/0 live decisions · 0 unchecked</text>
+  <text x="28" y="437" class="meter">3. Contract Graph Width</text>
+  <text x="304" y="437">Max width 0 · depth 0 · 0 serial bottlenecks</text>
+  <text x="28" y="464" class="meter">4. Cleanliness (Anti-Rot):</text>
+  <text x="304" y="464" class="pass">score 100.0% · WARP CHECK: CLEAN</text>
+  <rect x="584" y="452" width="8" height="14" fill="#F9D58E"/>
 </svg>

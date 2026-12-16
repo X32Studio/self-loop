@@ -1,126 +1,110 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 540" width="100%" height="100%" role="img" aria-label="Self-Loop v3 (Warp Kernel) Architecture Comparison">
+<svg xmlns="http://www.w3.org/2000/svg" width="1120" height="540" viewBox="0 0 1120 540" role="img" aria-labelledby="title desc">
+  <title id="title">SELF-LOOP V3.5 · WARP KERNEL (4Q)</title>
+  <desc id="desc">Four failure modes in parallel development and the kernel checks that address them. The 25-ticket replay used 10 agent calls against an estimated 75. The 20-minute stall and 100 waves are illustrative.</desc>
   <defs>
-    <linearGradient id="bgGrad" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#080A0E"/>
-      <stop offset="55%" stop-color="#0C1017"/>
-      <stop offset="100%" stop-color="#090B10"/>
+    <linearGradient id="gold" x2="1" y2="1">
+      <stop stop-color="#FFE3A0"/>
+      <stop offset="1" stop-color="#C48E39"/>
     </linearGradient>
-    <linearGradient id="goldBorder" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="#F3CE85" stop-opacity="0.75"/>
-      <stop offset="50%" stop-color="#C89B4B" stop-opacity="0.35"/>
-      <stop offset="100%" stop-color="#E5B869" stop-opacity="0.7"/>
+    <linearGradient id="panel">
+      <stop stop-color="#211D16"/>
+      <stop offset="1" stop-color="#131415"/>
     </linearGradient>
-    <linearGradient id="goldFill" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#E5B869" stop-opacity="0.16"/>
-      <stop offset="100%" stop-color="#E5B869" stop-opacity="0.04"/>
-    </linearGradient>
-    <linearGradient id="redFill" x1="0%" y1="0%" x2="100%" y2="0%">
-      <stop offset="0%" stop-color="#F87171" stop-opacity="0.14"/>
-      <stop offset="100%" stop-color="#F87171" stop-opacity="0.03"/>
-    </linearGradient>
-    <radialGradient id="goldGlow" cx="76%" cy="22%" r="48%">
-      <stop offset="0%" stop-color="#E5B869" stop-opacity="0.12"/>
-      <stop offset="100%" stop-color="#E5B869" stop-opacity="0"/>
-    </radialGradient>
+    <g id="row">
+      <rect x="18" width="486" height="84" rx="8" fill="#12161D" stroke="#272E39"/>
+      <rect x="538" width="564" height="84" rx="8" fill="url(#panel)" stroke="#51432A"/>
+      <path d="M512 42h17m-6-6 6 6-6 6" stroke="#DBB46C" stroke-width="1.7" fill="none" stroke-linecap="round" stroke-linejoin="round"/>
+    </g>
   </defs>
-
   <style>
-    .title { font: 700 19.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #F8FAFC; letter-spacing: 0.2px; }
-    .eyebrow { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #E5B869; letter-spacing: 2.2px; }
-    .sub { font: 400 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #94A3B8; }
-    .panel-head-bad { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #FCA5A5; letter-spacing: 1.4px; }
-    .panel-head-good { font: 700 13px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F3CE85; letter-spacing: 1.4px; }
-    .card-title { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #F1F5F9; }
-    .card-title-gold { font: 600 13.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #FDE68A; }
-    .card-desc { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Helvetica, Arial, sans-serif; fill: #94A3B8; }
-    .mono-bad { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #FCA5A5; }
-    .mono-good { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #6EE7B7; }
-    .mono-gold { font: 600 10.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #F3CE85; }
+    text { font-family: Arial, "Liberation Sans", sans-serif; fill: #F6F7FA }
+    .label { font: bold 12px "DejaVu Sans Mono", Consolas, monospace; letter-spacing: 1.2px; fill: #F1CA81 }
+    .headline { font-size: 29px; font-weight: 700; letter-spacing: -.6px }
+    .pill { font-size: 14px; font-weight: 700; fill: #F6D592 }
+    .pain { font-size: 16px; font-weight: 700; fill: #EFF1F6 }
+    .quantity { font-size: 17px; font-weight: 700; fill: #FFDB91 }
+    .detail { font-size: 14px; fill: #C3CBD8 }
+    .answer { font-size: 14px; fill: #E4DFD5 }
+    .result { font-size: 12.5px; font-weight: 700 }
+    .icon { fill: none; stroke: #E59C87; stroke-width: 1.8; stroke-linejoin: round; stroke-linecap: round }
   </style>
 
-  <!-- Outer Canvas -->
-  <rect x="2" y="2" width="1116" height="536" rx="16" fill="url(#bgGrad)" stroke="#262B36" stroke-width="1.5"/>
-  <rect x="2" y="2" width="1116" height="536" rx="16" fill="url(#goldGlow)"/>
+  <rect width="1120" height="540" fill="#080A0E"/>
+  <!-- Two branches rejoin at a checked commit. -->
+  <g transform="translate(20 14)" fill="#080A0E" stroke="url(#gold)" stroke-width="3.4">
+    <path d="M6 26 22 10Q28 4 34 10L50 26 34 42Q28 48 22 42Z"/>
+    <circle cx="6" cy="26" r="5"/>
+    <circle cx="50" cy="26" r="5"/>
+    <path d="m20 26 6 6 11-13" fill="none" stroke-linejoin="round"/>
+  </g>
+  <text x="92" y="28" class="label">SELF-LOOP V3.5 · FOUR FIRST-PRINCIPLES QUANTITIES (4Q)</text>
+  <text x="91" y="61" class="headline">Which changes can ship together?</text>
+  <rect x="790" y="23" width="312" height="36" rx="18" fill="#1C1913" stroke="#665332"/>
+  <text x="946" y="46" class="pill" text-anchor="middle">10,743 LOC · 0 Deps · SQLite WAL + Git</text>
+  <path d="M18 81h486" stroke="#434957"/>
+  <path d="M538 81h564" stroke="#AE8746"/>
+  <text x="32" y="106" class="label" style="fill:#F2AD98">TRADITIONAL MULTI-AGENT SWARM / CEREMONY</text>
+  <text x="556" y="106" class="label">SELF-LOOP V3.5 · WARP DETERMINISTIC KERNEL (4Q)</text>
 
-  <!-- Header -->
-  <text x="38" y="38" class="eyebrow">SELF-LOOP V3 · WARP ORACLE KERNEL</text>
-  <text x="38" y="65" class="title">Why Ceremonial Multi-Agent Swarms Stall — and How Behavioral Physics Fixes It</text>
-  <text x="38" y="86" class="sub">Agents never debate prose or self-report "green". Agents propose git commits &amp; executable probes; only the deterministic Kernel mints Receipts.</text>
+  <g transform="translate(0 119)">
+    <use href="#row"/>
+    <g class="icon" transform="translate(32 16)">
+      <path d="M3 1h18v15H10l-6 5v-5H1V1zM8 5l7 7m0-7-7 7"/>
+    </g>
+    <text x="65" y="24" class="pain">Dirty-Worktree Fake Greens &amp; Prose Courtrooms</text>
+    <text x="65" y="47" class="detail">A stale dist/ or a weakened test passes locally.</text>
+    <text x="65" y="66" class="detail">A reviewer can stall the merge without a failing example.</text>
+    <text x="556" y="24" class="quantity">Q1 · Verification Throughput</text>
+    <text x="556" y="47" class="answer">Clean-index kernel receipts enable content-addressed reuse within a session.</text>
+    <text x="556" y="66" class="answer">Lockfile-epoch preflight and O(|F|) red-set checks per prefix save healthy fixes.</text>
+  </g>
 
-  <!-- Badge Pill Top Right -->
-  <rect x="830" y="26" width="256" height="30" rx="15" fill="#131720" stroke="#E5B869" stroke-opacity="0.45" stroke-width="1"/>
-  <circle cx="848" cy="41" r="4.5" fill="#34D399"/>
-  <text x="862" y="45" class="mono-gold">0 Deps · SQLite WAL · Git Plumbing</text>
+  <g transform="translate(0 210)">
+    <use href="#row"/>
+    <g class="icon" transform="translate(32 16)">
+      <circle cx="11" cy="3" r="2.5"/>
+      <circle cx="2" cy="19" r="2.5"/>
+      <circle cx="11" cy="19" r="2.5"/>
+      <circle cx="20" cy="19" r="2.5"/>
+      <path d="M11 6v10M2 16v-6h18v6"/>
+    </g>
+    <text x="65" y="24" class="pain">Blind Per-Ticket Fan-Out &amp; Context Bloat</text>
+    <text x="65" y="47" class="detail">25 symptoms start 25 loops. Agents read entire Markdown</text>
+    <text x="65" y="66" class="detail">files and still miss callers hidden behind hooks.*</text>
+    <text x="556" y="24" class="quantity">Q2 · Intent Channel Bitrate</text>
+    <text x="556" y="47" class="answer">A 1-bit owner A/B choice resolves intent. sourceSha256 guards the exact text.</text>
+    <text x="556" y="66" class="answer">@SEAMS maps symbols and hooks. self-loop where answers in &lt;150 tokens.</text>
+  </g>
 
-  <!-- ==================== LEFT PANEL: LEGACY SWARM ==================== -->
-  <rect x="34" y="108" width="486" height="402" rx="12" fill="#0F131A" stroke="#3B2328" stroke-width="1.2"/>
-  <rect x="34" y="108" width="486" height="40" rx="12" fill="url(#redFill)"/>
-  <circle cx="56" cy="128" r="5" fill="#F87171"/>
-  <text x="72" y="132" class="panel-head-bad">TRADITIONAL MULTI-AGENT SWARM / CEREMONY</text>
+  <g transform="translate(0 301)">
+    <use href="#row"/>
+    <g class="icon" transform="translate(32 16)">
+      <circle cx="11" cy="11" r="10"/>
+      <path d="M11 5v7l5 3"/>
+    </g>
+    <text x="65" y="24" class="pain">20-Min Serial Bisects &amp; Lockfile-Drift Aborts</text>
+    <text x="65" y="47" class="detail">A serial chain reruns the suite on every prefix. An esbuild</text>
+    <text x="65" y="66" class="detail">lockfile bump can return UNKNOWN and stall every commit.</text>
+    <text x="556" y="24" class="quantity">Q3 · Contract Graph Width</text>
+    <text x="556" y="47" class="answer">Use contract freeze to pin exports to a commit. Providers and consumers build</text>
+    <text x="556" y="66" class="answer">in parallel waves. On each change, admit rechecks affected export seams.</text>
+  </g>
 
-  <!-- Left Step 1 -->
-  <rect x="54" y="164" width="446" height="64" rx="8" fill="#141922" stroke="#2B313E" stroke-width="1"/>
-  <text x="70" y="186" class="card-title">1. Blind Per-Ticket Fan-Out (No Failure Deduplication)</text>
-  <text x="70" y="206" class="card-desc">25 bug reports spawn 25 isolated loops — even when 15 share 3 root causes</text>
-  <text x="70" y="221" class="card-desc">and 4 were already fixed on HEAD. Pays 5x–10x redundant context tokens.</text>
+  <g transform="translate(0 392)">
+    <use href="#row"/>
+    <g class="icon" transform="translate(32 16)">
+      <path d="m0 6 11-5 11 5-11 5zM0 11l11 5 11-5M0 16l11 5 11-5"/>
+    </g>
+    <text x="65" y="24" class="pain">100-Wave Code, Test &amp; Obligation Rot</text>
+    <text x="65" y="47" class="detail">Orphaned ticket probes run forever. Duplicate helpers drift</text>
+    <text x="65" y="66" class="detail">apart and fenced legacy tests block refactors.</text>
+    <text x="556" y="24" class="quantity">Q4 · Full-Lifecycle Cleanliness</text>
+    <text x="556" y="47" class="answer">Use probe_rent to demote zero-rent probes. A later failure reactivates them.</text>
+    <text x="556" y="66" class="answer">Test merges require Kill_new ⊇ Kill_old. WAL space stays O(1) over 20k rounds.</text>
+  </g>
 
-  <!-- Left Step 2 -->
-  <rect x="54" y="240" width="446" height="64" rx="8" fill="#141922" stroke="#2B313E" stroke-width="1"/>
-  <text x="70" y="262" class="card-title">2. Serial Stage Paperwork (Plan -&gt; Actor -&gt; Critic -&gt; Judge)</text>
-  <text x="70" y="282" class="card-desc">Even 1-line deterministic fixes wait on pre-frame sign-off and multi-turn</text>
-  <text x="70" y="297" class="card-desc">prose handoffs. Every role re-reads the repository from scratch.</text>
-
-  <!-- Left Step 3 -->
-  <rect x="54" y="316" width="446" height="64" rx="8" fill="#141922" stroke="#2B313E" stroke-width="1"/>
-  <text x="70" y="338" class="card-title">3. Prose Nitpick Courtrooms &amp; Self-Reported "Green"</text>
-  <text x="70" y="358" class="card-desc">Reviewers block shipping over speculative edge cases or style preferences,</text>
-  <text x="70" y="373" class="card-desc">while builders pass dirty-worktree tests or overfit visible assertions.</text>
-
-  <!-- Left Step 4 -->
-  <rect x="54" y="392" width="446" height="64" rx="8" fill="#141922" stroke="#2B313E" stroke-width="1"/>
-  <text x="70" y="414" class="card-title">4. Wave Barrier &amp; Cross-File Semantic Collisions</text>
-  <text x="70" y="434" class="card-desc">Disjoint files break shared wire/cache invariants; bisecting a broken wave</text>
-  <text x="70" y="449" class="card-desc">stalls all 19 healthy fixes behind 2 incompatible changes.</text>
-
-  <!-- Left Footer Metric -->
-  <rect x="54" y="468" width="446" height="28" rx="6" fill="#1C1418" stroke="#5C2831" stroke-width="1"/>
-  <text x="68" y="486" class="mono-bad">RESULT: ~75+ Calls / 25 Bugs · Prose Drift · Unbounded Loops</text>
-
-  <!-- Center Divider Arrow -->
-  <circle cx="546" cy="309" r="18" fill="#161B24" stroke="#E5B869" stroke-opacity="0.6" stroke-width="1.2"/>
-  <path d="M539 309 H552 M547 304 L553 309 L547 314" stroke="#E5B869" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
-
-  <!-- ==================== RIGHT PANEL: SELF-LOOP V3 ==================== -->
-  <rect x="572" y="108" width="514" height="402" rx="12" fill="#0E131B" stroke="url(#goldBorder)" stroke-width="1.5"/>
-  <rect x="572" y="108" width="514" height="40" rx="12" fill="url(#goldFill)"/>
-  <circle cx="594" cy="128" r="5" fill="#E5B869"/>
-  <text x="610" y="132" class="panel-head-good">SELF-LOOP V3 · WARP DETERMINISTIC ORACLE KERNEL</text>
-
-  <!-- Right Step 1 -->
-  <rect x="592" y="164" width="474" height="64" rx="8" fill="#131A24" stroke="#363024" stroke-width="1"/>
-  <text x="608" y="186" class="card-title-gold">1. Failure Matrix &amp; Collateral Root-Cause Sweep</text>
-  <text x="608" y="206" class="card-desc">Probes run BEFORE builders: already-green claims auto-close as MOOT (0 tokens);</text>
-  <text x="608" y="221" class="card-desc">shared failure signatures cluster into 1 builder and sweep sibling tickets on fix.</text>
-
-  <!-- Right Step 2 -->
-  <rect x="592" y="240" width="474" height="64" rx="8" fill="#131A24" stroke="#363024" stroke-width="1"/>
-  <text x="608" y="262" class="card-title-gold">2. Risk-Priced Routing &amp; 70/30 Holdout Context Packs</text>
-  <text x="608" y="282" class="card-desc">0-LLM formula routes T0 (1-shot, 0 Critic) -&gt; T1 (parallel blind prober) -&gt; T2</text>
-  <text x="608" y="297" class="card-desc">(K-way Arena + subtraction candidate). Holdout probes stay hidden from builders.</text>
-
-  <!-- Right Step 3 -->
-  <rect x="592" y="316" width="474" height="64" rx="8" fill="#131A24" stroke="#363024" stroke-width="1"/>
-  <text x="608" y="338" class="card-title-gold">3. Clean-Index Kernel Receipts &amp; Zero-Prose-Veto</text>
-  <text x="608" y="358" class="card-desc">Kernel runs probes in throwaway Git index trees with content-addressed caching.</text>
-  <text x="608" y="373" class="card-desc">No prose blocker field exists: challenges block ONLY via a failing public probe.</text>
-
-  <!-- Right Step 4 -->
-  <rect x="592" y="392" width="474" height="64" rx="8" fill="#131A24" stroke="#363024" stroke-width="1"/>
-  <text x="608" y="414" class="card-title-gold">4. Transactional Train + O(log N) Prefix Bisect &amp; Arena</text>
-  <text x="608" y="434" class="card-desc">Merge-first multi-commit admission; O(log N) journal bisection evicts culprits</text>
-  <text x="608" y="449" class="card-desc">while promoting all healthy fixes; T2 Arena breaks ties via mutation kill rate.</text>
-
-  <!-- Right Footer Metric -->
-  <rect x="592" y="468" width="474" height="28" rx="6" fill="#0F221D" stroke="#1E5645" stroke-width="1"/>
-  <text x="606" y="486" class="mono-good">MEASURED: 10 Calls / 25 Bugs (-86.7%) · Green-Witness Veto · budget=1 Cap</text>
+  <rect x="18" y="486" width="486" height="38" rx="7" fill="#281C1B"/>
+  <text x="261" y="510" class="result" text-anchor="middle" style="fill:#F6BBAB">RESULT: ~75+ Calls / 25 Bugs · Fake Greens · 20-Min Stalls · Progressive Rot</text>
+  <rect x="538" y="486" width="564" height="38" rx="7" fill="url(#gold)"/>
+  <text x="820" y="510" class="result" text-anchor="middle" style="fill:#17120C;font-size:11.8px">MEASURED: 10 Calls / 25 Bugs (-86.7%) · 0 Prose Vetoes · 231 Fast + 6×20k Soak · 100% Clean</text>
 </svg>

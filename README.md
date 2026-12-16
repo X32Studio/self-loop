@@ -1,6 +1,6 @@
 # Self-Loop v3.5 (Warp Kernel)
 
-**Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering**
+**Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
 [![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
 [![Fast tests](https://img.shields.io/badge/Fast_tests-231-34D399.svg)](./test)
@@ -10,12 +10,14 @@
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
 [![Kernel LOC](https://img.shields.io/badge/kernel-10%2C743%20LOC-0D1117.svg)](./src)
 
-Self-Loop coordinates parallel software changes through executable claims. Agents propose commits and probes. The kernel checks each commit in isolation, records the evidence in SQLite and advances Verified Head when the standing obligations pass.
+**Two agents pass every unit test in separate worktrees.** Merge their commits and the cache writer sends a format the reader can’t read. Now imagine spending 20 minutes bisecting across a lockfile upgrade. Give 25 bug reports to 25 agent loops and they can chase the same three root causes in parallel. After 100 waves, duplicate helpers pile up, context bloats and fossilized tests block refactors.
 
-Run `self-loop status` for a one-line summary of the **Four First-Principles Quantities (4Q)**. Use `self-loop metrics --json` to inspect verification speed, how much owner intent is executable, how many claims can run in parallel and what needs cleanup.
+Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
+
+**Self-Loop v3.5 (Warp Kernel)** is a **10,743-line, zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the 4Q summary or `self-loop metrics` for the breakdown.
 
 <p align="center">
-  <img src="./assets/architecture-hero.svg" alt="Self-Loop v3 (Warp Kernel) vs Traditional Multi-Agent Swarm" width="100%" />
+  <img src="./assets/architecture-hero.svg" alt="Self-Loop v3.5 compares four costs of parallel development with clean verification, focused context, frozen contracts and probe retirement" width="100%" />
 </p>
 
 ---
@@ -35,6 +37,8 @@ npm run benchmark   # Replay the 25-ticket batch
 ./bin/self-loop check --repo . --strict --docs
 ```
 
+In the [scripted 25-ticket replay](./test/e2e-replay-benchmark.test.mjs), 15 reports share three root causes. The kernel skips 4 already-fixed tickets, promotes 19 and isolates 2 incompatible cache changes. The replay used **10 agent calls** (86.7% fewer than the estimated 75-call baseline). The 20-minute stall and 100-wave backlog illustrate the risks. The [lockfile tests](./test/v35-c1-throughput-isolation.test.mjs) and [cleanup tests](./test/v35-c3-lifecycle-cleanliness.test.mjs) exercise the safeguards.
+
 ### 2. Install the CLI and agent skills
 
 ```bash
@@ -44,7 +48,7 @@ curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/main/install.sh
 The installer checks out `main` in `~/.warp-loop` and links `self-loop` and `warp` into `~/.local/bin`. It copies the skill into existing agent environments and marks the `warp` alias for explicit invocation so agents discover one skill. By default it leaves global hook settings unchanged.
 
 <p align="center">
-  <img src="./assets/benchmark-terminal.svg" alt="Self-Loop v3 25-Ticket Benchmark Terminal" width="100%" />
+  <img src="./assets/benchmark-terminal.svg" alt="Self-Loop v3.5.0 test results, 25-ticket replay and four metrics for a fresh checkout" width="100%" />
 </p>
 
 ---
@@ -56,9 +60,9 @@ Run these commands from the repository root. The first four rows use test fixtur
 | Quantity or capability | What to check | Reproduce locally |
 | :--- | :--- | :--- |
 | **1. Verification Throughput** | `verificationThroughput` reports probes per second of probe time, median duration and the share of admissions needing no retest. Promotion reuses evidence for unchanged inputs. | `node --test test/v34-q1-*.test.mjs test/v35-c1-*.test.mjs` |
-| **2. Intent Channel Bitrate** | `intentBitrate` counts live decisions backed by probes or write fences. Conflicting interpretations produce a ranked A/B question for the owner. | `node --test test/v34-q2-*.test.mjs` |
+| **2. Intent Channel Bitrate** | `intentBitrate` counts live decisions backed by probes or write fences. Conflicting interpretations produce a ranked A/B question for the owner. | `node --test test/v34-q2-*.test.mjs test/v35-c2-*.test.mjs` |
 | **3. Contract Graph Width** | `contractGraphWidth` shows peak parallel width, critical path depth and serial bottlenecks. Frozen exports let consumers build alongside providers. | `node --test test/v34-q3-*.test.mjs` |
-| **4. Cleanliness / Full-Lifecycle Anti-Entropy** | `cleanliness` tracks claims linked to decisions or contracts, probe tiers, duplicates, unused exports and obsolete command examples. | `node --test test/v35-c4-*.test.mjs` |
+| **4. Full-Lifecycle Cleanliness** | `cleanliness` tracks claims linked to decisions or contracts, probe tiers, duplicates, unused exports and obsolete command examples. | `node --test test/v35-c3-*.test.mjs test/v35-c4-*.test.mjs` |
 | Context compilation | Inspect the definition, callers and obligations for a symbol. | `./bin/self-loop where compileContextPack --json` |
 | Consolidation | Review cleanup proposals and check that `cleanliness.deadDocCommandCount` is zero. | `./bin/self-loop consolidate --json` |
 | Runtime | **10,743 LOC** across 15 source modules (**10,723 LOC**) and two launchers (20 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
