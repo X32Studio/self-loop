@@ -5,10 +5,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 import { openStore } from '../src/store.mjs';
 
 const CLI = fileURLToPath(new URL('../src/cli.mjs', import.meta.url));
@@ -22,18 +22,7 @@ const WIRE = 'export const send = () => 1;\nexport const ack = true;\n';
 const BREAKING = WIRE.replace('send', 'publish');
 
 function makeRepo(t, files = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-v34-q4-'));
-  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
-  const repo = path.join(dir, 'repo');
-  fs.mkdirSync(repo);
-  for (const [name, body] of Object.entries({ '.gitignore': '.warp/\n', ...files })) fs.writeFileSync(path.join(repo, name), body);
-  const git = (...args) => execFileSync('git', args, { cwd: repo, env, encoding: 'utf8' }).trim();
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 't');
-  git('config', 'user.email', 't@local');
-  git('config', 'commit.gpgsign', 'false');
-  git('add', '-A');
-  git('commit', '-qm', 'init');
+  const { root: dir, repoDir: repo, git, baseSha } = createTempGitRepoFixture(t, { '.gitignore': '.warp/\n', ...files });
   const run = (args, { expect } = {}) => {
     const res = spawnSync(process.execPath, ['--no-warnings', CLI, ...args], { cwd: repo, env, encoding: 'utf8' });
     if (expect !== undefined) assert.equal(res.status, expect, `${args.join(' ')}\n${res.stdout}\n${res.stderr}`);
@@ -55,7 +44,7 @@ function makeRepo(t, files = {}) {
   };
   const metrics = () => cli(['metrics'], { expect: 0 });
   cli(['init'], { expect: 0 });
-  return { dir, repo, git, run, cli, file, build, metrics, stateDir: path.join(repo, '.warp'), baseSha: git('rev-parse', 'HEAD') };
+  return { dir, repo, git, run, cli, file, build, metrics, stateDir: path.join(repo, '.warp'), baseSha };
 }
 
 test('Q4 · wave freezes a contract so three slices build at width 3; admit refuses an unauthorized break before any probe and re-pins for the provider', (t) => {
@@ -307,18 +296,18 @@ test('Q4 · metrics --json measures the three quantities from what the kernel di
 
   // Text: the numbered quantities, and one Physics line under the status lines that were there before.
   const text = run(['metrics'], { expect: 0 }).stdout;
-  assert.match(text, /^=== Self-Loop v3\.5 \(Warp Kernel\) · Four First-Principles Quantities ===$/m);
+  assert.match(text, /^=== Self-Loop v3\.6 \(Warp Kernel\) · Four First-Principles Quantities ===$/m);
   assert.match(text, /^1\. Verification Throughput : \d+ receipt\(s\) \(\d+ pass \| 3 fail \| 0 unknown\).*OCC zero-retest 1\/3 \(33\.3%\)$/m);
   assert.match(text, /^2\. Intent Channel Bitrate  : 2\/2 live decision\(s\) executable \(100\.0%\).*prompt cache 25\.0%$/m);
   assert.match(text, /^3\. Contract Graph Width    : max width \d+ .*1 frozen contract\(s\), coverage 100\.0%/m);
   assert.match(text, /^4\. Cleanliness \(Anti-Rot\)  : score 100\.0% \(3\/3 anchored, \d+ active \/ 0 demoted probe\(s\), 0 dup block\(s\), 0 dead export\(s\)\)$/m);
   const status = run(['status'], { expect: 0 }).stdout.trimEnd().split('\n');
   assert.deepEqual(status.map((line) => line.split(':')[0].trim()),
-    ['=== Self-Loop v3.5 (Warp Kernel) ===', 'Verified Head', 'Candidate Head', 'Claims', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'Physics (4Q)']);
+    ['=== Self-Loop v3.6 (Warp Kernel) ===', 'Verified Head', 'Candidate Head', 'Claims', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'Physics (4Q)']);
   assert.match(status.at(-1), /^Physics \(4Q\)    : verify [\d.]+ probes\/s \(median \d+ms, zero-retest 33\.3%\) \| intent 100\.0% executable \(0 assumed\) \| width \d+ \(1 frozen contract\(s\)\) \| clean 100\.0% \(0 dup, 0 demoted\)$/);
   const snapshot = cli(['status'], { expect: 0 });
   assert.deepEqual([snapshot.verifiedCount, snapshot.totalClaims, snapshot.promptCacheHitRate, snapshot.frontier.verifiedHead], [3, 3, 0.25, promoted.advancedTo]);
-  assert.equal(run(['help'], { expect: 0 }).stdout.split('\n')[0], 'Self-Loop v3.5 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine');
+  assert.equal(run(['help'], { expect: 0 }).stdout.split('\n')[0], 'Self-Loop v3.6 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine');
   for (const cmd of ['contract', 'metrics']) assert.match(run([cmd, '--help'], { expect: 0 }).stdout, new RegExp(`^self-loop ${cmd} `));
   assert.match(run(['metrics', '--frobnicate'], { expect: 2 }).stderr, /Unknown flag for 'metrics': --frobnicate/);
 });

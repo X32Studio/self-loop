@@ -2,15 +2,16 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, execSync, spawn, spawnSync } from 'node:child_process';
+import { exec, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { PROBE_TIERS, cleanGitEnv, sha256 } from './schema.mjs';
+import { PROBE_TIERS, cleanGitEnv, isTestFilePath, sha256 } from './schema.mjs';
 import { measureMutationStrength, verifyConsolidationDominance } from './strength.mjs';
 import { createTwinReplayer, detectTwinDrift, recordTwinInteraction } from './twin.mjs';
 import { openStore } from './store.mjs';
 import { createWorktreePool, createAgentRunner, detectDefaultModelPool, inspectCommitDiff } from './runners.mjs';
 import { runUntilIdle } from './scheduler.mjs';
-import { harvestShortcuts, measureCleanliness, planConsolidation } from './debt.mjs';
+import { compileAuditPack, evaluateEntropyDue, registerAuditFindings } from './audit.mjs';
+import { discoverTestFixtures, evaluateEntropyGate, harvestShortcuts, measureCleanliness, measureDelta, planConsolidation, scanEntropyDebt, scanTree } from './debt.mjs';
 import * as probeMod from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
 import * as trainMod from './train.mjs';
@@ -64,6 +65,16 @@ const PROBE_FLAGS = {
   'pin-sha <sha>': 'Commit the oracle files are restored from', 'pin-paths <f,..>': 'Oracle files restored before the probe runs',
   'tier <t>': 'active (owed at every promote; default, or the tier the probe already has) | demoted | soak (owed only at promote --full-sweep and when its claim lands)',
 };
+const CLEANUP_FLAGS = {
+  'subtract': 'Require a net token reduction outside tests, or in tests for a test-only cut',
+  'retire <path[#sym],..>': 'Retire these paths or declarations and require subtraction',
+  'retires <path[#sym],..>': 'Alias of --retire',
+  'bad <sha>': 'Historical ancestor where a probe must fail before passing on the integrated change',
+  'min-tokens <n>': 'Minimum reduction for subtraction (default 1)',
+  'mutate <f,..>': 'Product files to mutate for test consolidation',
+  'allow-clone': 'Allow an intentional copy of a large code block',
+  'consolidate': 'Test-only consolidation: admit refuses a product edit, and a mutant the standing probes killed that the consolidated ones no longer kill',
+};
 const CLAIM_FLAGS = {
   'id <id>': 'Claim id', 'title "<t>"': 'One-line statement of the behavior', 'scope <f,..>': 'Files/dirs the work is expected in (context cone; not a fence)',
   'write-scope <f,..>': 'Strict allow-list: a change writing outside it is refused at admit',
@@ -73,16 +84,16 @@ const CLAIM_FLAGS = {
   'allow-oracle-update': 'The change may edit pinned oracle files', 'allow-amend': 'Re-open a LANDED / QUARANTINE / RETIRED claim',
   'contracts <C,..>': 'Frozen contracts the work builds against: pinned in its pack, and a provider update re-verifies it at admit',
   'allow-contract-update': 'This claim is the provider: it may change a frozen exported surface, which admit then re-pins',
-  'consolidate': 'Test-only consolidation: admit refuses a product edit, and a mutant the standing probes killed that the consolidated ones no longer kill',
+  ...CLEANUP_FLAGS,
 };
 export const CLI_COMMANDS = [
   { cmd: 'init', usage: 'self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>] [--auto-setup]', summary: 'Initialize .warp store & auto-detect agent CLIs',
     flags: { 'concurrency <k>': 'Default builder concurrency', 'timeout-ms <n>': 'Default probe timeout in .warp/config.json', 'git-refs <glob,..>': 'Default private Git ref patterns (default: refs/tags/*)',
       'auto-setup': 'Write the install the lockfile implies (npm ci | pnpm | yarn) into probe.setup: node_modules is then built per commit, never linked from the host' } },
-  { cmd: 'fix', usage: 'self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--consolidate]', summary: 'Register bug/feature claim + probe in one step',
+  { cmd: 'fix', usage: 'self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]', summary: 'Register bug/feature claim + probe in one step',
     flags: { ...CLAIM_FLAGS, 'probe "<cmd>"': 'Acceptance command: RED before the change, GREEN after', 'holdout-probe "<cmd>"': 'Hidden probe of the same behavior (never shown to builders)',
       'probe-id <id>': 'Probe id (default P-<claim id>)', 'pin-oracle': 'Pin --reads (or --pin-paths) to the verified head', ...PROBE_FLAGS } },
-  { cmd: 'claim', usage: 'self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--consolidate]', summary: 'Register or amend a behavioral claim',
+  { cmd: 'claim', usage: 'self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]', summary: 'Register or amend a behavioral claim',
     flags: { ...CLAIM_FLAGS, 'probes <P,..>': 'Required probe ids' } },
   { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]', summary: 'Register an executable probe',
     flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache its receipts', ...PROBE_FLAGS } },
@@ -99,7 +110,7 @@ export const CLI_COMMANDS = [
     flags: { 'id <C>': 'Contract id (verify: only this one)', 'owns <f,..>': 'Files/dirs whose exported symbols are the contract', 'depends <C,..>': 'Contracts this one builds on',
       'commit <sha>': 'Commit the surface is read from (default: candidate head, else verified head, else HEAD)', 'unfrozen': 'Pin the surface for OCC without refusing a change to it' } },
   { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile',
-    flags: { 'file <plan.json>': '{ "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
+    flags: { ...CLEANUP_FLAGS, 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
     flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly' } },
   { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)',
@@ -120,13 +131,17 @@ export const CLI_COMMANDS = [
     flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Builder commit (default: the HEAD of the worktree `dispatch` created)', 'base <sha>': 'Commit the builder started from', 'tokens <n>': 'Measured tokens',
       'solo': 'The lead wrote this change itself in the orchestrator checkout (recorded as vendor=lead)', 'allow-green-base': 'Admit although every probe was already green on the base (behavior-preserving change)',
       'change-id <id>': 'Change id', 'strategy <s>': 'direct | repair | arena_*', 'reads <f,..>': 'OCC read set', 'vendor <v>': 'Builder vendor', 'model <m>': 'Builder model', 'cache-tokens <n>': 'Cache-hit tokens', 'sweep': 'Sweep every open claim, not only the cluster', 'jobs <n>': 'Parallel probes' } },
-  { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--json]', summary: 'Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head',
+  { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]', summary: 'Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head',
     flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward',
-      'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'full-sweep': 'Also certify demoted and soak probes' } },
+      'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'budget-decision <id>': 'Live owner directive authorizing this growth budget', 'full-sweep': 'Also certify demoted and soak probes' } },
   { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
   { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]', summary: 'Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate', flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs' } },
   { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks', flags: { 'check': 'Exit 1 on drift', 'sync': 'Rewrite the generated blocks' } },
   { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
+  { cmd: 'entropy', usage: 'self-loop entropy [--base <sha>] [--commit <sha>] [--json]', summary: 'Measure token mass, clones and structural debt, or changes since a base',
+    flags: { 'base <sha>': 'Measure a delta from this commit', 'commit <sha>': 'Measure this commit (default working tree)' } },
+  { cmd: 'audit', usage: 'self-loop audit [--since <ref>] [--commit <sha>] [--max-packs <n>] [--file <findings.json>] [--json]', summary: 'Compile read-only audit packs or register data-only cleanup findings',
+    flags: { 'since <ref>': 'Start of the churn interval', 'commit <sha>': 'Snapshot to audit (default verified head or HEAD)', 'max-packs <n>': 'Limit package briefs (default 4)', 'file <findings.json>': 'Register findings against existing visible probes' } },
   { cmd: 'debt', usage: 'self-loop debt [--json]', summary: 'Harvest deliberate shortcut: and lubricate: tags', flags: {} },
   { cmd: 'consolidate', usage: 'self-loop consolidate [--apply] [--min-promotes <n>] [--json]', summary: 'Plan anti-rot consolidation: unanchored claims, zero-rent probes, duplicate blocks, dead exports & stale docs',
     flags: { 'apply': 'Demote the zero-rent probes (reversible: a later red re-activates one; nothing else is changed)', 'min-promotes <n>': 'Green promotions in a row, with no catch and no unique mutant kill, before a probe is zero-rent (default 5)' } },
@@ -155,7 +170,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v3.5 (Warp Kernel)';
+const BANNER = 'Self-Loop v3.6 (Warp Kernel)';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -231,7 +246,7 @@ function ensureGitExclude(repoDir) {
 }
 
 function gitSha(repoDir, ref = 'HEAD') {
-  return execFileSync('git', ['rev-parse', `${ref}^{commit}`], { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8' }).trim();
+  return execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8' }).trim();
 }
 
 function updateGitRef(repoDir, refName, sha) {
@@ -305,10 +320,18 @@ async function runTwin(repoDir, sub, flags) {
     if (!cmd || !fs.existsSync(cassettePath)) throw new Error('twin drift requires an existing --cassette and --live-cmd');
     result = await detectTwinDrift({
       cassettePath,
-      liveRunner: (boundary, request) => JSON.parse(execSync(cmd, {
-        cwd: repoDir, encoding: 'utf8', input: JSON.stringify({ boundary, request }), timeout: 30_000,
-        env: { ...process.env, WARP_TWIN_BOUNDARY: boundary, WARP_TWIN_REQUEST: JSON.stringify(request) },
-      })),
+      liveRunner: async (boundary, request) => {
+        const response = await new Promise((resolve, reject) => {
+          const child = exec(cmd, {
+            cwd: repoDir, encoding: 'utf8', timeout: 30_000,
+            env: { ...process.env, WARP_TWIN_BOUNDARY: boundary, WARP_TWIN_REQUEST: JSON.stringify(request) },
+          }, (error, stdout) => error ? reject(error) : resolve(stdout));
+          // Environment-only adapters can finish before reading stdin. Still require a successful exit and JSON.
+          child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
+          child.stdin.end(JSON.stringify({ boundary, request }));
+        });
+        return JSON.parse(response);
+      },
     });
   } else throw new Error('Expected twin record, replay or drift');
   console.log(JSON.stringify(result, null, 2));
@@ -316,6 +339,34 @@ async function runTwin(repoDir, sub, flags) {
 }
 
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
+
+function positiveInteger(raw, name) {
+  if (raw === true || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
+    throw new Error('Expected a positive integer for --' + name);
+  }
+  return Number(raw);
+}
+
+function cleanupFields(repoDir, flags, occam = false) {
+  const paths = value => {
+    if (value === true) throw new Error('Expected a path list for --retire or --mutate');
+    return value ? listFlag(value) : [];
+  };
+  const enabled = value => value === true || value === 'true';
+  const retire = [...paths(flags.retire), ...paths(flags.retires)].map(target => target.replace(/:([\w$]+)$/, '#$1'));
+  const subtract = enabled(flags.subtract) || retire.length > 0;
+  const consolidate = enabled(flags.consolidate);
+  if ((occam || /^OCCAM[-_]/i.test(String(flags.id).trim())) && !subtract && !consolidate) {
+    throw new Error('OCCAM claim ' + flags.id + ' requires --subtract, --retire <path[#sym],..> or --consolidate');
+  }
+  const min = flags['min-tokens'];
+  if (flags.bad === true || flags.bad === '') throw new Error('--bad requires a commit');
+  return {
+    subtract, consolidate, retire, mutate: paths(flags.mutate), allowClone: enabled(flags['allow-clone']),
+    minTokens: min == null ? 1 : positiveInteger(min, 'min-tokens'),
+    bad: flags.bad ? gitSha(repoDir, flags.bad) : null,
+  };
+}
 
 function msFlag(flags, name, fallback) {
   if (flags[name] === undefined) return fallback;
@@ -434,8 +485,34 @@ function fourQuantities(store, repoDir) {
   };
 }
 
-// One reading for `metrics`, `status` and `consolidate`. The scan only asks the graph for the exports of src/.
-const cleanlinessInputs = (store, repoDir) => ({ store, repoDir, graph: graphMod.scanModuleGraph(repoDir, ['src']), knownCommands: CLI_COMMANDS.map((c) => c.cmd) });
+// Cleanliness needs just the graph's export names. Keep one working set by blob and
+// extension, so a warm metrics/status call need not parse the entire monorepo again.
+function cleanlinessInputs(store, repoDir) {
+  const stateDir = store.rootDir;
+  const file = path.join(stateDir, 'cache', 'exports-v1.json');
+  const tree = scanTree(repoDir, { stateDir });
+  const sources = [...tree].filter(([, e]) => e.cls === 'src');
+  let cached = new Map();
+  try {
+    const rows = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (rows.every(([, names]) => names === null || Array.isArray(names))) cached = new Map(rows);
+  } catch { /* cold or corrupt */ }
+  const missing = sources.filter(([, e]) => !cached.has(e.blob)).map(([name]) => name);
+  if (missing.length) {
+    const graph = cached.size ? graphMod.scanModuleGraph(repoDir, missing) : graphMod.scanModuleGraph(repoDir);
+    for (const name of missing) cached.set(tree.get(name).blob, graph.nodes.get(name)?.exports ?? null);
+  }
+  const current = new Map(sources.map(([, e]) => [e.blob, cached.get(e.blob)]));
+  if (missing.length || current.size !== cached.size) {
+    const tmp = file + '.' + process.pid + '.tmp';
+    try {
+      fs.writeFileSync(tmp, JSON.stringify([...current]));
+      fs.renameSync(tmp, file);
+    } catch { fs.rmSync(tmp, { force: true }); }
+  }
+  const nodes = new Map(sources.map(([name, e]) => [name, { exports: current.get(e.blob) }]));
+  return { store, repoDir, stateDir, graph: { nodes }, knownCommands: CLI_COMMANDS.map(c => c.cmd) };
+}
 
 const percent = (r) => `${(r * 100).toFixed(1)}%`;
 function renderFourQuantities({ verificationThroughput: v, intentBitrate: i, contractGraphWidth: w, cleanliness: c }) {
@@ -578,13 +655,14 @@ async function watch(flags) {
 }
 
 function writeManifest(file, claim, probes, stateDir) {
-  const visibleProbes = probes.filter(p => !p.holdout);
-  const visibleClaim = { id: claim.id, requiredProbeIds: visibleProbes.map(p => p.id) };
-  if (typeof packMod.writeSelfcheckManifest === 'function' && path.basename(file) === manifestName) {
-    packMod.writeSelfcheckManifest(path.dirname(file), { claim: visibleClaim, visibleProbes, stateDir });
-  } else {
-    fs.writeFileSync(file, JSON.stringify({ claim: visibleClaim, visibleProbes, stateDir }, null, 2) + '\n');
+  const visibleProbes = probes.filter(p => !p.holdout && !p.flaky);
+  if (!claim.consolidate && path.basename(file) === manifestName) {
+    packMod.writeSelfcheckManifest(path.dirname(file), { claim, visibleProbes, stateDir });
+    return;
   }
+  const { id, subtract, consolidate, retire, bad, minTokens, mutate, allowClone } = claim;
+  const visibleClaim = { id, subtract, consolidate, retire, bad, minTokens, mutate, allowClone, requiredProbeIds: visibleProbes.map(p => p.id) };
+  fs.writeFileSync(file, JSON.stringify({ v: 1, kind: 'warp-selfcheck', claimId: id, claim: visibleClaim, visibleProbes, stateDir }, null, 2) + '\n');
 }
 
 function snapshotWorktree(repoDir, tmp, excluded) {
@@ -603,45 +681,38 @@ function snapshotWorktree(repoDir, tmp, excluded) {
     'commit-tree', tree, '-p', parent, '-m', 'Self-check snapshot'], indexEnv).trim();
 }
 
+const entropyLine = d => 'ENTROPY: ' + d.nonTest + ' non-test tokens | ' + d.test.mass + ' test | ' + d.total + ' total';
+const alarmLines = alarms => alarms.map(a => '  ATTENTION: ' + a.detail);
+const nonTestWrites = files => files.filter(file => !isTestFilePath(file));
+
 async function selfcheck(repoDir, stateDir, flags) {
   const file = path.resolve(repoDir, flags.manifest ?? manifestName);
   const id = flags.claim;
   if (!id) throw new Error('selfcheck requires --claim');
-  let probes;
-  if (flags.manifest || fs.existsSync(file)) {
-    const doc = JSON.parse(fs.readFileSync(file, 'utf8'));
-    if ((doc.claim?.id ?? doc.claimId ?? doc.claim) !== id) throw new Error('Self-check manifest claim mismatch');
-    probes = doc.visibleProbes ?? doc.probes;
-  } else {
-    const source = openStore(stateDir);
-    try {
-      const claim = source.getClaim(id);
-      if (!claim) throw new Error('Unknown claim: ' + id);
-      probes = claim.requiredProbeIds.map(pid => source.getProbe(pid));
-      if (probes.includes(null)) throw new Error('Incomplete probe set for ' + id);
-    } finally {
-      source.close();
-    }
-  }
+  const doc = flags.manifest || fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : null;
+  if (doc && (doc.claim?.id ?? doc.claimId ?? doc.claim) !== id) throw new Error('Self-check manifest claim mismatch');
+  const home = doc?.stateDir ?? stateDir;
+  let claimMeta = doc?.claim;
+  let probes = doc?.visibleProbes ?? doc?.probes;
 
-  // Uncommitted code and builder-provided manifests never populate the kernel cache.
+  // Preview receipts belong only to this scratch store.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-selfcheck-'));
   const store = openStore(tmp);
   try {
-    // The kernel's state: this checkout's own, or the one named by the manifest `dispatch` wrote.
-    let home = stateDir;
-    try { home = JSON.parse(fs.readFileSync(file, 'utf8')).stateDir ?? stateDir; } catch { /* no manifest */ }
     const profile = loadConfig(home).probe;
     if (profile) {
       // Same setups, same content-addressed cache: a setup is keyed by commit content, not by who asks.
       fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ probe: { ...profile, cacheDir: path.resolve(home, profile.cacheDir ?? 'cache/setup') } }));
     }
     const commitSha = snapshotWorktree(repoDir, tmp, [tmp, stateDir, file, path.join(repoDir, '.warp'), path.join(repoDir, manifestName)]);
+    const baseSha = commitSha + '^1';
+    const writes = git(repoDir, ['diff', '--name-only', '--no-renames', '-z', baseSha, commitSha]).split('\0').filter(Boolean);
     if (fs.existsSync(path.join(home, 'warp.sqlite'))) {
       const kernel = openStore(home);
       try {
-        const writes = git(repoDir, ['diff', '--name-only', '--no-renames', '-z', `${commitSha}^1`, commitSha]).split('\0').filter(Boolean);
-        const fenced = intentMod.checkWriteFences(kernel, kernel.getClaim(id), writes);
+        claimMeta = kernel.getClaim(id) ?? claimMeta;
+        if (!doc && claimMeta) probes = claimMeta.requiredProbeIds.map(pid => kernel.getProbe(pid));
+        const fenced = intentMod.checkWriteFences(kernel, claimMeta, writes);
         if (fenced.length) {
           console.log(flags.json ? JSON.stringify({ commitSha, passed: false, outcome: 'FENCE', violations: fenced }, null, 2)
             : ['SELFCHECK ' + id + ' FENCE', ...fenced.map(intentMod.describeFenceViolation)].join('\n'));
@@ -651,14 +722,30 @@ async function selfcheck(repoDir, stateDir, flags) {
         kernel.close();
       }
     }
+    if (!doc && !claimMeta) throw new Error('Unknown claim: ' + id);
+    if (!probes || probes.includes(null)) throw new Error('Incomplete probe set for ' + id);
+    const modifiedSourceFiles = claimMeta?.consolidate ? nonTestWrites(writes) : [];
+    if (modifiedSourceFiles.length) {
+      const outcome = 'source-modified-in-test-consolidation';
+      console.log(flags.json ? JSON.stringify({ commitSha, passed: false, outcome, modifiedSourceFiles }, null, 2)
+        : 'SELFCHECK ' + id + ' ' + outcome.toUpperCase() + ': ' + modifiedSourceFiles.join(', '));
+      return 1;
+    }
+    const gate = evaluateEntropyGate(repoDir, { baseSha, headSha: commitSha, claim: claimMeta, stateDir: home });
+    const { alarms, delta, violations } = gate;
+    if (!gate.ok) {
+      console.log(flags.json ? JSON.stringify({ commitSha, passed: false, outcome: gate.reason, violations, alarms, delta }, null, 2)
+        : ['SELFCHECK ' + id + ' ' + gate.reason.toUpperCase(), gate.detail, ...alarmLines(alarms)].join('\n'));
+      return 1;
+    }
     const requiredProbeIds = probes.filter(p => p && !p.holdout).map(p => store.putProbe(p).id);
     const res = await probeMod.evaluateClaimProbes({
       store, repoDir, commitSha, claim: { id, requiredProbeIds }, includeHoldout: false, jobs: flags.jobs,
     });
     // The scratch store is removed below. Return useful previews, never dangling paths.
     for (const r of res.receipts) r.witnessPath = null;
-    console.log(flags.json ? JSON.stringify({ commitSha, ...res }, null, 2)
-      : ['SELFCHECK ' + id + ' ' + res.outcome, ...res.receipts.filter(r => !r.passed).map(r => r.stderrPreview)].join('\n'));
+    console.log(flags.json ? JSON.stringify({ commitSha, ...res, alarms, delta }, null, 2)
+      : ['SELFCHECK ' + id + ' ' + res.outcome, ...res.receipts.filter(r => !r.passed).map(r => r.stderrPreview), ...alarmLines(alarms)].join('\n'));
     return res.passed ? 0 : 1;
   } finally {
     store.close();
@@ -743,10 +830,10 @@ function trunkSince(store, repoDir, base, tip) {
   return writes.length ? [{ writes }] : [];
 }
 
-async function admitChange(store, repoDir, change, verifyRebasedFn, onAdmitTx) {
+async function admitChange(store, repoDir, change, verifyRebasedFn, onAdmitTx, entropyGateFn) {
   const tip = store.getFrontier().candidateHead;
   return admitTracked({
-    store, repoDir, change, verifyRebasedFn,
+    store, repoDir, change, verifyRebasedFn, entropyGateFn,
     trunkChanges: trunkSince(store, repoDir, change.baseCommit, tip),
     alwaysVerifyMerge: true, recordJournal: true,
     onAdmitTx,
@@ -786,6 +873,34 @@ function recordPromotionRent(store, tipEval, promotedEval) {
       if (r.verdict === 'PASS' && observed.get(probeId)?.verdict !== 'FAIL') store.recordProbeRent({ probeId, promotedGreen: true });
     }
   });
+}
+
+// Both CLI paths settle exactly one row inside the train's frontier transaction.
+// The train's compatibility counters omit data and generated files. Price all classes
+// from the actual surviving range, even after bisection changes the tip.
+function recordPromotionEntropy(store, repoDir, { baseSha, headSha }, decisionId) {
+  if (!baseSha || baseSha === headSha) return null;
+  const delta = measureDelta(repoDir, { baseSha, headSha, stateDir: store.rootDir });
+  const { src, doc, data, generated } = delta.stock.base;
+  store.recordWaveEntropy({
+    baseSha, headSha, baseNonTestTokens: src + doc + data + generated,
+    netNonTestTokens: delta.nonTest, netTestTokens: delta.test.mass, regexDelta: delta.regexes,
+    dualTrackFiles: delta.files.filter(f => f.mass > 0 && f.cls !== 'test').map(f => f.file),
+    decisionId,
+  });
+  return delta;
+}
+
+function entropyDueFor(store, repoDir, stock) {
+  const history = store.getWaveEntropyHistory();
+  const latest = history.at(-1);
+  if (!stock && latest?.netTestTokens > 0 && latest.headSha === store.getFrontier().verifiedHead) {
+    stock = { test: 0, src: 0 };
+    for (const { cls, rec } of scanTree(repoDir, { commitSha: latest.headSha, stateDir: store.rootDir }).values()) {
+      if (cls === 'test' || cls === 'src') stock[cls] += rec.mass;
+    }
+  }
+  return evaluateEntropyDue({ store, history, testToSrcRatio: stock?.src ? stock.test / stock.src : 0 });
 }
 
 async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(repoDir, '.warp')) {
@@ -857,11 +972,15 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   }
 
   let result;
+  let delta;
+  const recordWaveEntropy = wave => {
+    delta = recordPromotionEntropy(store, repoDir, wave, flags['budget-decision']);
+  };
   let promotedEval = tipEval; // the certification of the tree that ends up promoted
   if (pendingChanges.length) {
     if (store.getFrontier().candidateHead !== candidateHead) throw new Error('Candidate changed during promotion');
     result = await trainMod.advanceVerifiedTrain({
-      store, repoDir, pendingChanges, isolationMode: 'bisect', syncCandidate: true,
+      store: { ...store, recordWaveEntropy }, repoDir, pendingChanges, isolationMode: 'bisect', syncCandidate: true,
       // The train is handed the whole certification, so it knows which claims the tip was red on
       // and searches the prefixes for those alone (`ctx.onlyClaimIds` is non-enumerable: read by name).
       batchVerifierFn: async (batch, sha, ctx = {}) => {
@@ -881,6 +1000,7 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     if (tipEval.passed) {
       store.tx(() => {
         if (store.getFrontier().candidateHead !== candidateHead) throw new Error('Candidate changed during promotion');
+        recordWaveEntropy({ baseSha: verifiedHead, headSha: tip });
         store.setVerifiedHead(tip, verifiedHead);
       });
       result.advancedTo = tip;
@@ -906,6 +1026,11 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   }
   result.regressedDecisions = tipEval.failedClaimIds.filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
   result.attention = unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`);
+  if (delta && result.advancedTo !== verifiedHead) {
+    const audit = entropyDueFor(store, repoDir, delta.stock.head);
+    result.entropy = { delta, audit };
+    if (audit.due) result.attention.push('entropy audit due (' + audit.triggers.join(', ') + '). Run self-loop audit --json');
+  }
   result.tipFailures = tipFailures;
   result.certificationStats = session.stats;
   const status = result.advancedTo ? 'PROMOTED ' + result.advancedTo : 'PROMOTION REFUSED';
@@ -1029,11 +1154,49 @@ export async function runCli(argv = process.argv.slice(2)) {
     return ok ? 0 : 1;
   }
 
+  if (cmd === 'entropy') {
+    const commitSha = flags.commit ? gitSha(repoDir, flags.commit) : null;
+    if (flags.base) {
+      const delta = measureDelta(repoDir, { baseSha: gitSha(repoDir, flags.base), headSha: commitSha, stateDir });
+      console.log(flags.json ? JSON.stringify(delta, null, 2) : entropyLine(delta));
+    } else {
+      const report = scanEntropyDebt(repoDir, { commitSha, stateDir });
+      const { totals, cloneGroups, wrappers, unusedExports } = report;
+      console.log(flags.json ? JSON.stringify(report, null, 2)
+        : 'ENTROPY: ' + totals.total.mass + ' tokens (' + totals.src.mass + ' source, ' + totals.test.mass + ' test) | '
+          + cloneGroups.length + ' clone groups | ' + wrappers.length + ' wrappers | ' + unusedExports.length + ' unused exports');
+    }
+    return 0;
+  }
+  if (cmd === 'audit' && flags.file === undefined) {
+    const source = fs.existsSync(path.join(stateDir, 'warp.sqlite')) ? openStore(stateDir) : null;
+    try {
+      const commitSha = flags.commit ?? source?.getFrontier().verifiedHead ?? 'HEAD';
+      const maxPacks = positiveInteger(flags['max-packs'] ?? 4, 'max-packs');
+      const pack = compileAuditPack({ store: source, repoDir, commitSha, sinceSha: flags.since, maxPacks });
+      console.log(JSON.stringify(pack, null, 2));
+      return 0;
+    } finally { source?.close(); }
+  }
   ensureGitExclude(repoDir);
   const store = openStore(stateDir);
   const cfg = loadConfig(stateDir);
 
   try {
+    if (cmd === 'audit') {
+      if (flags.commit || flags.since || flags['max-packs']) throw new Error('--file takes a pinned plan and cannot override its range');
+      let claims;
+      try {
+        const plan = JSON.parse(fs.readFileSync(path.resolve(flags.file), 'utf8'));
+        claims = registerAuditFindings(store, repoDir, plan);
+      } catch (error) {
+        if (flags.json) console.log(JSON.stringify({ ok: false, error: error.message }));
+        else console.error('AUDIT REFUSED: ' + error.message);
+        return 1;
+      }
+      console.log(flags.json ? JSON.stringify({ claims }, null, 2) : 'Registered audit claims: ' + claims.map(c => c.id).join(', '));
+      return 0;
+    }
     if (cmd === 'init') {
       const cfgPath = path.join(stateDir, 'config.json');
       const models = cfg.models ?? detectDefaultModelPool();
@@ -1190,7 +1353,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         allowOracleUpdate: Boolean(flags['allow-oracle-update']),
         contracts: claimContracts(store, flags),
         allowContractUpdate: Boolean(flags['allow-contract-update']),
-        consolidate: Boolean(flags.consolidate),
+        ...cleanupFields(repoDir, flags),
       }, { allowAmend: Boolean(flags['allow-amend']) });
       console.log(flags.json ? JSON.stringify(c, null, 2) : `Registered Claim ${c.id}`);
       return 0;
@@ -1261,7 +1424,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           allowOracleUpdate: Boolean(flags['allow-oracle-update']),
           contracts,
           allowContractUpdate: Boolean(flags['allow-contract-update']),
-          consolidate: Boolean(flags.consolidate),
+          ...cleanupFields(repoDir, flags),
         }, { allowAmend });
       });
       console.log(flags.json ? JSON.stringify({ claim: c, requiredProbeIds }, null, 2) : `Registered Claim ${c.id} with probe(s) ${requiredProbeIds.join(', ')}`);
@@ -1317,7 +1480,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       }
       // The compiler reads the page and the tree to read from `options`, beside the seam map.
       const packOptions = { preferWorktree: Boolean(flags.worktree), decisionPage: flags.page ? Number(flags.page) : 0 };
-      const seamLines = seamLinesFor(repoDir, claim, flags.worktree ? null : baseSha);
+      const commitSha = flags.worktree ? null : baseSha;
       const pack = packMod.compileContextPack({
         store,
         repoDir,
@@ -1325,7 +1488,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         role: flags.role ?? 'builder',
         tokenBudget: flags.budget ? Number(flags.budget) : 3000,
         baseSha,
-        options: { ...packOptions, seamLines },
+        options: { ...packOptions, seamLines: seamLinesFor(repoDir, claim, commitSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha, stateDir }) },
       });
       if (flags.manifest) writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes, stateDir);
       console.log(flags.json ? JSON.stringify(pack, null, 2) : `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
@@ -1334,9 +1497,17 @@ export async function runCli(argv = process.argv.slice(2)) {
 
     if (cmd === 'wave') {
       const plan = JSON.parse(fs.readFileSync(path.resolve(String(flags.file)), 'utf8'));
+      const kebab = (key) => key.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
+      const argv = (entry) => Object.entries(entry).flatMap(([key, value]) => (value === false || value === undefined || value === null || (Array.isArray(value) && !value.length) ? []
+        : value === true ? ['--' + kebab(key)] : ['--' + kebab(key), Array.isArray(value) ? value.join(',') : String(value)]));
+      const defaults = Object.fromEntries(Object.keys(CLEANUP_FLAGS).map(flagName).filter(k => k in flags).map(k => [k, flags[k]]));
       const rawClaims = plan.claims ?? plan.steps ?? [];
       const claims = rawClaims.map((c) => {
         const copy = { ...c };
+        for (const [key, value] of Object.entries(defaults)) {
+          if (!Object.keys(c).some(k => kebab(k) === key)) copy[key] = value;
+        }
+        cleanupFields(repoDir, parseArgs(argv(copy)).flags, plan.mode === 'occam');
         if (copy.dependsOn !== undefined && copy.after === undefined) copy.after = copy.dependsOn;
         delete copy.dependsOn;
         return copy;
@@ -1361,9 +1532,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           text: `Wave write fence: do not write ${Array.isArray(plan.denyWrites) ? plan.denyWrites.join(', ') : plan.denyWrites}`,
         });
       }
-      const kebab = (key) => key.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
-      const argv = (entry) => Object.entries(entry).flatMap(([key, value]) => (value === false || value === undefined || value === null || (Array.isArray(value) && !value.length) ? []
-        : value === true ? ['--' + kebab(key)] : ['--' + kebab(key), Array.isArray(value) ? value.join(',') : String(value)]));
       if (plan.probe) fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ ...cfg, probe: { ...cfg.probe, ...plan.probe } }, null, 2) + '\n');
       const say = console.log;
       console.log = () => {};
@@ -1417,11 +1585,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       }
       const front = store.getFrontier();
       const baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
-      const green = role === 'builder' && (await probeMod.evaluateClaimProbes({ store, repoDir, commitSha: baseSha, claim, includeHoldout: false })).verdict === 'PASS';
+      const green = role === 'builder' && !clusterMod.isCleanupClaim(claim) && (await probeMod.evaluateClaimProbes({ store, repoDir, commitSha: baseSha, claim, includeHoldout: false })).verdict === 'PASS';
       const wt = workPool.acquire(claim.id, baseSha);
       const pack = packMod.compileContextPack({
         store, repoDir, claim, role, baseSha, tokenBudget: flags.budget ? Number(flags.budget) : 3000,
-        options: { seamLines: seamLinesFor(repoDir, claim, baseSha) },
+        options: { seamLines: seamLinesFor(repoDir, claim, baseSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha: baseSha, stateDir }) },
       });
       const packFile = ticketFile(stateDir, claim.id).replace(/\.json$/, `.${role}.md`);
       fs.mkdirSync(path.dirname(packFile), { recursive: true });
@@ -1494,9 +1662,12 @@ export async function runCli(argv = process.argv.slice(2)) {
         return 1;
       }
       const front = store.getFrontier();
+      let gate;
+      const entropyFields = () => gate ? { entropy: gate.delta, alarms: gate.alarms } : {};
+      const entropyLines = () => gate ? [entropyLine(gate.delta), ...alarmLines(gate.alarms)] : [];
       const refuse = (reason, detail, code = 1) => {
-        if (flags.json) console.log(JSON.stringify({ admitted: false, reason, ...detail }, null, 2));
-        else console.error(`ADMIT REFUSED (${reason}): ${detail.hint}`);
+        if (flags.json) console.log(JSON.stringify({ admitted: false, reason, ...detail, ...entropyFields() }, null, 2));
+        else console.error(['ADMIT REFUSED (' + reason + '): ' + detail.hint, ...entropyLines()].join('\n'));
         return code;
       };
       // Without --commit the change is whatever the dispatched builder left in its worktree.
@@ -1581,13 +1752,25 @@ export async function runCli(argv = process.argv.slice(2)) {
       };
       if (claim.consolidate) {
         // Certain from the diff alone, so it is said before any probe or mutant runs.
-        const modifiedSourceFiles = diff.writes.filter((file) => file.startsWith('src/'));
+        const modifiedSourceFiles = nonTestWrites(diff.writes);
         if (modifiedSourceFiles.length) return refuseConsolidation({ reason: 'source-modified-in-test-consolidation', modifiedSourceFiles });
       }
+      const refuseEntropy = ({ reason, detail, violations = [] }) => {
+        const hint = detail || violations.map(v => v.detail).join('\n') || reason;
+        const free = reason === 'pending-retirement' || reason === 'subtraction-vacuous';
+        const state = free ? 'ARMED' : claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE';
+        const updated = store.transitionClaim(claim.id, state, { lastFailureSummary: hint, lastWitnessPath: null },
+          { spendBudget: !free, cause: reason });
+        return refuse(reason, { violations, hint, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining });
+      };
+      // Keep the integrated verdict for reporting if the candidate moves under the builder.
+      const observeGate = (repo, options) => (gate = evaluateEntropyGate(repo, options));
+      observeGate(repoDir, { baseSha, headSha, claim, stateDir });
+      if (!gate.ok) return refuseEntropy(gate);
       const ev = await verify(headSha);
       if (!ev.passed) {
         const updated = rejectClaim(store, claim, 'probe-red', ev);
-        const out = { admitted: false, outcome: ev.verdict ?? ev.outcome, state: updated.state, overfitDetected: ev.overfitDetected, repairBudgetRemaining: updated.repairBudgetRemaining };
+        const out = { ...entropyFields(), admitted: false, outcome: ev.verdict ?? ev.outcome, state: updated.state, overfitDetected: ev.overfitDetected, repairBudgetRemaining: updated.repairBudgetRemaining };
         console.log(flags.json ? JSON.stringify(out, null, 2) : `ADMIT REFUSED (${updated.state}): probes failed on ${headSha.slice(0, 10)}`);
         return 1;
       }
@@ -1597,7 +1780,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       // nothing any probe reads was changed. Uncertain: green before and after with different
       // evidence (a new test added with its code, a refactor) is said, not refused.
       let greenBase = false;
-      if (!flags['allow-green-base'] && headSha !== baseSha) {
+      if (!gate.subtraction.active && !flags['allow-green-base'] && headSha !== baseSha) {
         const before = await verify(baseSha);
         const keys = (res) => res.receipts.map((r) => r.evidenceKey).sort().join();
         greenBase = before.verdict === 'PASS';
@@ -1619,7 +1802,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         ]);
         const beforeProbes = [...standingIds].map((id) => store.getProbe(id)).filter(live);
         const afterProbes = [...beforeProbes, ...claim.requiredProbeIds.filter((id) => !standingIds.has(id)).map((id) => store.getProbe(id)).filter((probe) => probe && !probe.flaky)];
-        const dom = await verifyConsolidationDominance({ repoDir, baseSha, commitSha: headSha, beforeProbes, afterProbes, allowSourceEdits: false });
+        const dom = await verifyConsolidationDominance({ repoDir, baseSha, commitSha: headSha, beforeProbes, afterProbes, targetFiles: claim.mutate?.length ? claim.mutate : null, allowSourceEdits: false });
         if (!dom.ok) return refuseConsolidation(dom);
         consolidation = { dominated: true, totalMutants: dom.totalMutants, beforeKills: dom.beforeKills.length, afterKills: dom.afterKills.length, gainedKills: dom.gainedKills.length, zeroRentProbeIds: dom.zeroRentProbeIds };
       }
@@ -1687,12 +1870,13 @@ export async function runCli(argv = process.argv.slice(2)) {
         return rebased.passed && (commitSha === headSha || await verifySeams(commitSha));
       }, () => {
         store.transitionClaim(claim.id, 'PROVEN');
-      });
+      }, observeGate);
       if (!adm.admitted) {
+        if (!gate.ok || ['pending-retirement', 'subtraction-vacuous', 'missed-witness', 'witness-drift'].includes(adm.reason)) return refuseEntropy(adm);
         if (adm.reason === 'contract-drift') return refuseDrift(adm);
         if (brokenSeam) return refuseSeam();
         const updated = rejectClaim(store, claim, adm.reason, rebased);
-        console.log(flags.json ? JSON.stringify({ ...adm, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining }, null, 2) : `ADMIT CONFLICT (${adm.reason}) -> ${updated.state}`);
+        console.log(flags.json ? JSON.stringify({ ...adm, ...entropyFields(), state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining }, null, 2) : `ADMIT CONFLICT (${adm.reason}) -> ${updated.state}`);
         return 1;
       }
 
@@ -1737,11 +1921,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       else if (onLeadHead && store.listClaims({ states: UNFINISHED }).length >= 2) attention.push('written in the orchestrator checkout with other claims in flight (ledger: vendor=lead); hand work out with self-loop dispatch');
       const dirty = leadEdits(store, repoDir);
       if (dirty.length) attention.push(`orchestrator checkout has ${dirty.length} uncommitted tracked edit(s): ${dirty.slice(0, 5).join(', ')}`);
-      if (consolidation && consolidation.totalMutants === 0) attention.push('consolidation: no mutant could be made under src/*.mjs, so dominance over the standing probes is unmeasured');
-      const out = { admitted: true, changeId: change.id, newCandidateHead: adm.newCandidateHead, zeroRetest: adm.zeroRetest, collateralSaved: sweep.satisfiedClaimIds,
+      if (consolidation && consolidation.totalMutants === 0) attention.push('consolidation: no mutant could be made for the selected product files, so dominance over the standing probes is unmeasured');
+      const out = { ...entropyFields(), admitted: true, changeId: change.id, newCandidateHead: adm.newCandidateHead, zeroRetest: adm.zeroRetest, collateralSaved: sweep.satisfiedClaimIds,
         clusterRefuted: clusterRefuted.map((c) => c.id), ...(consolidation ? { consolidation } : {}), ...(seamChecked.length ? { seamChecked } : {}), attention };
       console.log(flags.json ? JSON.stringify(out, null, 2) : [`ADMITTED ${claim.id} -> Candidate ${adm.newCandidateHead.slice(0, 10)} (zeroRetest=${adm.zeroRetest}, collateralSaved=${sweep.canceledCount})`,
-        ...out.clusterRefuted.map((id) => `  NOT FIXED BY THIS CHANGE (left the cluster, dispatch it): ${id}`), ...attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
+        ...entropyLines(), ...out.clusterRefuted.map((id) => `  NOT FIXED BY THIS CHANGE (left the cluster, dispatch it): ${id}`), ...attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
       return 0;
     }
 
@@ -1782,7 +1966,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const workPool = createWorktreePool(repoDir, path.join(stateDir, 'worktrees'));
       const runner = createAgentRunner(cfg);
       const report = await runUntilIdle({
-        store,
+        store: { ...store, recordWaveEntropy: wave => recordPromotionEntropy(store, repoDir, wave) },
         repoDir,
         runner,
         workPool,
@@ -1808,8 +1992,9 @@ export async function runCli(argv = process.argv.slice(2)) {
     }
 
     const snap = store.statusSnapshot();
+    const entropyDue = entropyDueFor(store, repoDir);
     if (flags.json) {
-      console.log(JSON.stringify(snap, null, 2));
+      console.log(JSON.stringify(entropyDue.due ? { ...snap, entropyDue } : snap, null, 2));
     } else {
       const { verificationThroughput: vt, intentBitrate: ib, contractGraphWidth: gw, cleanliness: cl } = fourQuantities(store, repoDir);
       const hasMeasuredTokens = (snap.measuredCalls ?? (snap.totalTokens > 0 ? 1 : 0)) > 0;
@@ -1825,6 +2010,7 @@ export async function runCli(argv = process.argv.slice(2)) {
         `Work Eliminated : ${snap.duplicateWorkSavedCount} redundant tasks canceled (~${snap.estimatedTokensSaved} tokens saved)`,
         `Anti-Nitpick    : ${snap.nitpickNotesIgnored} unbacked prose notes ignored | ${snap.blockingChallengesProven} live repro blocks`,
         `Physics (4Q)    : verify ${vt.probesPerSec} probes/s (median ${vt.medianProbeMs}ms, zero-retest ${percent(vt.occZeroRetestRate)}) | intent ${percent(ib.executableIntentRatio)} executable (${ib.assumedDecisions} assumed) | width ${gw.maxParallelWidth} (${ib.frozenContracts} frozen contract(s)) | clean ${percent(cl.cleanlinessScore)} (${cl.duplicateBlockCount} dup, ${cl.demotedProbes} demoted)`,
+        ...(entropyDue.due ? ['ENTROPY AUDIT   : due (' + entropyDue.triggers.join(', ') + ')'] : []),
         ...(leadEdits(store, repoDir).length ? [`LEAD GUARD      : ${leadEdits(store, repoDir).length} uncommitted tracked edit(s) in the orchestrator checkout while >1 claim is in flight: ${leadEdits(store, repoDir).slice(0, 5).join(', ')}`] : []),
       ].join('\n'));
     }
@@ -1835,5 +2021,10 @@ export async function runCli(argv = process.argv.slice(2)) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  runCli().then((code) => process.exit(code));
+  runCli().then(async (code) => {
+    process.exitCode = code;
+    await Promise.all([process.stdout, process.stderr].filter(stream => stream.writableLength)
+      .map(stream => new Promise(resolve => stream.write('', resolve))));
+    process.exit(code);
+  });
 }

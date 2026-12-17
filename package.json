@@ -1,12 +1,12 @@
 {
   "name": "self-loop",
-  "version": "3.5.0",
+  "version": "3.6.0",
   "license": "MIT",
   "repository": {
     "type": "git",
     "url": "https://github.com/X32Studio/self-loop.git"
   },
-  "description": "Self-Loop v3.5 (Warp Kernel): Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering, measuring verification throughput, intent bitrate, contract graph width & full-lifecycle cleanliness",
+  "description": "Self-Loop v3.6 (Warp Kernel): Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering, measuring verification throughput, intent bitrate, contract graph width & full-lifecycle cleanliness with verified subtraction and commit-pinned audits",
   "type": "module",
   "bin": {
     "self-loop": "./bin/self-loop",

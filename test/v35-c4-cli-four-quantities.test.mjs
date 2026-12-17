@@ -448,7 +448,7 @@ test('C4 · metrics [--json] and status report all four quantities, and the four
   assert.deepEqual([three.verificationThroughput.totalReceipts, three.intentBitrate.liveDecisions, three.contractGraphWidth.readyNowIds], [0, 1, ['ANCHORED', 'ORPHAN']]);
 
   const text = run(['metrics'], { expect: 0 }).stdout.trimEnd().split('\n');
-  assert.equal(text[0], '=== Self-Loop v3.5 (Warp Kernel) · Four First-Principles Quantities ===');
+  assert.equal(text[0], '=== Self-Loop v3.6 (Warp Kernel) · Four First-Principles Quantities ===');
   assert.match(text[1], /^1\. Verification Throughput : 0 receipt\(s\) \(0 pass \| 0 fail \| 0 unknown\) /);
   assert.match(text[2], /^2\. Intent Channel Bitrate  : 0\/1 live decision\(s\) executable \(0\.0%\) /);
   assert.match(text[3], /^3\. Contract Graph Width    : max width 2 \| depth 1 /);
@@ -457,13 +457,13 @@ test('C4 · metrics [--json] and status report all four quantities, and the four
 
   const status = run(['status'], { expect: 0 }).stdout.trimEnd().split('\n');
   assert.deepEqual(status.map((line) => line.split(':')[0].trim()),
-    ['=== Self-Loop v3.5 (Warp Kernel) ===', 'Verified Head', 'Candidate Head', 'Claims', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'Physics (4Q)']);
+    ['=== Self-Loop v3.6 (Warp Kernel) ===', 'Verified Head', 'Candidate Head', 'Claims', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'Physics (4Q)']);
   assert.match(status.at(-1), /^Physics \(4Q\) {4}: verify 0 probes\/s \(median 0ms, zero-retest 0\.0%\) \| intent 0\.0% executable \(0 assumed\) \| width 2 \(0 frozen contract\(s\)\) \| clean 82\.5% \(1 dup, 1 demoted\)$/);
   // The machine-readable status is the store's snapshot, as before.
   assert.deepEqual([cli(['status']).totalClaims, cli(['status']).cleanliness], [2, undefined]);
 
   const help = run(['help'], { expect: 0 }).stdout.split('\n');
-  assert.equal(help[0], 'Self-Loop v3.5 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine');
+  assert.equal(help[0], 'Self-Loop v3.6 (Warp Kernel) — Deterministic Oracle & Incremental Behavioral Claim Engine');
   for (const cmd of ['where', 'consolidate', 'metrics']) assert.ok(help.some((line) => line.startsWith(`  self-loop ${cmd} `)), cmd);
   assert.match(run(['metrics', '--help'], { expect: 0 }).stdout, /four first-principles quantities: verification throughput, intent bitrate, contract graph width & cleanliness/);
   assert.match(run(['promote', '--help'], { expect: 0 }).stdout, /--full-sweep\s+Also certify demoted and soak probes/);

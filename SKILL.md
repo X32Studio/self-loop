@@ -1,11 +1,11 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.5 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.6 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3.5 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v3.6 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.5 runtime has 10,743 LOC (10,723 LOC in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 231 fast tests across 23 files and `npm run test:soak` for six steady-state tests at 20,000 rounds each.
+Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.6 runtime has 13,481 LOC (13,461 LOC across 16 source modules in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 337 fast tests across 26 files and `npm run test:soak` for six steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -80,7 +80,7 @@ self-loop probe add --id P-STREAM --cmd 'self-loop watch --max-gap-ms 350 --for-
 self-loop intent add --id D-STREAM --kind invariant --word W-<id> --probes P-STREAM --text "<owner's words>"
 self-loop fix --id WORK-VARA --decisions D-STREAM,D-ZERO-KERNEL --probe "<acceptance cmd>" --scope packages/vara
 ```
-A claim owes the probes of every decision it serves. If a change modifies nothing any probe reads (identical `evidenceKey` on base and head), `admit` refuses it as `vacuous-claim`; if probes were already green on the base for a refactor or a commit adding both test and code, `admit` records it under non-blocking `attention`.
+A claim owes the probes of every decision it serves. For ordinary claims, if a change modifies nothing any probe reads (identical `evidenceKey` on base and head), `admit` refuses it as `vacuous-claim`; if probes were already green on the base for a refactor or a commit adding both test and code, `admit` records it under non-blocking `attention`.
 
 **Register an entire 3–4-slice feature DAG in one call (`self-loop wave --file plan.json`):**
 ```json
@@ -116,7 +116,7 @@ A claim owes the probes of every decision it serves. If a change modifies nothin
 ```bash
 self-loop matrix --json
 ```
-- Claims already green on `HEAD` auto-transition to **`MOOT` (`0` LLM tokens spent)**.
+- The matrix can mark green behavioral claims `MOOT`. Cleanup claims remain actionable even with a green baseline.
 - Claims that fail with the same diagnostic **at the same place in the code** collapse into a **Root-Cause Cluster**: dispatch 1 builder for it (`representativeClaimId`). A cluster is a hypothesis: `admit` lists every sibling the fix did **not** turn green under `clusterRefuted`; dispatch those.
 - Claims under `unknownClaimIds` timed out or could not start. That is the probe environment (Step 1b), not a root cause.
 
@@ -147,12 +147,12 @@ self-loop run --concurrency 6 --target dev
 ```
 
 ## 3. Fast Diagnostics, Mutation Strength & Boundary Twins
-- `self-loop selfcheck --claim <ID>` — Run visible probes and write fences against uncommitted worktree edits via a private Git index.
+- `self-loop selfcheck --claim <ID>` — Preview write fences, structural violations and visible probes on a private Git snapshot. The train still checks historical witnesses and pending retirements.
 - `self-loop watch --max-gap-ms <n> [--for-ms <n>] -- <cmd>` — Kernel-timed liveness: fails when the command's output goes silent longer than the bound.
 - `self-loop strength --claim <ID> [--max-mutants 12]` — Measure changed-cone JS/TS mutation kill rate and zero-rent probes.
 - `self-loop twin <record|replay|drift> --cassette <path> ...` — Record, replay, and drift-check process/HTTP boundary twins.
 - `self-loop check --strict --docs` checks the import layers, cycle ratchet and generated documentation.
-- `self-loop docs --sync` refreshes the generated blocks in `ARCHITECTURE.md` and `SKILL.md`. Verify with `self-loop docs --check`.
+- `self-loop docs --sync` refreshes the generated blocks in `ARCHITECTURE.md`, `README.md` and `SKILL.md`. Verify with `self-loop docs --check`.
 
 ## 4. Four First-Principles Quantities (4Q)
 
@@ -163,18 +163,38 @@ Read `Physics (4Q)` in `self-loop status` for a summary. Inspect `self-loop metr
 3. **Contract Graph Width** (`contractGraphWidth`). Check `serialBottlenecks` for ordering edges a frozen contract could replace.
 4. **Cleanliness / Full-Lifecycle Anti-Entropy** (`cleanliness`). Review unanchored claims, zero-rent probes, duplicate blocks, dead exports and obsolete commands.
 
+### Register and verify cleanup work
+
+Use `--subtract` on `fix` or `claim add` with a real behavioral probe. List removed paths and declarations with `--retire 'src/cache.ts#legacy,src/old.ts'` (`--retires` is an alias). `--min-tokens` defaults to one. Supply `--bad <sha>` for an ancestor where the behavior failed. A regression test may grow as product tokens fall. Use `--consolidate --mutate <files>` to check test-only edits against explicit mutation targets across packages.
+
+For an OCCAM wave, set `"mode": "occam"` and give each claim `subtract: true`, a nonempty `retire` list or `consolidate: true`. The same rule covers `OCCAM-` and `OCCAM_` IDs. Wave entries accept `bad`, `minTokens`, `mutate` and `allowClone`. Reuse the shared test support listed under `@FIXTURES`. A `clone-added` refusal names the copy and its source. Only choose `--allow-clone` when the copies must diverge.
+
+Inspect `self-loop entropy --base HEAD --json` before committing. If `status` or `promote` reports a due audit, run `self-loop audit --json`. Inspect each read-only brief and use its exact `head` in a findings file. Replace the sample values below with the pinned SHA, target and existing visible probe ID.
+
+```json
+{
+  "head": "<full commit SHA>",
+  "findings": [
+    { "scope": ["src/cache.ts"], "writeScope": ["src/cache.ts"],
+      "probeIds": ["P-CACHE"], "retire": ["src/cache.ts#legacy"] }
+  ]
+}
+```
+
+Register with `self-loop audit --file findings.json --json` and dispatch the returned `CUT-*` IDs. Never include shell commands or holdouts. Refresh a stale audit. A live owner directive explicitly authorizing a growth budget can be cited with `self-loop promote --budget-decision <id>`.
+
 ### Review cleanup before applying it
 
 Run `self-loop consolidate --json` to review proposals. The `probe_rent` ledger records runs, duration, catches, unique kills and green streaks. `self-loop consolidate --apply` only demotes active probes with no live decision binding, catches or unique kills after five consecutive green promotions by default. Run `self-loop promote --full-sweep` to check all tiers. A demoted probe that catches a failure becomes active again.
 
-For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-loop claim add`. The kill-set dominance gate at admission rejects edits under `src/` and any lost mutant kill. Restore the missing assertion if `lostKills` is nonempty. Check `attention` for cases where no mutant could be generated.
+For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-loop claim add`. The kill-set dominance gate at admission rejects edits outside recognized test paths and any lost mutant kill. Restore the missing assertion if `lostKills` is nonempty. Check `attention` for cases where no mutant could be generated.
 
 ## 5. CLI reference
 
 <!-- warp:cli-commands -->
 - `self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>] [--auto-setup]` — Initialize .warp store & auto-detect agent CLIs
-- `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--consolidate]` — Register bug/feature claim + probe in one step
-- `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--consolidate]` — Register or amend a behavioral claim
+- `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register bug/feature claim + probe in one step
+- `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register or amend a behavioral claim
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
 - `self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]` — Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
@@ -190,11 +210,13 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop verify --claim <id> [--commit <sha>] [--json]` — Clean-checkout Kernel observation + holdout check
 - `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
-- `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
+- `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks
 - `self-loop gc [--json]` — Trigger bounded frontier & byte-ring .warp compaction
+- `self-loop entropy [--base <sha>] [--commit <sha>] [--json]` — Measure token mass, clones and structural debt, or changes since a base
+- `self-loop audit [--since <ref>] [--commit <sha>] [--max-packs <n>] [--file <findings.json>] [--json]` — Compile read-only audit packs or register data-only cleanup findings
 - `self-loop debt [--json]` — Harvest deliberate shortcut: and lubricate: tags
 - `self-loop consolidate [--apply] [--min-promotes <n>] [--json]` — Plan anti-rot consolidation: unanchored claims, zero-rent probes, duplicate blocks, dead exports & stale docs
 - `self-loop metrics [--json]` — Measure the four first-principles quantities: verification throughput, intent bitrate, contract graph width & cleanliness
