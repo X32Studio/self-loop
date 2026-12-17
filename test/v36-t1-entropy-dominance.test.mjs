@@ -909,7 +909,7 @@ test('dominance · TypeScript monorepo: a faithful merge dominates, a lossy one 
     'packages/gamma/test/svc.test.ts': MONO['packages/gamma/test/svc.test.ts'] + "assert.equal(plan({ retries: -1, mode: 'b' }), 2)\n" });
   r.git('checkout', '-q', 'main');
 
-  const probe = (id, file) => ({ id, command: `node ${file}`, cwd: '.', timeoutMs: 20000, tier: 'active', flaky: false, pure: true });
+  const probe = (id, file) => ({ id, command: `${process.execPath} --experimental-strip-types --no-warnings ${file}`, cwd: '.', timeoutMs: 20000, tier: 'active', flaky: false, pure: true });
   const low = probe('P-low', 'packages/alpha/test/clamp-low.test.ts');
   const high = probe('P-high', 'packages/alpha/test/clamp-high.test.ts');
   const clamp = probe('P-clamp', 'packages/alpha/test/clamp.test.ts');
