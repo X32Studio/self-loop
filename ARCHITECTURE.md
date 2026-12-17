@@ -1,8 +1,8 @@
-# Self-Loop v3.6 (Warp Kernel) · Architecture & Seam Contracts
+# Self-Loop v3.6.1 (Warp Kernel) · Architecture & Seam Contracts
 
-The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 13,481 LOC, with 13,461 LOC in 16 source modules and 20 in two launchers.
+The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 13,742 LOC, with 13,722 LOC in 16 source modules and 20 in two launchers.
 
-CI runs both test suites. `npm test` runs 337 fast tests across 26 files. Six of these exercise 400 rounds each. `npm run test:soak` runs the same six workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost and fixed-head receipt compaction.
+CI runs both test suites. `npm test` runs 347 fast tests across 27 files. Six of these exercise 400 rounds each. `npm run test:soak` runs the same six workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost and fixed-head receipt compaction.
 
 ## 1. Constitutional Law (Rigid-vs-Flexible Dichotomy · `W-f771d50ed6`)
 - **Hard Code Physics (100% invariant, 0% false refusal)**:
@@ -37,6 +37,12 @@ CI runs both test suites. `npm test` runs 337 fast tests across 26 files. Six of
 `self-loop promote` starts one `probe.createCertificationSession()` for the entire promotion. The tip runs in parallel, with `--jobs` defaulting to the CPU count capped at eight. Each failed or unknown observation triggers immediate `TIP FAIL` output on stderr in text mode. In JSON mode the result carries the witnesses as `tipFailures`, including the claim, probe, diagnostic and witness path.
 
 For a failing tip, `train.advanceVerifiedTrain()` bisects journal prefixes for the red set of failing claims. It reuses evidence for unchanged inputs and limits the search to the lockfile epoch identified by `probe.detectLockfileEpochFloor()`. If the earliest observable prefix cannot establish a green baseline, the train reports `lockfileEpochBlocked` and `environment-drift` without charging a repair. A surviving tip must pass the full set of applicable obligations before the frontier advances.
+
+### Remote publication and supervisor hooks
+
+`self-loop push` reads the existing frontier and checks tracked worktree changes before contacting the remote. It resolves each source to an object ID and checks the peeled commit against Verified Head with Git ancestry. Passing the pinned object ID to Git preserves annotated tags and prevents a moving local branch from changing the publication. A dry run asks Git to check the remote without updating it. A successful live push appends a `PUSH` event with the remote, requested refs and Verified Head.
+
+`self-loop hook pre-tool` reads Antigravity or Claude Code JSON without initializing a store. It emits no output on allow and a harness-specific denial on stdout with exit code zero. The shell checks inspect literal command positions and hook settings writes without executing the input. File edits outside `.warp` in the orchestrator checkout are guarded only while a builder ticket points to an existing worktree. Ignored files and the selfcheck manifest remain editable.
 
 ### Subtraction and audit
 
@@ -101,6 +107,8 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 - `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
+- `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
+- `self-loop hook pre-tool [--harness auto|antigravity|claude]` — Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks

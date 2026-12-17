@@ -1,20 +1,20 @@
-# Self-Loop v3.6 (Warp Kernel)
+# Self-Loop v3.6.1 (Warp Kernel)
 
 **Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
 [![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
-[![Fast tests](https://img.shields.io/badge/Fast_tests-337-34D399.svg)](./test)
+[![Fast tests](https://img.shields.io/badge/Fast_tests-347-34D399.svg)](./test)
 [![20k soak tests](https://img.shields.io/badge/20k_soak_tests-6-34D399.svg)](./test/soak)
 [![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
-[![Kernel LOC](https://img.shields.io/badge/kernel-13%2C481%20LOC-0D1117.svg)](./src)
+[![Kernel LOC](https://img.shields.io/badge/kernel-13%2C742%20LOC-0D1117.svg)](./src)
 
 **Two agents pass every unit test in separate worktrees.** Merge their commits and the cache writer sends a format the reader can’t read. Now imagine spending 20 minutes bisecting across a lockfile upgrade. Give 25 bug reports to 25 agent loops and they can chase the same three root causes in parallel. After 100 waves, duplicate helpers pile up, context bloats and fossilized tests block refactors.
 
 Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
 
-**Self-Loop v3.6 (Warp Kernel)** is a **13,481-line, zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the 4Q summary or `self-loop metrics` for the breakdown.
+**Self-Loop v3.6.1 (Warp Kernel)** is a **13,742-line, zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the 4Q summary or `self-loop metrics` for the breakdown.
 
 ---
 
@@ -27,7 +27,7 @@ Requires **Node.js >= 22.5** (uses built-in `node:sqlite` and `node:test`) and *
 ```bash
 git clone https://github.com/X32Studio/self-loop.git
 cd self-loop
-npm test            # 337 fast tests across 26 files
+npm test            # 347 fast tests across 27 files
 npm run test:soak   # 6 steady-state tests at 20,000 rounds each
 npm run benchmark   # Replay the 25-ticket batch
 ./bin/self-loop check --repo . --strict --docs
@@ -43,9 +43,27 @@ curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/main/install.sh
 
 The installer checks out `main` in `~/.warp-loop` and links `self-loop` and `warp` into `~/.local/bin`. It copies the skill into existing agent environments and marks the `warp` alias for explicit invocation so agents discover one skill. By default it leaves global hook settings unchanged.
 
+To install the committed `HEAD` of a local checkout offline, run `./install.sh --local` or set `WARP_LOCAL_SRC` to the checkout path. Only the host owner should change hook settings. To migrate and enable the guard in existing Antigravity and Claude Code homes, run the following from the checkout.
+
+```bash
+./install.sh --local --migrate-v09 --enable-v3-hooks
+```
+
+Migration saves changed files as `hooks.json.v09.bak` and `settings.json.v09.bak`. Use `--disable-v3-hooks` to remove the native guard. The guard blocks direct Git pushes, changes to its host settings and file edits in the orchestrator checkout while a builder worktree is active.
+
+### 3. Publish a verified branch
+
+```bash
+self-loop promote --target main
+self-loop push --dry-run main
+self-loop push main
+```
+
+The default remote is `origin`. Use `--remote <name|url>` to choose another. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v3 v3.6.1`.
+
 ---
 
-## Self-Loop v3.6 (Warp Kernel) · Four First-Principles Quantities & Verified Capabilities
+## Self-Loop v3.6.1 (Warp Kernel) · Four First-Principles Quantities & Verified Capabilities
 
 Run these commands from the repository root. The first four rows use test fixtures so you can reproduce the behavior even with an empty local store.
 
@@ -57,9 +75,9 @@ Run these commands from the repository root. The first four rows use test fixtur
 | **4. Full-Lifecycle Cleanliness** | `cleanliness` tracks claims linked to decisions or contracts, probe tiers, duplicates, unused exports and obsolete command examples. | `node --test test/v35-c3-*.test.mjs test/v35-c4-*.test.mjs` |
 | Context compilation | Inspect the definition, callers and obligations for a symbol. | `./bin/self-loop where compileContextPack --json` |
 | Consolidation | Review cleanup proposals and check that `cleanliness.deadDocCommandCount` is zero. | `./bin/self-loop consolidate --json` |
-| Runtime | **13,481 LOC** across 16 source modules (**13,461 LOC**) and two launchers (20 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
+| Runtime | **13,742 LOC** across 16 source modules (**13,722 LOC**) and two launchers (20 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
 | Dependencies | Zero npm runtime dependencies. The kernel uses built-in `node:sqlite` and Git. | `cat package.json` |
-| Fast suite | 337 tests across 26 files, including the 25-ticket replay and 400-round checks. | `npm test` |
+| Fast suite | 347 tests across 27 files, including the 25-ticket replay and 400-round checks. | `npm test` |
 | Soak suite | CI repeats the six steady-state checks at 20,000 rounds each to verify dispatch limits, retention, prefix stability and cache cost. | `npm run test:soak` |
 | Architecture and generated docs | Check import layers and require zero bytes of drift in generated blocks. | `./bin/self-loop check --repo . --strict --docs` |
 
@@ -183,6 +201,8 @@ self-loop run --concurrency 6 --target main
 - `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
+- `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
+- `self-loop hook pre-tool [--harness auto|antigravity|claude]` — Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks

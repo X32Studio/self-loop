@@ -1,11 +1,11 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.6 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.6.1 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3.6 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v3.6.1 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.6 runtime has 13,481 LOC (13,461 LOC across 16 source modules in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 337 fast tests across 26 files and `npm run test:soak` for six steady-state tests at 20,000 rounds each.
+Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.6.1 runtime has 13,742 LOC (13,722 LOC across 16 source modules in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 347 fast tests across 27 files and `npm run test:soak` for six steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -140,6 +140,8 @@ For each cluster representative:
    ```
    Watch stderr for immediate `TIP FAIL` witnesses. For automation, add `--json` and read `tipFailures` and `certificationStats` from the final result. Promotion bisects the red set of failing claims within the current lockfile epoch and checks the surviving tip in full. If `lockfileEpochBlocked` is true, check the dependency setup before assigning a repair.
 
+When authorized to publish remotely, preview with `self-loop push --dry-run dev` and publish with `self-loop push dev`. Use `--remote` to override `origin`. If the CLI reports `unpromoted-commit`, check the ref against Verified Head and finish admission and promotion before retrying. Only the human owner may enable, migrate or disable the native Antigravity and Claude Code hooks.
+
 ### Step 4B · Mode 2 — Autonomous Single-Command Loop
 When `codex` or `claude` CLI is authenticated on the host, let the kernel manage worktrees, risk-tiered routing (`T0` 1-shot -> `T1` parallel blind prober -> `T2` K-way Arena), OCC train, and promotion automatically:
 ```bash
@@ -211,6 +213,8 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
+- `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
+- `self-loop hook pre-tool [--harness auto|antigravity|claude]` — Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks

@@ -43,7 +43,7 @@ function parseArgs(argv) {
     } else if (a.startsWith('--')) {
       const key = a.slice(2);
       const next = argv[i + 1];
-      if (!next || next.startsWith('--')) {
+      if (!next || next.startsWith('--') || key === 'json' || key === 'dry-run') {
         flags[key] = true;
       } else {
         flags[key] = next;
@@ -134,6 +134,10 @@ export const CLI_COMMANDS = [
   { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]', summary: 'Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head',
     flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward',
       'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'budget-decision <id>': 'Live owner directive authorizing this growth budget', 'full-sweep': 'Also certify demoted and soak probes' } },
+  { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)',
+    flags: { 'remote <name|url>': 'Git remote name or URL (default: origin)', 'dry-run': 'Verify frontier & remote fast-forward eligibility without pushing' } },
+  { cmd: 'hook', usage: 'self-loop hook pre-tool [--harness auto|antigravity|claude]', summary: 'Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch',
+    flags: { 'harness <h>': 'auto (default) | antigravity | claude' } },
   { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
   { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]', summary: 'Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate', flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs' } },
   { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks', flags: { 'check': 'Exit 1 on drift', 'sync': 'Rewrite the generated blocks' } },
@@ -1053,11 +1057,266 @@ function loadConfig(stateDir) {
   return {};
 }
 
+const hookLock = 'host supervisor hook configuration (~/.gemini/config/hooks.json, ~/.claude/settings.json) is human-only; agents may never modify or disarm their own hooks.';
+const pushLock = "direct 'git push' is blocked. Certify changes with 'self-loop promote' and publish via 'self-loop push'.";
+
+// Resolve existing parents even when a tool is about to create the rest of the path.
+function canonicalPath(file) {
+  let parent = file;
+  while (parent !== path.dirname(parent)) {
+    try { return path.join(fs.realpathSync(parent), path.relative(parent, file)); }
+    catch { parent = path.dirname(parent); }
+  }
+  return file;
+}
+
+function toolPath(cwd, file, home = os.homedir()) {
+  return path.resolve(cwd, file.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
+}
+
+function hostHook(file) {
+  const parent = canonicalPath(path.dirname(file));
+  const target = path.join(parent, path.basename(file));
+  return ['.gemini/config/hooks.json', '.claude/settings.json'].some(name => {
+    const hook = path.join(os.homedir(), name);
+    const real = path.join(canonicalPath(path.dirname(hook)), path.basename(hook));
+    return target.startsWith(real) || canonicalPath(file) === canonicalPath(hook);
+  });
+}
+
+function orchestratorLock(file) {
+  const target = canonicalPath(file);
+  if (path.basename(target) === manifestName) return;
+  let root = path.dirname(target);
+  while (!fs.existsSync(path.join(root, '.git'))) {
+    if (root === path.dirname(root)) return;
+    root = path.dirname(root);
+  }
+  const rel = path.relative(root, target);
+  const state = path.join(root, '.warp');
+  const dir = path.join(state, 'dispatch');
+  if (rel.startsWith('.warp' + path.sep) || !fs.existsSync(path.join(state, 'warp.sqlite')) || !fs.existsSync(dir)) return;
+  const active = fs.readdirSync(dir).some(name => {
+    if (!name.endsWith('.json')) return false;
+    try {
+      const { role = 'builder', wtDir } = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'));
+      return role === 'builder' && wtDir && fs.existsSync(path.resolve(root, wtDir));
+    } catch { return false; }
+  });
+  // check-ignore already excludes tracked files, including tracked files matching ignore rules.
+  if (active && spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: root, env: cleanGitEnv() }).status !== 0) {
+    return rel + ' is in the orchestrator checkout (' + root + ") while builder worktree(s) are active. Edit inside the dispatched builder worktree or harvest with 'self-loop admit'.";
+  }
+}
+
+// A substitution has its own command positions, including inside double quotes.
+// Keep redirects separate from arguments so a quoted ">" is just text.
+function shellSegments(source) {
+  const segments = [];
+  let i = 0;
+  function scan(end) {
+    let words = [], outputs = [], word = null, quote = '', redirect = false;
+    function flush(segment) {
+      if (word !== null) (redirect ? outputs : words).push(word);
+      if (word !== null || segment) redirect = false;
+      word = null;
+      if (segment && (words.length || outputs.length)) {
+        segments.push({ words, outputs });
+        words = [];
+        outputs = [];
+      }
+    }
+    while (i < source.length) {
+      const ch = source[i++];
+      if (!quote && ch === end) break;
+      if (ch === '\\' && quote !== "'" && i < source.length) {
+        if (source[i] !== '\n') word = (word ?? '') + source[i];
+        i++;
+      } else if (ch === quote) quote = '';
+      else if (!quote && (ch === '"' || ch === "'")) {
+        quote = ch;
+        word ??= '';
+      } else if (quote !== "'" && (ch === '`' || (ch === '$' && source[i] === '('))) {
+        if (ch === '$') i++;
+        scan(ch === '$' ? ')' : ch);
+        word = (word ?? '') + '$()';
+      } else if (quote) word += ch;
+      else if (ch === '#' && word === null) {
+        while (i < source.length && source[i] !== '\n') i++;
+      } else if (ch === '(') {
+        flush(true);
+        scan(')');
+      } else if (';&|\n)'.includes(ch)) flush(true);
+      else if (ch.trim() === '') flush(false);
+      else if (ch === '>') {
+        flush(false);
+        redirect = true;
+        if (source[i] === '>') i++;
+      } else word = (word ?? '') + ch;
+    }
+    flush(true);
+  }
+  scan();
+  return segments;
+}
+
+function directPush(args) {
+  let i = 0;
+  while (args[i]?.startsWith('-')) {
+    if (['--help', '-h'].includes(args[i])) return false;
+    i += ['-C', '-c', '--git-dir', '--work-tree', '--namespace', '--config-env', '--super-prefix'].includes(args[i]) ? 2 : 1;
+  }
+  return args[i] === 'push' && !args.slice(i + 1).some(arg => arg === '--help' || arg === '-h');
+}
+
+const hookOptions = ['--migrate-v09', '--enable-v3-hooks', '--disable-v3-hooks'];
+const mutationOptions = [...hookOptions, '--write', '--delete', '--remove', '--install', '--in-place', '--output'];
+function modifiesHook(command, args, home, cwd) {
+  const protectedFile = file => file && hostHook(toolPath(cwd, file, home));
+  if (['cat', 'echo', 'printf', 'git'].includes(command)) return false;
+  if (args.some(arg => hookOptions.includes(arg)) && [command, ...args].some(word => path.basename(word) === 'install.sh')) {
+    return canonicalPath(home) === canonicalPath(os.homedir());
+  }
+  if (['cp', 'install'].includes(command)) return protectedFile(args.at(-1));
+  if (['tee', 'mv', 'rm', 'unlink', 'touch', 'truncate', 'chmod', 'chown', 'ln'].includes(command)
+      || (['sed', 'perl'].includes(command) && args.some(a => /^-\w*i/.test(a)))
+      || args.some(a => mutationOptions.includes(a.split('=')[0]))) {
+    return args.some(a => protectedFile(a.startsWith('--') ? a.slice(a.indexOf('=') + 1) : a));
+  }
+  for (const arg of args) {
+    if (!/\b(?:writeFile(?:Sync)?|appendFile(?:Sync)?|unlinkSync|write_text|write_bytes|open\s*\([^,]+,\s*['"][wax+])/.test(arg)) continue;
+    for (const [, envHome, file] of arg.matchAll(/(process\.env\.HOME\s*\+\s*)?['"]([^'"]+\.json[^'"]*)['"]/g)) {
+      if (protectedFile(envHome ? home + file : file)) return true;
+    }
+  }
+  return false;
+}
+
+function shellLock(source, cwd) {
+  for (const { words, outputs } of shellSegments(source)) {
+    if (outputs.some(file => hostHook(toolPath(cwd, file)))) return hookLock;
+    let i = 0, home = os.homedir();
+    while (i < words.length) {
+      const word = words[i], base = path.basename(word);
+      if (/^[A-Za-z_]\w*=/.test(word)) {
+        if (word.startsWith('HOME=')) home = toolPath(cwd, word.slice(5));
+        i++;
+      } else if (['env', 'command', 'nohup', 'timeout'].includes(base)) {
+        i++;
+        while (words[i]?.startsWith('-')) i += ['-u', '--unset', '-k', '--kill-after', '-s', '--signal'].includes(words[i]) ? 2 : 1;
+        if (base === 'timeout') i++;
+      } else break;
+    }
+    const command = path.basename(words[i] ?? '');
+    const args = words.slice(i + 1);
+    if (command === 'git' && directPush(args)) return pushLock;
+    if (modifiesHook(command, args, home, cwd)) return hookLock;
+  }
+}
+
+function preToolHook(sub, harness) {
+  if (sub !== 'pre-tool' || !['auto', 'antigravity', 'claude'].includes(harness)) {
+    console.error(renderCommandHelp('hook'));
+    return 2;
+  }
+  const raw = fs.readFileSync(0, 'utf8').trim();
+  if (!raw) return 0;
+  let ag = harness === 'antigravity', reason;
+  try {
+    const input = JSON.parse(raw);
+    const call = input.toolCall;
+    if (harness === 'auto') ag = call != null && typeof call === 'object';
+    const name = ag ? call?.name : input.tool_name;
+    const payload = ag ? call?.args ?? call?.arguments ?? call?.argumentsJson : input.tool_input;
+    const args = (typeof payload === 'string' ? JSON.parse(payload) : payload) ?? {};
+    const cwd = (ag ? input.workingDirectory || input.workspaceRoots?.[0] : input.cwd) || process.cwd();
+    if (['run_command', 'shell_exec', 'Bash'].includes(name)) {
+      reason = shellLock(String(args.CommandLine ?? args.command ?? ''), cwd);
+    } else if (['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(name)) {
+      const paths = [args.Path, args.path, args.file_path, args.TargetFile, args.AbsolutePath, args.notebook_path, args.paths].flat();
+      for (const file of paths) {
+        if (!file || typeof file !== 'string') continue;
+        const target = toolPath(cwd, file);
+        reason = hostHook(target) ? hookLock : orchestratorLock(target);
+        if (reason) break;
+      }
+    }
+  } catch {
+    reason = 'invalid pre-tool input';
+  }
+  if (reason) {
+    const message = 'self-loop guard: ' + reason;
+    console.log(JSON.stringify(ag ? { decision: 'deny', reason: message } : {
+      hookSpecificOutput: { hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: message },
+    }));
+  }
+  return 0;
+}
+
+function refusePush(flags, reason, details = {}) {
+  if (flags.json) console.log(JSON.stringify({ ok: false, reason, ...details }));
+  else console.error(`PUSH REFUSED (${reason}): ${details.stderr || details.hint || details.ref || ''}`.trim());
+  return 1;
+}
+
+function pushVerified(repoDir, stateDir, flags, refs) {
+  const unverified = () => refusePush(flags, 'unverified-frontier', { hint: "run 'self-loop promote' before pushing" });
+  if (!fs.existsSync(path.join(stateDir, 'warp.sqlite'))) return unverified();
+  const store = openStore(stateDir);
+  try {
+    const { verifiedHead } = store.getFrontier();
+    if (!verifiedHead) return unverified();
+    if (git(repoDir, ['status', '--porcelain', '--untracked-files=no'])) return refusePush(flags, 'dirty-worktree');
+    if (!refs.length) {
+      try { refs.push(git(repoDir, ['symbolic-ref', '--short', '-q', 'HEAD']).trim()); }
+      catch { return refusePush(flags, 'detached-head', { hint: 'pass an explicit ref such as HEAD:main' }); }
+    }
+
+    const remote = typeof flags.remote === 'string' ? flags.remote : 'origin';
+    const options = { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8' };
+    const resolvedRefs = [], refspecs = [];
+    for (const ref of refs) {
+      const [src, dest, extra] = ref.split(':');
+      if (extra !== undefined || dest === '' || !ref) return refusePush(flags, 'invalid-ref', { ref });
+      // Pin the object sent to Git, preserving annotated tags even if a local ref moves.
+      // Never forward an empty source to Git, where it would mean deletion.
+      let object, commitSha, fullName;
+      try {
+        const resolve = (...args) => git(repoDir, ['rev-parse', '--verify', ...args, '--end-of-options', src || 'HEAD']).trim();
+        object = resolve();
+        commitSha = gitSha(repoDir, object);
+        fullName = resolve('--symbolic-full-name');
+      } catch { return refusePush(flags, 'invalid-ref', { ref }); }
+      if (commitSha !== verifiedHead && spawnSync('git', ['merge-base', '--is-ancestor', commitSha, verifiedHead], options).status !== 0) {
+        return refusePush(flags, 'unpromoted-commit', { ref, commitSha, verifiedHead });
+      }
+      const prefix = fullName.startsWith('refs/tags/') ? 'refs/tags/' : 'refs/heads/';
+      const target = dest ? (dest.startsWith('refs/') ? dest : prefix + dest) : fullName;
+      if (!target.startsWith('refs/')) return refusePush(flags, 'invalid-ref', { ref });
+      refspecs.push(`${object}:${target}`);
+      resolvedRefs.push({ ref, commitSha });
+    }
+
+    const dryRun = Boolean(flags['dry-run']);
+    const result = spawnSync('git', ['push', ...(dryRun ? ['--dry-run'] : []), '--', remote, ...refspecs], options);
+    if (result.status !== 0) return refusePush(flags, 'git-push-failed', { stderr: result.stderr?.trim() || result.error?.message });
+    const publication = { remote, verifiedHead, refs };
+    if (!dryRun) store.appendEvent('PUSH', publication);
+    const output = { ok: true, pushed: !dryRun, ...publication, ...(dryRun && { dryRun, refs: resolvedRefs }) };
+    console.log(flags.json ? JSON.stringify(output)
+      : `${dryRun ? 'DRY RUN' : 'PUSHED'} ${refs.join(', ')} -> ${remote} (Verified Head ${verifiedHead.slice(0, 10)})`);
+    return 0;
+  } finally { store.close(); }
+}
+
 export async function runCli(argv = process.argv.slice(2)) {
   const { positional, flags } = parseArgs(argv);
   const cmd = positional[0] ?? 'status';
   const sub = positional[1];
 
+  if (cmd === 'push' && argv.some(arg => arg.startsWith('+') || ['-f', '--force', '--force-with-lease'].includes(arg.split('=')[0]))) {
+    return refusePush(flags, 'force-push-forbidden');
+  }
   const helpFor = cmd === 'help' ? sub : flags.help ? positional[0] : null;
   if (helpFor && VALID_COMMAND_SET.has(helpFor) && helpFor !== 'help') {
     console.log(renderCommandHelp(helpFor));
@@ -1088,6 +1347,8 @@ export async function runCli(argv = process.argv.slice(2)) {
 
   const repoDir = path.resolve(flags.repo ?? process.cwd());
   const stateDir = path.resolve(flags.state ?? path.join(repoDir, '.warp'));
+  if (cmd === 'push') return pushVerified(repoDir, stateDir, flags, positional.slice(1).concat(flags['--'] ?? []));
+  if (cmd === 'hook') return preToolHook(sub, flags.harness ?? 'auto');
   if (cmd === 'twin') return runTwin(repoDir, sub, flags);
   if (cmd === 'watch') return watch(flags);
   if (cmd === 'selfcheck') return selfcheck(repoDir, stateDir, flags);
