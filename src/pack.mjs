@@ -516,7 +516,13 @@ export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], state
     v: 1,
     kind: 'warp-selfcheck',
     claimId: claim.id,
-    claim: { id: claim.id, title: claim.title ?? claim.id, requiredProbeIds: probes.map((p) => p.id) },
+    claim: {
+      id: claim.id, title: claim.title ?? claim.id, requiredProbeIds: probes.map((p) => p.id),
+      // The subtraction contract travels with the probes, so `selfcheck` can preview the gate in the worktree.
+      subtract: Boolean(claim.subtract), retire: [...(claim.retire ?? claim.retires ?? claim.retireTargets ?? [])].map(String),
+      bad: claim.bad ?? null, minTokens: Number.isFinite(Number(claim.minTokens)) && Number(claim.minTokens) > 0 ? Math.floor(Number(claim.minTokens)) : 1,
+      allowClone: Boolean(claim.allowClone),
+    },
     visibleProbes: probes,
     stateDir,
   };
@@ -577,6 +583,14 @@ export function compileContextPack({
   const fences = active.filter((d) => d.status === 'live' && (d.denyWrites ?? []).length > 0);
   for (const d of fences.slice(0, 8)) head.push(clip(`FENCE [${d.id}]: do not write ${d.denyWrites.join(', ')} (a change that does is refused, green or not)`, MAX_LINE_CHARS));
   if ((claim.writeScope ?? []).length > 0) head.push(clip(`WRITE-SCOPE: write only ${claim.writeScope.join(', ')}`, MAX_LINE_CHARS));
+  // A subtraction is judged by the entropy gate at admission; the builder reads the contract before it writes.
+  const retire = [...(claim.retire ?? claim.retires ?? claim.retireTargets ?? [])].map(String);
+  if (claim.subtract || retire.length > 0) {
+    const minTokens = Number.isFinite(Number(claim.minTokens)) && Number(claim.minTokens) > 0 ? Math.floor(Number(claim.minTokens)) : 1;
+    head.push(clip(`SUBTRACT-CONTRACT: non-test token mass (src, data, docs, generated) must not grow and must shrink by >= ${minTokens} token(s)`
+      + (retire.length ? `; retire ${retire.join(', ')}: gone at the head, named by no product code, its body not re-added anywhere` : '')
+      + '; no clone, new dependency, generated write, test-path import, type/lint escape or dropped guard in code that stays', 2 * MAX_LINE_CHARS));
+  }
   // The contracts this claim builds against, pinned by hash in the task itself: the prefix can cap a
   // surface out, and every parallel builder has to see the same boundary. Cited ones come first.
   const cited = new Set((claim.contracts ?? []).map(String));
@@ -613,6 +627,10 @@ export function compileContextPack({
   }
   if (Array.isArray(options.seamLines) && options.seamLines.length > 0) {
     head.push('', '## Architecture Seams (@SEAMS)', ...options.seamLines);
+  }
+  if (Array.isArray(options.fixtureLines) && options.fixtureLines.length > 0) {
+    head.push('', '## Shared Test Harnesses (@FIXTURES)', 'Import these in a new test instead of copying them (a copied run of 400+ lexemes is refused):',
+      ...options.fixtureLines.map((line) => clip(oneLine(line), MAX_LINE_CHARS)));
   }
   const foot = [
     '',

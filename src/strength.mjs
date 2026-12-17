@@ -4,8 +4,10 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import * as nodeModule from 'node:module';
 import { execFileSync, spawn } from 'node:child_process';
-import { cleanGitEnv, sha256 } from './schema.mjs';
+import { JS_TS_FILE_RE, cleanGitEnv, inferPackageRoot, isTestFilePath, readBlobs, sha256 } from './schema.mjs';
+import { traceImports } from './debt.mjs';
 
 const REGEX_PRECEDING_WORDS = new Set([
   'return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await',
@@ -107,6 +109,74 @@ export function maskNonCode(source) {
   return out.join('');
 }
 
+const TS_FILE = /\.(?:ts|mts|cts)$/i;
+
+/** Node's own TypeScript stripper (no dependency), with its one-time ExperimentalWarning kept off stderr. */
+function stripTypes(source, mode = 'strip') {
+  if (typeof nodeModule.stripTypeScriptTypes !== 'function') return null;
+  const emit = process.emitWarning;
+  process.emitWarning = function quiet(warning, ...rest) {
+    if (/stripTypeScriptTypes|type strip/i.test(String(warning?.message ?? warning))) return undefined;
+    return emit.call(process, warning, ...rest);
+  };
+  try {
+    return nodeModule.stripTypeScriptTypes(source, mode === 'strip' ? { mode } : { mode, sourceMap: false });
+  } finally {
+    process.emitWarning = emit;
+  }
+}
+
+/**
+ * Whether a TypeScript mutant still parses: false only on a syntax error. Syntax the stripper will not erase
+ * (an enum, a namespace) is tried in transform mode where this Node has one; otherwise it is unknown (null)
+ * and the mutant is kept, as it is when there is no stripper at all.
+ */
+function typeScriptParses(source) {
+  try {
+    return stripTypes(source) === null ? null : true;
+  } catch (err) {
+    if (err?.code !== 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') return false;
+    try {
+      stripTypes(source, 'transform');
+      return true;
+    } catch (inner) {
+      return inner?.code === 'ERR_INVALID_TYPESCRIPT_SYNTAX' ? false : null;
+    }
+  }
+}
+
+/**
+ * Blanks what the TypeScript stripper erases (annotations, generics, `as` casts, interfaces, type aliases),
+ * offset for offset: a `<` in `Promise<boolean>` is never mutated, a `<` in `a < b && b > c` still is.
+ */
+function maskTypeScript(masked, source, filePath) {
+  if (!TS_FILE.test(filePath)) return masked;
+  let stripped;
+  try { stripped = stripTypes(source); } catch { return masked; }
+  if (typeof stripped !== 'string' || stripped.length !== source.length) return masked;
+  const out = masked.split('');
+  for (let k = 0; k < source.length; k++) if (stripped[k] !== source[k] && out[k] !== '\n') out[k] = ' ';
+  return out.join('');
+}
+
+/** `throw <expr>;` -> `{}`: dropping the only assertion on a guard has to cost a kill. Lines are kept. */
+function throwSites(masked, lineOf, lineStarts) {
+  const sites = [];
+  for (const match of masked.matchAll(/(?<![\w$.])throw(?![\w$])/g)) {
+    let end = match.index + match[0].length;
+    for (let depth = 0; end < masked.length; end++) {
+      const c = masked[end];
+      if (c === '(' || c === '[' || c === '{') depth++;
+      else if (c === ')' || c === ']' || c === '}') { if (--depth < 0) break; } else if (depth === 0 && c === ';') { end++; break; } else if (depth === 0 && c === '\n') break;
+    }
+    const removed = masked.slice(match.index, end);
+    const line = lineOf(match.index);
+    sites.push({ op: 'throw', index: match.index, length: end - match.index, replacement: '{}' + '\n'.repeat(removed.split('\n').length - 1),
+      label: "'throw <expr>' -> '{}'", line, col: match.index - lineStarts[line - 1] + 1 });
+  }
+  return sites;
+}
+
 const OPERATORS = [
   { op: 'eq', re: /(?<![=!])===(?!=)/g, replacement: '!==', label: "'===' -> '!=='" },
   { op: 'neq', re: /!==/g, replacement: '===', label: "'!==' -> '==='" },
@@ -119,8 +189,8 @@ const OPERATORS = [
   { op: 'return', re: /(?<![\w$.])return[ \t]+(?=[^\s;}])/g, replacement: 'return !', label: "'return <expr>' -> 'return !<expr>'" },
 ];
 
-function findMutationSites(source) {
-  const masked = maskNonCode(source);
+function findMutationSites(source, filePath = '') {
+  const masked = maskTypeScript(maskNonCode(source), source, filePath);
   const lineStarts = [0];
   for (let k = 0; k < source.length; k++) if (source[k] === '\n') lineStarts.push(k + 1);
   const lineOf = (index) => {
@@ -148,6 +218,7 @@ function findMutationSites(source) {
       sites.push({ op, index, length: match[0].length, replacement, label, line, col: index - lineStarts[line - 1] + 1 });
     }
   }
+  sites.push(...throwSites(masked, lineOf, lineStarts));
   return sites.sort((a, b) => a.index - b.index || (a.op < b.op ? -1 : 1));
 }
 
@@ -167,12 +238,27 @@ export function generateConeMutants(sourceCode, filePath = 'file.mjs', maxMutant
   const limit = Number.isFinite(options.maxMutants) ? Math.max(0, Math.floor(options.maxMutants)) : 12;
   const lines = options.lines ? new Set([...options.lines].map(Number)) : null;
   const source = String(sourceCode);
-  const sites = findMutationSites(source).filter((site) => !lines || lines.has(site.line));
-  return sampleEvenly(sites, limit).map((site) => ({
+  const mutate = (site) => source.slice(0, site.index) + site.replacement + source.slice(site.index + site.length);
+  let sites = findMutationSites(source, filePath).filter((site) => !lines || lines.has(site.line));
+  let picked = sampleEvenly(sites, limit);
+  // A TypeScript mutant that no longer parses measures nothing: it is struck and the sample drawn again,
+  // so the stripper runs on the sampled mutants only (each pass strikes at least one site).
+  if (TS_FILE.test(filePath)) {
+    const parses = new Map();
+    const viable = (site) => {
+      if (!parses.has(site)) parses.set(site, typeScriptParses(mutate(site)) !== false);
+      return parses.get(site);
+    };
+    while (!picked.every(viable)) {
+      sites = sites.filter((site) => parses.get(site) !== false);
+      picked = sampleEvenly(sites, limit);
+    }
+  }
+  return picked.map((site) => ({
     id: `mut-${sha256([filePath, site.line, site.col, site.op].join(':')).slice(0, 10)}`,
     description: `${filePath}:${site.line}:${site.col} ${site.label}`,
     line: site.line,
-    mutatedCode: source.slice(0, site.index) + site.replacement + source.slice(site.index + site.length),
+    mutatedCode: mutate(site),
   }));
 }
 
@@ -208,10 +294,13 @@ function runInGroup(command, { cwd, timeoutMs, args = null }) {
   });
 }
 
+// 'pass', 'fail' (a kill), or 'infra': a timeout or a signal (exit >= 124) says nothing about the mutant.
 function interpretOutcome(outcome) {
-  if (typeof outcome === 'boolean') return outcome;
-  if (outcome && typeof outcome.passed === 'boolean') return outcome.passed;
-  return Boolean(outcome) && outcome.exitCode === 0;
+  if (typeof outcome === 'boolean') return outcome ? 'pass' : 'fail';
+  const exitCode = Number.isInteger(outcome?.exitCode) ? outcome.exitCode : null;
+  if (exitCode !== null && exitCode >= 124) return 'infra';
+  if (outcome && typeof outcome.passed === 'boolean') return outcome.passed ? 'pass' : 'fail';
+  return exitCode === 0 ? 'pass' : 'fail';
 }
 
 async function copyWorkDir(workDir, label) {
@@ -248,7 +337,7 @@ export async function measureMutationStrength({
   const runProbe = async (probe, dir, mutant, timeoutMs) => {
     const cwd = path.join(dir, probe.cwd || '.');
     if (runProbeCmdFn) return interpretOutcome(await runProbeCmdFn({ probe, cwd, workDir: dir, mutant, timeoutMs }));
-    return (await runInGroup(probe.command, { cwd, timeoutMs })).exitCode === 0;
+    return interpretOutcome(await runInGroup(probe.command, { cwd, timeoutMs }));
   };
 
   // Baseline: a probe that is already red on unmutated code would "kill" everything and prove nothing.
@@ -258,7 +347,7 @@ export async function measureMutationStrength({
   try {
     for (const probe of activeProbes) {
       const startedAt = performance.now();
-      const green = await runProbe(probe, baselineDir, null, probe.timeoutMs ?? 30_000);
+      const green = (await runProbe(probe, baselineDir, null, probe.timeoutMs ?? 30_000)) === 'pass';
       const elapsed = performance.now() - startedAt;
       if (!green) baselineFailedProbeIds.push(probe.id);
       else judges.push({ probe, timeoutMs: Math.min(probe.timeoutMs ?? 30_000, Math.max(2_000, Math.ceil(elapsed * 5) + 1_000)) });
@@ -278,6 +367,7 @@ export async function measureMutationStrength({
 
   const killsByMutant = new Map();
   const stillborn = [];
+  const infra = new Set();
   const queue = [...mutants];
   const worker = async () => {
     for (let mutant = queue.shift(); mutant; mutant = queue.shift()) {
@@ -285,17 +375,22 @@ export async function measureMutationStrength({
       try {
         const target = path.join(dir, mutant.file);
         await fs.promises.writeFile(target, mutant.mutatedCode, 'utf8');
+        // A mutant that does not parse measures nothing about the probes; discard, do not count it.
         if (/\.[cm]?js$/.test(mutant.file)) {
           const check = await runInGroup(process.execPath, { cwd: dir, timeoutMs: 20_000, args: ['--check', target] });
           if (check.exitCode !== 0) {
-            // A mutant that does not parse measures nothing about the probes; discard, do not count it.
             stillborn.push(mutant.id);
             continue;
           }
+        } else if (TS_FILE.test(mutant.file) && typeScriptParses(mutant.mutatedCode) === false) {
+          stillborn.push(mutant.id);
+          continue;
         }
         const killers = [];
         for (const { probe, timeoutMs } of judges) {
-          if (!(await runProbe(probe, dir, mutant, timeoutMs))) {
+          const verdict = await runProbe(probe, dir, mutant, timeoutMs);
+          if (verdict === 'infra') infra.add(mutant.id);
+          if (verdict === 'fail') {
             killers.push(probe.id);
             if (!computeZeroRent) break;
           }
@@ -349,10 +444,34 @@ export async function measureMutationStrength({
     probeKills,
     baselineFailedProbeIds,
     stillbornMutantIds: stillborn,
+    infraMutantIds: [...infra],
   };
 }
 
-const isProbeFile = file => /^(?:test\/|(?:scripts\/)?probes?\/|(?:scripts\/)?(?:probe[-.]|[^/]+\.probe\.)[^/]+$)/.test(file);
+const isProbeFile = isTestFilePath;
+const UNMUTATED = /(?:^|\/)(?:dist|build|node_modules|vendor|coverage|generated|\.next)\/|\.d\.[cm]?ts$/;
+
+/**
+ * Default mutation targets: every non-test JS/TS file of the packages whose tests the change touches, plus
+ * what those tests import (before and after), across packages and workspaces. Without a base, every
+ * non-test JS/TS file. A test deleted from package A that exercised package B still prices B.
+ */
+function discoverMutationTargets(git, repoDir, base, head) {
+  const all = git(['ls-tree', '-r', '-z', '--full-tree', head]).split('\0').filter((entry) => entry.startsWith('100'))
+    .map((entry) => entry.slice(entry.indexOf('\t') + 1)).filter((file) => JS_TS_FILE_RE.test(file) && !isProbeFile(file) && !UNMUTATED.test(file));
+  if (!base) return all;
+  const touched = changedFiles(git, base, head).filter((file) => isProbeFile(file) && JS_TS_FILE_RE.test(file));
+  if (!touched.length) return all;
+  const packages = new Set(touched.map(inferPackageRoot));
+  const specs = touched.flatMap((file) => [`${base}:${file}`, `${head}:${file}`]);
+  const texts = readBlobs(repoDir, specs);
+  const seeds = specs.filter((spec) => texts.has(spec)).map((spec) => ({ file: spec.slice(spec.indexOf(':') + 1), text: texts.get(spec) }));
+  let reached = [];
+  try { reached = traceImports(repoDir, { commitSha: head, seeds }); } catch { reached = []; }
+  const mutable = new Set(all);
+  const files = [...new Set([...all.filter((file) => packages.has(inferPackageRoot(file))), ...reached.filter((file) => mutable.has(file))])].sort();
+  return files.length ? files : all;
+}
 
 // Use a private index so a removed test can still judge today's product, and today's
 // consolidated tests can judge historical products even if those tests did not exist yet.
@@ -383,7 +502,7 @@ function changedFiles(git, from, to) {
 
 /** Compare kill identities on one immutable product revision, then replay real regressions. */
 export async function verifyConsolidationDominance({
-  repoDir, commitSha = 'HEAD', baseSha = null, targetFiles = null, beforeProbes = [], afterProbes = [],
+  repoDir, commitSha = 'HEAD', baseSha = null, targetFiles = null, mutate = null, claim = null, beforeProbes = [], afterProbes = [],
   historicalWitnesses = [], maxMutants = 20, concurrency = 4, allowSourceEdits = false, timeoutMs = 15000,
 }) {
   const git = (args, opts) => execFileSync('git', args, {
@@ -400,9 +519,8 @@ export async function verifyConsolidationDominance({
     };
   }
 
-  const files = targetFiles ?? git(['ls-tree', '-r', '-z', head, '--', 'src'])
-    .split('\0').filter(entry => entry.startsWith('100')).map(entry => entry.slice(entry.indexOf('\t') + 1))
-    .filter(file => /^src\/[^/]+\.mjs$/.test(file));
+  const named = [targetFiles, mutate, claim?.mutate].find((files) => Array.isArray(files) && files.length);
+  const files = named ?? (targetFiles ? [] : discoverMutationTargets(git, repoDir, base, head));
   const timed = probes => probes.map(p => {
     const cwd = path.relative(repoDir, path.resolve(repoDir, p.cwd || '.'));
     if (cwd) relativeInside(repoDir, cwd);

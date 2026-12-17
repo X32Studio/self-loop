@@ -36,6 +36,82 @@ export function cleanGitEnv(extraEnv = {}) {
   return env;
 }
 
+// ---- What a path is, in any language. One answer for the entropy sensor, cleanliness, dominance and the train.
+export const CODE_FILE_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts|py|go|rs|swift|java|kt)$/i;
+export const JS_TS_FILE_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts)$/i;
+// A test directory anywhere, a `*.test.*` / `*.spec.*` / `*.probe.*` name, Go and Python test names,
+// a `probes/` directory or a `probe-*` script; `probe/` and `probe.<ext>` only at the root or in scripts/ (as in v3.5).
+export const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|acceptance|spec|e2e|Tests|probes)\/|\.(?:test|spec|probe)\.[^/]+$|_test\.go$|(?:^|\/)test_[^/]*\.py$|_test\.py$|(?:^|\/)probe-[^/]*$|^(?:scripts\/)?probe(?:\/|\.[^/]+$)/;
+const GENERATED_RE = /(?:^|\/)(?:dist|build|vendor|generated|\.next|coverage|target)\//;
+const MIGRATION_RE = /(?:^|\/)(?:migrations|snapshots|__snapshots__|fixtures\/golden)\//;
+const PACKAGE_DIRS = new Set(['packages', 'apps', 'crates', 'services']);
+const NOT_A_PACKAGE = new Set(['src', 'test', 'tests', 'acceptance', 'spec']);
+
+const slashed = (file) => String(file ?? '').replaceAll('\\', '/').replace(/^\.\//, '');
+
+export function isCodeFilePath(file) {
+  return CODE_FILE_RE.test(slashed(file));
+}
+
+export function isTestFilePath(file) {
+  return TEST_FILE_RE.test(slashed(file));
+}
+
+/** `packages/<pkg>` (also apps, crates, services), `<pkg>` for `<pkg>/(src|test|tests)/...`, else `.`. */
+export function inferPackageRoot(file) {
+  const parts = slashed(file).replace(/^\/+/, '').split('/');
+  if (parts.length >= 3 && PACKAGE_DIRS.has(parts[0])) return `${parts[0]}/${parts[1]}`;
+  if (parts.length >= 3 && !NOT_A_PACKAGE.has(parts[0]) && ['src', 'test', 'tests'].includes(parts[1])) return parts[0];
+  return '.';
+}
+
+/**
+ * The class a path is measured in. Generated output is a class of its own, never invisible: code moved
+ * into `dist/` still weighs. Frozen snapshots and style sheets are classes too, so a copy there is said, not refused.
+ */
+export function classifyPath(file) {
+  const f = slashed(file);
+  if (GENERATED_RE.test(f)) return 'generated';
+  if (MIGRATION_RE.test(f)) return 'migration';
+  if (/\.(?:css|scss|less)$/i.test(f)) return 'style';
+  if (isTestFilePath(f)) return 'test';
+  if (isCodeFilePath(f)) return 'src';
+  if (/\.(?:json|yaml|yml|toml)$/i.test(f)) return 'data';
+  if (/\.(?:md|mdx|rst|txt)$/i.test(f)) return 'doc';
+  return 'other';
+}
+
+/**
+ * Many blobs through one `git cat-file --batch`. `specs` (any iterable) are `<rev>:<path>` or object names;
+ * the map is keyed by spec. A missing object, a non-blob or binary content (a NUL byte) is left out.
+ */
+export function readBlobs(repoDir, specs) {
+  const list = [...new Set([...(specs ?? [])].map(String).filter((s) => s && !/[\n\r]/.test(s)))];
+  const out = new Map();
+  if (list.length === 0) return out;
+  let buf;
+  try {
+    buf = execFileSync('git', ['cat-file', '--batch'], {
+      cwd: repoDir, env: cleanGitEnv({ GIT_OPTIONAL_LOCKS: '0' }), input: list.join('\n') + '\n', maxBuffer: 2 ** 31 - 1, stdio: ['pipe', 'pipe', 'ignore'],
+    });
+  } catch {
+    return out;
+  }
+  let at = 0;
+  for (const spec of list) {
+    const nl = buf.indexOf(10, at);
+    if (nl < 0) break;
+    const header = buf.toString('latin1', at, nl).split(' ');
+    at = nl + 1;
+    const size = Number(header[2]);
+    if (header.length !== 3 || !Number.isInteger(size)) continue; // `<spec> missing` / `ambiguous`: no body follows
+    const body = buf.subarray(at, at + size);
+    at += size + 1;
+    if (header[1] === 'blob' && !body.includes(0)) out.set(spec, body.toString('utf8'));
+  }
+  return out;
+}
+
 /**
  * Every path whose content, mode or type differs between two commits: what a write fence, a contract
  * surface and a bisection suspect are judged on. The trees are compared by plumbing, so nothing a
@@ -279,6 +355,14 @@ export function normalizeClaim(input) {
     contracts: cleanArray(input.contracts),
     allowContractUpdate: Boolean(input.allowContractUpdate),
     consolidate: Boolean(input.consolidate),
+    // The subtraction contract (`subtract`, `retire`, `minTokens`), its red witness (`bad`), the mutation
+    // targets a consolidation is priced on (`mutate`) and the one exemption from the clone gate (`allowClone`).
+    subtract: Boolean(input.subtract),
+    retire: cleanArray(input.retire ?? input.retires ?? input.retireTargets),
+    bad: input.bad ? String(input.bad).trim() : null,
+    minTokens: Number.isFinite(Number(input.minTokens)) && Number(input.minTokens) > 0 ? Math.floor(Number(input.minTokens)) : 1,
+    mutate: cleanArray(input.mutate),
+    allowClone: Boolean(input.allowClone),
     risk,
     declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
     lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,
