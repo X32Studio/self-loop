@@ -8,7 +8,7 @@ const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
 const SELF_LOOP_LAYERS = [
   ['schema', 'store'],
   ['graph', 'intent', 'pack', 'risk', 'debt'],
-  ['probe', 'twin', 'strength', 'cluster'],
+  ['probe', 'twin', 'strength', 'cluster', 'audit'],
   ['train', 'runners'],
   ['scheduler'],
   ['cli'],
@@ -38,7 +38,7 @@ function* walk(root, file, entry, regularOnly = false) {
 
 // Keep literals as single tokens (including delimiters), so only a syntactic
 // module specifier can supply an edge. Recurse into template interpolations.
-function lex(source, ext) {
+export function lex(source, ext) {
   const python = ext === '.py';
   const js = jsExtensions.includes(ext);
   const tokens = [];
@@ -414,6 +414,31 @@ export function scanModuleGraph(repoDir, files) {
   });
 }
 
+export function readCommitBlobs(repoDir, neededShas) {
+  const contentsBySha = new Map();
+  if (neededShas.size > 0) {
+    const req = [...neededShas].join('\n') + '\n';
+    const proc = spawnSync('git', ['cat-file', '--batch'], {
+      cwd: repoDir, env: cleanGitEnv(), input: req, maxBuffer: 128 * 1024 * 1024,
+    });
+    if (proc.status !== 0) throw new Error(`git cat-file --batch failed`);
+    const buf = proc.stdout;
+    let offset = 0;
+    while (offset < buf.length) {
+      const nl = buf.indexOf(10, offset);
+      if (nl < 0) break;
+      const header = buf.subarray(offset, nl).toString('utf8');
+      offset = nl + 1;
+      const [sha, type, sizeStr] = header.split(' ');
+      if (type === 'missing') continue;
+      const size = Number(sizeStr);
+      contentsBySha.set(sha, buf.subarray(offset, offset + size).toString('utf8'));
+      offset += size + 1; // trailing LF
+    }
+  }
+  return contentsBySha;
+}
+
 const defaultBlobParseCache = new Map();
 
 export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = defaultBlobParseCache } = {}) {
@@ -444,27 +469,7 @@ export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = 
     const sha = blobByFile.get(file);
     if (file === 'go.mod' || !blobCache?.has(`${ext}:${sha}`)) neededShas.add(sha);
   }
-  const contentsBySha = new Map();
-  if (neededShas.size > 0) {
-    const req = [...neededShas].join('\n') + '\n';
-    const proc = spawnSync('git', ['cat-file', '--batch'], {
-      cwd: repoDir, env, input: req, maxBuffer: 128 * 1024 * 1024,
-    });
-    if (proc.status !== 0) throw new Error(`git cat-file --batch failed on ${commitSha}`);
-    const buf = proc.stdout;
-    let offset = 0;
-    while (offset < buf.length) {
-      const nl = buf.indexOf(10, offset);
-      if (nl < 0) break;
-      const header = buf.subarray(offset, nl).toString('utf8');
-      offset = nl + 1;
-      const [sha, type, sizeStr] = header.split(' ');
-      if (type === 'missing') continue;
-      const size = Number(sizeStr);
-      contentsBySha.set(sha, buf.subarray(offset, offset + size).toString('utf8'));
-      offset += size + 1; // trailing LF
-    }
-  }
+  const contentsBySha = readCommitBlobs(repoDir, neededShas);
   return buildGraphFromReader({
     available,
     selected,

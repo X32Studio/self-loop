@@ -115,8 +115,13 @@ async function evaluateRows({ store, repoDir, commitSha, claims, evaluateProbeFn
 
 const probeDefinitions = (store, claims) => sha256([...claims].flatMap(claim => claim.requiredProbeIds.map(id => store.getProbe(id))));
 
+// A green behavioral baseline says nothing about whether the requested cut happened.
+export function isCleanupClaim(claim) {
+  return Boolean(claim && (claim.subtract || claim.consolidate || (claim.retire ?? claim.retires ?? claim.retireTargets)?.length > 0));
+}
+
 export async function checkClaimSatisfied({ store, repoDir, candidateSha, claim, evaluateProbeFn, jobs = 1 }) {
-  if (!claim.requiredProbeIds?.length || claim.requiredProbeIds.some(id => !store.getProbe(id))) return false;
+  if (isCleanupClaim(claim) || !claim.requiredProbeIds?.length || claim.requiredProbeIds.some(id => !store.getProbe(id))) return false;
   const rows = await evaluateRows({ store, repoDir, commitSha: candidateSha, claims: [claim], evaluateProbeFn, jobs });
   return [...rows.get(claim.id).values()].every(cell => cell.passed);
 }
@@ -141,7 +146,7 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
     if (!row.size) continue;
     const failures = [...row].filter(([, cell]) => !cell.passed);
     if (!failures.length) {
-      alreadySatisfiedClaimIds.push(claim.id);
+      if (!isCleanupClaim(claim)) alreadySatisfiedClaimIds.push(claim.id);
       continue;
     }
     if (failures.some(([, cell]) => cell.unknown)) {
@@ -165,7 +170,7 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
     // No transaction spans a probe await. Check all inputs before any state changes.
     for (const [id, before] of snapshots) {
       const current = store.getClaim(id);
-      if (current.state !== before.state || current.allowOracleUpdate !== before.allowOracleUpdate
+      if (isCleanupClaim(current) !== isCleanupClaim(before) || current.state !== before.state || current.allowOracleUpdate !== before.allowOracleUpdate
           || sha256(current.scope) !== sha256(before.scope)
           || sha256(current.requiredProbeIds) !== sha256(before.requiredProbeIds)) {
         throw new Error('Claim changed during failure matrix evaluation: ' + id);
@@ -205,7 +210,7 @@ export async function sweepCollateralFixes({
   jobs = 1, sameClusterOnly = false,
 }) {
   const primary = store.getClaim(primaryClaimId);
-  const eligible = claim => claim && claim.id !== primaryClaimId && ['OPEN', 'ARMED'].includes(claim.state);
+  const eligible = claim => claim && !isCleanupClaim(claim) && claim.id !== primaryClaimId && ['OPEN', 'ARMED'].includes(claim.state);
   function priority(claim) {
     if (primary?.rootCauseCluster && primary.rootCauseCluster === claim.rootCauseCluster) return 0;
     return scopesIntersect(primary?.scope, claim.scope) ? 1 : 2;

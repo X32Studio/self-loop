@@ -8,7 +8,8 @@ import {
   normalizeDecision,
   normalizeContract,
   normalizeProbe,
-  normalizeClaim,
+  normalizeClaim as schemaClaim,
+  sha256,
   normalizeChange,
   normalizeReceipt,
   normalizeChallenge,
@@ -60,6 +61,17 @@ function sleepSync(ms) {
 function requireText(value, name) {
   if (typeof value !== 'string' || value.trim() === '') throw new TypeError(`Invalid admission.${name}: expected non-empty string`);
   return value.trim();
+}
+
+// Older schema versions drop these fields on every FSM transition.
+function normalizeClaim(input) {
+  const claim = schemaClaim(input);
+  const retire = input.retire ?? input.retires ?? input.retireTargets;
+  for (const key of ['subtract', 'retire', 'bad', 'minTokens', 'mutate', 'allowClone']) {
+    const value = key === 'retire' ? retire : input[key];
+    if (!(key in claim) && value !== undefined) claim[key] = value;
+  }
+  return claim;
 }
 
 export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } = {}) {
@@ -178,6 +190,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       parent_sha TEXT NOT NULL,
       integrated_sha TEXT NOT NULL,
       tree_sha TEXT NOT NULL,
+      cleanup_seal TEXT,
       created_at TEXT NOT NULL
     );
     CREATE INDEX IF NOT EXISTS idx_admissions_integrated ON admissions(integrated_sha);
@@ -240,6 +253,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   const ledgerDrift = () => {
     const columns = db.prepare('PRAGMA table_info(token_ledger)').all();
     return {
+      noCleanupSeal: !db.prepare('PRAGMA table_info(admissions)').all().some(col => col.name === 'cleanup_seal'),
       tokensNotNull: Number(columns.find((col) => col.name === 'tokens')?.notnull) === 1,
       noAttemptId: !columns.some((col) => col.name === 'attempt_id'),
     };
@@ -248,6 +262,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     retryBusy(() => db.exec('BEGIN IMMEDIATE'));
     try {
       const drift = ledgerDrift();
+      if (drift.noCleanupSeal) db.exec('ALTER TABLE admissions ADD COLUMN cleanup_seal TEXT');
       if (drift.tokensNotNull) {
         db.exec(`
           ALTER TABLE token_ledger RENAME TO token_ledger_v30;
@@ -388,6 +403,117 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     db.prepare('INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(key, String(value));
   }
 
+  const getWaveEntropyHistory = () => JSON.parse(getMeta('wave_entropy_history', '[]'));
+  const getEntropyAnchor = () => JSON.parse(getMeta('entropy_anchor', 'null'));
+
+  function checkEntropyRow(row) {
+    if (Buffer.byteLength(JSON.stringify(row)) > 8192) throw new RangeError('Entropy record too large');
+    return row;
+  }
+
+  function authorizeGrowth(decisionId) {
+    const decision = decisionId && getDecision(decisionId);
+    if (decision?.status !== 'live' || decision.tier !== 'owner_directive') {
+      throw new Error('Growth requires a live owner_directive decision');
+    }
+  }
+
+  function setEntropyAnchor(sha, { decisionId = null, nonTestTokens = null, growthSinceAnchor = 0 } = {}) {
+    return tx(() => {
+      const old = getEntropyAnchor();
+      // A caller-supplied zero cannot erase debt recorded before the ring rolled over.
+      if (old?.nonTestTokens != null) nonTestTokens ??= old.nonTestTokens + old.growthSinceAnchor;
+      const increased = old?.nonTestTokens != null && nonTestTokens > old.nonTestTokens;
+      if (decisionId || increased || old?.growthSinceAnchor > 0 || growthSinceAnchor > 0) authorizeGrowth(decisionId);
+      const anchor = checkEntropyRow({ sha: requireText(sha, 'anchor'), nonTestTokens, growthSinceAnchor: 0, decisionId });
+      const history = getWaveEntropyHistory();
+      const latest = history.at(-1);
+      if (decisionId && latest?.headSha === sha) {
+        checkEntropyRow(Object.assign(latest, { decisionId, growthSinceAnchor: 0 }));
+        setMeta('wave_entropy_history', JSON.stringify(history));
+      }
+      setMeta('entropy_anchor', JSON.stringify(anchor));
+      return anchor;
+    });
+  }
+
+  function recordWaveEntropy(entry) {
+    return tx(() => {
+      const baseSha = entry.baseSha ?? entry.base ?? null;
+      const headSha = entry.headSha ?? entry.head ?? entry.sha;
+      const anchor = getEntropyAnchor() ?? { sha: baseSha, nonTestTokens: entry.baseNonTestTokens ?? null, growthSinceAnchor: 0 };
+      const measured = entry.nonTestTokens != null && anchor.nonTestTokens != null
+        ? entry.nonTestTokens - anchor.nonTestTokens - anchor.growthSinceAnchor : null;
+      const netSrcTokens = entry.netNonTestTokens ?? entry.netSrcTokens ?? entry.nonTestDelta ?? measured ?? 0;
+      const netTestTokens = entry.netTestTokens ?? 0;
+      if (![netSrcTokens, netTestTokens].every(Number.isSafeInteger) || (measured != null && measured !== netSrcTokens)) {
+        throw new TypeError('Invalid entropy delta');
+      }
+      const growth = anchor.growthSinceAnchor + netSrcTokens;
+      if (!Number.isSafeInteger(growth)) throw new RangeError('Entropy counter overflow');
+      const decisionId = entry.decisionId ?? null;
+      if (decisionId != null) authorizeGrowth(decisionId);
+      const advance = headSha && (growth <= 0 || decisionId);
+      const next = advance ? {
+        sha: headSha, growthSinceAnchor: 0, decisionId,
+        nonTestTokens: entry.nonTestTokens ?? (anchor.nonTestTokens == null ? null : anchor.nonTestTokens + growth),
+      } : { ...anchor, growthSinceAnchor: growth };
+      setMeta('entropy_anchor', JSON.stringify(checkEntropyRow(next)));
+      const history = getWaveEntropyHistory().slice(-31);
+      const files = entry.dualTrackFiles ?? entry.hotFiles ?? entry.additiveFiles ?? [];
+      const highlighted = files.slice(0, 32).map(f => typeof f === 'string' ? f : f.file);
+      history.push(checkEntropyRow({
+        baseSha, headSha, netSrcTokens, netTestTokens, growthSinceAnchor: next.growthSinceAnchor,
+        dualTrackFiles: highlighted.filter(f => typeof f === 'string' && Buffer.byteLength(f) <= 200),
+        regexDelta: entry.regexDelta ?? entry.regexes ?? 0, decisionId,
+      }));
+      setMeta('wave_entropy_history', JSON.stringify(history));
+      return history;
+    });
+  }
+
+  // Active work never ages out. Keep only recent settlement receipts and a rolling
+  // digest of all resolutions. Refuse overflow instead of evicting an open finding.
+  const findings = () => JSON.parse(getMeta('audit_findings', '{"active":[],"verified":[],"digest":null}'));
+  function listAuditFindings({ status } = {}) {
+    const { active, verified } = findings();
+    return [...active, ...verified].filter(row => !status || row.status === status);
+  }
+
+  function upsertAuditFinding(input) {
+    return tx(() => {
+      const data = findings();
+      const id = requireText(input.id, 'finding');
+      const previous = data.active.find(row => row.id === id);
+      const claimId = input.claimId ?? previous?.claimId ?? null;
+      const status = input.status ?? (claimId ? 'CLAIMED' : 'OPEN');
+      if (status !== (claimId ? 'CLAIMED' : 'OPEN') || (previous?.claimId && claimId !== previous.claimId)
+          || data.verified.some(row => row.id === id)) throw new Error('Invalid finding transition');
+      const row = { ...previous, ...input, id, status, claimId };
+      if (Buffer.byteLength(JSON.stringify(row)) > 4096 || (!previous && data.active.length >= 256)) {
+        throw new RangeError('Audit finding capacity exceeded');
+      }
+      if (previous) Object.assign(previous, row);
+      else data.active.push(row);
+      setMeta('audit_findings', JSON.stringify(data));
+      return row;
+    });
+  }
+
+  function settleAuditFinding(id, { claimId, verifiedSha = getFrontier().verifiedHead } = {}) {
+    return tx(() => {
+      const data = findings();
+      const row = data.active.find(item => item.id === id);
+      if (row?.status !== 'CLAIMED' || (claimId && claimId !== row.claimId)) throw new Error('Expected a claimed audit finding');
+      const receipt = checkEntropyRow({ id, claimId: row.claimId, status: 'VERIFIED', verifiedSha });
+      data.active.splice(data.active.indexOf(row), 1);
+      data.verified = [...data.verified.slice(-15), receipt];
+      data.digest = sha256([data.digest, row, receipt]);
+      setMeta('audit_findings', JSON.stringify(data));
+      return receipt;
+    });
+  }
+
   function setMetaCas(key, nextVal, expectedVal) {
     return tx(() => {
       const cur = getMeta(key, null);
@@ -434,6 +560,8 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
         for (const { id, definition, probes } of certified.rows) {
           const claim = getClaim(id);
           if (pending.has(id) || canonicalJson(claim) !== definition) continue;
+          // Cleanup can land only through the train's sealed admission.
+          if (claim.subtract || claim.consolidate || claim.retire?.length) continue;
           if (definitions(claim.requiredProbeIds.map(getProbe).filter(Boolean)) !== probes) continue;
           transitionClaim(claim.id, claim.state === 'MOOT' ? 'MOOT' : 'LANDED', { provisionalAt: null });
         }
@@ -798,6 +926,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       parentSha: row.parent_sha,
       integratedSha: row.integrated_sha,
       treeSha: row.tree_sha,
+      ...(row.cleanup_seal && { cleanupSeal: row.cleanup_seal }),
     };
   }
 
@@ -809,11 +938,12 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       parentSha: requireText(input?.parentSha, 'parentSha'),
       integratedSha: requireText(input?.integratedSha, 'integratedSha'),
       treeSha: requireText(input?.treeSha, 'treeSha'),
+      ...(input.cleanupSeal && { cleanupSeal: input.cleanupSeal }),
     };
     const res = db.prepare(`
-      INSERT INTO admissions (change_id, claim_id, base_sha, parent_sha, integrated_sha, tree_sha, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `).run(a.changeId, a.claimId, a.baseSha, a.parentSha, a.integratedSha, a.treeSha, new Date().toISOString());
+      INSERT INTO admissions (change_id, claim_id, base_sha, parent_sha, integrated_sha, tree_sha, cleanup_seal, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(a.changeId, a.claimId, a.baseSha, a.parentSha, a.integratedSha, a.treeSha, a.cleanupSeal ?? null, new Date().toISOString());
     return { seq: Number(res.lastInsertRowid), ...a };
   }
 
@@ -1315,6 +1445,13 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     tx,
     appendEvent,
     getFrontier,
+    getWaveEntropyHistory,
+    recordWaveEntropy,
+    getEntropyAnchor,
+    setEntropyAnchor,
+    upsertAuditFinding,
+    listAuditFindings,
+    settleAuditFinding,
     setCandidateHead: (sha, expected) => setMetaCas('candidate_head', sha, expected),
     setVerifiedHead,
     beginCertification,

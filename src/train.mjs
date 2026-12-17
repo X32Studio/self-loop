@@ -1,8 +1,13 @@
 import { execFileSync } from 'node:child_process';
-import { cleanGitEnv, collectCommitChangedPaths, normalizeScopePath, scopesIntersect, sha256 } from './schema.mjs';
-import { extractCommitContractSurface } from './graph.mjs';
+import path from 'node:path';
+import * as schemaMod from './schema.mjs';
+import * as debtMod from './debt.mjs';
+import { isCleanupClaim } from './cluster.mjs';
+import { lex, readCommitBlobs, extractCommitContractSurface } from './graph.mjs';
 import { checkWriteFences } from './intent.mjs';
-import { certifyStanding, detectLockfileEpochFloor, probeProfile } from './probe.mjs';
+import { evaluateProbe, certifyStanding, detectLockfileEpochFloor, probeProfile } from './probe.mjs';
+
+const { cleanGitEnv, collectCommitChangedPaths, normalizeScopePath, scopesIntersect, sha256 } = schemaMod;
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
   const writes = trunkChanges.flatMap(change => change.writes ?? []);
@@ -27,7 +32,7 @@ const KERNEL_IDENTITY = {
 function git(repoDir, args, extraEnv = {}) {
   const env = cleanGitEnv({ ...KERNEL_IDENTITY, ...extraEnv });
   return execFileSync('git', ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', ...args],
-    { cwd: repoDir, env, encoding: 'utf8', stdio: 'pipe' }).trim();
+    { cwd: repoDir, env, encoding: 'utf8', stdio: 'pipe', maxBuffer: 64 << 20 }).trim();
 }
 
 function isAncestor(repoDir, ancestor, descendant) {
@@ -125,6 +130,115 @@ export function checkContractSurfaces({ store, repoDir, claim, parentSha, integr
   return { violations, contractHashes: Object.fromEntries(hashes) };
 }
 
+const isTest = schemaMod.isTestFilePath ?? (file => /(?:^|\/)(?:__tests__|tests?|specs?)\/|[._-](?:test|spec)\./i.test(file));
+const targets = claim => [].concat(claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).filter(Boolean);
+const probesFor = (store, claim) => claim.requiredProbeIds.map(id => store.getProbe(id));
+
+function cleanupSeal(store, claim) {
+  if (!isCleanupClaim(claim) && !claim?.bad) return null;
+  const { subtract, consolidate, bad, minTokens, mutate, allowClone, writeScope } = claim;
+  return sha256({ subtract, consolidate, bad, minTokens, mutate, allowClone, writeScope,
+    retire: targets(claim), probes: probesFor(store, claim) });
+}
+
+// Only changed blobs are needed for pending retirements and the pre-sensor fallback.
+function changedBlobs(repoDir, baseSha, headSha) {
+  const raw = git(repoDir, ['diff', '--raw', '--no-abbrev', '--no-renames', '-z', baseSha, headSha, '--']).split('\0');
+  const changes = [], ids = new Set();
+  for (let i = 0; raw[i]; i += 2) {
+    const [from, to, a, b] = raw[i].slice(1).split(' ');
+    if (from.startsWith('100')) ids.add(a);
+    if (to.startsWith('100')) ids.add(b);
+    changes.push({ file: raw[i + 1], a, b, deleted: to === '000000' });
+  }
+  const blobs = (schemaMod.readBlobs ?? readCommitBlobs)(repoDir, ids);
+  const tokens = (file, id) => lex(blobs.get(id) ?? '', path.posix.extname(file)).tokens;
+  return changes.map(row => ({ ...row, before: tokens(row.file, row.a), after: tokens(row.file, row.b) }));
+}
+
+function retiredLeak(changes, retired, requireRemoval = false) {
+  for (const target of retired) {
+    const [file, name] = target.split('#');
+    const owned = changes.find(row => row.file === file);
+    const symbol = name ?? (!owned && /^[\w$]+$/.test(file) ? file : null);
+    if (!symbol) {
+      if (requireRemoval ? !owned?.deleted : owned && !owned.deleted) return target;
+      continue;
+    }
+    const mentions = tokens => tokens.filter(t => t === symbol || (/^['"`]/.test(t) && t.slice(1, -1) === symbol)).length;
+    if (requireRemoval && !changes.some(row => (!name || file === row.file) && mentions(row.before) && !mentions(row.after))) return target;
+    if (changes.some(row => mentions(row.after) > mentions(row.before))) return target;
+  }
+  return null;
+}
+
+function lexicalDelta(changes) {
+  const delta = { netSrcTokens: 0, netTestTokens: 0, regexDelta: 0, dualTrackFiles: [] };
+  for (const { file, before, after } of changes) {
+    const n = after.length - before.length;
+    delta[isTest(file) ? 'netTestTokens' : 'netSrcTokens'] += n;
+    if (n > 0) delta.dualTrackFiles.push(file);
+    const regexes = tokens => tokens.filter(t => t === '/regex/').length;
+    delta.regexDelta += regexes(after) - regexes(before);
+  }
+  return delta;
+}
+
+function standaloneGate(repoDir, { baseSha, headSha, claim }) {
+  const changes = changedBlobs(repoDir, baseSha, headSha);
+  const delta = lexicalDelta(changes);
+  const violation = (reason, detail) => ({ ok: false, reason, violations: [{ code: reason, detail }] });
+  const large = changes.filter(row => row.after.length >= 400);
+  if (large.length && !claim?.allowClone) {
+    const tree = git(repoDir, ['ls-tree', '-rz', headSha]).split('\0');
+    for (const { file, b } of large) {
+      if (tree.some(row => row.startsWith('100') && row.includes(' blob ' + b + '\t') && !row.endsWith('\t' + file))) {
+        return violation('clone-added', 'Duplicate code blob added in ' + file);
+      }
+    }
+  }
+  if (claim?.subtract && delta.netSrcTokens > -Math.max(1, claim.minTokens ?? 1)) {
+    return violation('subtraction-violated', 'Expected a non-test token reduction, observed delta ' + delta.netSrcTokens);
+  }
+  const leak = retiredLeak(changes, targets(claim), true);
+  return leak ? violation('subtraction-violated', 'Retirement not proven: ' + leak) : { ok: true, delta };
+}
+
+const defaultGate = debtMod.evaluateEntropyGate ?? standaloneGate;
+async function probeVerdict(store, repoDir, probe, commitSha) {
+  // A narrow declared read set cannot establish a historical counterexample.
+  const { receipt, flakyQuarantined } = await evaluateProbe({ store, repoDir, commitSha, probe: { ...probe, reads: [] } });
+  return flakyQuarantined || receipt.setupFailed ? 'UNKNOWN' : receipt.verdict;
+}
+
+async function witnessFailure(store, repoDir, claim, parent, head) {
+  if (!claim?.subtract && !claim?.bad) return null;
+  const probes = probesFor(store, claim);
+  if (!probes.length || probes.some(p => !p || p.flaky)) return claim.bad ? 'missed-witness' : 'subtraction-vacuous';
+  if (!claim.bad) {
+    const trivial = p => {
+      if (p.reads.length) return false;
+      const command = p.command.replace(/^(?:ba)?sh -c (['"])(.*)\1$/, '$2');
+      return command.split(/&&|;|\n/).every(part =>
+        /^(?:(?:(?:\/usr)?\/bin\/)?true|:|exit\s+0|node -e ['"]process\.exit\(0\)['"])?$/.test(part.trim()));
+    };
+    return probes.every(trivial) ? 'subtraction-vacuous' : null;
+  }
+  const bad = claim.bad;
+  if (!/^[a-f0-9]{7,64}$/i.test(bad)) return 'missed-witness';
+  try {
+    if (!isAncestor(repoDir, bad, parent)) return 'missed-witness';
+  } catch { return 'missed-witness'; }
+  const writes = new Set(collectCommitChangedPaths(repoDir, parent, head));
+  const changed = collectCommitChangedPaths(repoDir, bad, parent);
+  if (!changed.some(f => !isTest(f) && writes.has(f))) return 'missed-witness';
+  for (const probe of probes) {
+    if (await probeVerdict(store, repoDir, probe, bad) === 'FAIL'
+        && await probeVerdict(store, repoDir, probe, head) === 'PASS') return null;
+  }
+  return 'missed-witness';
+}
+
 /**
  * Merge first, judge second. Overlapping declared write sets are only a hint: the change is refused
  * as `write-conflict` when git cannot merge it, and re-verified when the hint (or `alwaysVerifyMerge`
@@ -141,7 +255,7 @@ export function checkContractSurfaces({ store, repoDir, claim, parentSha, integr
  */
 export async function admitToCandidateTrain({
   store, repoDir, change, trunkChanges = [], verifyRebasedFn, alwaysVerifyMerge = false, onAdmitTx, recordJournal = Boolean(onAdmitTx),
-  policyCheck,
+  policyCheck, entropyGateFn = defaultGate,
 }) {
   const reject = (reason, detail = {}) => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason, ...detail });
   const blocked = () => ['QUARANTINE', 'RETIRED'].includes(store.getClaim(change.claimId)?.state);
@@ -197,6 +311,25 @@ export async function admitToCandidateTrain({
   const checked = inspectContracts();
   if (checked.refusal) return checked.refusal;
 
+  const subject = store.getClaim(change.claimId);
+  const seal = cleanupSeal(store, subject);
+  const retired = [];
+  for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
+    const prior = store.getClaim(row.claimId);
+    if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, prior)) return reject('witness-drift');
+    retired.push(...targets(prior));
+  }
+  if (retired.length) {
+    const leak = retiredLeak(changedBlobs(repoDir, parentSha, commitSha), retired);
+    if (leak) return reject('pending-retirement', { detail: 'Reintroduced pending retirement: ' + leak });
+  }
+  const gate = await entropyGateFn(repoDir, { baseSha: parentSha, headSha: commitSha, claim: subject, stateDir: store.rootDir });
+  if (!gate.ok) return reject(gate.reason, {
+    violations: gate.violations, detail: gate.detail || gate.violations?.map(v => v.detail).join('\n') || gate.reason,
+  });
+  const failure = await witnessFailure(store, repoDir, subject, parentSha, commitSha);
+  if (failure) return reject(failure, { detail: failure });
+
   // The builder observed headSha. Comparing two copies of the integrated hash would
   // miss a provider update, especially when trunkChanges has only path information.
   const observed = { ...checked.contractHashes, ...change.contractHashes };
@@ -219,7 +352,7 @@ export async function admitToCandidateTrain({
     const conflicts = [...new Set([...occ.readConflicts, ...occ.writeConflicts, ...occ.contractConflicts])].sort();
     if (await verifyRebasedFn({ commitSha, change, conflicts }) !== true) return reject('verification-failed');
   }
-  const journal = recordJournal && typeof store.recordAdmission === 'function';
+  const journal = (recordJournal || seal) && typeof store.recordAdmission === 'function';
   const treeSha = journal ? treesOf(repoDir, [commitSha])[0] : null;
   return store.tx(() => {
     // Recheck eligibility under the write lock after any asynchronous merge verification.
@@ -229,6 +362,7 @@ export async function admitToCandidateTrain({
     if (violations.length) return refuseFenced(violations);
     const live = inspectContracts();
     if (live.refusal) return live.refusal;
+    if (seal !== cleanupSeal(store, store.getClaim(change.claimId))) return reject('witness-drift');
     store.setCandidateHead(commitSha, candidateHead);
     if (live.claim?.allowContractUpdate) {
       for (const { contract, after, changed } of live.matched.values()) {
@@ -243,7 +377,7 @@ export async function admitToCandidateTrain({
       }
     }
     const admission = journal && store.recordAdmission({
-      changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha,
+      changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha, cleanupSeal: seal,
     });
     const result = onAdmitTx?.({ integratedSha: commitSha, seq: admission?.seq ?? null });
     if (result?.then) throw new TypeError('onAdmitTx must be synchronous');
@@ -302,13 +436,72 @@ export async function ddminFaults(items, testBatchFn, dependsMap = {}) {
   return current;
 }
 
+async function promotionWave(store, repoDir, baseSha, headSha) {
+  const delta = await debtMod.measureDelta?.(repoDir, { baseSha, headSha, stateDir: store.rootDir });
+  // The bounded journal retains counters and paths, never the full sensor report.
+  const files = delta?.files;
+  const source = delta?.src?.tokens ?? delta?.src?.mass;
+  const netSrcTokens = delta?.netNonTestTokens ?? delta?.netSrcTokens ?? delta?.nonTest?.tokens
+    ?? (source != null ? source + (delta.doc?.tokens ?? delta.doc?.mass ?? 0) : undefined);
+  const netTestTokens = delta?.netTestTokens ?? delta?.test?.tokens ?? delta?.test?.mass;
+  if (netSrcTokens == null || netTestTokens == null) {
+    return { baseSha, headSha, ...lexicalDelta(changedBlobs(repoDir, baseSha, headSha)) };
+  }
+  return {
+    baseSha, headSha, netSrcTokens, netTestTokens, regexDelta: delta.regexDelta ?? delta.regexes,
+    dualTrackFiles: delta.dualTrackFiles ?? delta.hotFiles ?? (Array.isArray(files)
+      ? files.filter(f => (f.tokens ?? f.tokenDelta ?? f.mass) > 0).map(f => f.file) : []),
+  };
+}
+
+class CleanupRefusal extends Error {
+  constructor(change, reason) {
+    super(reason);
+    this.changeId = change.id;
+  }
+}
+
+async function verifyCuts(store, repoDir, chain, advancedTo, journal) {
+  for (const { change, parentSha, sha } of chain) {
+    const row = journal.get(change.id);
+    const claim = store.getClaim(change.claimId);
+    const seal = cleanupSeal(store, claim);
+    if ((row?.cleanupSeal ?? null) !== seal) throw new CleanupRefusal(change, 'witness-drift');
+    if (!seal) continue;
+    // Reprice the cut on the surviving prefix. A sibling's growth or deletion
+    // cannot change the credit earned by this cleanup.
+    const gate = await defaultGate(repoDir, { baseSha: parentSha, headSha: sha, claim, stateDir: store.rootDir });
+    if (!gate.ok) throw new CleanupRefusal(change, gate.reason);
+    if (row.parentSha !== parentSha || row.integratedSha !== sha) {
+      const failure = await witnessFailure(store, repoDir, claim, parentSha, sha);
+      if (failure) throw new CleanupRefusal(change, failure);
+    }
+    if (sha !== advancedTo) {
+      const later = changedBlobs(repoDir, sha, advancedTo);
+      if (retiredLeak(later, targets(claim))) throw new CleanupRefusal(change, 'pending-retirement');
+      const writes = new Set(collectCommitChangedPaths(repoDir, parentSha, sha));
+      if (claim.subtract && later.some(row => writes.has(row.file))) {
+        // Do not let a subsequent edit silently undo a cut with no named retirement.
+        const final = changedBlobs(repoDir, parentSha, advancedTo).filter(row => writes.has(row.file));
+        if (lexicalDelta(final).netSrcTokens >= 0) throw new CleanupRefusal(change, 'subtraction-violated');
+      }
+    }
+    for (const probe of probesFor(store, claim)) {
+      if (await probeVerdict(store, repoDir, probe, advancedTo) !== 'PASS') throw new CleanupRefusal(change, 'missed-witness');
+    }
+  }
+}
+
 // One transaction settles the frontier, every claim and (optionally) the candidate chain.
-function settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, deferred, sync }) {
+async function settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, deferred, sync }) {
   const quarantinedIds = [];
   const candidateHead = advancedTo ?? base;
+  const rows = store.listAdmissions?.({ unpromotedOnly: true }) ?? [];
+  const journal = new Map(rows.map(row => [row.changeId, row]));
+  await verifyCuts(store, repoDir, chain, advancedTo, journal);
+  const wave = advancedTo && store.recordWaveEntropy && await promotionWave(store, repoDir, base, advancedTo);
   let survivors = null;
   if (sync) {
-    const rows = store.listAdmissions({ unpromotedOnly: true });
     const upToDate = frontier.candidateHead === candidateHead && rows.length === chain.length && rows.every((row, index) =>
       row.changeId === chain[index].change.id && row.parentSha === chain[index].parentSha && row.integratedSha === chain[index].sha);
     if (!upToDate) {
@@ -320,11 +513,18 @@ function settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, d
         parentSha: entry.parentSha,
         integratedSha: entry.sha,
         treeSha: trees[index],
+        cleanupSeal: journal.get(entry.change.id)?.cleanupSeal,
       }));
     }
   }
   const unsettled = new Set([...culprits, ...deferred].map(change => change.claimId));
   store.tx(() => {
+    for (const { change } of chain) {
+      if ((journal.get(change.id)?.cleanupSeal ?? null) !== cleanupSeal(store, store.getClaim(change.claimId))) {
+        throw new CleanupRefusal(change, 'witness-drift');
+      }
+    }
+    if (wave) store.recordWaveEntropy(wave);
     if (advancedTo) store.setVerifiedHead(advancedTo, frontier.verifiedHead);
     else if (store.getFrontier().verifiedHead !== frontier.verifiedHead) throw new Error('Stale verified head');
     for (const change of culprits) {
@@ -342,6 +542,14 @@ function settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, d
     }
     for (const { change } of chain) {
       if (!unsettled.has(change.claimId)) store.transitionClaim(change.claimId, 'LANDED', { provisionalAt: null });
+    }
+    if (advancedTo) {
+      const landed = new Set(chain.map(entry => entry.change.claimId));
+      for (const finding of store.listAuditFindings?.({ status: 'CLAIMED' }) ?? []) {
+        if (landed.has(finding.claimId) && store.getClaim(finding.claimId).state === 'LANDED') {
+          store.settleAuditFinding(finding.id, { claimId: finding.claimId, verifiedSha: advancedTo });
+        }
+      }
     }
     if (survivors) {
       // A rejected change must not stay in the base the next builder starts from.
@@ -393,7 +601,7 @@ async function advanceByDdmin({ store, repoDir, pendingChanges, batchVerifierFn,
 
   const sync = syncCandidate && pendingChanges.length > 0;
   const chain = [];
-  if (sync) {
+  if (sync || remaining.some(change => cleanupSeal(store, store.getClaim(change.claimId)))) {
     let tip = base;
     for (const change of remaining) {
       const sha = integrateChange(repoDir, tip, change);
@@ -403,7 +611,7 @@ async function advanceByDdmin({ store, repoDir, pendingChanges, batchVerifierFn,
   } else {
     for (const change of remaining) chain.push({ change });
   }
-  const quarantinedIds = settle({ store, repoDir, frontier, base, advancedTo, chain, culprits: rejected, deferred, sync });
+  const quarantinedIds = await settle({ store, repoDir, frontier, base, advancedTo, chain, culprits: rejected, deferred, sync });
   return {
     advancedTo,
     promotedIds: remaining.map(change => change.id),
@@ -610,7 +818,7 @@ async function advanceByBisection({
 
   const advancedTo = chain.length ? chain.at(-1).sha : null;
   const sync = syncCandidate && pendingChanges.length > 0;
-  const quarantinedIds = settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, deferred, sync });
+  const quarantinedIds = await settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, deferred, sync });
   return {
     advancedTo,
     promotedIds: chain.map(entry => entry.change.id),
@@ -666,9 +874,19 @@ export async function advanceVerifiedTrain({
   }
   const withWitnesses = result => (tip.failures.length ? { ...result, tipFailures: tip.failures } : result);
   try {
+    // Refuse changed commands before even the first tip trial can run them.
+    for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
+      if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, store.getClaim(row.claimId))) {
+        throw new CleanupRefusal({ id: row.changeId }, 'witness-drift');
+      }
+    }
     const advance = bisect ? advanceByBisection : advanceByDdmin;
     return withWitnesses(await advance({ store, repoDir, pendingChanges, batchVerifierFn: verify, syncCandidate, redTip: tip, epochFloor }));
   } catch (err) {
+    if (err instanceof CleanupRefusal) return withWitnesses({
+      advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
+      conflicts: [{ changeIds: [err.changeId], reason: err.message }],
+    });
     if (err !== VERIFICATION_UNKNOWN) throw err;
     return withWitnesses({
       advancedTo: null, infraBlocked: true, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
@@ -682,7 +900,7 @@ export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs
   const pendingIds = () => new Set(store.listAdmissions({ unpromotedOnly: true }).map(row => row.claimId));
   const pending = pendingIds();
   const claims = advancedTo ? store.listClaims().filter(c =>
-    (c.state === 'PROVEN' && !pending.has(c.id)) || (c.state === 'MOOT' && c.provisionalAt)) : [];
+    !isCleanupClaim(c) && ((c.state === 'PROVEN' && !pending.has(c.id)) || (c.state === 'MOOT' && c.provisionalAt))) : [];
   // Landing a claim takes all of its proof, whatever tier its probes are re-certified at afterwards.
   const { failedClaimIds, unknownClaimIds } = await certifyStanding({ store, repoDir, commitSha: advancedTo, claims, jobs, includeDemoted: true });
   const landedClaimIds = [], retainedMootClaimIds = [], evictedClaimIds = [];

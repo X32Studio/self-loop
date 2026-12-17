@@ -3,6 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { sha256, cleanGitEnv, mapLimit } from './schema.mjs';
+import * as debtMod from './debt.mjs';
+import { isCleanupClaim } from './cluster.mjs';
 import { compileContextPack } from './pack.mjs';
 import * as graphMod from './graph.mjs';
 import { evaluateClaimProbes } from './probe.mjs';
@@ -283,7 +285,7 @@ export async function runKernelTick({
     } else if (evaluateClaimProbesFn) {
       for (const c of openClaims) {
         const pre = await observe(c, baseSha);
-        if (pre.passed) {
+        if (pre.passed && !isCleanupClaim(c)) {
           store.transitionClaim(c.id, 'MOOT');
           summary.mooted.push(c.id);
         } else {
@@ -303,7 +305,7 @@ export async function runKernelTick({
   // Phase 1b: Check before dispatch. A claim carried over from an earlier tick may already be green on
   // the current candidate head because another claim's change fixed it: prove it with 0 agent calls.
   if (checkClaimSatisfiedFn ? evaluateProbeFn : evaluateClaimProbesFn) {
-    const carried = listActionable().filter((c) => !armedThisTick.has(c.id) && run.redAt.get(c.id) !== baseSha && c.requiredProbeIds.length > 0);
+    const carried = listActionable().filter((c) => !isCleanupClaim(c) && !armedThisTick.has(c.id) && run.redAt.get(c.id) !== baseSha && c.requiredProbeIds.length > 0);
     const lastAdmission = store.listAdmissions().at(-1);
     await mapLimit(carried, jobs, async (claim) => {
       const green = checkClaimSatisfiedFn
@@ -314,7 +316,7 @@ export async function runKernelTick({
         return;
       }
       const fresh = store.getClaim(claim.id);
-      if (!fresh || !['ARMED', 'REPAIR'].includes(fresh.state)) return;
+      if (!fresh || isCleanupClaim(fresh) || !['ARMED', 'REPAIR'].includes(fresh.state)) return;
       // Credit the change that did the work: the cluster's own fix if there is one, else the newest admission.
       const sibling = fresh.rootCauseCluster
         ? store.listClaims({ cluster: fresh.rootCauseCluster }).flatMap((c) => store.listChangesForClaim(c.id)).at(-1)
@@ -400,6 +402,9 @@ export async function runKernelTick({
       const failureWitness = failureWitnessMap.get(claim.id) ?? claim.lastFailureSummary ?? '';
       // Packs are read from the commit the builders are checked out at, never from a dirty working tree.
       const packOptions = { ...config.packOptions };
+      const fixtureLines = (hooks.discoverTestFixtures ?? debtMod.discoverTestFixtures)?.(repoDir, claim.scope ?? [], { commitSha: baseSha }) ?? [];
+      // Preserve the v3.5 enumerable options when no fixtures were discovered.
+      Object.defineProperty(packOptions, 'fixtureLines', { value: fixtureLines, enumerable: fixtureLines.length > 0 });
       if (typeof compileSeamMapFn === 'function') {
         baseGraph ??= graphMod.scanCommitGraph(repoDir, baseSha);
         const seamResult = compileSeamMapFn(baseGraph, claim.scope ?? []);
@@ -513,6 +518,7 @@ export async function runKernelTick({
 
       if (candidates.length === 0) {
         if (builderErrors.length === builderResults.length) return { claim, kind: 'infra', detail: builderErrors.join('; ') };
+        if (isCleanupClaim(claim)) return { claim, kind: 'fail', witness: { summary: 'Cleanup requires a non-empty diff', witnessPath: null } };
         // A builder that changed nothing may simply be right: the claim can already be green.
         const standing = evaluateClaimProbesFn ? await observe(store.getClaim(claim.id), baseSha) : { passed: false };
         if (standing.passed === true) return { claim, kind: 'satisfied' };
@@ -692,6 +698,7 @@ export async function runKernelTick({
         repoDir,
         change,
         trunkChanges,
+        entropyGateFn: hooks.entropyGateFn ?? hooks.evaluateEntropyGate,
         // Every real merge is observed on the merged tree before it becomes the candidate head.
         alwaysVerifyMerge: true,
         recordJournal: true,
@@ -807,7 +814,9 @@ export async function runKernelTick({
               disputeFailure(claim, null, witness);
             }
           } else {
-            disputeFailure(claim, null, { summary: 'The change is green on its own base but red once merged onto the candidate head', witnessPath: null });
+            const detail = adm.detail || adm.violations?.map(v => v.detail).join('\n')
+              || (adm.reason === 'verification-failed' ? 'The change is green on its own base but red once merged onto the candidate head' : adm.reason);
+            disputeFailure(claim, null, { summary: detail, witnessPath: null });
           }
         } else if (outcome.kind === 'satisfied') {
           store.transitionClaim(claim.id, 'PROVEN');
@@ -818,7 +827,7 @@ export async function runKernelTick({
           // Check before blame: a change admitted a moment ago may already have made this claim green.
           const head = store.getFrontier().candidateHead;
           const savedBy = newlyAdmittedChanges.at(-1);
-          if (savedBy && head && head !== baseSha && evaluateClaimProbesFn && (await observe(store.getClaim(claim.id), head)).passed === true) {
+          if (!isCleanupClaim(claim) && savedBy && head && head !== baseSha && evaluateClaimProbesFn && (await observe(store.getClaim(claim.id), head)).passed === true) {
             store.tx(() => {
               store.transitionClaim(claim.id, 'PROVEN');
               store.recordDuplicateSaved(claim.id, savedBy.id, savedBy.tokensUsed ?? 0);
@@ -1007,7 +1016,7 @@ export async function runKernelTick({
   if (evaluateClaimProbesFn && frontier.verifiedHead) {
     const stillPending = new Set(store.listAdmissions({ unpromotedOnly: true }).map((row) => row.claimId));
     for (const pc of store.listClaims({ state: 'PROVEN' })) {
-      if (stillPending.has(pc.id)) continue;
+      if (isCleanupClaim(pc) || stillPending.has(pc.id)) continue;
       const ok = await observe(pc, frontier.verifiedHead);
       if (ok.passed) {
         store.transitionClaim(pc.id, 'LANDED');
