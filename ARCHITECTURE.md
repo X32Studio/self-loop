@@ -1,6 +1,6 @@
-# Self-Loop v3.7.0 (Warp Kernel) · Architecture & Seam Contracts
+# Self-Loop v3.7.1 · Architecture & Seam Contracts
 
-The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 14,673 LOC, with 14,653 LOC in 17 source modules and 20 in two launchers.
+The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 14,663 LOC, with 14,653 LOC in 17 source modules and 10 in `bin/self-loop`.
 
 CI runs both test suites. `npm test` runs 413 fast tests across 29 files. Six of these exercise 400 rounds each. `npm run test:soak` runs seven workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost, fixed-head receipt compaction and negotiator retention.
 
@@ -94,7 +94,7 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 - `src/cli.mjs` (L5): `CLI_COMMANDS`, `ENVELOPE_RULES`, `buildStandingDecisionClaims`, `charterDecision`, `charterDigest`, `checkWriteFences`, `classifyWitnesses`, `composeProbe`, `createNegotiator`, `describeFenceViolation`, `detectTrustTier`, `dispatchNeedsCharter`, `draftStoreCharter`, `gateDispatch`, `gatePathY`, `harvestHints`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `isVacuousCommand`, `lintCharter`, `lintProbe`, `measureIntentBitrate`, `normalizeAsrText`, `overlap`, `ownerFrame`, `readReply`, `reconcileInterpretations`, `recordOwnerPromptHook`, `renderCharter`, `renderCommandHelp`, `renderGeneratedDocBlocks`, `renderNorthStar`, `resolveIntentQuestion`, `routeWithAdvisory`, `runCli`, `sealStoreCharter`, `senseIntent`, `sha256Hex`, `syncGeneratedDocs`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`, `verifyOwnerLedgerSeal`
 <!-- /warp:module-contracts -->
 
-## 4. Generated CLI Command Registry (`self-loop` / `warp`)
+## 4. Generated CLI Command Registry (`self-loop`)
 
 <!-- warp:cli-commands -->
 - `self-loop init [--repo <dir>] [--timeout-ms <n>] [--git-refs <glob,..>] [--auto-setup]` — Initialize .warp store & auto-detect agent CLIs

@@ -184,7 +184,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v3.7 (Warp Kernel)';
+const BANNER = 'Self-Loop v3.7';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);

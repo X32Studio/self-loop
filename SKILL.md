@@ -1,11 +1,11 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.7.0 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.7.1. Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3.7.0 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v3.7.1 · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.7.0 runtime has 14,673 LOC (14,653 LOC across 17 source modules in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 413 fast tests across 29 files and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
+Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.7.1 runtime has 14,663 LOC (14,653 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for 413 fast tests across 29 files and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -23,7 +23,7 @@ Use the **intent-negotiator** skill in the foreground Host Session. Advisory own
 - A fast-pass stops questions and leaves an **assumed** decision. For a one-bit retraction, use `self-loop intent resolve --id <decision> --word <word> --text "<reply>" --choice reject`. Only the host captures prompts. Never invoke the prompt hook as an agent.
 
 ## 1. Constitutional Operating Rules
-- **Rigid Code Physics (100% enforced by the Warp Kernel)**:
+- **Rigid Code Physics (100% enforced by the Self-Loop Kernel)**:
   - **Only the Kernel observes green**: Every probe executes in an isolated temporary Git index checkout; dirty working-tree files and prose claims ("I tested it") never mint a `Receipt`.
   - **Zero Prose Veto**: Nitpicking has no schema blocker field. Adversarial challenges (`self-loop challenge`) block **only** when backed by a reproducible red probe through a public entrypoint; prose opinions become non-blocking `NOTE`s.
   - **Monotonic Dispute Cap (`budget = 1`)**: Each claim gets at most 1 repair attempt; non-converging or conflicting changes isolate automatically to `QUARANTINE` while healthy siblings ship.
@@ -31,7 +31,7 @@ Use the **intent-negotiator** skill in the foreground Host Session. Advisory own
   - No `<500L` file-size gates, no `0-comment` blocks, no mandatory pre-coding `judge-frame` ceremony.
   - Follow the **Ponytail 6-Rung Minimalism Ladder**: `1. YAGNI -> 2. Reuse existing repo -> 3. Runtime stdlib -> 4. Native OS/platform -> 5. Existing manifest deps -> 6. Smallest safe diff (never skip security/data-loss checks)`. Tag deliberate pragmatic trade-offs inline with `// shortcut: <why>` or `// lubricate: <why>` (`self-loop debt`).
 
-## 2. Standard Combat Workflow (`self-loop` or `warp` CLI)
+## 2. Standard Combat Workflow (`self-loop` CLI)
 
 ### Step 1 · Initialize & Anchor Intent (`< 25ms`, keeps `git status` clean via `.git/info/exclude`)
 ```bash

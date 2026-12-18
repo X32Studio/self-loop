@@ -297,31 +297,32 @@ test('F4 · every flag a command reads is in its --help, and a flag it does not 
 
 test('F4 · install.sh installs SKILL.md as a regular file an agent sandbox can read', (t) => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-home-'));
-  t.after(() => { fs.chmodSync(path.join(home, '.warp-loop'), 0o755); fs.rmSync(home, { recursive: true, force: true }); });
+  const installDir = path.join(home, '.self-loop');
+  t.after(() => { fs.chmodSync(installDir, 0o755); fs.rmSync(home, { recursive: true, force: true }); });
   const root = fileURLToPath(new URL('..', import.meta.url));
   for (const dir of ['.gemini/config', '.claude']) fs.mkdirSync(path.join(home, dir), { recursive: true });
   // Only the skill-linking step of install.sh, against a fake HOME.
   const script = fs.readFileSync(path.join(root, 'install.sh'), 'utf8');
   const step = script.slice(script.indexOf('# Install SKILL.md'), script.indexOf('echo "==> Running self-verification'));
-  fs.mkdirSync(path.join(home, '.warp-loop'));
-  fs.copyFileSync(path.join(root, 'SKILL.md'), path.join(home, '.warp-loop/SKILL.md'));
-  // an install left by v3.2: a symlink into the install directory
+  fs.mkdirSync(installDir);
+  fs.copyFileSync(path.join(root, 'SKILL.md'), path.join(installDir, 'SKILL.md'));
+  // an install left by v3.2: a symlink into the install directory, plus stale `warp` skill directories
   fs.mkdirSync(path.join(home, '.claude/skills/self-loop'), { recursive: true });
-  fs.symlinkSync(path.join(home, '.warp-loop/SKILL.md'), path.join(home, '.claude/skills/self-loop/SKILL.md'));
-  execFileSync('bash', ['-euo', 'pipefail', '-c', step], { env: { ...env, HOME: home, INSTALL_DIR: path.join(home, '.warp-loop') } });
-  // Both skill copies must remain readable with access to the install directory revoked.
-  fs.chmodSync(path.join(home, '.warp-loop'), 0o000);
+  fs.symlinkSync(path.join(installDir, 'SKILL.md'), path.join(home, '.claude/skills/self-loop/SKILL.md'));
+  for (const dir of ['.gemini/config/skills/warp', '.claude/skills/warp']) {
+    fs.mkdirSync(path.join(home, dir), { recursive: true });
+    fs.writeFileSync(path.join(home, dir, 'SKILL.md'), '---\nname: warp\n---\n');
+  }
+  execFileSync('bash', ['-euo', 'pipefail', '-c', step], { env: { ...env, HOME: home, INSTALL_DIR: installDir } });
+  // Skill copies must remain readable with access to the install directory revoked.
+  fs.chmodSync(installDir, 0o000);
   for (const dir of ['.gemini/config/skills/self-loop', '.claude/skills/self-loop']) {
     const file = path.join(home, dir, 'SKILL.md');
     assert.ok(fs.lstatSync(file).isFile(), file);
     assert.match(fs.readFileSync(file, 'utf8'), /^---\nname: self-loop\n/);
   }
   for (const dir of ['.gemini/config/skills/warp', '.claude/skills/warp']) {
-    const file = path.join(home, dir, 'SKILL.md');
-    assert.ok(fs.lstatSync(file).isFile(), file);
-    const skill = fs.readFileSync(file, 'utf8');
-    assert.match(skill, /^---\nname: warp\ndisable-model-invocation: true\n/);
-    assert.doesNotMatch(skill, /^name: self-loop$/m);
+    assert.ok(!fs.existsSync(path.join(home, dir)), dir);
   }
 });
 

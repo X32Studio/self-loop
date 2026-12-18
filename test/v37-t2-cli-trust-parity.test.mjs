@@ -251,12 +251,20 @@ test('offline installer copies the negotiator as a regular 0644 file', t => {
   for (const item of ['src', 'bin', 'install.sh', 'SKILL.md', 'skills']) {
     fs.cpSync(path.join(checkout, item), path.join(repoDir, item), { recursive: true });
   }
-  fs.mkdirSync(path.join(home, '.agents'));
+  fs.mkdirSync(path.join(home, '.agents/skills/warp'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.agents/skills/warp/SKILL.md'), 'legacy');
+  fs.mkdirSync(path.join(home, '.warp-loop/.git'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'bin'), { recursive: true });
+  for (const legacyBin of ['warp', 'self-loop-v3']) fs.writeFileSync(path.join(home, 'bin', legacyBin), '');
   commit('local skill', { 'package.json': JSON.stringify({ scripts: { test: './bin/self-loop intent --help' } }) });
   execFileSync('bash', ['install.sh', '--local'], { cwd: repoDir, stdio: 'pipe',
-    env: { ...env, WARP_LOCAL_SRC: repoDir, WARP_HOME: path.join(home, 'install'), WARP_BIN_DIR: path.join(home, 'bin') } });
+    env: { ...env, SELF_LOOP_LOCAL_SRC: repoDir, SELF_LOOP_HOME: '', WARP_HOME: '', SELF_LOOP_BIN_DIR: path.join(home, 'bin') } });
   const target = path.join(home, '.agents', skill);
   assert.ok(fs.lstatSync(target).isFile());
   assert.equal(fs.statSync(target).mode & 0o777, 0o644);
   assert.deepEqual(fs.readFileSync(target), fs.readFileSync(path.join(checkout, skill)));
+  assert.equal(fs.realpathSync(path.join(home, 'bin/self-loop')), fs.realpathSync(path.join(home, '.self-loop/bin/self-loop')));
+  for (const retired of ['bin/warp', 'bin/self-loop-v3', '.agents/skills/warp', '.warp-loop']) {
+    assert.ok(!fs.existsSync(path.join(home, retired)), retired);
+  }
 });

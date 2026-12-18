@@ -32,7 +32,7 @@ jobs:
           git config --global user.name "Self-Loop CI"
           git config --global user.email "ci@self-loop.local"
 
-      # v3.7.0 runtime totals 14,673 LOC (14,653 LOC across 17 source modules in src/*.mjs and 20 in bin/*).
+      # v3.7.1 runtime totals 14,663 LOC (14,653 LOC across 17 source modules in src/*.mjs and 10 in bin/self-loop).
       - name: Verify zero runtime dependencies, strict architecture layer DAG, generated docs & shortcut ledger
         run: |
           node -e "const p=JSON.parse(require('fs').readFileSync('package.json','utf8')); if(p.dependencies||p.devDependencies) process.exit(1);"

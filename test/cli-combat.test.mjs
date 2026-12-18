@@ -5,7 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
-const warpBin = path.resolve('bin/warp');
+const warpBin = path.resolve('bin/self-loop');
 
 function warp(cwd, args) {
   return JSON.parse(execFileSync(warpBin, [...args, '--json'], { cwd, encoding: 'utf8' }));
