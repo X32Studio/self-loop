@@ -1,6 +1,6 @@
 {
   "name": "self-loop",
-  "version": "3.6.1",
+  "version": "3.7.0",
   "license": "MIT",
   "repository": {
     "type": "git",
@@ -8,6 +8,12 @@
   },
   "description": "Self-Loop v3.6.1 (Warp Kernel): Deterministic Oracle & Incremental Behavioral Claim Engine for Multi-Agent Software Engineering, measuring verification throughput, intent bitrate, contract graph width & full-lifecycle cleanliness with verified subtraction and commit-pinned audits",
   "type": "module",
+  "exports": {
+    ".": "./src/cli.mjs",
+    "./intent": "./src/intent.mjs",
+    "./intent/core": "./src/negotiator.mjs",
+    "./package.json": "./package.json"
+  },
   "bin": {
     "self-loop": "./bin/self-loop",
     "warp": "./bin/warp"
@@ -19,6 +25,6 @@
     "check": "node --no-warnings src/cli.mjs check --repo . --docs"
   },
   "engines": {
-    "node": ">=22.5.0"
+    "node": ">=22.14.0"
   }
 }

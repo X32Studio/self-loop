@@ -1433,6 +1433,50 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     }
   }
 
+  // ---- Intent ledger, bounded and O(1) per call: one meta row holds the owner-word watermark (a word
+  // seals once), ONE pending charter draft (a new one replaces it), at most 8 sealed charters in flight
+  // and a 32-entry history ring. A sealed charter retires on its own once every claim it serves is
+  // settled or its card is superseded, so no number of rounds ever fills the store. ----
+  const intentState = () => JSON.parse(getMeta('intent_state', '{"watermark":0,"active":[],"history":[]}'));
+  // Readers share one parse of the row as long as its bytes are unchanged; writers parse their own copy.
+  let intentMemo = ['', null];
+  const intentView = () => { const raw = getMeta('intent_state', null); if (raw !== intentMemo[0]) intentMemo = [raw, raw ? JSON.parse(raw) : intentState()]; return intentMemo[1]; };
+  const isSealed = (c) => c.status === 'sealed' || c.status === 'assumed';
+  const settledStates = new Set(['LANDED', 'RETIRED', 'MOOT', 'QUARANTINE']);
+  function retireSettled(s) {
+    const retired = (c, why) => s.history.push({ id: c.id, status: why, digest: c.sealedDigest ?? c.presentedDigest ?? null, decisionId: c.decisionId ?? null, sealWordId: c.sealWordId ?? null });
+    s.active = s.active.filter((c) => {
+      const card = isSealed(c) && c.decisionId ? getDecision(c.decisionId) : null;
+      const claims = isSealed(c) ? (c.claims ?? []).map(getClaim) : [];
+      const why = card?.status === 'superseded' ? 'revoked' : claims.length && claims.every((cl) => cl && settledStates.has(cl.state)) ? 'settled' : null;
+      if (why) retired(c, why);
+      return !why;
+    });
+    while (s.active.filter(isSealed).length > 8) retired(s.active.splice(s.active.findIndex(isSealed), 1)[0], 'evicted');
+    s.history = s.history.slice(-32);
+    return s;
+  }
+  // The saved object becomes the readers' memo: no writer touches it again, and a rolled-back row no longer matches it.
+  const saveIntent = (s) => { const raw = JSON.stringify(retireSettled(s)); setMeta('intent_state', raw); intentMemo = [raw, s]; return s; };
+  const putIntentCharter = (charter) => tx(() => {
+    const s = intentState();
+    for (const c of s.active.filter((c) => c.id === charter.id || (!isSealed(charter) && !isSealed(c)))) {
+      if (c.id !== charter.id) s.history.push({ id: c.id, status: 'replaced', digest: c.presentedDigest ?? null });
+    }
+    s.active = s.active.filter((c) => c.id !== charter.id && (isSealed(charter) || isSealed(c)));
+    s.active.push(structuredClone(charter)); // the caller's object never aliases the readers' memo
+    saveIntent(s);
+    return charter;
+  });
+  const getIntentCharter = (id) => { const s = intentView(); return structuredClone(s.active.find((c) => c.id === id) ?? s.history.findLast((c) => c.id === id) ?? null); };
+  const listIntentCharters = ({ status, statuses } = {}) => { const s = intentView(); const want = statuses ?? (status ? [status] : null);
+    return structuredClone([...s.history, ...s.active].filter((c) => !want || want.includes(c.status))); };
+  // The watermark only rises; `trustedAtMs` is when it last did (the last trusted owner word, for the batch gate).
+  const advanceIntentWatermark = (seq, atMs = Date.now()) => tx(() => { const s = intentState(); if (!(Number(seq) > s.watermark)) return false;
+    Object.assign(s, { watermark: Number(seq), trustedAtMs: atMs ?? s.trustedAtMs }); const raw = JSON.stringify(s); setMeta('intent_state', raw); intentMemo = [raw, s]; return true; });
+  // A confirmed hypothesis keeps its text and quotes the answer: the text it was confirmed with is kept here, not on the card.
+  const recordConfirmedDecisionText = (decisionId, textSha256) => setMeta(`confirmed_text:${decisionId}`, String(textSha256));
+
   function close() {
     flushEvents();
     db.close();
@@ -1445,6 +1489,15 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     tx,
     appendEvent,
     getFrontier,
+    getIntentWatermark: () => intentView().watermark,
+    getIntentTrustedAtMs: () => intentView().trustedAtMs ?? 0,
+    advanceIntentWatermark,
+    getIntentCharter,
+    listIntentCharters,
+    putIntentCharter,
+    retireSettledCharters: () => tx(() => saveIntent(intentState()).active.length),
+    recordConfirmedDecisionText,
+    getConfirmedDecisionTextSha: (decisionId) => getMeta(`confirmed_text:${decisionId}`, null),
     getWaveEntropyHistory,
     recordWaveEntropy,
     getEntropyAnchor,

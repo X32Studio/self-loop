@@ -1,30 +1,15 @@
 // Layer 1 · Intent ledger: strict owner-origin filter, deterministic NORTH_STAR.md and
 // differential compilation of multi-vendor interpretations into decision cards.
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { CLAIM_STATES, DECISION_KINDS, scopeCovers, sha256 } from './schema.mjs';
-
-// Envelopes that only machines produce. Each one was observed verbatim in recorded "owner" words
-// that were in fact agent-to-agent traffic.
-const ENVELOPE_RULES = [
-  ['paseo-agent-envelope', /<paseo-(?:message|system)\b/i],
-  ['system-message-envelope', /<SYSTEM_MESSAGE>/],
-  ['orca-worker-prompt', /You are working inside Orca, a multi-agent IDE\.\s+You are a dispatched worker/],
-  ['orca-terminal-mail', /^\s*─{2,} From: TERM_[0-9A-Fa-f-]+ \(term_/m],
-  ['self-loop-child-prompt', /self-loop call R-[\w.-]+\s*·\s*nonce\b/],
-];
-
-export function isAuthenticOwnerInput(rawText, meta = {}) {
-  const text = typeof rawText === 'string' ? rawText : '';
-  // Harness-injected reminder blocks are not the owner's words; drop them from the clean text.
-  const cleanText = text.replace(/\r\n?/g, '\n').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/g, '').trim();
-  if (meta?.isSubagent === true) return { ok: false, reason: 'subagent-origin', cleanText };
-  for (const [reason, pattern] of ENVELOPE_RULES) {
-    if (pattern.test(text)) return { ok: false, reason, cleanText };
-  }
-  if (cleanText === '') return { ok: false, reason: 'empty-input', cleanText };
-  return { ok: true, cleanText };
-}
+import { CLAIM_STATES, DECISION_KINDS, canonicalJson, scopeCovers, sha256 } from './schema.mjs';
+import { charterDecision, charterDigest, gateDispatch, isAuthenticOwnerInput, isVacuousCommand, lintCharter, overlap, ownerFrame, readReply, renderCharter } from './negotiator.mjs';
+// The owner-origin filter and the in-memory negotiator live in Layer 0 (`self-loop/intent/core`, zero imports);
+// `self-loop/intent` serves both: the negotiator for a host without Git, the ledger below for a repo.
+export { ENVELOPE_RULES, isAuthenticOwnerInput, sha256Hex, ownerFrame, normalizeAsrText, senseIntent, routeWithAdvisory, overlap, harvestHints, composeProbe,
+  lintProbe, isVacuousCommand, charterDigest, lintCharter, renderCharter, charterDecision, readReply, dispatchNeedsCharter, gateDispatch, createNegotiator } from './negotiator.mjs';
 
 export function ingestOwnerDirective(store, { id, wordId, rawText, scope = ['*'], kind = 'goal', probeIds = [], denyWrites = [], supersedes = null, meta = {} }) {
   const verdict = isAuthenticOwnerInput(rawText, meta);
@@ -137,10 +122,6 @@ function fencesOf(d) {
   return Array.isArray(d.denyWrites) ? d.denyWrites : [];
 }
 
-function isExecutable(d, probeLookup) {
-  return validProbeIds(d, probeLookup).length > 0 || fencesOf(d).length > 0;
-}
-
 /** Audit provenance against the exact recorded bytes. Scope coverage is a metric, not a veto. */
 export function verifyDecisionLedgerIntegrity(store, { recordedWords = null } = {}) {
   const violations = [];
@@ -159,12 +140,14 @@ export function verifyDecisionLedgerIntegrity(store, { recordedWords = null } = 
       if (!verdict.ok) report(verdict.reason);
       if (typeof d.text === 'string') {
         const digest = sha256(d.text);
-        if (d.sourceSha256 != null && digest !== d.sourceSha256) report('sourceSha256-mismatch');
+        // A confirmed hypothesis keeps its text and quotes the answer: its text is pinned at confirmation.
+        const confirmed = store.getConfirmedDecisionTextSha?.(d.id) === digest && d.sourceSha256 != null;
+        if (d.sourceSha256 != null && digest !== d.sourceSha256 && !confirmed) report('sourceSha256-mismatch');
         if (recordedWords != null) {
           const raw = recordedWords instanceof Map ? recordedWords.get(wordId)
             : Object.hasOwn(recordedWords, wordId) ? recordedWords[wordId] : undefined;
           if (typeof raw !== 'string') report('missing-recorded-word');
-          else if (digest !== sha256(raw)) report('recorded-word-mismatch');
+          else if ((confirmed ? d.sourceSha256 : digest) !== sha256(raw)) report('recorded-word-mismatch');
         }
       }
     }
@@ -188,22 +171,45 @@ export function verifyDecisionLedgerIntegrity(store, { recordedWords = null } = 
 
 const HARD_KINDS = new Set(['invariant', 'non-goal']);
 
+/** Honest witnesses: a probe or fence counts only if it could tell the card's world from another. `detached-probe`: shared by
+ * >= 2 active cards and sharing no term with this one. Tree-aware (`trackedFiles` given; else commands and fences are taken at
+ * their word): `vacuous-command` cannot fail (`true`, `:`, `exit 0`, bare echo, `|| true`); `vacuous-fence` covers no tracked
+ * file and nothing the card is about (`nowhere/**`). */
+export function classifyWitnesses(decisions, probeLookup = null, { trackedFiles = null } = {}) {
+  const active = (decisions ?? []).filter((d) => d && (d.status === 'live' || d.status === 'assumed'));
+  const fanOut = new Map();
+  for (const d of active) for (const id of new Set(d.probeIds ?? [])) fanOut.set(id, (fanOut.get(id) ?? 0) + 1);
+  const files = ((t) => (t == null ? null : [...t].map(String)))(typeof trackedFiles === 'function' ? trackedFiles() : trackedFiles);
+  return new Map(active.map((d) => {
+    const [about, hollow] = [`${d.text} ${(d.scope ?? []).filter((s) => s !== '*').join(' ')}`, []];
+    const keep = (id, why) => (why ? !hollow.push({ id, why }) : true);
+    const probes = validProbeIds(d, probeLookup).filter((id) => {
+      const p = typeof probeLookup === 'function' ? probeLookup(id) : null;
+      const surface = `${p?.command ?? ''} ${(p?.reads ?? []).join(' ')}`;
+      return keep(id, !p?.command ? null : files && isVacuousCommand(p.command) ? 'vacuous-command'
+        : fanOut.get(id) >= 2 && overlap(surface, surface) > 0 && overlap(surface, about) === 0 ? 'detached-probe' : null);
+    });
+    const fences = fencesOf(d).filter((glob) => keep(glob, files && !files.some((f) => scopeCovers(glob, f)) && overlap(glob, about) === 0 ? 'vacuous-fence' : null));
+    return [d.id, { probes, fences, hollow }];
+  }));
+}
+
 /**
  * Quantity 2, the intent channel: how much of what the owner decided is enforced by something that
- * runs. Counts only, read from the store as it is: no clock, no order dependence.
- *   executable   a live decision with a registered probe or a write fence
+ * runs and could fail. Counts only, read from the store as it is: no clock, no order dependence.
+ *   executable   a live decision with an honest probe or write fence (`classifyWitnesses`)
  *   unchecked    a live decision with neither: prose that a builder may or may not honor
  *   hard         an invariant or a non-goal; an unchecked one is a boundary nothing defends
  *   assumed      a hypothesis still waiting for one owner bit (`resolveIntentQuestion`)
  */
-export function measureIntentBitrate(store) {
+export function measureIntentBitrate(store, { trackedFiles = store.trackedFiles ?? null } = {}) {
   const decisions = store.listDecisions() ?? [];
   const contracts = store.listContracts?.() ?? [];
   const probeLookup = typeof store.getProbe === 'function' ? (id) => store.getProbe(id) : null;
+  const witnesses = classifyWitnesses(decisions, probeLookup, { trackedFiles });
   const live = decisions.filter((d) => d && d.status === 'live');
-  const probeBacked = live.filter((d) => validProbeIds(d, probeLookup).length > 0);
-  const fenceBacked = live.filter((d) => fencesOf(d).length > 0);
-  const unchecked = live.filter((d) => !isExecutable(d, probeLookup));
+  const [probeBacked, fenceBacked] = ['probes', 'fences'].map((k) => live.filter((d) => witnesses.get(d.id)[k].length > 0));
+  const unchecked = live.filter((d) => !probeBacked.includes(d) && !fenceBacked.includes(d));
   const executableDecisions = live.length - unchecked.length;
   return {
     liveDecisions: live.length,
@@ -220,14 +226,14 @@ export function measureIntentBitrate(store) {
 }
 
 /** Pure function of the decision set: no clock, no input-order dependence. */
-export function renderNorthStar(decisions, { probeLookup = null } = {}) {
+export function renderNorthStar(decisions, { probeLookup = null, trackedFiles = null } = {}) {
   const active = (decisions ?? []).filter((d) => d && (d.status === 'live' || d.status === 'assumed'));
+  const witnesses = classifyWitnesses(active, probeLookup, { trackedFiles });
   const lines = [
     '# NORTH STAR',
     '',
     '> Rendered deterministically from live and assumed decision cards. Do not edit by hand.',
   ];
-  const validProbesOf = (d) => validProbeIds(d, probeLookup);
   for (const [title, kinds] of NORTH_STAR_SECTIONS) {
     lines.push('', `## ${title}`);
     const cards = active.filter((d) => kinds.includes(d.kind)).sort(compareDecisions);
@@ -239,20 +245,20 @@ export function renderNorthStar(decisions, { probeLookup = null } = {}) {
       const tags = [d.tier];
       if (kinds.length > 1) tags.unshift(d.kind);
       if (d.status === 'assumed') tags.push('ASSUMED, pending owner confirmation');
-      const verifiedIds = validProbesOf(d);
-      const rawIds = [...(d.probeIds ?? [])].sort(byCodeUnit);
-      const fences = fencesOf(d);
+      const { probes: verifiedIds, fences, hollow } = witnesses.get(d.id);
+      const rawIds = [...(d.probeIds ?? [])].sort(byCodeUnit).filter((id) => !hollow.some((h) => h.id === id));
       // A fence is named beside whatever the probes say; alone, it is what checks the card.
       const checks = [];
       if (verifiedIds.length > 0) checks.push(`probes: ${verifiedIds.join(', ')}`);
       else if (rawIds.length > 0) checks.push(`unresolved-probes: ${rawIds.join(', ')}`);
       if (fences.length > 0) checks.push(`fences: ${fences.join(', ')}`);
+      if (hollow.length > 0) checks.push(`hollow: ${hollow.map((h) => `${h.id} (${h.why})`).join(', ')}`);
       const probes = checks.length > 0 ? checks.join(' · ') : 'unchecked';
       lines.push(`- **${d.id}** ${oneLine(d.text)} [${d.sourceWordId ?? 'no-source-word'}] _(${tags.join(' · ')} · ${probes})_`);
     }
   }
   const live = active.filter((d) => d.status === 'live');
-  const unchecked = live.filter((d) => !isExecutable(d, probeLookup)).length;
+  const unchecked = live.filter((d) => !witnesses.get(d.id).probes.length && !witnesses.get(d.id).fences.length).length;
   const percent = live.length > 0 ? Math.round((unchecked / live.length) * 100) : 0;
   lines.push('', '---', `Unchecked Intent Ratio: ${unchecked}/${live.length} (${percent}%)`, '');
   return lines.join('\n');
@@ -263,7 +269,7 @@ export function syncNorthStarFile(store, stateDir) {
   fs.mkdirSync(stateDir, { recursive: true });
   const nsPath = path.join(stateDir, 'NORTH_STAR.md');
   const content = renderNorthStar(store.listDecisions(), {
-    probeLookup: typeof store.getProbe === 'function' ? (id) => store.getProbe(id) : null,
+    probeLookup: typeof store.getProbe === 'function' ? (id) => store.getProbe(id) : null, trackedFiles: store.trackedFiles ?? null,
   });
   const tmpPath = `${nsPath}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmpPath, content, 'utf8');
@@ -458,6 +464,7 @@ export function resolveIntentQuestion(store, {
         ...(probeIds == null ? {} : { probeIds }),
         ...(denyWrites == null ? {} : { denyWrites }),
       }, { caller: 'owner' });
+      store.recordConfirmedDecisionText?.(id, sha256(resolvedDecision.text));
       return { resolvedDecision, supersededId: null };
     }
 
@@ -480,4 +487,173 @@ export function resolveIntentQuestion(store, {
     retireOrphanedWork(store, id);
     return { resolvedDecision, supersededId: id };
   });
+}
+
+// ---- Three-tier trust root for Path Y: who may seal the 定音单 that lets a wave run.
+//   host-signed    an Ed25519 key pinned for the repo (`.git/warp-owner.pub`) signs `ownerFrame(challenge, word)`
+//   hmac-same-uid  a UserPromptSubmit hook MACs each owner word with a 0600 key no agent prompt can mint
+//   unenrolled     neither, and no `config.intent.gate === 'enforce'`: the gate reports and never blocks ----
+const homeKeyPath = () => path.join(os.userInfo().homedir, '.config', 'self-loop', 'owner.key');
+// Once the passwd home holds a key, an environment override (any same-uid agent can set one) is ignored.
+const defaultKeyPath = () => (fs.existsSync(homeKeyPath()) || !process.env.SELF_LOOP_OWNER_KEY ? homeKeyPath() : process.env.SELF_LOOP_OWNER_KEY);
+const trustPaths = ({ keyPath = defaultKeyPath(), ledgerPath = null } = {}) => ({ keyPath, ledgerPath: ledgerPath ?? path.join(path.dirname(keyPath), 'owner-words.jsonl') });
+const realDir = (dir) => { try { return fs.realpathSync(dir); } catch { return path.resolve(dir); } };
+const readTail = (file, from, size) => { const [fd, buf] = [fs.openSync(file, 'r'), Buffer.alloc(size - from)]; fs.readSync(fd, buf, 0, buf.length, from); fs.closeSync(fd); return buf.toString('utf8'); };
+function ownerKey(keyPath, create = false) {
+  if (create && !fs.existsSync(keyPath)) {
+    fs.mkdirSync(path.dirname(keyPath), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(keyPath, crypto.randomBytes(32).toString('hex'), { mode: 0o600, flag: 'wx' });
+  }
+  return fs.existsSync(keyPath) ? fs.readFileSync(keyPath, 'utf8').trim() : null;
+}
+const macOf = (key, word) => crypto.createHmac('sha256', key).update(canonicalJson({ ...word, mac: undefined })).digest('hex');
+const macOk = (key, w) => /^[0-9a-f]{64}$/.test(w?.mac ?? '') && crypto.timingSafeEqual(Buffer.from(w.mac), Buffer.from(macOf(key, w)));
+const HOST_KEYS = new Map(); // `${path}:${mtimeMs}` -> parsed key: a replaced key file is read again
+const hostSigned = (publicKeyPath, frame, signature) => {
+  try {
+    const at = `${publicKeyPath}:${fs.statSync(publicKeyPath).mtimeMs}`;
+    if (!HOST_KEYS.has(at)) HOST_KEYS.set(at, crypto.createPublicKey(fs.readFileSync(publicKeyPath)));
+    return crypto.verify(null, Buffer.from(frame), HOST_KEYS.get(at), Buffer.from(String(signature), 'base64'));
+  } catch { return false; }
+};
+
+// The ledger is tailed from the byte offset read last; the newest 256 words are held (older ones can no longer seal).
+const LEDGER_TAILS = new Map();
+function ownerWords(ledgerPath) {
+  const size = fs.existsSync(ledgerPath) ? fs.statSync(ledgerPath).size : 0;
+  let tail = LEDGER_TAILS.get(ledgerPath);
+  if (!tail || size < tail.offset) LEDGER_TAILS.set(ledgerPath, (tail = { offset: 0, rest: '', words: [], lastSeq: 0 }));
+  if (size > tail.offset) {
+    const lines = (tail.rest + readTail(ledgerPath, tail.offset, size)).split('\n');
+    [tail.rest, tail.offset] = [lines.pop(), size];
+    for (const line of lines) {
+      try { const w = JSON.parse(line); tail.words.push(w); tail.lastSeq = Math.max(tail.lastSeq, Number(w.seq) || 0); } catch { /* a torn line is no word */ }
+    }
+    tail.words = tail.words.slice(-256);
+  }
+  return tail;
+}
+
+// The #codes of what the owner is answering: the assistant turns since their previous prompt.
+function answeredCodes(input, raw) {
+  let [text, self] = [String(input.prevAssistant ?? ''), false];
+  if (!text && input.transcript_path && fs.existsSync(input.transcript_path)) {
+    const size = fs.statSync(input.transcript_path).size;
+    for (const line of readTail(input.transcript_path, Math.max(0, size - (1 << 18)), size).split('\n').reverse()) {
+      let e = null;
+      try { e = JSON.parse(line); } catch { continue; }
+      if (e?.type === 'user' && typeof e.message?.content === 'string') { if (!self && e.message.content === raw) { self = true; continue; } break; }
+      if (e?.type === 'assistant') text += JSON.stringify(e.message?.content ?? '');
+    }
+  }
+  return [...new Set([...text.matchAll(/#([0-9a-f]{6})(?![0-9a-f])/g)].map((m) => m[1]))];
+}
+
+/** UserPromptSubmit hook: append the owner's word, MAC'd, with the #codes it answers. Machine traffic is not recorded. */
+export function recordOwnerPromptHook(input = {}, { now = Date.now(), ...options } = {}) {
+  const { keyPath, ledgerPath } = trustPaths(options);
+  const raw = String(input.prompt ?? '');
+  const verdict = isAuthenticOwnerInput(raw, input.meta ?? {});
+  if (!verdict.ok) return { ok: false, recorded: false, reason: verdict.reason };
+  const key = ownerKey(keyPath, true);
+  const seq = ownerWords(ledgerPath).lastSeq + 1;
+  const word = { id: `OW-${seq}`, seq, timeMs: now, cwd: realDir(input.cwd ?? process.cwd()), text: verdict.cleanText, sha256: sha256(raw), codes: answeredCodes(input, raw) };
+  fs.appendFileSync(ledgerPath, `${JSON.stringify({ ...word, mac: macOf(key, word) })}\n`, { mode: 0o600 });
+  return { ok: true, recorded: true, word };
+}
+
+/** HMAC tier: does owner word `wordId` seal `charter`? MAC'd, spoken after presentation (ms, not s), answering its #code, unconsumed, wholly affirmative. */
+export function verifyOwnerLedgerSeal(charter, { wordId, watermark = 0, ...options } = {}) {
+  const { keyPath, ledgerPath } = trustPaths(options);
+  const key = ownerKey(keyPath);
+  const same = key ? ownerWords(ledgerPath).words.filter((w) => w.id === wordId) : [];
+  const [word, code] = [same.find((w) => macOk(key, w)), String(charter?.presentedDigest ?? '').slice(0, 6)];
+  const why = !key ? 'no-owner-key' : !same.length ? 'unknown-word' : !word ? 'mac-mismatch'
+    : !(Number(word.timeMs) > Number(charter.presentedAtMs)) ? 'replay:word-precedes-presentation'
+    : !(word.codes ?? []).includes(code) && !String(word.text).includes(`#${code}`) ? 'code-not-answered'
+    : !(Number(word.seq) > watermark) ? 'replay:word-already-consumed' : !isAuthenticOwnerInput(word.text).ok ? 'forged-word' : null;
+  const reading = why ? null : readReply(word.text);
+  if (why || !['affirm', 'fast-pass'].includes(reading)) return { ok: false, reason: why ?? `not-affirmative:${reading}` };
+  return { ok: true, status: reading === 'affirm' ? 'sealed' : 'assumed', word };
+}
+
+/** Which trust root guards this repo; an enforced tier makes `gatePathY` block. */
+export function detectTrustTier({ repoDir = '.', config = {}, publicKeyPath = null, ...options } = {}) {
+  const paths = trustPaths(options);
+  const [pub, key, root] = [publicKeyPath ?? config?.intent?.publicKey ?? path.join(repoDir, '.git', 'warp-owner.pub'), ownerKey(paths.keyPath), realDir(repoDir)];
+  const words = key ? ownerWords(paths.ledgerPath).words.filter((w) => macOk(key, w)) : [];
+  // An owned repo: one MAC'd owner word was spoken inside it.
+  const owned = words.filter((w) => { const rel = path.relative(root, String(w.cwd)); return !rel.startsWith('..') && !path.isAbsolute(rel); });
+  const base = { ...paths, lastWordAtMs: Number(owned.at(-1)?.timeMs ?? 0) };
+  if (fs.existsSync(pub)) return { tier: 'host-signed', enforced: true, publicKeyPath: pub, ...base };
+  return (key && owned.length) || config?.intent?.gate === 'enforce' ? { tier: 'hmac-same-uid', enforced: true, ...base } : { tier: 'unenrolled', enforced: false, ...base };
+}
+
+const CHARTER_KEYS = ['scene', 'fence', 'verify', 'claims', 'probeIds', 'denyWrites', 'supersedes', 'scope'];
+/** Lint a 定音单 and present it from the store (ONE pending slot). `#code` and `presentedAtMs` bind what may answer it. */
+export function draftStoreCharter(store, input = {}, { utterance = null, answers = [], hints = [], now = Date.now() } = {}) {
+  const c = Object.fromEntries(CHARTER_KEYS.filter((k) => input[k] != null).map((k) => [k, Array.isArray(input[k]) ? input[k].map(String) : input[k]]));
+  const lint = lintCharter(c, { utterance, answers, hints });
+  if (!lint.ok) return { ok: false, reason: `charter-lint: ${lint.problems.join(', ')}`, problems: lint.problems };
+  const id = String(input.id ?? `C-${lint.digest.slice(0, 8)}`);
+  const prior = store.getIntentCharter(id);
+  if (prior && !['presented', 'replaced'].includes(prior.status)) return { ok: false, reason: `charter-draft: ${id} is ${prior.status}; draft it under a new id` };
+  const charter = { ...c, id, status: 'presented', presentedDigest: lint.digest, code: lint.digest.slice(0, 6), presentedAtMs: now, presentedSeq: store.getIntentWatermark() };
+  store.putIntentCharter(charter);
+  return { ok: true, charterId: id, digest: lint.digest, code: charter.code, presentedSeq: charter.presentedSeq, text: renderCharter(charter) };
+}
+
+/**
+ * Seal a presented 定音单 on one owner word, verified by the repo's trust tier. Sealed mints a live
+ * `approved_principle` card; fast-passed (or unenrolled) an `assumed` hypothesis. Either is linked to the
+ * claims it serves, so rejecting the card (`resolveIntentQuestion`, `reject`) retires the wave.
+ */
+export function sealStoreCharter(store, { charterId, wordId = null, word = null, trust = { tier: 'unenrolled' }, now = Date.now() } = {}) {
+  return store.tx(() => {
+    const [ch, watermark] = [store.getIntentCharter(charterId), store.getIntentWatermark()];
+    const deny = (reason) => ({ ok: false, reason, charterId });
+    if (ch?.status !== 'presented') return deny(ch ? `charter-${ch.status}: present it first` : 'unknown-charter');
+    if (charterDigest(ch) !== ch.presentedDigest) return deny('charter-changed-after-presentation');
+    let verdict = trust.tier === 'hmac-same-uid' ? verifyOwnerLedgerSeal(ch, { wordId, watermark, keyPath: trust.keyPath, ledgerPath: trust.ledgerPath }) : null;
+    if (!verdict) {
+      const w = { seq: Number(word?.seq ?? watermark + 1), wordId: word?.wordId ?? wordId, role: word?.role ?? 'owner', text: String(word?.text ?? '') };
+      const reading = readReply(w.text);
+      const why = !isAuthenticOwnerInput(w.text, { role: w.role }).ok ? 'forged-word'
+        : trust.tier === 'host-signed' && !hostSigned(trust.publicKeyPath, ownerFrame({ charterId: ch.id, digest: ch.presentedDigest, presentedSeq: ch.presentedSeq }, w), word?.signature) ? 'host-signature-refused'
+          : !(w.seq > ch.presentedSeq) ? 'replay:word-precedes-presentation' : !(w.seq > watermark) ? 'replay:word-already-consumed'
+            : !['affirm', 'fast-pass'].includes(reading) ? `not-affirmative:${reading}` : null;
+      verdict = why ? { ok: false, reason: why }
+        : { ok: true, status: reading === 'affirm' && trust.tier === 'host-signed' ? 'sealed' : 'assumed', word: { ...w, id: w.wordId ?? `HW-${w.seq}`, sha256: sha256(w.text) } };
+    }
+    if (!verdict.ok) return deny(verdict.reason);
+    // Only a trusted seal is a trusted owner word: an unenrolled one never resets the batch an enforced gate counts.
+    if (!store.advanceIntentWatermark(verdict.word.seq, trust.tier === 'unenrolled' ? null : now)) return deny('replay:word-already-consumed');
+    const sealed = { ...ch, status: verdict.status, sealedDigest: ch.presentedDigest, sealWordId: verdict.word.id, sealWordSha256: verdict.word.sha256, sealSeq: verdict.word.seq, sealedAtMs: now, trustTier: trust.tier };
+    const card = store.putDecision(charterDecision(sealed), { caller: 'owner' });
+    for (const claim of (ch.claims ?? []).map((id) => store.getClaim(id)).filter(Boolean)) {
+      if (!claim.goalDecisionIds.includes(card.id)) store.putClaim({ ...claim, goalDecisionIds: [...claim.goalDecisionIds, card.id] });
+    }
+    store.putIntentCharter({ ...sealed, decisionId: card.id });
+    return { ok: true, status: sealed.status, charterId: ch.id, decisionId: card.id, trustTier: trust.tier, seq: sealed.sealSeq };
+  });
+}
+
+const SETTLED = new Set(['LANDED', 'RETIRED', 'MOOT', 'QUARANTINE']);
+/**
+ * The Y gate against the store. Unenrolled: reports, never blocks. Enforced: the plan and every claim opened
+ * since the last trusted owner word (a seal, or a MAC'd word) and not serving a sealed charter are ONE batch,
+ * so a wave split into single claims across `wave`, `fix`, `claim add`, `dispatch` or `admit --solo` still needs a charter.
+ */
+export function gatePathY(store, plan = {}, { trust = { tier: 'unenrolled' }, charterId = null } = {}) {
+  if (!trust.enforced) return { ok: true, enforced: false, trustTier: 'unenrolled', status: 'unsealed' };
+  const since = Math.max(store.getIntentTrustedAtMs?.() ?? 0, trust.lastWordAtMs ?? 0);
+  const sealed = store.listIntentCharters({ statuses: ['sealed', 'assumed'] }).filter((c) => c.trustTier !== 'unenrolled' && store.getDecision(c.decisionId)?.status !== 'superseded');
+  const covered = new Set(sealed.map((c) => c.decisionId));
+  const listed = Array.isArray(plan.claims) ? plan.claims : Array.from({ length: Number(plan.claims) || 0 }, (_, i) => ({ id: `planned:${i + 1}` }));
+  const ids = new Set(listed.map((c) => String(c?.id ?? c)));
+  const batch = store.listClaims({ states: [...CLAIM_STATES].filter((st) => !SETTLED.has(st)) })
+    .filter((c) => !ids.has(c.id) && Date.parse(c.createdAt) > since && !(c.goalDecisionIds ?? []).some((id) => covered.has(id)));
+  const ch = charterId ? store.getIntentCharter(charterId) : sealed.at(-1) ?? null;
+  const usable = ch && !sealed.some((c) => c.id === ch.id) && ['sealed', 'assumed'].includes(ch.status) ? { ...ch, status: ch.trustTier === 'unenrolled' ? 'unenrolled' : 'revoked' } : ch;
+  return { ...gateDispatch({ ...plan, claims: [...listed, ...batch] }, usable), enforced: true, trustTier: trust.tier, batch: batch.map((c) => c.id) };
 }
