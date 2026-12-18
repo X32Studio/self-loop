@@ -1,20 +1,20 @@
-# Self-Loop v3.6.1 (Warp Kernel)
+# Self-Loop v3.7.0 (Warp Kernel)
 
 **Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
 [![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
-[![Fast tests](https://img.shields.io/badge/Fast_tests-347-34D399.svg)](./test)
-[![20k soak tests](https://img.shields.io/badge/20k_soak_tests-6-34D399.svg)](./test/soak)
+[![Fast tests](https://img.shields.io/badge/Fast_tests-413-34D399.svg)](./test)
+[![20k soak tests](https://img.shields.io/badge/20k_soak_tests-7-34D399.svg)](./test/soak)
 [![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
-[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.5-34D399.svg)](./package.json)
+[![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.14.0-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
-[![Kernel LOC](https://img.shields.io/badge/kernel-13%2C742%20LOC-0D1117.svg)](./src)
+[![Kernel LOC](https://img.shields.io/badge/kernel-14%2C673%20LOC-0D1117.svg)](./src)
 
 **Two agents pass every unit test in separate worktrees.** Merge their commits and the cache writer sends a format the reader can’t read. Now imagine spending 20 minutes bisecting across a lockfile upgrade. Give 25 bug reports to 25 agent loops and they can chase the same three root causes in parallel. After 100 waves, duplicate helpers pile up, context bloats and fossilized tests block refactors.
 
 Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
 
-**Self-Loop v3.6.1 (Warp Kernel)** is a **13,742-line, zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the 4Q summary or `self-loop metrics` for the breakdown.
+**Self-Loop v3.7.0 (Warp Kernel)** is a **14,673-line, zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the 4Q summary or `self-loop metrics` for the breakdown.
 
 ---
 
@@ -22,13 +22,13 @@ Most multi-agent frameworks automate **human bureaucracy** with role prompts, st
 
 ### 1. Run from a checkout
 
-Requires **Node.js >= 22.5** (uses built-in `node:sqlite` and `node:test`) and **Git**:
+Requires **Node.js >= 22.14.0** (uses built-in `node:sqlite` and `node:test`) and **Git**:
 
 ```bash
 git clone https://github.com/X32Studio/self-loop.git
 cd self-loop
-npm test            # 347 fast tests across 27 files
-npm run test:soak   # 6 steady-state tests at 20,000 rounds each
+npm test            # 413 fast tests across 29 files
+npm run test:soak   # 7 steady-state tests at 20,000 rounds each
 npm run benchmark   # Replay the 25-ticket batch
 ./bin/self-loop check --repo . --strict --docs
 ```
@@ -41,7 +41,7 @@ In the [scripted 25-ticket replay](./test/e2e-replay-benchmark.test.mjs), 15 rep
 curl -fsSL https://raw.githubusercontent.com/X32Studio/self-loop/main/install.sh | bash
 ```
 
-The installer checks out `main` in `~/.warp-loop` and links `self-loop` and `warp` into `~/.local/bin`. It copies the skill into existing agent environments and marks the `warp` alias for explicit invocation so agents discover one skill. By default it leaves global hook settings unchanged.
+The installer checks out `main` in `~/.warp-loop` and links `self-loop` and `warp` into `~/.local/bin`. It copies `self-loop` and [`intent-negotiator`](./skills/intent-negotiator/SKILL.md) into existing agent environments and marks the `warp` alias for explicit invocation. By default it leaves global hook settings unchanged.
 
 To install the committed `HEAD` of a local checkout offline, run `./install.sh --local` or set `WARP_LOCAL_SRC` to the checkout path. Only the host owner should change hook settings. To migrate and enable the guard in existing Antigravity and Claude Code homes, run the following from the checkout.
 
@@ -51,7 +51,23 @@ To install the committed `HEAD` of a local checkout offline, run `./install.sh -
 
 Migration saves changed files as `hooks.json.v09.bak` and `settings.json.v09.bak`. Use `--disable-v3-hooks` to remove the native guard. The guard blocks direct Git pushes, changes to its host settings and file edits in the orchestrator checkout while a builder worktree is active.
 
-### 3. Publish a verified branch
+### 3. Negotiate high-impact changes
+
+A foreground host can inspect an utterance before initializing a repository.
+
+```bash
+self-loop intent sense --text 'Retry delivery in src/queue.mjs' --route X --claims 2 --json
+```
+
+Two claims put this plan on **Path Y** even with advisory X. For a small reversible edit, **Path X** needs no extra step. When the desired outcome is unclear, **Rhythm 2** uses repository evidence to ask one concrete question. Validate a dilemma or a pair of short samples with `self-loop intent probe --file probe.json`.
+
+For Path Y, present the four lines and `#code` from `self-loop intent charter --file charter.json` before registering the wave. Name the intended claim IDs and scope in the charter. Seal the reply using `self-loop intent seal --charter C-JOBS --word OW-7` for a captured Owner word or `--file event.json` for a host signature. A fast-pass appears as **ASSUMED** in `.warp/NORTH_STAR.md`. The Owner can retract it with `self-loop intent resolve --id <decision> --word <word> --text "<reply>" --choice reject`. Use `self-loop intent audit --json` to find unsupported decisions, vacuous probes and fences that match no tracked file.
+
+The installer flag `--enable-v3-hooks` enables the PreToolUse guard. Prompt capture is separate. Only a trusted host should connect UserPromptSubmit to `self-loop hook user-prompt`. It records authentic prompts in a local MAC-protected ledger. The pre-tool guard protects the key, ledger and pinned public key, prevents direct prompt-hook invocation and locks tracked files covered by a pending charter in an enforced repository. These hooks inspect tool requests and cannot sandbox a process running as the same user.
+
+**Portable exports.** Import `createNegotiator` from `self-loop/intent/core` (package export `./intent/core`) for an in-memory host with no Node or Git imports. `self-loop/intent` (`./intent`) also exposes the Node ledger and the three trust tiers. A pinned Ed25519 key selects `host-signed`. A recorded prompt in this repository selects `hmac-same-uid`. An `unenrolled` repository reports unsealed work and allows headless runs. Set `intent.gate` to `enforce` in `.warp/config.json` to require evidence before enrollment.
+
+### 4. Publish a verified branch
 
 ```bash
 self-loop promote --target main
@@ -59,11 +75,11 @@ self-loop push --dry-run main
 self-loop push main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v3 v3.6.1`.
+The default remote is `origin`. Use `--remote <name|url>` to choose another. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v3 v3.7.0`.
 
 ---
 
-## Self-Loop v3.6.1 (Warp Kernel) · Four First-Principles Quantities & Verified Capabilities
+## Self-Loop v3.7.0 (Warp Kernel) · Four First-Principles Quantities & Verified Capabilities
 
 Run these commands from the repository root. The first four rows use test fixtures so you can reproduce the behavior even with an empty local store.
 
@@ -75,10 +91,10 @@ Run these commands from the repository root. The first four rows use test fixtur
 | **4. Full-Lifecycle Cleanliness** | `cleanliness` tracks claims linked to decisions or contracts, probe tiers, duplicates, unused exports and obsolete command examples. | `node --test test/v35-c3-*.test.mjs test/v35-c4-*.test.mjs` |
 | Context compilation | Inspect the definition, callers and obligations for a symbol. | `./bin/self-loop where compileContextPack --json` |
 | Consolidation | Review cleanup proposals and check that `cleanliness.deadDocCommandCount` is zero. | `./bin/self-loop consolidate --json` |
-| Runtime | **13,742 LOC** across 16 source modules (**13,722 LOC**) and two launchers (20 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
+| Runtime | **14,673 LOC** across 17 source modules (**14,653 LOC**) and two launchers (20 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
 | Dependencies | Zero npm runtime dependencies. The kernel uses built-in `node:sqlite` and Git. | `cat package.json` |
-| Fast suite | 347 tests across 27 files, including the 25-ticket replay and 400-round checks. | `npm test` |
-| Soak suite | CI repeats the six steady-state checks at 20,000 rounds each to verify dispatch limits, retention, prefix stability and cache cost. | `npm run test:soak` |
+| Fast suite | 413 tests across 29 files, including the 25-ticket replay and 400-round checks. | `npm test` |
+| Soak suite | CI repeats the seven steady-state checks at 20,000 rounds each to verify dispatch limits, receipt and charter retention, replay rejection, prefix stability and cache cost. | `npm run test:soak` |
 | Architecture and generated docs | Check import layers and require zero bytes of drift in generated blocks. | `./bin/self-loop check --repo . --strict --docs` |
 
 ---
@@ -186,7 +202,7 @@ self-loop run --concurrency 6 --target main
 - `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register bug/feature claim + probe in one step
 - `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register or amend a behavioral claim
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
-- `self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]` — Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md
+- `self-loop intent [sense|probe|charter|seal|audit|add|show|reconcile|resolve] [--route X|R2|Y|FAST] [--charter <C>] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <input.json>] [--choice A|B|reject]` — Route requests, lint probes, present and seal charters, audit witnesses and resolve Owner decisions in NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
 - `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
 - `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile
@@ -202,7 +218,7 @@ self-loop run --concurrency 6 --target main
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
 - `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
-- `self-loop hook pre-tool [--harness auto|antigravity|claude]` — Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch
+- `self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]` — Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks
@@ -223,7 +239,7 @@ The kernel groups six import layers into four conceptual tiers. Run `./bin/self-
 
 | Layer | Modules | Responsibility |
 | :--- | :--- | :--- |
-| **`L0` Foundation** | `src/schema.mjs`, `src/store.mjs` | Canonical SHA-256 evidence keys, zero-veto types, `node:sqlite` WAL store, CAS frontiers, monotonic `budget = 1` FSM, crash-safe leases |
+| **`L0` Foundation** | `src/schema.mjs`, `src/store.mjs`, `src/negotiator.mjs` | Portable intent routing, charter validation, canonical SHA-256 evidence keys, zero-veto types, `node:sqlite` WAL store, CAS frontiers, monotonic `budget = 1` FSM, crash-safe leases |
 | **`L1` Graph & Intent** | `src/graph.mjs`, `src/intent.mjs`, `src/pack.mjs`, `src/risk.mjs`, `src/debt.mjs` | Multi-language import/export dependency cones, Owner-origin envelope filter, differential A/B reconciliation, 70/30 holdout context packs, 0-LLM risk router, shortcut harvester |
 | **`L2` Oracle & Matrix** | `src/probe.mjs`, `src/twin.mjs`, `src/strength.mjs`, `src/cluster.mjs`, `src/audit.mjs` | Commit-pinned audits, clean-index Git probe observer, content-addressed receipt cache, boundary twin recorder/replayer, cone mutation kill-rate scorer, `Failure Matrix` root-cause clustering & collateral sweep |
 | **`L3–L5` Train, Scheduler & CLI** | `src/train.mjs`, `src/runners.mjs`, `src/scheduler.mjs`, `src/cli.mjs` | Read/write-set `OCC` fast admission, red-set bisection and `ddmin` fault isolation, detached `git worktree` pool, K-way Arena selector, `self-loop` / `warp` CLI |

@@ -8,7 +8,7 @@ import { isCleanupClaim } from './cluster.mjs';
 import { compileContextPack } from './pack.mjs';
 import * as graphMod from './graph.mjs';
 import { evaluateClaimProbes } from './probe.mjs';
-import { buildStandingDecisionClaims, checkWriteFences, describeFenceViolation } from './intent.mjs';
+import { charterDigest, detectTrustTier, gatePathY, buildStandingDecisionClaims, checkWriteFences, describeFenceViolation } from './intent.mjs';
 import { scoreRisk } from './risk.mjs';
 import { measureMutationStrength } from './strength.mjs';
 import { admitToCandidateTrain, advanceVerifiedTrain } from './train.mjs';
@@ -199,6 +199,42 @@ function describeContractDrift({ contractId, owns = [], removedExports = [], add
   return `Contract drift on ${contractId} (${owns.join(', ')}): ${changes.join(', ') || 'exported files changed'}`;
 }
 
+// Evaluate each sealed lane separately. Unreleased work must neither authorize nor
+// strand its siblings. Reserve one tactical slot even after its claim goes green.
+function intentBlocks(store, repoDir, config, run) {
+  const trust = detectTrustTier({ repoDir, stateDir: store.rootDir, config });
+  const blocked = new Map();
+  if (!trust.enforced) return blocked;
+  const since = Math.max(trust.lastWordAtMs, store.getIntentTrustedAtMs());
+  if (run.window !== since) Object.assign(run, { window: since, tactical: null });
+  const charters = store.listIntentCharters({ statuses: ['sealed', 'assumed'] }).filter(c =>
+    c.trustTier !== 'unenrolled' && store.getDecision(c.decisionId)?.status !== 'superseded');
+  const queue = store.listClaims().filter(c => !ISOLATED_STATES.has(c.state));
+  const ready = c => ['OPEN', 'ARMED', 'REPAIR', 'RACING'].includes(c.state);
+  const bound = c => charters.findLast(ch => ch.claims?.includes(c.id) || (!ch.claims?.length && c.goalDecisionIds.includes(ch.decisionId)));
+  // Batch only work actually released together. The CLI gates the full proposal
+  // at registration, but a tick can leave a risky sibling pending indefinitely.
+  const batches = new Map();
+  for (const c of queue) {
+    if (!ready(c) && Date.parse(c.createdAt) <= since) continue;
+    const charter = bound(c);
+    const batch = batches.get(charter) ?? [];
+    const claim = { ...c, risk: Math.max(c.risk, c.declaredRisk ?? 0),
+      reads: c.requiredProbeIds.flatMap(id => store.getProbe(id)?.reads ?? []) };
+    const view = { ...store, listClaims: () => batch };
+    const gate = gatePathY(view, { claims: [claim] }, { trust, charterId: charter?.id });
+    const authorized = charter && charter.sealedDigest === charterDigest(charter);
+    if (gate.ok && (authorized || (run.tactical ??= c.id) === c.id)) {
+      batch.push(claim);
+      batches.set(charter, batch);
+    } else if (ready(c)) {
+      blocked.set(c.id, { reason: 'intent-gate', pending: gate.batch?.length ? gate.batch : run.tactical ? [run.tactical] : [],
+        detail: gate.reason ?? 'A second unbound claim needs an Owner word or a sealed charter' });
+    }
+  }
+  return blocked;
+}
+
 export async function runKernelTick({
   store,
   repoDir,
@@ -271,7 +307,9 @@ export async function runKernelTick({
   });
 
   // Phase 1: Observe OPEN claims on baseSha -> MOOT already-satisfied claims (0 LLM tokens!) & cluster failures
-  const openClaims = store.listClaims({ state: 'OPEN' });
+  const held = intentBlocks(store, repoDir, config, run);
+  const released = c => !held.has(c.id);
+  const openClaims = store.listClaims({ state: 'OPEN' }).filter(released);
   const armedThisTick = new Set(openClaims.map((c) => c.id));
   if (openClaims.length > 0) {
     if (buildFailureMatrixFn && evaluateProbeFn) {
@@ -300,7 +338,7 @@ export async function runKernelTick({
   const listActionable = () => [
     ...store.listClaims({ state: 'REPAIR' }),
     ...store.listClaims({ state: 'ARMED' }),
-  ].filter((c) => !run.parked.has(c.id));
+  ].filter((c) => released(c) && !run.parked.has(c.id));
 
   // Phase 1b: Check before dispatch. A claim carried over from an earlier tick may already be green on
   // the current candidate head because another claim's change fixed it: prove it with 0 agent calls.
@@ -339,7 +377,7 @@ export async function runKernelTick({
   // A slice whose prerequisites are not in the candidate head yet is not work for this tick. It is
   // skipped before anything is taken for it: no lease, no dispatch slot, no epoch, no budget. Once
   // they are admitted it is dispatched from the head that contains them.
-  const blocks = prerequisiteBlocks(store, actionable);
+  const blocks = new Map([...prerequisiteBlocks(store, actionable), ...held]);
   for (const [claimId, block] of blocks) {
     summary.blocked.push({ claimId, ...block });
     const said = `${block.reason}:${block.pending.join(',')}`;
@@ -770,7 +808,7 @@ export async function runKernelTick({
             failureWitnessMap.delete(claim.id);
             if (config.eagerCollateralSweep !== false && sweepCollateralFixesFn && evaluateProbeFn) {
               const sweep = await sweepCollateralFixesFn({
-                store,
+                store: held.size ? { ...store, listClaims: opts => store.listClaims(opts).filter(released) } : store,
                 repoDir,
                 candidateSha: adm.newCandidateHead ?? winner.headCommit,
                 primaryClaimId: claim.id,
@@ -1052,7 +1090,8 @@ export async function runUntilIdle({ store, repoDir, runner, workPool, hooks = {
   const snapshot = store.statusSnapshot();
   // What the loop left ARMED without ever starting it, and why: said, never silently skipped.
   const waiting = [...store.listClaims({ state: 'REPAIR' }), ...store.listClaims({ state: 'ARMED' })];
-  const blocked = [...prerequisiteBlocks(store, waiting)].map(([claimId, block]) => ({ claimId, ...block }));
+  const holds = intentBlocks(store, repoDir, config, runState);
+  const blocked = [...new Map([...prerequisiteBlocks(store, waiting), ...holds])].map(([claimId, block]) => ({ claimId, ...block }));
   if (blocked.length > 0) snapshot.prerequisiteBlocked = blocked;
   return { ticks, snapshot };
 }

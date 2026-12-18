@@ -1,10 +1,11 @@
 #!/usr/bin/env node
 import fs from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import { exec, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { PROBE_TIERS, cleanGitEnv, isTestFilePath, sha256 } from './schema.mjs';
+import { PROBE_TIERS, scopeCovers, cleanGitEnv, isTestFilePath, sha256 } from './schema.mjs';
 import { measureMutationStrength, verifyConsolidationDominance } from './strength.mjs';
 import { createTwinReplayer, detectTwinDrift, recordTwinInteraction } from './twin.mjs';
 import { openStore } from './store.mjs';
@@ -17,6 +18,11 @@ import * as clusterMod from './cluster.mjs';
 import * as trainMod from './train.mjs';
 import * as packMod from './pack.mjs';
 import * as intentMod from './intent.mjs';
+export { ENVELOPE_RULES, isAuthenticOwnerInput, sha256Hex, ownerFrame, normalizeAsrText, senseIntent, routeWithAdvisory, overlap, harvestHints, composeProbe,
+  lintProbe, isVacuousCommand, charterDigest, lintCharter, renderCharter, charterDecision, readReply, dispatchNeedsCharter, gateDispatch, createNegotiator,
+  ingestOwnerDirective, checkWriteFences, describeFenceViolation, buildStandingDecisionClaims, verifyDecisionLedgerIntegrity, measureIntentBitrate,
+  renderNorthStar, syncNorthStarFile, reconcileInterpretations, resolveIntentQuestion, classifyWitnesses, recordOwnerPromptHook,
+  verifyOwnerLedgerSeal, detectTrustTier, draftStoreCharter, sealStoreCharter, gatePathY } from './intent.mjs';
 import * as graphMod from './graph.mjs';
 
 const hooks = {
@@ -76,6 +82,7 @@ const CLEANUP_FLAGS = {
   'consolidate': 'Test-only consolidation: admit refuses a product edit, and a mutant the standing probes killed that the consolidated ones no longer kill',
 };
 const CLAIM_FLAGS = {
+  'charter <C>': 'Sealed charter covering this claim',
   'id <id>': 'Claim id', 'title "<t>"': 'One-line statement of the behavior', 'scope <f,..>': 'Files/dirs the work is expected in (context cone; not a fence)',
   'write-scope <f,..>': 'Strict allow-list: a change writing outside it is refused at admit',
   'after <id,..>': 'Claims this one builds on: dispatch waits until they are admitted',
@@ -97,12 +104,15 @@ export const CLI_COMMANDS = [
     flags: { ...CLAIM_FLAGS, 'probes <P,..>': 'Required probe ids' } },
   { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]', summary: 'Register an executable probe',
     flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache its receipts', ...PROBE_FLAGS } },
-  { cmd: 'intent', usage: 'self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]',
-    summary: 'Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md',
-    flags: { 'id <D>': 'Decision id (resolve: the assumed decision the answer is about)', 'word <W>': 'Owner word id this card quotes', 'text "<t>"': 'The decision, in the owner\'s words', 'kind <k>': 'goal | non-goal | invariant | journey | preference | threat',
+  { cmd: 'intent', usage: 'self-loop intent [sense|probe|charter|seal|audit|add|show|reconcile|resolve] [--route X|R2|Y|FAST] [--charter <C>] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <input.json>] [--choice A|B|reject]',
+    summary: 'Route requests, lint probes, present and seal charters, audit witnesses and resolve Owner decisions in NORTH_STAR.md',
+    flags: { 'route <path>': 'Host advisory X | R2 | Y | FAST', 'claims <n|ids>': 'Planned count for sense or charter claim ids', 'risk <0..1>': 'Planned risk',
+      'options <A|B>': 'Two concrete samples (pipe-separated or JSON array)', 'dilemma <text>': 'Concrete boundary case',
+      'charter <C>': 'Presented charter to seal', 'scene <text>': 'Concrete scene', 'fence <text>': 'Prohibition', 'verify <text>': 'Observable check',
+      'id <D>': 'Decision id (resolve: the assumed decision the answer is about)', 'word <W>': 'Owner word id this card quotes', 'text "<t>"': 'The decision, in the owner\'s words', 'kind <k>': 'goal | non-goal | invariant | journey | preference | threat',
       'scope <f,..>': 'Where the card applies (default *)', 'probes <P,..>': 'Probes that check it; inherited by every claim that serves it',
       'deny-writes <glob,..>': 'Write fence: no admitted change may touch these paths while the card is live', 'supersedes <D>': 'Retire an earlier card',
-      'file <interpretations.json>': 'reconcile: [{ "vendor", "cards": [{ "kind", "key", "text", "polarity", "option", "scope", "blastRadius" }] }]',
+      'file <input.json>': 'Probe, charter, signed event or reconcile: [{ "vendor", "cards": [{ "kind", "key", "text", "polarity", "option", "scope", "blastRadius" }] }]',
       'choice <c>': 'resolve: A | confirm (keep the assumed card), B | override (replace it), reject (not wanted at all); default confirm',
       'option-text "<t>"': 'resolve: text of the card that replaces the assumed one (default: the owner\'s words)' } },
   { cmd: 'matrix', usage: 'self-loop matrix [--base <sha>] [--json]', summary: 'Run Failure Matrix: moot fixed bugs & cluster root causes', flags: { 'base <sha>': 'Commit to observe (default: candidate head)', 'jobs <n>': 'Parallel probes' } },
@@ -110,7 +120,7 @@ export const CLI_COMMANDS = [
     flags: { 'id <C>': 'Contract id (verify: only this one)', 'owns <f,..>': 'Files/dirs whose exported symbols are the contract', 'depends <C,..>': 'Contracts this one builds on',
       'commit <sha>': 'Commit the surface is read from (default: candidate head, else verified head, else HEAD)', 'unfrozen': 'Pin the surface for OCC without refusing a change to it' } },
   { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile',
-    flags: { ...CLEANUP_FLAGS, 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
+    flags: { ...CLEANUP_FLAGS, 'charter <C>': 'Sealed charter covering the wave', 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
     flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly' } },
   { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)',
@@ -136,7 +146,7 @@ export const CLI_COMMANDS = [
       'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'budget-decision <id>': 'Live owner directive authorizing this growth budget', 'full-sweep': 'Also certify demoted and soak probes' } },
   { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)',
     flags: { 'remote <name|url>': 'Git remote name or URL (default: origin)', 'dry-run': 'Verify frontier & remote fast-forward eligibility without pushing' } },
-  { cmd: 'hook', usage: 'self-loop hook pre-tool [--harness auto|antigravity|claude]', summary: 'Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch',
+  { cmd: 'hook', usage: 'self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]', summary: 'Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches',
     flags: { 'harness <h>': 'auto (default) | antigravity | claude' } },
   { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
   { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]', summary: 'Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate', flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs' } },
@@ -174,7 +184,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v3.6 (Warp Kernel)';
+const BANNER = 'Self-Loop v3.7 (Warp Kernel)';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -1045,6 +1055,86 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   return result.advancedTo && !result.syncDeferred ? 0 : 1;
 }
 
+// Foreground reads never initialize a store or run migrations.
+function readLedger(stateDir, inspect) {
+  const file = path.join(stateDir, 'warp.sqlite');
+  const db = fs.existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null;
+  try { return inspect(db); } finally { db?.close(); }
+}
+function senseRequest(repoDir, stateDir, flags) {
+  const { text, route: advisory, claims = 0, risk = 0 } = flags;
+  if (typeof text !== 'string' || !/^\d+$/.test(claims) || risk === true || !(risk >= 0 && risk <= 1)
+      || (advisory && !/^(X|R2|Y|FAST)$/.test(advisory))) throw Error('Expected --text, valid route, nonnegative claims and risk in [0,1]');
+  const scope = listFlag(flags.scope);
+  const sense = intentMod.routeWithAdvisory(text, { advisory, planned: { claims: Number(claims), risk: Number(risk), scope } });
+  const snapshot = readLedger(stateDir, db => {
+    const rows = sql => db?.prepare(sql).all().map(r => JSON.parse(r.json)) ?? [];
+    const failures = rows('SELECT c.json FROM claims c WHERE NOT EXISTS (SELECT 1 FROM json_each(c.json, \'$.requiredProbeIds\') i JOIN probes p ON p.id=i.value WHERE p.holdout)')
+      .filter(c => c.lastFailureSummary || c.lastWitnessPath).map(c => ({ ref: c.id, fact: c.lastFailureSummary ?? c.lastWitnessPath }));
+    // A mixed claim can still contribute the visible probe's own receipt.
+    for (const r of rows('SELECT r.json FROM receipts r JOIN probes p ON p.id=r.probe_id WHERE NOT r.passed AND NOT p.holdout ORDER BY r.rowid DESC LIMIT 20')) {
+      failures.push({ ref: r.probeId, fact: r.stderrPreview || r.diagnostic || r.stdoutPreview || r.witnessPath });
+    }
+    return { failures, contracts: rows('SELECT json FROM contracts').filter(c => c.frozen !== false),
+      decisions: rows("SELECT json FROM decisions WHERE status IN ('live','assumed')") };
+  });
+  const churn = new Map();
+  try {
+    for (const file of git(repoDir, ['log', '-10', '--format=', '--name-only', '-z']).split('\0').filter(Boolean)) churn.set(file, (churn.get(file) ?? 0) + 1);
+    snapshot.hotFiles = Array.from(churn, ([path, churn]) => ({ path, churn }));
+    const focal = scope.length ? scope : [...churn.keys()].slice(0, 5);
+    snapshot.seams = seamLinesFor(repoDir, { scope: focal }, 'HEAD').map(fact => ({ ref: '@SEAMS', fact }));
+    // A non-existent cache directory selects scanTree's in-memory cache.
+    const fixtures = discoverTestFixtures(repoDir, focal, { commitSha: 'HEAD', stateDir: path.join(os.devNull, 'cache') });
+    snapshot.fixtures = fixtures.fixtures?.map(({ file, exports }) => ({ path: file, fact: '@FIXTURES ' + exports.join(', ') }));
+  } catch { /* A host can also sense in an unborn repository. */ }
+  const ranked = intentMod.harvestHints(snapshot, intentMod.normalizeAsrText(text));
+  // Preserve a representative of every source even in a busy repository.
+  const kinds = new Set();
+  const hints = ranked.filter((h, i) => {
+    const first = !kinds.has(h.kind);
+    kinds.add(h.kind);
+    return i < 8 || first;
+  });
+  return { ...sense, hints, probe: sense.needsProbe ? intentMod.composeProbe(sense, hints) : null };
+}
+function negotiate(sub, flags, repoDir, stateDir, store = null) {
+  const input = flags.file && ['probe', 'charter', 'seal'].includes(sub) ? JSON.parse(fs.readFileSync(flags.file, 'utf8')) : null;
+  if (sub === 'sense') return senseRequest(repoDir, stateDir, flags);
+  if (sub === 'probe') {
+    const raw = flags.options ?? flags.dilemma ?? '';
+    const options = raw.startsWith('[') ? JSON.parse(raw) : raw.split(raw.includes('|') ? '|' : ',');
+    const probeKind = flags.dilemma ? 'bad-case-dilemma' : 'ab-sample';
+    const probe = input ?? { ...intentMod.composeProbe({ probeKind }, [], { options, dilemma: flags.dilemma }), prompt: flags.text };
+    const lint = intentMod.lintProbe(probe);
+    if (!['ab-sample', 'bad-case-dilemma'].includes(probe.kind)) lint.problems.push('unknown-probe-kind');
+    return { ok: !lint.problems.length, problems: lint.problems, probe };
+  }
+  if (sub === 'charter') {
+    const spec = { ...input };
+    for (const key of ['id', 'scene', 'fence', 'verify', 'supersedes']) if (flags[key]) spec[key] = flags[key];
+    for (const [flag, key] of Object.entries({ claims: 'claims', scope: 'scope', probes: 'probeIds', 'deny-writes': 'denyWrites' })) {
+      if (flags[flag]) spec[key] = listFlag(flags[flag]);
+    }
+    for (const k of ['claims', 'scope', 'probeIds', 'denyWrites']) {
+      if (spec[k] != null && !Array.isArray(spec[k])) throw Error(k + ' must be an array');
+    }
+    return intentMod.draftStoreCharter(store, spec, { utterance: flags.text ?? input?.utterance });
+  }
+  const trust = intentMod.detectTrustTier({ repoDir, stateDir, config: loadConfig(stateDir) });
+  if (sub === 'seal') {
+    const result = intentMod.sealStoreCharter(store, { charterId: flags.charter ?? flags.id, wordId: flags.word, word: input, trust });
+    if (result.ok) intentMod.syncNorthStarFile(store, stateDir);
+    return result;
+  }
+  const files = { trackedFiles: git(repoDir, ['ls-files', '-z']).split('\0').filter(Boolean) };
+  const witnesses = Object.fromEntries(intentMod.classifyWitnesses(store.listDecisions(), id => store.getProbe(id), files));
+  store.retireSettledCharters();
+  const charters = store.listIntentCharters();
+  return { trust: { tier: trust.tier, enforced: trust.enforced }, charters, witnesses, intentBitrate: intentMod.measureIntentBitrate(store, files),
+    gaps: Object.keys(witnesses).filter(id => !witnesses[id].probes.length && !witnesses[id].fences.length) };
+}
+
 function loadConfig(stateDir) {
   const cfgPath = path.join(stateDir, 'config.json');
   if (fs.existsSync(cfgPath)) {
@@ -1084,7 +1174,26 @@ function hostHook(file) {
   });
 }
 
-function orchestratorLock(file) {
+const ownerLock = 'Owner trust root and hook user-prompt are reserved for the host.';
+function ownerTarget(file) {
+  const key = process.env.SELF_LOOP_OWNER_KEY;
+  return /(?:^|[\\/])(?:owner\.key|owner-words\.jsonl|warp-owner\.pub)$/.test(file) || (key && file === path.resolve(key));
+}
+function intentLock(root, state, rel) {
+  if (!intentMod.detectTrustTier({ repoDir: root, config: loadConfig(state) }).enforced) return;
+  const pending = readLedger(state, db => {
+    const row = db.prepare("SELECT value FROM meta WHERE key='intent_state'").get();
+    const ch = row && JSON.parse(row.value).active.find(c => c.status === 'presented');
+    if (!ch) return;
+    const scopes = (ch.claims ?? []).flatMap(id => {
+      const c = JSON.parse(db.prepare('SELECT json FROM claims WHERE id=?').get(id)?.json ?? '{}');
+      return [...(c.scope ?? []), ...(c.writeScope ?? [])];
+    });
+    if ([...(ch.scope ?? []), ...scopes].some(pattern => scopeCovers(pattern, rel))) return ch.id;
+  });
+  if (pending && git(root, ['ls-files', '--', ':(literal)' + rel])) return 'intent-lock: ' + rel + ' awaits unsealed charter ' + pending;
+}
+function orchestratorLock(file, dispatch = true) {
   const target = canonicalPath(file);
   if (path.basename(target) === manifestName) return;
   let root = path.dirname(target);
@@ -1095,7 +1204,9 @@ function orchestratorLock(file) {
   const rel = path.relative(root, target);
   const state = path.join(root, '.warp');
   const dir = path.join(state, 'dispatch');
-  if (rel.startsWith('.warp' + path.sep) || !fs.existsSync(path.join(state, 'warp.sqlite')) || !fs.existsSync(dir)) return;
+  if (rel.startsWith('.warp' + path.sep) || !fs.existsSync(path.join(state, 'warp.sqlite'))) return;
+  const lock = intentLock(root, state, rel);
+  if (lock || !dispatch || !fs.existsSync(dir)) return lock;
   const active = fs.readdirSync(dir).some(name => {
     if (!name.endsWith('.json')) return false;
     try {
@@ -1194,6 +1305,9 @@ function modifiesHook(command, args, home, cwd) {
 
 function shellLock(source, cwd) {
   for (const { words, outputs } of shellSegments(source)) {
+    const tokens = [...words, ...outputs];
+    if (/\bhook\b.*\buser-prompt\b|\b(?:owner\.key|owner-words\.jsonl|warp-owner\.pub|SELF_LOOP_OWNER_KEY)\b/.test(tokens.join(' ')) ||
+        tokens.some(t => ownerTarget(canonicalPath(toolPath(cwd, t))))) return ownerLock;
     if (outputs.some(file => hostHook(toolPath(cwd, file)))) return hookLock;
     let i = 0, home = os.homedir();
     while (i < words.length) {
@@ -1211,10 +1325,22 @@ function shellLock(source, cwd) {
     const args = words.slice(i + 1);
     if (command === 'git' && directPush(args)) return pushLock;
     if (modifiesHook(command, args, home, cwd)) return hookLock;
+    const edits = ['tee', 'mv', 'rm', 'touch', 'truncate', 'unlink'].includes(command) || (['sed', 'perl'].includes(command) && args.some(a => /^-\w*i/.test(a)));
+    for (const file of [...outputs, ...(edits ? args : ['cp', 'install'].includes(command) ? args.slice(-1) : [])]) {
+      const lock = orchestratorLock(toolPath(cwd, file, home), false);
+      if (lock) return lock;
+    }
   }
 }
 
 function preToolHook(sub, harness) {
+  if (sub === 'user-prompt') {
+    try {
+      const e = JSON.parse(fs.readFileSync(0, 'utf8'));
+      intentMod.recordOwnerPromptHook({ ...e, prompt: e.prompt ?? e.lastUserInput, cwd: e.cwd ?? e.workingDirectory, transcript_path: e.transcript_path ?? e.transcriptPath });
+    } catch { /* Prompt capture must never interrupt the owner. */ }
+    return 0;
+  }
   if (sub !== 'pre-tool' || !['auto', 'antigravity', 'claude'].includes(harness)) {
     console.error(renderCommandHelp('hook'));
     return 2;
@@ -1230,14 +1356,16 @@ function preToolHook(sub, harness) {
     const payload = ag ? call?.args ?? call?.arguments ?? call?.argumentsJson : input.tool_input;
     const args = (typeof payload === 'string' ? JSON.parse(payload) : payload) ?? {};
     const cwd = (ag ? input.workingDirectory || input.workspaceRoots?.[0] : input.cwd) || process.cwd();
-    if (['run_command', 'shell_exec', 'Bash'].includes(name)) {
+    if (['run_command', 'shell_exec', 'run_shell_command', 'Bash', 'Shell'].includes(name)) {
       reason = shellLock(String(args.CommandLine ?? args.command ?? ''), cwd);
-    } else if (['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(name)) {
-      const paths = [args.Path, args.path, args.file_path, args.TargetFile, args.AbsolutePath, args.notebook_path, args.paths].flat();
+    } else {
+      const editing = ['write_file', 'edit_file', 'write_to_file', 'replace_file_content', 'multi_replace_file_content', 'Write', 'Edit', 'MultiEdit', 'NotebookEdit'].includes(name);
+      const paths = [args.Path, args.path, args.file_path, args.filePath, args.TargetFile, args.SourceFile, args.AbsolutePath, args.notebook_path, args.paths].flat();
       for (const file of paths) {
         if (!file || typeof file !== 'string') continue;
         const target = toolPath(cwd, file);
-        reason = hostHook(target) ? hookLock : orchestratorLock(target);
+        if (ownerTarget(target) || ownerTarget(canonicalPath(target))) reason = ownerLock;
+        else if (editing) reason = hostHook(target) ? hookLock : orchestratorLock(target);
         if (reason) break;
       }
     }
@@ -1349,6 +1477,17 @@ export async function runCli(argv = process.argv.slice(2)) {
   const stateDir = path.resolve(flags.state ?? path.join(repoDir, '.warp'));
   if (cmd === 'push') return pushVerified(repoDir, stateDir, flags, positional.slice(1).concat(flags['--'] ?? []));
   if (cmd === 'hook') return preToolHook(sub, flags.harness ?? 'auto');
+  if (cmd === 'intent' && ['sense', 'probe', 'charter', 'seal', 'audit'].includes(sub)) {
+    const readOnly = ['sense', 'probe'].includes(sub);
+    if (!readOnly) ensureGitExclude(repoDir);
+    const source = readOnly ? null : openStore(stateDir);
+    try {
+      const result = negotiate(sub, flags, repoDir, stateDir, source);
+      console.log(!flags.json && sub === 'charter' && result.ok ? result.text : JSON.stringify(result, null, 2));
+      return result.ok === false ? 1 : 0;
+    } catch (e) { console.log(JSON.stringify({ ok: false, reason: e.message })); return 1; }
+    finally { source?.close(); }
+  }
   if (cmd === 'twin') return runTwin(repoDir, sub, flags);
   if (cmd === 'watch') return watch(flags);
   if (cmd === 'selfcheck') return selfcheck(repoDir, stateDir, flags);
@@ -1442,6 +1581,28 @@ export async function runCli(argv = process.argv.slice(2)) {
   ensureGitExclude(repoDir);
   const store = openStore(stateDir);
   const cfg = loadConfig(stateDir);
+  function requireIntent(claims, plan = {}) {
+    const trust = intentMod.detectTrustTier({ repoDir, stateDir, config: cfg });
+    const active = store.listIntentCharters({ statuses: ['sealed', 'assumed'] }).filter(c =>
+      (!trust.enforced || c.trustTier !== 'unenrolled') && store.getDecision(c.decisionId)?.status !== 'superseded');
+    const matching = active.findLast(c => claims.length && claims.every(cl => c.claims?.includes(cl.id)));
+    const charterId = flags.charter ?? plan.charterId ?? (typeof plan.charter === 'string' ? plan.charter : matching?.id);
+    const batch = claims.map(c => c.requiredProbeIds ? { ...c, risk: Math.max(c.risk, c.declaredRisk ?? 0),
+      reads: c.requiredProbeIds.flatMap(id => store.getProbe(id)?.reads ?? []) } : c);
+    const gate = intentMod.gatePathY(store, { ...plan, claims: batch }, { trust, charterId });
+    // A user-supplied decision reference must not exempt an unrelated claim
+    // from the ledger's next batch count.
+    if (gate.enforced) for (const c of claims) {
+      const goals = listFlag(c.decisions ?? c.decision ?? c.goalDecisionIds);
+      if (active.some(ch => goals.includes(ch.decisionId) && ch.claims?.length && !ch.claims.includes(c.id))) {
+        gate.ok = false;
+        gate.reason = 'claims-outside-charter: ' + c.id;
+      }
+    }
+    if (!gate.ok) throw Object.assign(Error(gate.reason), { intentGate: gate });
+    const explicit = active.find(c => c.id === charterId && !c.claims?.length);
+    return { ...gate, charterId: gate.charterId ?? explicit?.id ?? matching?.id };
+  }
 
   try {
     if (cmd === 'audit') {
@@ -1600,95 +1761,41 @@ export async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
 
-    if (cmd === 'claim' && sub === 'add') {
-      const goalDecisionIds = (flags.decisions ?? flags.decision) ? String(flags.decisions ?? flags.decision).split(',') : [];
-      const c = store.putClaim({
-        id: flags.id,
-        title: flags.title ?? flags.id,
-        goalDecisionIds,
-        requiredProbeIds: [...(flags.probes ? String(flags.probes).split(',') : []), ...decisionProbes(store, goalDecisionIds)],
-        scope: flags.scope ? String(flags.scope).split(',') : [],
-        writeScope: flags['write-scope'] ? String(flags['write-scope']).split(',') : [],
-        after: (flags.after ?? flags['depends-on']) ? String(flags.after ?? flags['depends-on']).split(',') : [],
-        risk: flags.risk ? Number(flags.risk) : 0.2,
-        allowOracleUpdate: Boolean(flags['allow-oracle-update']),
-        contracts: claimContracts(store, flags),
-        allowContractUpdate: Boolean(flags['allow-contract-update']),
-        ...cleanupFields(repoDir, flags),
-      }, { allowAmend: Boolean(flags['allow-amend']) });
-      console.log(flags.json ? JSON.stringify(c, null, 2) : `Registered Claim ${c.id}`);
-      return 0;
-    }
-
-    if (cmd === 'fix') {
-      const claimId = String(flags.id);
+    if (cmd === 'fix' || (cmd === 'claim' && sub === 'add')) {
+      const fix = cmd === 'fix', id = fix ? String(flags.id) : flags.id;
       const allowAmend = Boolean(flags['allow-amend']);
-      const existingClaim = store.getClaim(claimId);
-      if (existingClaim && ['LANDED', 'QUARANTINE', 'RETIRED'].includes(existingClaim.state) && !allowAmend) {
-        throw new Error(`Cannot rewind terminal claim ${claimId} from ${existingClaim.state} without --allow-amend`);
+      const existing = store.getClaim(id);
+      if (fix && existing && ['LANDED', 'QUARANTINE', 'RETIRED'].includes(existing.state) && !allowAmend) {
+        throw new Error('Cannot rewind terminal claim ' + id + ' from ' + existing.state + ' without --allow-amend');
       }
-      const scope = flags.scope ? String(flags.scope).split(',') : [];
-      const reads = flags.reads ? String(flags.reads).split(',') : [];
-      const goalDecisionIds = (flags.decisions ?? flags.decision) ? String(flags.decisions ?? flags.decision).split(',') : [];
-      const probeId = flags['probe-id'] ?? `P-${claimId}`;
-      const pinSha = flags['pin-oracle']
-        ? (flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : (store.getFrontier().verifiedHead ?? gitSha(repoDir, 'HEAD')))
-        : null;
-      const pinPaths = flags['pin-paths'] ? String(flags['pin-paths']).split(',') : (pinSha ? reads : []);
-      const requiredProbeIds = [probeId];
-      if (flags['holdout-probe']) requiredProbeIds.push(`${probeId}-holdout`);
-      requiredProbeIds.push(...decisionProbes(store, goalDecisionIds));
-      const env = probeEnv(flags, cfg);
-      const contracts = claimContracts(store, flags);
-      const tier = probeTier(flags);
-      let c;
-      store.tx(() => {
-        store.putProbe({
-          id: probeId,
-          surface: flags.surface ?? 'cli',
-          command: flags.probe,
-          twinCassette: flags.twin,
-          reads,
-          shareable: Boolean(flags.shareable),
-          exclusive: Boolean(flags.exclusive),
-          holdout: false,
-          pinnedOracleSha: pinSha,
-          pinnedPaths: pinPaths,
-          tier,
-          ...env,
-        });
-        if (flags['holdout-probe']) {
-          store.putProbe({
-            id: `${probeId}-holdout`,
-            surface: flags.surface ?? 'cli',
-            command: flags['holdout-probe'],
-            twinCassette: flags.twin,
-            reads,
-            shareable: Boolean(flags.shareable),
-            exclusive: Boolean(flags.exclusive),
-            holdout: true,
-            pinnedOracleSha: pinSha,
-            pinnedPaths: pinPaths,
-            tier,
-            ...env,
-          });
+      const reads = listFlag(flags.reads);
+      const claim = {
+        id, title: flags.title ?? id, scope: listFlag(flags.scope), writeScope: listFlag(flags['write-scope']),
+        after: listFlag(flags.after ?? flags['depends-on']), risk: flags.risk ? Number(flags.risk) : 0.2,
+        allowOracleUpdate: Boolean(flags['allow-oracle-update']), allowContractUpdate: Boolean(flags['allow-contract-update']),
+        contracts: claimContracts(store, flags), ...cleanupFields(repoDir, flags),
+      };
+      const probeId = flags['probe-id'] ?? 'P-' + id;
+      const requiredProbeIds = fix ? [probeId] : listFlag(flags.probes);
+      if (flags['holdout-probe']) requiredProbeIds.push(probeId + '-holdout');
+      const c = store.tx(() => {
+        const goalDecisionIds = listFlag(flags.decisions ?? flags.decision);
+        const gate = requireIntent([{ ...claim, goalDecisionIds, ...(fix ? { reads } : { requiredProbeIds }) }]);
+        const card = gate.charterId && store.getIntentCharter(gate.charterId)?.decisionId;
+        if (card && !goalDecisionIds.includes(card)) goalDecisionIds.push(card);
+        requiredProbeIds.push(...decisionProbes(store, goalDecisionIds));
+        if (fix) {
+          const pin = flags['pin-oracle'] ? (flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : (store.getFrontier().verifiedHead ?? gitSha(repoDir))) : null;
+          const common = { surface: flags.surface ?? 'cli', twinCassette: flags.twin, reads, shareable: Boolean(flags.shareable),
+            exclusive: Boolean(flags.exclusive), tier: probeTier(flags), ...probeEnv(flags, cfg) };
+          store.putProbe({ ...common, id: probeId, command: flags.probe, holdout: false, pinnedOracleSha: pin,
+            pinnedPaths: flags['pin-paths'] ? listFlag(flags['pin-paths']) : (pin ? reads : []) });
+          if (flags['holdout-probe']) store.putProbe({ ...common, id: probeId + '-holdout', command: flags['holdout-probe'], holdout: true });
         }
-        c = store.putClaim({
-          id: claimId,
-          title: flags.title ?? claimId,
-          goalDecisionIds,
-          requiredProbeIds,
-          scope,
-          writeScope: flags['write-scope'] ? String(flags['write-scope']).split(',') : [],
-          after: (flags.after ?? flags['depends-on']) ? String(flags.after ?? flags['depends-on']).split(',') : [],
-          risk: flags.risk ? Number(flags.risk) : 0.2,
-          allowOracleUpdate: Boolean(flags['allow-oracle-update']),
-          contracts,
-          allowContractUpdate: Boolean(flags['allow-contract-update']),
-          ...cleanupFields(repoDir, flags),
-        }, { allowAmend });
+        return store.putClaim({ ...claim, goalDecisionIds, requiredProbeIds }, { allowAmend });
       });
-      console.log(flags.json ? JSON.stringify({ claim: c, requiredProbeIds }, null, 2) : `Registered Claim ${c.id} with probe(s) ${requiredProbeIds.join(', ')}`);
+      console.log(flags.json ? JSON.stringify(fix ? { claim: c, requiredProbeIds } : c, null, 2)
+        : 'Registered Claim ' + c.id + (fix ? ' with probe(s) ' + requiredProbeIds.join(', ') : ''));
       return 0;
     }
 
@@ -1761,6 +1868,9 @@ export async function runCli(argv = process.argv.slice(2)) {
       const kebab = (key) => key.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
       const argv = (entry) => Object.entries(entry).flatMap(([key, value]) => (value === false || value === undefined || value === null || (Array.isArray(value) && !value.length) ? []
         : value === true ? ['--' + kebab(key)] : ['--' + kebab(key), Array.isArray(value) ? value.join(',') : String(value)]));
+      for (const entries of [plan.claims ?? plan.steps, plan.probes, plan.contracts, plan.decisions]) {
+        if (entries?.some(c => 'repo' in c || 'state' in c)) throw Error('wave entries cannot redirect the repository or state');
+      }
       const defaults = Object.fromEntries(Object.keys(CLEANUP_FLAGS).map(flagName).filter(k => k in flags).map(k => [k, flags[k]]));
       const rawClaims = plan.claims ?? plan.steps ?? [];
       const claims = rawClaims.map((c) => {
@@ -1783,6 +1893,8 @@ export async function runCli(argv = process.argv.slice(2)) {
         ready.forEach((id) => left.delete(id));
         levels.push(ready);
       }
+      const intentGate = requireIntent(claims.map(c => ({ ...c, scope: listFlag(c.scope),
+        writeScope: listFlag(c.writeScope ?? c['write-scope']), reads: listFlag(c.reads) })), plan);
       const decisions = [...(plan.decisions ?? [])];
       if (plan.denyWrites && !decisions.some((d) => d.id === 'D-WAVE-FENCE')) {
         decisions.unshift({
@@ -1801,16 +1913,17 @@ export async function runCli(argv = process.argv.slice(2)) {
         for (const p of plan.probes ?? []) if (await runCli(['probe', 'add', '--repo', repoDir, '--state', stateDir, ...argv(p)]) !== 0) throw new Error(`wave: probe ${p.id} was refused`);
         for (const d of decisions) if (await runCli(['intent', 'add', '--repo', repoDir, '--state', stateDir, ...argv(d)]) !== 0) throw new Error(`wave: decision ${d.id} was refused`);
         for (const c of plan.contracts ?? []) if (await runCli(['contract', 'freeze', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: contract ${c.id} was refused`);
-        for (const c of claims) if (await runCli(['fix', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: claim ${c.id} was refused`);
+        for (const c of claims) if (await runCli(['fix', '--repo', repoDir, '--state', stateDir, ...argv({ ...c, charter: intentGate.charterId })]) !== 0) throw new Error(`wave: claim ${c.id} was refused`);
       } finally { console.log = say; }
       fs.mkdirSync(path.join(stateDir, 'dispatch'), { recursive: true });
-      fs.writeFileSync(path.join(stateDir, 'dispatch', 'wave.json'), JSON.stringify({ wave: claims.map((c) => c.id) }));
+      fs.writeFileSync(path.join(stateDir, 'dispatch', 'wave.json'), JSON.stringify({ wave: claims.map((c) => c.id), intentGate }));
       const next = (levels[0] ?? []).map((id) => `self-loop dispatch --claim ${id}`);
       // How wide the work in flight can now run (the number `metrics` reports), and which slice a
       // frozen contract would stop holding the others back.
       const width = graphMod.analyzeWorkGraphWidth(store.listClaims(), store.listContracts());
-      const out = { levels, next, contracts: (plan.contracts ?? []).map((c) => c.id), maxParallelWidth: width.maxParallelWidth, serialBottlenecks: width.serialBottlenecks };
+      const out = { levels, next, intentGate, contracts: (plan.contracts ?? []).map((c) => c.id), maxParallelWidth: width.maxParallelWidth, serialBottlenecks: width.serialBottlenecks };
       console.log(flags.json ? JSON.stringify(out, null, 2) : [`WAVE: ${claims.length} claim(s) in ${levels.length} level(s), max width ${out.maxParallelWidth}${out.contracts.length ? `, ${out.contracts.length} contract(s) frozen` : ''}`,
+        '  Intent: ' + intentGate.status + ' (' + intentGate.trustTier + ')',
         ...levels.map((ids, i) => `  ${i + 1}. ${ids.join(' | ')}`), ...out.next.map((line) => `  next: ${line}`),
         ...out.serialBottlenecks.map((b) => `  WIDEN: ${b.claimId} holds back ${b.dependentsCount} claim(s); freeze its surface under "contracts" to build them in parallel`)].join('\n'));
       return 0;
@@ -1819,6 +1932,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cmd === 'dispatch') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
+      requireIntent([claim]);
       const role = flags.role ?? 'builder';
       if (!['builder', 'prober'].includes(role)) throw new Error(`Invalid --role: ${role} (expected builder or prober)`);
       reapTickets(store, repoDir, stateDir);
@@ -1916,6 +2030,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cmd === 'admit') {
       let claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
+      requireIntent([claim]);
       if (['QUARANTINE', 'RETIRED'].includes(claim.state)) {
         const msg = `Cannot admit change for ${claim.id} in terminal state ${claim.state}`;
         if (flags.json) console.log(JSON.stringify({ admitted: false, reason: 'terminal-claim-state', state: claim.state }, null, 2));
@@ -1962,6 +2077,8 @@ export async function runCli(argv = process.argv.slice(2)) {
             + `Hand the claim to a builder (self-loop dispatch --claim ${claim.id}), or own it explicitly with --solo.`,
         });
       }
+      const diff = inspectCommitDiff(repoDir, baseSha, headSha);
+      if (flags.solo) requireIntent([{ ...claim, writeScope: [...claim.writeScope, ...diff.writes] }]);
       if (!front.verifiedHead) store.setVerifiedHead(baseSha, null);
       if (!front.candidateHead) store.setCandidateHead(baseSha, null);
 
@@ -1973,7 +2090,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         allowOracleUpdate: Boolean(claim.allowOracleUpdate),
       });
       // Boundaries first: they are certain, cost no probe run, and no green probe outweighs them.
-      const diff = inspectCommitDiff(repoDir, baseSha, headSha);
       const fenced = intentMod.checkWriteFences(store, claim, diff.writes);
       if (fenced.length) {
         const summary = fenced.map(intentMod.describeFenceViolation).join('\n');
@@ -2276,6 +2392,10 @@ export async function runCli(argv = process.argv.slice(2)) {
       ].join('\n'));
     }
     return 0;
+  } catch (error) {
+    if (!error.intentGate) throw error;
+    console.log(flags.json ? JSON.stringify({ ok: false, reason: 'intent-gate', intentGate: error.intentGate }) : 'INTENT GATE REFUSED: ' + error.message);
+    return 1;
   } finally {
     store.close();
   }

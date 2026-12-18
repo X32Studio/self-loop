@@ -1,8 +1,8 @@
-# Self-Loop v3.6.1 (Warp Kernel) · Architecture & Seam Contracts
+# Self-Loop v3.7.0 (Warp Kernel) · Architecture & Seam Contracts
 
-The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 13,742 LOC, with 13,722 LOC in 16 source modules and 20 in two launchers.
+The six import layers (`L0` through `L5`) form a directed acyclic graph. The runtime spans 14,673 LOC, with 14,653 LOC in 17 source modules and 20 in two launchers.
 
-CI runs both test suites. `npm test` runs 347 fast tests across 27 files. Six of these exercise 400 rounds each. `npm run test:soak` runs the same six workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost and fixed-head receipt compaction.
+CI runs both test suites. `npm test` runs 413 fast tests across 29 files. Six of these exercise 400 rounds each. `npm run test:soak` runs seven workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost, fixed-head receipt compaction and negotiator retention.
 
 ## 1. Constitutional Law (Rigid-vs-Flexible Dichotomy · `W-f771d50ed6`)
 - **Hard Code Physics (100% invariant, 0% false refusal)**:
@@ -28,6 +28,14 @@ CI runs both test suites. `npm test` runs 347 fast tests across 27 files. Six of
 | **3. Contract Graph Width** | `contractGraphWidth` from `graph.analyzeWorkGraphWidth()` | `maxParallelWidth`, `criticalPathDepth` and `serialBottlenecks` show where a frozen contract could replace an ordering edge. `contractCoverageRatio` measures coverage. |
 | **4. Cleanliness / Full-Lifecycle Anti-Entropy** | `cleanliness` from `debt.measureCleanliness()` | `cleanlinessScore` averages the anchored claim ratio, scoped decision ratio, a score for duplicates and dead exports, and a check for zero dead command references. The report also lists probe tier counts and demotion candidates. |
 
+### Negotiation and execution
+
+The import-free L0 `src/negotiator.mjs` (`self-loop/intent/core`) normalizes ASR for sensing while preserving the original utterance. `routeWithAdvisory` accepts foreground judgment about probing. `dispatchNeedsCharter` computes the structural floor from claim count, risk, package roots, contract changes and irreversible actions. The four lines bind a scene, fence, observable check and request for a seal. A digest covers the charter and its claim bindings.
+
+L1 `self-loop/intent` re-exports the portable API and connects it to the store. `detectTrustTier` selects a host signature over `ownerFrame`, a same-UID MAC on a later prompt that answers the code, or unenrolled reporting. `sealStoreCharter` advances a monotonic watermark and links an approved decision or an assumed fast-pass to the claims. SQLite keeps one pending charter, up to eight active seals and 32 history entries. Rejection supersedes the assumption and retires orphaned work.
+
+The CLI calls `gatePathY` before wave registration, individual claim registration, dispatch and admission. A solo diff supplies actual writes. The scheduler checks each charter separately before observing or leasing work and keeps one unbound tactical slot per Owner word window. Blocked claims appear in `prerequisiteBlocked`. `intent audit` supplies tracked files to `classifyWitnesses` and `measureIntentBitrate` for a stricter Quantity 2 report. Ordinary `metrics` retains its existing inputs.
+
 ### Context compilation and lookup
 
 `self-loop pack` and `self-loop dispatch` use `graph.compileSeamMap()` on the selected snapshot. The `@SEAMS` section maps the claim's dependencies and inbound callers. `pack.compileContextPack()` places it in the dynamic task so the shared prefix and its hash stay stable. `self-loop where compileContextPack --base HEAD` uses `graph.lookupSymbolWhere()` to join definitions and callers with contracts, claims, probes and decisions. Queries also accept claim or probe IDs. The default builder role redacts holdouts.
@@ -42,7 +50,7 @@ For a failing tip, `train.advanceVerifiedTrain()` bisects journal prefixes for t
 
 `self-loop push` reads the existing frontier and checks tracked worktree changes before contacting the remote. It resolves each source to an object ID and checks the peeled commit against Verified Head with Git ancestry. Passing the pinned object ID to Git preserves annotated tags and prevents a moving local branch from changing the publication. A dry run asks Git to check the remote without updating it. A successful live push appends a `PUSH` event with the remote, requested refs and Verified Head.
 
-`self-loop hook pre-tool` reads Antigravity or Claude Code JSON without initializing a store. It emits no output on allow and a harness-specific denial on stdout with exit code zero. The shell checks inspect literal command positions and hook settings writes without executing the input. File edits outside `.warp` in the orchestrator checkout are guarded only while a builder ticket points to an existing worktree. Ignored files and the selfcheck manifest remain editable.
+`self-loop hook pre-tool` reads Antigravity or Claude Code JSON without initializing a store. It emits no output on allow and a harness-specific denial on stdout with exit code zero. The shell checks inspect literal command positions and hook settings writes without executing the input. A live builder ticket protects the orchestrator checkout. Independently, an enforced repository locks tracked paths in the scope of a presented charter or its claims. The guard also denies access to the Owner key, word ledger and pinned public key, and direct invocation of the prompt hook. A trusted host can separately invoke `self-loop hook user-prompt` on UserPromptSubmit. Capture failures leave the Owner prompt uninterrupted.
 
 ### Subtraction and audit
 
@@ -67,11 +75,12 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 ## 3. Generated Module Surface (`self-loop docs --sync` · 0-Byte Drift Gate)
 
 <!-- warp:module-contracts -->
+- `src/negotiator.mjs` (L0): `ENVELOPE_RULES`, `charterDecision`, `charterDigest`, `composeProbe`, `createNegotiator`, `dispatchNeedsCharter`, `gateDispatch`, `harvestHints`, `isAuthenticOwnerInput`, `isVacuousCommand`, `lintCharter`, `lintProbe`, `normalizeAsrText`, `overlap`, `ownerFrame`, `readReply`, `renderCharter`, `routeWithAdvisory`, `senseIntent`, `sha256Hex`
 - `src/schema.mjs` (L0): `CLAIM_STATES`, `CODE_FILE_RE`, `DECISION_KINDS`, `DIAGNOSTICS`, `JS_TS_FILE_RE`, `KERNEL_MINT`, `NOISE`, `PROBE_TIERS`, `TEST_FILE_RE`, `canonicalJson`, `classifyPath`, `cleanGitEnv`, `collectCommitChangedPaths`, `computeEvidenceKey`, `diagnosticRank`, `inferPackageRoot`, `isCodeFilePath`, `isTestFilePath`, `mapLimit`, `normalizeChallenge`, `normalizeChange`, `normalizeClaim`, `normalizeContract`, `normalizeDecision`, `normalizeProbe`, `normalizeReceipt`, `normalizeScopePath`, `normalizeSetup`, `readBlobs`, `scopeCovers`, `scopesIntersect`, `sha256`
 - `src/store.mjs` (L0): `openStore`
 - `src/debt.mjs` (L1): `PONYTAIL_LADDER_PROMPT`, `countManifestDependencyDelta`, `discoverTestFixtures`, `evaluateEntropyGate`, `harvestShortcuts`, `measureBlob`, `measureCleanliness`, `measureDelta`, `planConsolidation`, `scanEntropyDebt`, `scanStructuralCleanliness`, `scanTree`, `traceImports`
 - `src/graph.mjs` (L1): `analyzeWorkGraphWidth`, `checkLayerViolations`, `compileSeamMap`, `computeInputClosureHash`, `dependencyCone`, `detectCrossChangeSeams`, `detectGitRenames`, `diffArchitectureRatchet`, `extractCommitContractSurface`, `extractContractSurface`, `findStronglyConnectedComponents`, `lex`, `lookupSymbolWhere`, `readCommitBlobs`, `scanCommitGraph`, `scanModuleGraph`
-- `src/intent.mjs` (L1): `buildStandingDecisionClaims`, `checkWriteFences`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `measureIntentBitrate`, `reconcileInterpretations`, `renderNorthStar`, `resolveIntentQuestion`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`
+- `src/intent.mjs` (L1): `ENVELOPE_RULES`, `buildStandingDecisionClaims`, `charterDecision`, `charterDigest`, `checkWriteFences`, `classifyWitnesses`, `composeProbe`, `createNegotiator`, `describeFenceViolation`, `detectTrustTier`, `dispatchNeedsCharter`, `draftStoreCharter`, `gateDispatch`, `gatePathY`, `harvestHints`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `isVacuousCommand`, `lintCharter`, `lintProbe`, `measureIntentBitrate`, `normalizeAsrText`, `overlap`, `ownerFrame`, `readReply`, `reconcileInterpretations`, `recordOwnerPromptHook`, `renderCharter`, `renderNorthStar`, `resolveIntentQuestion`, `routeWithAdvisory`, `sealStoreCharter`, `senseIntent`, `sha256Hex`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`, `verifyOwnerLedgerSeal`
 - `src/pack.mjs` (L1): `SELFCHECK_MANIFEST_FILENAME`, `compileContextPack`, `estimateTokens`, `writeSelfcheckManifest`
 - `src/risk.mjs` (L1): `scoreRisk`
 - `src/audit.mjs` (L2): `compileAuditPack`, `evaluateEntropyDue`, `registerAuditFindings`
@@ -82,7 +91,7 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 - `src/runners.mjs` (L3): `collectChangedFiles`, `createAgentRunner`, `createWorktreePool`, `detectDefaultModelPool`, `inspectCommitDiff`, `parseAgentOutput`, `selectWinningCandidate`
 - `src/train.mjs` (L3): `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkContractSurfaces`, `checkOccCompatibility`, `ddminFaults`, `settleProvisionalClaims`
 - `src/scheduler.mjs` (L4): `runKernelTick`, `runUntilIdle`
-- `src/cli.mjs` (L5): `CLI_COMMANDS`, `renderCommandHelp`, `renderGeneratedDocBlocks`, `runCli`, `syncGeneratedDocs`
+- `src/cli.mjs` (L5): `CLI_COMMANDS`, `ENVELOPE_RULES`, `buildStandingDecisionClaims`, `charterDecision`, `charterDigest`, `checkWriteFences`, `classifyWitnesses`, `composeProbe`, `createNegotiator`, `describeFenceViolation`, `detectTrustTier`, `dispatchNeedsCharter`, `draftStoreCharter`, `gateDispatch`, `gatePathY`, `harvestHints`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `isVacuousCommand`, `lintCharter`, `lintProbe`, `measureIntentBitrate`, `normalizeAsrText`, `overlap`, `ownerFrame`, `readReply`, `reconcileInterpretations`, `recordOwnerPromptHook`, `renderCharter`, `renderCommandHelp`, `renderGeneratedDocBlocks`, `renderNorthStar`, `resolveIntentQuestion`, `routeWithAdvisory`, `runCli`, `sealStoreCharter`, `senseIntent`, `sha256Hex`, `syncGeneratedDocs`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`, `verifyOwnerLedgerSeal`
 <!-- /warp:module-contracts -->
 
 ## 4. Generated CLI Command Registry (`self-loop` / `warp`)
@@ -92,7 +101,7 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 - `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register bug/feature claim + probe in one step
 - `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register or amend a behavioral claim
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
-- `self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]` — Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md
+- `self-loop intent [sense|probe|charter|seal|audit|add|show|reconcile|resolve] [--route X|R2|Y|FAST] [--charter <C>] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <input.json>] [--choice A|B|reject]` — Route requests, lint probes, present and seal charters, audit witnesses and resolve Owner decisions in NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
 - `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
 - `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile
@@ -108,7 +117,7 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
 - `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
-- `self-loop hook pre-tool [--harness auto|antigravity|claude]` — Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch
+- `self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]` — Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks

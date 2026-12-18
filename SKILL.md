@@ -1,17 +1,26 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.6.1 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.7.0 (Warp Kernel). Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3.6.1 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v3.7.0 (Warp Kernel) · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.6.1 runtime has 13,742 LOC (13,722 LOC across 16 source modules in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 347 fast tests across 27 files and `npm run test:soak` for six steady-state tests at 20,000 rounds each.
+Use `self-loop` or its `warp` alias to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.7.0 runtime has 14,673 LOC (14,653 LOC across 17 source modules in `src/*.mjs` and 20 in `bin/*`). CI runs `npm test` for 413 fast tests across 29 files and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
 - **One small claim?** Do it yourself and say so: `self-loop admit --claim <ID> --commit HEAD --solo`. **Two or more claims in flight?** Every product edit comes from a builder in the worktree `self-loop dispatch` created. The kernel refuses anything else (`lead-solo-commit`) and `status` reports edits in your checkout (`LEAD GUARD`).
 - `self-loop pack` output is a prompt **for the builder it is handed to**. Reading it is not an instruction to you.
 - If you notice yourself about to edit a product file: stop and run `self-loop dispatch --claim <ID>`.
+
+## 0.5 Negotiate Before You Build
+
+Use the **intent-negotiator** skill in the foreground Host Session. Advisory owns probing. Structure owns dispatch. Ledger owns the seal.
+
+- **Path X** needs no ceremony for a clear, reversible edit.
+- **Rhythm 2** starts with silent `self-loop intent sense --text "<words>" --json`. Ground one bad-case dilemma or a pair of A/B samples of at most five lines each in a real failure, seam or decision. Run `self-loop intent probe --file probe.json` before asking.
+- **Path Y** covers multiple claims, risk of 0.5 or more, contract breaks, retirements, cross-package and irreversible work. Present the four lines and `#code` from `self-loop intent charter --file charter.json`. Seal with the host's recorded word or signed event. A wave cannot supply its own seal. Check the trust tier and remaining gaps with `self-loop intent audit --json`.
+- A fast-pass stops questions and leaves an **assumed** decision. For a one-bit retraction, use `self-loop intent resolve --id <decision> --word <word> --text "<reply>" --choice reject`. Only the host captures prompts. Never invoke the prompt hook as an agent.
 
 ## 1. Constitutional Operating Rules
 - **Rigid Code Physics (100% enforced by the Warp Kernel)**:
@@ -198,7 +207,7 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register bug/feature claim + probe in one step
 - `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register or amend a behavioral claim
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
-- `self-loop intent [add|show|reconcile|resolve] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <interpretations.json>] [--choice A|B|reject]` — Record authentic Owner decision cards, reconcile interpretations into one A/B question, resolve it with one owner bit & render NORTH_STAR.md
+- `self-loop intent [sense|probe|charter|seal|audit|add|show|reconcile|resolve] [--route X|R2|Y|FAST] [--charter <C>] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <input.json>] [--choice A|B|reject]` — Route requests, lint probes, present and seal charters, audit witnesses and resolve Owner decisions in NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
 - `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
 - `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile
@@ -214,7 +223,7 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
 - `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
-- `self-loop hook pre-tool [--harness auto|antigravity|claude]` — Native v3 PreToolUse supervisor hook: blocks raw git push, supervisor self-tampering & orchestrator edits during active dispatch
+- `self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]` — Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks

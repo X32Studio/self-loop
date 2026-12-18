@@ -162,6 +162,12 @@ fi
 # sees one skill to choose, not the same skill twice.
 for base in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills"; do
   if [ -d "$(dirname "$base")" ]; then
+    if [ -f "$INSTALL_DIR/skills/intent-negotiator/SKILL.md" ]; then
+      mkdir -p "$base/intent-negotiator"
+      tmp="$base/intent-negotiator/.SKILL.md.tmp.$$"
+      install -m 0644 "$INSTALL_DIR/skills/intent-negotiator/SKILL.md" "$tmp"
+      mv -f "$tmp" "$base/intent-negotiator/SKILL.md"
+    fi
     for name in self-loop warp; do
       mkdir -p "$base/$name"
       tmp="$base/$name/.SKILL.md.tmp.$$"
