@@ -175,21 +175,20 @@ test('dispatch · write scopes collide, a subtraction also touches its direct ca
 const rulesOf = (gate) => gate.violations.map(v => v.rule);
 const lines = (n, name = 'v') => Array.from({ length: n }, (_, i) => `export const ${name}${i} = ${i};`).join('\n') + '\n';
 
-test('entropy gate · the touched-file line ratchet: no crossing, no growth past the cap, shrinking is fine', t => {
+test('entropy gate · no file-line-count cap (D-NO-500L): token mass and domain cohesion govern instead of maxFileLines', t => {
   const { repoDir, baseSha, commit } = createTempGitRepoFixture(t, { 'src/big.mjs': lines(8), 'src/small.mjs': lines(3) });
   const gate = (headSha, opts = {}) => evaluateEntropyGate(repoDir, { baseSha, headSha, ...opts });
   const cross = commit('cross', { 'src/small.mjs': lines(6) });
-  assert.equal(gate(cross).ok, true, 'no cap configured, nothing refused');
-  assert.deepEqual(gate(cross, { maxFileLines: 5 }).violations.map(v => [v.rule, v.files]), [['line-ratchet-exceeded', ['src/small.mjs']]]);
-  assert.equal(gate(cross, { claim: { maxFileLines: 5 } }).ok, false);
-  const shrink = commit('shrink', { 'src/small.mjs': lines(3), 'src/big.mjs': lines(7) });
-  assert.equal(gate(shrink, { maxFileLines: 5 }).ok, true, 'a file already over the cap may shrink');
+  assert.equal(gate(cross).ok, true);
+  assert.equal(gate(cross, { maxFileLines: 5 }).ok, true, 'maxFileLines option is ignored');
+  assert.equal(gate(cross, { claim: { maxFileLines: 5 } }).ok, true, 'claim.maxFileLines is ignored');
   const grow = commit('grow', { 'src/big.mjs': lines(9) });
-  assert.equal(gate(grow, { maxFileLines: 5 }).violations[0].rule, 'line-ratchet-exceeded');
+  assert.equal(gate(grow, { maxFileLines: 5 }).ok, true);
+  assert.ok(gate(grow).delta.src.mass > 0, 'token mass delta is measured');
   const stateDir = path.join(repoDir, '.state');
   fs.mkdirSync(stateDir);
   fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ entropy: { maxFileLines: 5 } }));
-  assert.equal(gate(commit('new', { 'src/fresh.mjs': lines(6, 'w') }), { stateDir }).violations[0].rule, 'line-ratchet-exceeded');
+  assert.equal(gate(commit('new', { 'src/fresh.mjs': lines(6, 'w') }), { stateDir }).ok, true, 'config entropy.maxFileLines never refuses');
 });
 
 test('entropy gate · domains.json: a new file tied to a domain must live in its home; an unowned file growing src pays the split tax', t => {

@@ -652,6 +652,7 @@ export function compileContextPack({
   if (witness) {
     head.push('', '## Latest Failure Witness', 'The last attempt at this claim was rejected with:', '```', witness, '```');
   }
+  head.push(...domainLines(source, claimScope));
   if (Array.isArray(options.seamLines) && options.seamLines.length > 0) {
     head.push('', '## Architecture Seams (@SEAMS)', ...options.seamLines);
   }
@@ -659,7 +660,6 @@ export function compileContextPack({
     head.push('', '## Shared Test Harnesses (@FIXTURES)', 'Import these in a new test instead of copying them (a copied run of 400+ lexemes is refused):',
       ...options.fixtureLines.map((line) => clip(oneLine(line), MAX_LINE_CHARS)));
   }
-  head.push(...domainLines(source, claimScope));
   const foot = [
     '',
     '## Self-check',

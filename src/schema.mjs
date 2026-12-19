@@ -407,7 +407,6 @@ export function normalizeClaim(input) {
     mutate: cleanArray(input.mutate),
     allowClone: Boolean(input.allowClone),
     testBudget: finiteOrNull(input.testBudget),
-    maxFileLines: finiteOrNull(input.maxFileLines),
     retireTests: input.retireTests === true,
     risk,
     declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,

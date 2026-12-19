@@ -256,3 +256,52 @@ test('dispatch refuses a builder whose write cone meets one in flight (write-col
   assert.equal(dispatch('UI-2', 0, '--allow-overlap').claimId, 'UI-2');
   assert.equal(dispatch('MOVE-B', 0, '--role', 'prober').role, 'prober', 'a prober writes nothing');
 });
+
+test('check --context flags dead script paths, conflicting <500 lines rules and shadow shared-brief.md; check --json always reports domains and strict ratchets deep-import growth', (t) => {
+  const domains = {
+    domains: {
+      billing: { home: 'src/billing/', entry: ['index.mjs'] },
+      users: { home: 'src/users/', entry: ['api.mjs'] },
+    },
+    adapters: ['src/cli.mjs'],
+  };
+  const { run, write, baseSha } = gateRepo(t, {
+    'AGENTS.md': '# Agents\nFollow token-mass and domain cohesion.\n',
+    'domains.json': JSON.stringify(domains, null, 2) + '\n',
+    'src/billing/index.mjs': "export { charge } from './internal.mjs';\n",
+    'src/billing/internal.mjs': 'export const charge = (n) => n * 2;\n',
+    'src/users/api.mjs': "import { charge } from '../billing/index.mjs';\nexport const bill = (n) => charge(n);\n",
+    'src/cli.mjs': "import { bill } from './users/api.mjs';\nexport const main = () => bill(1);\n",
+  });
+
+  const clean = run(['check', '--context', '--json']).json;
+  assert.equal(clean.ok, true);
+  assert.deepEqual(clean.context, { ok: true, issues: [], scannedFiles: ['AGENTS.md'] });
+  assert.deepEqual(clean.domains, {
+    configured: true, deepImports: 0, deepImportEdges: [], unownedFiles: 0, homonyms: 0, unresolvedSpecifiers: 0,
+  });
+
+  // Inject dead path, conflicting <500 lines rule, and shadow shared-brief.md.
+  write('CLAUDE.md', 'Run /home/nobody-here/bin/dead-script.sh first.\nKeep every file < 500 lines.\n');
+  write('shared-brief.md', 'ad-hoc shadow brief\n');
+  const dirty = run(['check', '--context', '--json'], 1).json;
+  assert.equal(dirty.ok, false);
+  assert.equal(dirty.context.ok, false);
+  assert.deepEqual(dirty.context.issues.map((i) => [i.kind, i.file]), [
+    ['dead-path', 'CLAUDE.md'],
+    ['conflicting-rules', 'CLAUDE.md'],
+    ['shadow-brief', 'shared-brief.md'],
+  ]);
+  const textOut = run(['check', '--context'], 1).stdout;
+  assert.match(textOut, /WARP CHECK FAILED:/);
+  assert.match(textOut, /dead-script\.sh/);
+  assert.match(textOut, /500-line file cap/);
+  assert.match(textOut, /shared-brief\.md/);
+
+  // Deep-import growth past domain entry fails check --strict --base <baseSha>.
+  write('src/users/api.mjs', "import { charge } from '../billing/internal.mjs';\nexport const bill = (n) => charge(n);\n");
+  const deep = run(['check', '--strict', '--base', baseSha, '--json'], 1).json;
+  assert.equal(deep.ok, false);
+  assert.equal(deep.domains.deepImports, 1);
+  assert.ok(deep.findings.some((f) => f.kind === 'domain-deep-import-growth'));
+});

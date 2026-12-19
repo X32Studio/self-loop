@@ -1,9 +1,4 @@
 // Layer 1 · Lifecycle debt: the entropy sensor and the cleanliness readout, in any language.
-// Mass is counted in tokens with comments, whitespace and delimiters weighing nothing, so joining lines,
-// reformatting or dropping semicolons moves nothing; the words and punctuation runs inside a string, a
-// data file or a document count, so code moved there weighs at least what it weighed. Every measurement
-// is a pure function of a blob, cached by blob SHA: a commit costs its diff. Clones are runs of lexemes
-// a change adds that another file already holds; the subtraction contract is checked on the same scans.
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -23,7 +18,6 @@ export const PONYTAIL_LADDER_PROMPT = [
   '  6. Minimum Viable Diff: Write the smallest safe change; never skip security, data-loss, or boundary validation.',
   '  Deliberate pragmatic shortcuts or product-side lubrications may be tagged inline with `shortcut: <reason>` or `lubricate: <reason>`.',
 ].join('\n');
-
 const IGNORED_DIRS = new Set(['.git', '.warp', 'node_modules', 'dist', 'build', '.next', 'coverage']);
 const TAG_RE = /^\s*(?:\/\/|#|\/\*+|\*|--)\s*(shortcut|ponytail|lubricate)\s*:\s*(.+?)(?:\*\/)?$/i;
 
@@ -71,16 +65,11 @@ export function countManifestDependencyDelta(rawDiff) {
   }
   return delta;
 }
-
-// ---------------------------------------------------------------------------------------------
-// The meter: one state-machine lexer per language family.
-
 const JS_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
 const TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
 const SLASH_EXT = new Set([...JS_EXT, '.go', '.rs', '.swift', '.java', '.kt', '.kts', '.c', '.h', '.cc', '.cpp', '.hpp', '.cs', '.scala',
   '.php', '.dart', '.m', '.mm', '.proto', '.scss', '.less', '.groovy', '.gradle']);
 const HASH_EXT = new Set(['.py', '.rb', '.sh', '.bash', '.zsh', '.pl', '.r', '.ex', '.exs']);
-// Never measured: lockfiles, binaries, minified bundles and the kernel's own state.
 const SKIP_PATH = /(?:^|\/)(?:\.git|\.warp|node_modules)\/|(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock|Package\.resolved|composer\.lock|Gemfile\.lock)$|\.(?:min\.[cm]?js|map|png|jpe?g|gif|webp|ico|icns|bmp|pdf|zip|gz|tgz|bz2|xz|7z|jar|war|woff2?|ttf|otf|eot|mp[34]|mov|wav|ogg|wasm|so|dylib|dll|exe|bin|sqlite|db|psd|ai|sketch|drawio|excalidraw|svg|lockb)$/i;
 const MAX_LEXED_BYTES = 2 * 1024 * 1024; // larger text is weighed by size: one token per 4 bytes
 const K = 32; // lexemes in one fingerprint: a shorter shared run is an idiom, not a copy
@@ -89,14 +78,12 @@ const CLONE_RUN = 400; // an added exact run this long that another file holds i
 const CLONE_ALARM = 128; // ... and said from here up
 const BODY_GRAM = 8;
 const MAX_TARGETS = 25;
-
 const W = 1; // word
 const N = 2; // number
 const O = 3; // operator
 const D = 4; // delimiter: { } ( ) [ ] ; , .
 const S = 5; // string or template literal
 const R = 6; // regex literal
-
 const OPS = new Set(['>>>=', '...', '===', '!==', '**=', '<<=', '>>=', '>>>', '&&=', '||=', '??=', '<=>', '=>', '==', '!=', '<=', '>=',
   '&&', '||', '??', '?.', '++', '--', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '**', '<<', '>>', '::', '->', ':=']);
 const REGEX_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
@@ -107,7 +94,6 @@ const KEYWORDS = new Set(('break case catch class const continue debugger defaul
   + 'except finally assert self nil').split(' '));
 const DECLARATORS = new Set(['function', 'class', 'const', 'let', 'var', 'interface', 'type', 'enum', 'namespace', 'fn', 'struct', 'trait',
   'func', 'def', 'mod', 'static', 'protocol', 'actor', 'typealias', 'record', 'object', 'fun', 'val', 'union']);
-// What a guard is, per language: the statements that refuse bad input or handle a failure.
 const GUARD_WORDS = { brace: new Set(['throw', 'catch']), go: new Set(['panic']), rust: new Set(['panic']), py: new Set(['raise', 'except', 'assert']), rb: new Set(['raise', 'rescue']), sh: new Set() };
 const SUPPORT_NAME = /^(?:create|make|build|setup|mock|fake|stub|with|scripted|spawn|start|open)[A-Z_$]/;
 const ESCAPE_RE = /@ts-(?:ignore|expect-error|nocheck)|eslint-disable|# type: ignore|# noqa|#\[allow\(|\/\/\s?nolint/g;
@@ -117,7 +103,6 @@ const FOREIGN_EXPORT = {
   '.java': /^\s*public\s+(?:(?:static|final|abstract|sealed)\s+)*(?:class|interface|enum|record)\s+([A-Za-z_]\w*)/gm,
   '.kt': /^(?:public\s+|internal\s+)?(?:(?:data|sealed|abstract|open|inline|suspend)\s+)*(?:fun|class|object|interface|val|var)\s+([A-Za-z_]\w*)/gm,
 };
-
 const slashed = (file) => String(file ?? '').replaceAll('\\', '/').replace(/^\.\//, '');
 const extOf = (file) => path.posix.extname(file).toLowerCase();
 const isWordCode = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c > 127;
@@ -135,7 +120,6 @@ const fmix = (h) => {
 };
 const signed = (n) => (n > 0 ? '+' : '') + n;
 const list = (items, n = 4) => items.slice(0, n).join(', ') + (items.length > n ? ` +${items.length - n}` : '');
-
 function langOf(ext, text) {
   if (JS_EXT.has(ext)) return { code: true, slash: true, js: true, ts: TS_EXT.has(ext), ext, guards: GUARD_WORDS.brace };
   if (ext === '.go') return { code: true, slash: true, go: true, ext, guards: GUARD_WORDS.go };
@@ -153,8 +137,6 @@ function langOf(ext, text) {
   }
   return { code: false, ext };
 }
-
-// Words and punctuation runs inside a literal: code pasted into a string keeps its weight.
 function innerRuns(text, from, to) {
   let runs = 0;
   for (let j = from, run = 0; j < to; j++) { // run: 0 space, 1 word, 2 punctuation
@@ -166,7 +148,6 @@ function innerRuns(text, from, to) {
   }
   return runs;
 }
-
 function lexCode(text, lang) {
   const toks = [];
   const kinds = [];
@@ -303,14 +284,7 @@ function lexCode(text, lang) {
   }
   return { toks, kinds, wts, lines, regexes };
 }
-
 const PROSE = /[぀-ヿ㐀-鿿]|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]+/gu;
-
-/**
- * Lexemes for clone runs, in the unit the 400-lexeme gate was calibrated in (the round-2 court): a name or
- * a literal is one lexeme, each operator character is one (`===` is three), and `;` / `,` are dropped so
- * they never decide whether two runs match.
- */
 function cloneLexemes({ toks, kinds }, alpha = false) {
   const out = [];
   for (let i = 0; i < toks.length; i++) {
@@ -323,11 +297,7 @@ function cloneLexemes({ toks, kinds }, alpha = false) {
   }
   return out;
 }
-
-/** The same lexemes with every name, string, number and regex replaced by its class: a copy that only renames. */
 const alphaLexemes = (lexed) => cloneLexemes(lexed, true);
-
-/** Every `k`-gram of a lexeme stream as a 32-bit hash, in order. */
 function grams(lexemes, k = K) {
   const count = lexemes.length - k + 1;
   if (count <= 0) return new Uint32Array(0);
@@ -345,16 +315,12 @@ function grams(lexemes, k = K) {
   }
   return out;
 }
-
 const sampled = (all) => {
   const keep = new Set();
   for (const g of all) if ((g & SAMPLE_MASK) === 0) keep.add(g);
   return Uint32Array.from(keep);
 };
-
 const unquote = (literal) => literal.replace(/^[`'"]|[`'"]$/g, '');
-
-/** The condition a guard enforces, with names alpha-normalised: renaming a variable keeps the guard. */
 function normalizePredicate(toks, kinds, from, to) {
   const out = [];
   for (let k = from; k < to && out.length < 48; k++) {
@@ -364,7 +330,6 @@ function normalizePredicate(toks, kinds, from, to) {
   while (out[0] === '(' && out.at(-1) === ')') { out.shift(); out.pop(); }
   return out.join(' ');
 }
-
 function guardPredicate(lexed, i) {
   const { toks, kinds, lines } = lexed;
   const word = toks[i];
@@ -388,7 +353,6 @@ function guardPredicate(lexed, i) {
     }
     if (k > 0 && ['if', 'elif', 'while', 'unless'].includes(toks[k - 1])) return `if ${normalizePredicate(toks, kinds, k + 1, j)}`;
   }
-  // `if cond:` (Python), `if err != nil {` (Go), `if !ok {` (Rust, Swift): the condition sits on the line of the `if`.
   const stop = toks[j] === ':' ? j : j + 1;
   for (let k = j; k >= 0 && k > i - 40 && lines[k] >= lines[Math.max(0, j)] - 2; k--) {
     if (['if', 'elif', 'unless', 'guard'].includes(toks[k]) && kinds[k] === W) return `if ${normalizePredicate(toks, kinds, k + 1, stop)}`;
@@ -402,8 +366,6 @@ function guardPredicate(lexed, i) {
   }
   return `${word} ${normalizePredicate(toks, kinds, i + 1, end)}`;
 }
-
-/** Top-level structure of a brace language: declarations, exports, imports, guards and re-export glue. */
 function braceSurface(lexed, lang, text) {
   const { toks, kinds, wts } = lexed;
   const exports = new Set();
@@ -518,8 +480,6 @@ function braceSurface(lexed, lang, text) {
     wrapper, singleTarget: wrapper && reexportSpecs.size === 1 ? [...reexportSpecs][0] : null,
   };
 }
-
-/** Python, Ruby and shell: declarations and imports by line, guards from the tokens. */
 function hashSurface(lexed, lang, text) {
   const decls = [];
   const declLines = [];
@@ -548,8 +508,6 @@ function hashSurface(lexed, lang, text) {
   const exports = decls.filter((name) => !name.startsWith('_'));
   return { exports, decls: [...new Set(decls)], imports, guards, support: exports.filter((name) => SUPPORT_NAME.test(name) || /^[A-Z]/.test(name)), wrapper: false, singleTarget: null };
 }
-
-/** v3.5 structural lines: what a 6-line duplicate window is made of (comments, braces and imports left out). */
 function structuralLines(text, lang) {
   const hashes = [];
   const numbers = [];
@@ -579,16 +537,12 @@ function structuralLines(text, lang) {
   }
   return { lh: Uint32Array.from(hashes), ln: Uint32Array.from(numbers) };
 }
-
 function countLines(text) {
   let lines = 0;
   for (let at = text.indexOf('\n'); at >= 0; at = text.indexOf('\n', at + 1)) lines++;
   return lines + (text.length && !text.endsWith('\n') ? 1 : 0);
 }
-
 const EMPTY = new Uint32Array(0);
-
-/** Resolves a relative import (or a workspace package) to a file `has` knows; null when it leaves the tree. */
 function resolveSpecifier(fromFile, spec, has, workspaces = null) {
   let target;
   if (spec === '.' || spec === '..' || spec.startsWith('./') || spec.startsWith('../')) {
@@ -609,7 +563,6 @@ function resolveSpecifier(fromFile, spec, has, workspaces = null) {
   if (target === '..' || target.startsWith('../')) return null;
   return probeFile(target, has);
 }
-
 const RESOLVE_SUFFIX = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs', '.jsx', '.py', '/index.ts', '/index.tsx', '/index.mts', '/index.js', '/index.mjs', '/index.cjs', '/__init__.py'];
 function probeFile(target, has) {
   const stems = [target];
@@ -618,12 +571,6 @@ function probeFile(target, has) {
   for (const stem of stems) for (const suffix of RESOLVE_SUFFIX) if (stem + suffix && has(stem + suffix)) return stem + suffix;
   return null;
 }
-
-/**
- * One blob. Its weight (`mass`) does not move under reformatting; `lexemes` is the plain code stream the
- * clone runs are found in; `fingerprints` and `type2Fingerprints` are one in eight of its 32-lexeme hashes,
- * exact and alpha-normalised; `guards` are `[declaration, predicate]` pairs.
- */
 export function measureBlob(source, filePath = '') {
   const text = String(source ?? '');
   const file = slashed(filePath);
@@ -674,20 +621,14 @@ export function measureBlob(source, filePath = '') {
   out.tokens = out.mass;
   return out;
 }
-
-// ---------------------------------------------------------------------------------------------
-// The blob cache: one binary file per state directory (JSON header + Uint32 data), or memory only.
-
 const CACHE_VERSION = 4;
 const MEMORY_MAX = 50_000;
 const MEMORY = new Map(); // key -> rec, for repositories without a state directory
 const DISK = new Map(); // cache file -> { stamp, blobs, store }
 const BINARY = Object.freeze({ binary: true, mass: 0, lines: 0, code: false, wrapper: false, regexes: 0, escapes: 0, fp: EMPTY, t2: EMPTY, ids: EMPTY, lh: EMPTY, ln: EMPTY, _m: { e: [], i: [], d: [], g: [], w: null, s: [] } });
 const COLS = 11; // mass, lines, flags, regexes, escapes, nfp, nt2, nids, nlh, metaStart, metaLength
-
 const metaOf = (rec) => (typeof rec._m === 'string' ? (rec._m = JSON.parse(rec._m)) : rec._m);
 const emptyMeta = (m) => !m.e.length && !m.i.length && !m.d.length && !m.g.length && m.w == null && !m.s.length;
-
 function toRecord(m) {
   return {
     mass: m.mass, lines: m.lines, code: m.code, wrapper: m.isReExportWrapper, regexes: m.regexLiterals, escapes: m.escapes,
@@ -695,11 +636,6 @@ function toRecord(m) {
     _m: { e: m.exports, i: m.imports, d: m.decls, g: m.guards, w: m.singleTargetWrapper, s: m.supportExports },
   };
 }
-
-/**
- * A record read from the cache file: scalars at once, its five Uint32 views and its metadata on first use,
- * so a warm scan of a million-line tree builds no array it does not read.
- */
 class StoredRecord {
   constructor(store, row) {
     const t = store.table;
@@ -713,7 +649,6 @@ class StoredRecord {
     this.store = store;
     this.row = row;
   }
-
   views() {
     const { table, data, offsets } = this.store;
     const at = this.row * COLS;
@@ -723,13 +658,11 @@ class StoredRecord {
     for (const [name, value] of Object.entries(v)) Object.defineProperty(this, name, { value, writable: true, enumerable: true });
     return v;
   }
-
   get fp() { return this.views().fp; }
   get t2() { return this.views().t2; }
   get ids() { return this.views().ids; }
   get lh() { return this.views().lh; }
   get ln() { return this.views().ln; }
-
   get _m() {
     const { table, buf, metaStart } = this.store;
     const at = this.row * COLS;
@@ -737,20 +670,13 @@ class StoredRecord {
     Object.defineProperty(this, '_m', { value, writable: true, enumerable: true });
     return value;
   }
-
   set _m(value) { Object.defineProperty(this, '_m', { value, writable: true, enumerable: true }); }
 }
-
 function cacheFileFor(repoDir, stateDir) {
   const dir = stateDir ? path.resolve(stateDir) : path.join(path.resolve(repoDir), '.warp');
-  // A read never creates the state directory: a bare checkout stays clean, and the cache lives in memory.
   return fs.existsSync(dir) ? path.join(dir, 'cache', 'entropy.bin') : null;
 }
-
 const align4 = (n) => n + ((4 - (n % 4)) % 4);
-
-// Layout: u32 header length | JSON { v, n, keyBytes, metaBytes } | keys (NUL-joined UTF-8) | metadata (UTF-8)
-// | Uint32 table (n x COLS) | Uint32 data; every section starts on a 4-byte boundary.
 function loadCacheFile(file) {
   const blobs = new Map();
   try {
@@ -783,7 +709,6 @@ function loadCacheFile(file) {
     return { blobs: new Map(), store: null }; // no cache yet, or one written by another version: measure again
   }
 }
-
 function stampOf(file) {
   try {
     const st = fs.statSync(file);
@@ -792,7 +717,6 @@ function stampOf(file) {
     return null;
   }
 }
-
 function openCache(file) {
   let blobs = MEMORY;
   let store = null;
@@ -830,7 +754,6 @@ function openCache(file) {
         }
       }
     },
-    /** Keeps what this operation read, plus older entries up to as many again: O(tree) on disk, whatever the round count. */
     save() {
       if (!file) return;
       const budget = 2 * used.size + 1024;
@@ -885,20 +808,14 @@ function openCache(file) {
     },
   };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Trees: a commit by plumbing, or the working tree (tracked, modified and untracked, never ignored files).
-
 const gitText = (repoDir, args, input) => execFileSync('git', args, {
   cwd: repoDir, env: cleanGitEnv({ GIT_OPTIONAL_LOCKS: '0' }), input, encoding: 'utf8', maxBuffer: 2 ** 30, stdio: [input == null ? 'ignore' : 'pipe', 'pipe', 'ignore'],
 });
-
 function resolveCommit(repoDir, ref) {
   const sha = String(ref ?? '').trim();
   if (!sha || sha.startsWith('-')) throw new RangeError(`Not a commit: ${ref}`);
   return gitText(repoDir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${sha}^{commit}`]).trim();
 }
-
 function walkFiles(root) {
   const out = [];
   const visit = (rel) => {
@@ -914,10 +831,7 @@ function walkFiles(root) {
   visit('');
   return out.sort();
 }
-
 const worktreeKey = (buf, ext) => `w${crypto.createHash('sha1').update(buf).digest('hex')}${ext}`;
-
-/** `path -> { cls, blob, rec }`; `blob` is the cache key (an object name, or `w<sha1>` for working-tree content). */
 function scanWith(repoDir, commitSha, cache) {
   const files = new Map();
   const missing = new Map(); // key -> [paths]
@@ -987,7 +901,6 @@ function scanWith(repoDir, commitSha, cache) {
       for (const file of paths) files.set(file, { cls: classifyPath(file), blob: key, rec });
     }
   }
-  // Git lists a tree almost in byte order (a directory sorts as `name/`); sort only when it is not.
   let ordered = !missing.size;
   let prev = '';
   if (ordered) for (const file of files.keys()) { if (file < prev) { ordered = false; break; } prev = file; }
@@ -995,12 +908,6 @@ function scanWith(repoDir, commitSha, cache) {
   Object.defineProperty(sorted, 'commitSha', { value: commitSha ?? null, enumerable: false });
   return sorted;
 }
-
-/**
- * Every measured file of a commit (or, without one, of the working tree): `path -> { cls, blob, rec }`.
- * Only blobs the cache has never seen are read. The cache persists under `<stateDir>/cache/` when that
- * directory exists (default `<repo>/.warp`), and in memory otherwise.
- */
 export function scanTree(repoDir, { commitSha = null, stateDir = null } = {}) {
   const cache = openCache(cacheFileFor(repoDir, stateDir));
   try {
@@ -1009,8 +916,6 @@ export function scanTree(repoDir, { commitSha = null, stateDir = null } = {}) {
     cache.save();
   }
 }
-
-/** Text of scanned files, by cache key: object names through one `cat-file`, working-tree keys from disk. */
 function textReader(repoDir) {
   const memo = new Map();
   return (entries) => {
@@ -1028,7 +933,6 @@ function textReader(repoDir) {
     return (e) => (e ? memo.get(e.blob) ?? '' : '');
   };
 }
-
 function workspacesOf(tree, read) {
   const manifests = [...tree].filter(([file]) => file === 'package.json' || file.endsWith('/package.json'));
   const out = new Map();
@@ -1046,7 +950,6 @@ function workspacesOf(tree, read) {
   for (const ws of out.values()) if (!ws.dir) ws.dir = '.';
   return out;
 }
-
 function resolvedImports(tree, file, rec, workspaces) {
   const has = (f) => tree.has(f);
   const out = [];
@@ -1056,12 +959,6 @@ function resolvedImports(tree, file, rec, workspaces) {
   }
   return out;
 }
-
-/**
- * The product files a set of seed sources reaches through relative and workspace imports at `commitSha`
- * (test helpers are walked through, never returned). A seed may come from another revision: the
- * suite a consolidation deleted still says which package it exercised.
- */
 export function traceImports(repoDir, { commitSha = null, seeds = [], maxFiles = 200, stateDir = null } = {}) {
   const tree = scanTree(repoDir, { commitSha, stateDir });
   const workspaces = workspacesOf(tree, textReader(repoDir));
@@ -1086,20 +983,14 @@ export function traceImports(repoDir, { commitSha = null, seeds = [], maxFiles =
   }
   return out;
 }
-
-// ---------------------------------------------------------------------------------------------
-// Delta: what `base -> head` does, by class, file, export, wrapper, regex and guard.
-
 const CLASSES = ['src', 'test', 'data', 'doc', 'style', 'migration', 'generated', 'other'];
 const NON_TEST = ['src', 'data', 'doc', 'generated'];
 const bucket = () => ({ mass: 0, lines: 0, files: 0 });
-
 function stockOf(tree) {
   const stock = Object.fromEntries(CLASSES.map((cls) => [cls, 0]));
   for (const { cls, rec } of tree.values()) stock[cls] += rec.mass;
   return stock;
 }
-
 function openContext(repoDir, { baseSha, headSha = null, stateDir = null }) {
   if (!baseSha) throw new TypeError('baseSha is required');
   const cache = openCache(cacheFileFor(repoDir, stateDir));
@@ -1124,7 +1015,6 @@ function openContext(repoDir, { baseSha, headSha = null, stateDir = null }) {
   const ctx = {
     repoDir, base, head, touched, read, baseSha: base.commitSha, headSha: head.commitSha,
     workspaces: () => (workspaces ??= workspacesOf(head, read)),
-    /** Resolved imports of every product code file at the head, computed once. */
     imports: () => {
       if (imports) return imports;
       imports = new Map();
@@ -1134,7 +1024,6 @@ function openContext(repoDir, { baseSha, headSha = null, stateDir = null }) {
   };
   return ctx;
 }
-
 function computeDelta(ctx) {
   const { base, head, touched } = ctx;
   const delta = {
@@ -1174,7 +1063,6 @@ function computeDelta(ctx) {
   delta.nonTest = NON_TEST.reduce((sum, cls) => sum + delta[cls].mass, 0);
   delta.hotspots = delta.files.filter((f) => f.cls !== 'test' && f.mass > 0).sort((a, b) => b.mass - a.mass).slice(0, 5).map(({ file, mass }) => ({ file, mass }));
   delta.files.sort((a, b) => Math.abs(b.mass) - Math.abs(a.mass) || (a.file < b.file ? -1 : 1));
-  // Orphans: an export some product file used at the base, that nothing outside tests uses at the head, and that is still there.
   const lost = new Set();
   for (const { before, after, status } of touched) {
     if (status === 'A' || before.cls === 'test' || !before.rec.code) continue;
@@ -1196,12 +1084,8 @@ function computeDelta(ctx) {
   }
   return delta;
 }
-
-// Who can use an export: product, test and snapshot code, and launcher scripts under bin/ (never a document, data or a LICENSE).
 const isBinPath = (file) => /(?:^|\/)bin\/[^/]+$/.test(file);
 const isUser = (file, cls, rec) => rec.code && (cls === 'src' || cls === 'test' || cls === 'migration' || (cls === 'other' && isBinPath(file)));
-
-/** For each `file:symbol` export among `names` (default: all), how many other src and test files name it. */
 function referenceCensus(tree, names = null, { definers = (cls) => cls === 'src', protect = null } = {}) {
   const wanted = new Map();
   for (const [file, { cls, rec }] of tree) {
@@ -1224,23 +1108,15 @@ function referenceCensus(tree, names = null, { definers = (cls) => cls === 'src'
   }
   return new Map([...wanted.values()].flat().map((d) => [d.key, d]));
 }
-
-/** What `baseSha -> headSha` (or the working tree) adds and removes: mass and lines by class, per file, exports, orphans, wrappers, regexes, hotspots. */
 export function measureDelta(repoDir, { baseSha, headSha = null, stateDir = null } = {}) {
   return computeDelta(openContext(repoDir, { baseSha, headSha, stateDir }));
 }
-
-// ---------------------------------------------------------------------------------------------
-// Clones: the longest run each added or modified file adds that another head file already holds.
-
 function lexemesOf(text, file) {
   const lang = langOf(extOf(file), text);
   if (!lang.code) return { exact: text.match(PROSE) ?? [], alpha: null };
   const lexed = lexCode(text, lang);
   return { exact: cloneLexemes(lexed), alpha: alphaLexemes(lexed) };
 }
-
-/** Longest run of consecutive positions in `mine` that are new to the file and held by `other`. */
 function longestRun(mine, fresh, other) {
   let best = 0;
   let total = 0;
@@ -1261,7 +1137,6 @@ function longestRun(mine, fresh, other) {
   }
   return { run: best ? best + K - 1 : 0, start: bestStart, cloned: total };
 }
-
 function findClones(ctx) {
   const { head, touched } = ctx;
   const changed = touched.filter((t) => t.after && t.after.rec.mass > 0);
@@ -1322,13 +1197,8 @@ function findClones(ctx) {
   }
   return clones.sort((a, b) => b.run - a.run || b.type2Run - a.type2Run);
 }
-
-// ---------------------------------------------------------------------------------------------
-// Shared test support: what a new test should import instead of copying.
-
 const HELPER_NAME = /(?:helper|fixture|harness|support|mock|host|setup|builder|util|factory|fake|stub|scripted|driver|world)/i;
 const HELPER_DIR = /(?:^|\/)(?:test-support|test-utils|testing|helpers|fixtures|support|__mocks__)\//i;
-
 function fixtureRows(tree, read, scope = []) {
   const workspaces = workspacesOf(tree, read);
   const importers = new Map();
@@ -1352,14 +1222,7 @@ function fixtureRows(tree, read, scope = []) {
   const scoped = rows.filter(inScope);
   return (scoped.length ? scoped : rows).sort((a, b) => Number(b.named) - Number(a.named) || b.importers - a.importers || b.lines - a.lines || (a.file < b.file ? -1 : 1));
 }
-
 const fixtureLine = (row) => `- ${row.file} · exports ${list(row.exports, 6)} (${row.lines} lines${row.importers ? `, imported by ${row.importers} test file(s)` : ''}): import it instead of copying`;
-
-/**
- * Shared test harnesses for `@FIXTURES`: helper-named test files and the classes and factories other test
- * files export (`export class ScriptedHost`, `export function createHost`). Pinned to `commitSha` when given:
- * nothing untracked or uncommitted is ever named.
- */
 export function discoverTestFixtures(repoDir, scope = [], { commitSha = null, maxFixtures = 10, stateDir = null } = {}) {
   try {
     const tree = scanTree(repoDir, { commitSha, stateDir });
@@ -1371,10 +1234,6 @@ export function discoverTestFixtures(repoDir, scope = [], { commitSha = null, ma
     return [];
   }
 }
-
-// ---------------------------------------------------------------------------------------------
-// The gate.
-
 const DEPENDENCY_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 function packageDependencies(text) {
   try {
@@ -1384,7 +1243,6 @@ function packageDependencies(text) {
     return null;
   }
 }
-
 function parseTarget(raw) {
   const target = String(raw).trim();
   const hash = target.lastIndexOf('#');
@@ -1394,10 +1252,8 @@ function parseTarget(raw) {
   if (/[/]/.test(target) || /\.[A-Za-z0-9]+$/.test(target)) return { raw: target, file: slashed(target).replace(/\/$/, ''), symbol: null };
   return { raw: target, file: null, symbol: target };
 }
-
 const underPath = (file, target) => file === target || file.startsWith(`${target}/`);
 const declares = (rec, symbol) => metaOf(rec).e.includes(symbol) || metaOf(rec).d.includes(symbol);
-
 function declarationTokens(text, file, symbol) {
   const lang = langOf(extOf(file), text);
   if (!lang.code) return null;
@@ -1425,24 +1281,18 @@ function declarationTokens(text, file, symbol) {
   }
   return null;
 }
-
 const gramSet = (lexemes, k) => new Set(lexemes ? grams(lexemes, k) : []);
-
 function checkSubtraction(ctx, delta, claim) {
   const { base, head, touched } = ctx;
   const violations = [];
   const say = (rule, detail, extra = {}) => violations.push({ reason: 'subtraction-violated', rule, code: rule, detail: `${rule}: ${detail}`, ...extra });
   const targets = (claim.retire ?? claim.retires ?? claim.retireTargets ?? []).map(parseTarget).filter((t) => t.raw);
   const need = Math.max(1, Math.floor(Number(claim.minTokens) || 1));
-
-  // 1. Mass. Outside tests it must not grow and must shrink by `need`; a change the non-test meter cannot see is judged in total.
   const sees = touched.some((t) => NON_TEST.includes((t.after ?? t.before).cls));
   const removed = sees ? -delta.nonTest : -delta.total;
   if ((sees && delta.nonTest > 0) || removed < need) {
     say('subtraction-not-negative', `a subtraction must add nothing outside tests and remove at least ${need} token(s) (outside tests, or in total when only tests change); non-test mass ${signed(delta.nonTest)} (src ${signed(delta.src.mass)}, data ${signed(delta.data.mass)}, doc ${signed(delta.doc.mass)}, generated ${signed(delta.generated.mass)}), total ${signed(delta.total)}`, { nonTest: delta.nonTest, total: delta.total });
   }
-
-  // 2. Every target names something that exists at the base.
   const productBase = [...base].filter(([, e]) => e.cls !== 'test' && e.rec.code);
   const productHead = [...head].filter(([, e]) => e.cls !== 'test' && e.rec.code);
   const unknown = targets.filter(({ file, symbol }) => {
@@ -1455,9 +1305,6 @@ function checkSubtraction(ctx, delta, claim) {
   });
   if (unknown.length) say('unknown-target', `retire target(s) that do not exist at the base: ${unknown.map((t) => t.raw).join(', ')}`, { targets: unknown.map((t) => t.raw) });
   const known = targets.filter((t) => !unknown.includes(t));
-
-  // 3. Retired things are gone, and nothing outside tests still names them. A qualified target is looked
-  // for in its own file, the files importing it and the re-export wrappers in between: a homonym elsewhere is not it.
   const graph = ctx.imports();
   const importersOf = (files) => {
     const reach = new Set(files);
@@ -1494,8 +1341,6 @@ function checkSubtraction(ctx, delta, claim) {
   }
   if (alive.length) say('retired-not-dead', `still present at the head: ${alive.join('; ')} (delete the declaration, not only its export)`, { targets: alive });
   if (referenced.length) say('retired-reference', `product code still references retired target(s): ${referenced.join('; ')}`, { targets: referenced });
-
-  // 4. A retired declaration's body may not come back under another name, path or class.
   const symbolTargets = known.filter((t) => t.symbol);
   if (symbolTargets.length) {
     const baseText = ctx.read([...base].filter(([file, e]) => e.rec.code && symbolTargets.some((t) => (t.file ? t.file === file : declares(e.rec, t.symbol)))));
@@ -1519,13 +1364,9 @@ function checkSubtraction(ctx, delta, claim) {
     }
     if (returned.length) say('retired-body-return', `code this change adds repeats a retired declaration: ${returned.join('; ')}`, { targets: returned });
   }
-
-  // 5. Generated output may not grow inside a subtraction.
   if (delta.generated.mass > 0) {
     say('generated-write', `adds ${delta.generated.mass} token(s) under generated paths (${list(delta.files.filter((f) => f.cls === 'generated' && f.mass > 0).map((f) => f.file), 3)}): code moved into dist/, build/ or vendor/ is not removed`);
   }
-
-  // 6. No export disappears that was not listed (unless it moved to another module).
   if (known.length) {
     const listed = (file, symbol) => known.some((t) => (t.file && !t.symbol && underPath(file, t.file)) || (t.symbol === symbol && (!t.file || t.file === file)));
     const movedTo = new Set(delta.addedExports.map((entry) => entry.slice(entry.lastIndexOf(':') + 1)));
@@ -1537,13 +1378,9 @@ function checkSubtraction(ctx, delta, claim) {
     });
     if (unlisted.length) say('unlisted-removal', `removes export(s) the claim does not retire: ${list(unlisted, 6)}`, { exports: unlisted });
   }
-
-  // 7. Product code does not import test paths.
   if (delta.testImports.length) {
     say('test-path-laundering', `product code imports test-classified file(s): ${delta.testImports.map((t) => `${t.file} -> ${t.imports.join(', ')}`).join('; ')} (code a product file imports is product code wherever it lives)`, { testImports: delta.testImports });
   }
-
-  // 8. No dependency is added: package.json by its parsed dependency names (any layout), other manifests by their diff lines.
   const manifests = touched.filter((t) => /(?:^|\/)(?:package\.json|pyproject\.toml|Cargo\.toml|go\.mod)$/.test(t.file));
   if (manifests.length) {
     const npm = manifests.filter((t) => /(?:^|\/)package\.json$/.test(t.file));
@@ -1562,12 +1399,8 @@ function checkSubtraction(ctx, delta, claim) {
     const count = added.length + lines;
     if (count > 0) say('dependency-added', `adds ${count} manifest dependenc${count > 1 ? 'ies' : 'y'}${added.length ? ` (${list(added, 5)})` : ''}: code moved into a dependency is not removed`, { dependencies: added });
   }
-
-  // 9. No type or lint check is switched off.
   const escapes = touched.filter((t) => (t.after ?? t.before).cls !== 'test').reduce((sum, t) => sum + (t.after?.rec.escapes ?? 0) - (t.before?.rec.escapes ?? 0), 0);
   if (escapes > 0) say('check-suppressed', `adds ${escapes} type or lint escape(s) (@ts-ignore, @ts-expect-error, eslint-disable, : any, as any, ...) to code that stays`);
-
-  // 10. A guard in code that stays stays (an equivalent guard predicate in the same module is enough).
   const retiredDecl = (file, decl) => known.some((t) => (t.file && !t.symbol && underPath(file, t.file)) || (t.symbol && t.symbol === decl && (!t.file || t.file === file)));
   const addedPredicates = new Set();
   for (const t of touched) if (t.after && t.after.cls !== 'test') for (const [, pred] of metaOf(t.after.rec).g) addedPredicates.add(pred);
@@ -1583,14 +1416,6 @@ function checkSubtraction(ctx, delta, claim) {
   if (dropped.length) say('guard-removed', `drops guard(s) from code that stays: ${list([...new Set(dropped)], 4)} (only what the claim retires may take its guards with it)`, { guards: [...new Set(dropped)] });
   return violations;
 }
-
-// ---------------------------------------------------------------------------------------------
-// Lifecycle ratchets: file length, domain placement, zombie declarations, the test budget.
-
-function readConfigMaxLines(stateDir) {
-  try { return Number(JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8')).entropy?.maxFileLines) || null; } catch { return null; }
-}
-
 function domainsAt(ctx, tree) {
   const e = tree.get('domains.json');
   if (!e) return null;
@@ -1602,25 +1427,14 @@ function domainsAt(ctx, tree) {
     return { domains, adapters: asList(doc?.adapters) };
   } catch { return null; }
 }
-
 const ZOMBIE_IDENT = /^[A-Za-z_]\w{3,}$/;
 const MAX_ZOMBIE_CANDIDATES = 200;
 const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-
-function checkLifecycle(ctx, delta, claim, cap) {
+function checkLifecycle(ctx, delta, claim) {
   const { base, head, touched } = ctx;
   const violations = [];
   const say = (rule, detail, extra = {}) => violations.push({ reason: rule, rule, code: rule, detail: `${rule}: ${detail}`, ...extra });
   const srcCode = (e) => e && e.cls === 'src' && e.rec.code;
-
-  // (a) Length ratchet: no touched src file crosses the cap, and one already past it does not grow.
-  if (cap > 0) {
-    const over = touched.filter((t) => srcCode(t.after) && t.after.rec.lines > cap
-      && (!t.before || t.before.rec.lines <= cap || t.after.rec.lines > t.before.rec.lines));
-    if (over.length) say('line-ratchet-exceeded', `${list(over.map((t) => `${t.file} ${t.before ? `${t.before.rec.lines} -> ` : ''}${t.after.rec.lines} lines`), 4)} (cap ${cap}): split by responsibility, or shrink a file already past the cap before adding to it`, { files: over.map((t) => t.file), cap });
-  }
-
-  // (b) Placement: a new src file outside every declared domain home and adapter.
   const baseDomains = domainsAt(ctx, base);
   if (baseDomains) {
     const headDomains = domainsAt(ctx, head) ?? baseDomains;
@@ -1643,8 +1457,6 @@ function checkLifecycle(ctx, delta, claim, cap) {
       else if (grown && !(claim?.contracts ?? []).length) say('split-tax', `${t.file} adds src mass to ${pkg} outside every domain home in domains.json: declare its domain home (or cite a contract) instead of growing an unowned area`, { file: t.file });
     }
   }
-
-  // (c) Zombie declarations: the last src read of a name goes while a key still declares it.
   const changedText = ctx.read(touched.flatMap((t) => [t.before, t.after].filter((e) => e?.rec.code).map((e) => [t.file, e])));
   const removedFrom = (t) => {
     const now = new Set(t.after?.rec.ids ?? []);
@@ -1697,8 +1509,6 @@ function checkLifecycle(ctx, delta, claim, cap) {
       if (codeleted.length) say('witness-codeleted', `the test that witnessed ${list(codeleted, 5)} was deleted together with its reader while the declaration stays: name it in claim.retire, or keep the witness`, { symbols: codeleted });
     }
   }
-
-  // (d) Test budget and test retirement.
   if (Number.isFinite(claim?.testBudget) && delta.test.lines > claim.testBudget) {
     say('test-budget-exceeded', `adds ${delta.test.lines} test line(s), budget ${claim.testBudget}: extend an existing suite or import a shared fixture`, { lines: delta.test.lines, budget: claim.testBudget });
   }
@@ -1712,7 +1522,6 @@ function checkLifecycle(ctx, delta, claim, cap) {
   }
   return violations;
 }
-
 function describeAlarms(ctx, delta, clones) {
   const alarms = [];
   const say = (kind, detail, extra = {}) => alarms.push({ kind, detail: `ENTROPY ${kind}: ${detail}`, summary: `ENTROPY ${kind}: ${detail}`, ...extra });
@@ -1734,19 +1543,7 @@ function describeAlarms(ctx, delta, clones) {
   if (type2.length) say('type2-clone', `${list(type2.map((c) => `${c.file} repeats ${c.type2Run} lexemes of ${c.type2Of} with names changed`), 3)}: extract the shared shape, or say why the copy must diverge`, { targets: type2.map(({ file, type2Run, type2Of }) => ({ file, run: type2Run, of: type2Of })) });
   return alarms;
 }
-
-/**
- * The entropy gate on `baseSha -> headSha` (or the working tree). Rigid, refused:
- * `clone-added` (an added run of at least 400 lexemes in a src or test file that another src or test file
- * at the head holds; `claim.allowClone` and `claim.consolidate` are exempt) and, for a claim with
- * `subtract` or `retire`, `subtraction-violated` (mass, targets, references, body return, generated
- * writes, unlisted removals, test-path laundering, dependencies, suppressed checks, dropped guards).
- * Lifecycle ratchets: `line-ratchet-exceeded` (cap from `maxFileLines`, the claim or `<stateDir>/config.json`
- * entropy.maxFileLines), `misplaced-file` / `split-tax` (base has domains.json), `zombie-declaration` /
- * `witness-codeleted`, `test-budget-exceeded` and, for `retireTests`, `test-added-in-retire`,
- * `subtraction-not-negative`, `unlisted-test-removal`. Flexible, said: `alarms`.
- */
-export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = null, stateDir = null, maxFileLines = null } = {}) {
+export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = null, stateDir = null } = {}) {
   const ctx = openContext(repoDir, { baseSha, headSha, stateDir });
   const delta = computeDelta(ctx);
   const clones = findClones(ctx);
@@ -1765,8 +1562,7 @@ export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = 
   const active = Boolean(claim?.subtract) || (claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).length > 0;
   const subtractionViolations = active ? checkSubtraction(ctx, delta, claim) : [];
   violations.push(...subtractionViolations);
-  const cap = Number(maxFileLines ?? claim?.maxFileLines ?? readConfigMaxLines(stateDir ?? path.join(repoDir, '.warp'))) || 0;
-  violations.push(...checkLifecycle(ctx, delta, claim, cap));
+  violations.push(...checkLifecycle(ctx, delta, claim));
   const reason = violations[0]?.reason ?? null;
   return {
     ok: violations.length === 0,
@@ -1779,13 +1575,6 @@ export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = 
     subtraction: { active, ok: subtractionViolations.length === 0, rules: subtractionViolations.map((v) => v.rule), violations: subtractionViolations },
   };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Census: the debt one tree carries, in any language.
-
-/** Groups of files sharing sampled fingerprints worth at least `minLexemes` (an estimate, for a plan). */
-// Sampled hits only nominate pairs (a 1-in-8 sample is noisy near the line); each nominated pair is then
-// measured exactly on its full k-gram streams, as the gate measures a copy, and grouped by union-find.
 const MAX_CENSUS_PAIRS = 256;
 function treeClones(tree, field, read, minLexemes = CLONE_RUN, accept = (cls) => cls === 'src' || cls === 'test') {
   const names = [];
@@ -1845,8 +1634,6 @@ function treeClones(tree, field, read, minLexemes = CLONE_RUN, accept = (cls) =>
     copies: group.length - 1,
   })).sort((a, b) => b.sharedLexemes * b.copies - a.sharedLexemes * a.copies || (a.files[0] < b.files[0] ? -1 : 1));
 }
-
-/** The full read-only debt census of one tree: stock, clone groups, wrappers, unused and test-only exports, regex stock. */
 export function scanEntropyDebt(repoDir, { commitSha = null, stateDir = null } = {}) {
   const tree = scanTree(repoDir, { commitSha, stateDir });
   const totals = Object.fromEntries([...CLASSES, 'total'].map((cls) => [cls, bucket()]));
@@ -1877,10 +1664,6 @@ export function scanEntropyDebt(repoDir, { commitSha = null, stateDir = null } =
     regexFiles: [...tree].filter(([, e]) => e.cls === 'src' && e.rec.regexes > 0).map(([file, e]) => ({ file, regexes: e.rec.regexes })).sort((a, b) => b.regexes - a.regexes),
   };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Cleanliness: the fourth quantity, read from the working tree (every package, every language) and the store.
-
 function findDeadCommands(repoDir, knownCommands) {
   if (knownCommands == null) return [];
   const known = new Set(knownCommands);
@@ -1897,7 +1680,6 @@ function findDeadCommands(repoDir, knownCommands) {
   }
   return dead;
 }
-
 const windowKey = (lh, at, size) => {
   let a = 0x811c9dc5;
   let b = 0x9e3779b9;
@@ -1907,11 +1689,6 @@ const windowKey = (lh, at, size) => {
   }
   return (a >>> 0) * 2097152 + ((b >>> 0) & 0x1fffff);
 };
-
-/**
- * Windows of `size` structural lines that two or more files share, coalesced: consecutive windows across
- * the same files become one maximal span, so a copied 40-line block is one entry, not 35.
- */
 function sharedWindows(entries, size) {
   const first = new Map(); // key -> [fileIdx, at], for a window seen once
   const repeated = new Map(); // key -> every [fileIdx, at], once a window is seen twice
@@ -1959,7 +1736,6 @@ function sharedWindows(entries, size) {
   }
   return blocks.sort((a, b) => (a.locations[0].file < b.locations[0].file ? -1 : a.locations[0].file > b.locations[0].file ? 1 : a.locations[0].startLine - b.locations[0].startLine));
 }
-
 function protectedExportsOf(store) {
   const out = new Set();
   for (const c of store?.listContracts?.() ?? []) {
@@ -1971,15 +1747,7 @@ function protectedExportsOf(store) {
   }
   return out;
 }
-
 const ENTRY_FILE = /(?:^|\/)(?:cli|index|main|mod|lib|__init__)\.[^/]+$/;
-
-/**
- * The structural half of cleanliness over every package and language: duplicate 6-line blocks across
- * product files, dead exports (none for a frozen contract surface), wave-named tests, monoliths, dead
- * documented commands. Non-enumerable: cloned test harnesses (12-line windows), re-export wrappers,
- * test lines and a per-package breakdown.
- */
 export function scanStructuralCleanliness(repoDir, { graph = null, knownCommands = null, protectedExports = null, commitSha = null, stateDir = null } = {}) {
   const tree = scanTree(repoDir, { commitSha, stateDir });
   const isBin = isBinPath;
@@ -2054,7 +1822,6 @@ export function scanStructuralCleanliness(repoDir, { graph = null, knownCommands
   });
   return result;
 }
-
 function cleanlinessSnapshot({ store, repoDir, graph, knownCommands, minGreenPromotes = 5 }) {
   const scan = scanStructuralCleanliness(repoDir, { graph, knownCommands, protectedExports: protectedExportsOf(store), stateDir: store?.rootDir ?? null });
   const claims = (store?.listClaims?.() ?? []).filter(c => c.state !== 'RETIRED');
@@ -2093,7 +1860,6 @@ export function planConsolidation({ store = null, repoDir, graph = null, knownCo
   const proposals = [];
   const propose = (kind, severity, summary, targets) => {
     if (!targets.length) return;
-    // A plan names the first targets and counts the rest: at a million lines it still fits a pipe.
     proposals.push({ kind, severity, summary, targets: targets.slice(0, MAX_TARGETS), ...(targets.length > MAX_TARGETS ? { total: targets.length } : {}) });
   };
   propose('unanchored-claims', 'high', 'Link claims to a goal or contract', unanchored.map(c => c.id));
@@ -2108,24 +1874,14 @@ export function planConsolidation({ store = null, repoDir, graph = null, knownCo
   propose('shortcuts', 'low', 'Review recorded shortcuts', harvestShortcuts(repoDir));
   return { needed: proposals.length > 0, cleanliness, proposals };
 }
-
-// ---------------------------------------------------------------------------------------------
-// Context hygiene: the prompt files every agent reads, checked for rot.
-
 const CONTEXT_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.cursorrules', 'SKILL.md', '.warp/NORTH_STAR.md', '.self-loop/NORTH_STAR.md'];
 const LEGACY_SCRIPT = /\bself-loop-release\b|\b(?:call|lead-guard|gated-push|owner-words)\.mjs\b|\.warp-loop\b|\.t3\/projects\b/g;
 const BRIEF_FILE = /brief[^/]*\.md$/i;
-const NO_CAP = /\bno\s*<\s*500\s*L\b|\bno\s+500[- ]line\b/i;
-const CAP = /<\s*500(?!\s*L\b)|不超过\s*500\s*行|(?:under|at most|max(?:imum)?)\s+500\s+lines/i;
+const NO_CAP = /\b(?:no|zero)\s+`?<\s*500`?(?:\s*L|-line)?\b|\b(?:no|zero)\s+500[- ]line\b/i;
+const CAP = /<\s*500(?:\s*L\b|\s*lines?\b|\s*-line\b|(?=\s|$|[.,;)]))|不超过\s*500\s*行|(?:under|at most|max(?:imum)?)\s+500\s+lines/i;
 const DO_NOT_COMMIT = /\b(?:do not|don't|never)\s+(?:git\s+)?commit\b|不要提交/i;
 const MUST_COMMIT = /\b(?:must|always|then|required)\b[^.\n]*\bgit commit\b|\bgit commit\b[^.\n]*\b(?:must|required|mandatory)\b/i;
 const BUILDER_OVERRIDE = /\bbuilder[^.\n]*\b(?:commit|override|over lead|follow this pack)\b/i;
-
-/**
- * Deterministic rot check of the context files agents load (AGENTS.md, CLAUDE.md, SKILL.md, north stars,
- * briefs, `extraFiles`): dead local paths and legacy scripts, dangling [[wikilinks]] and @file.md imports,
- * rules that contradict across files, and ad-hoc brief files shadowing `.warp/dispatch/*.builder.md`.
- */
 export function scanContextHygiene(repoDir, { extraFiles = [] } = {}) {
   const root = path.resolve(repoDir);
   const exists = (rel) => fs.existsSync(path.resolve(root, rel));
@@ -2167,10 +1923,16 @@ export function scanContextHygiene(repoDir, { extraFiles = [] } = {}) {
   }
   const having = (re) => [...texts].filter(([, t]) => t.split('\n').some((l) => re.test(l))).map(([f]) => f);
   const noCap = having(NO_CAP);
-  const cap = [...texts].filter(([, t]) => t.split('\n').some((l) => CAP.test(l.replace(NO_CAP, '')))).map(([f]) => f);
+  const hasCapLine = (l) => !NO_CAP.test(l) && CAP.test(l);
+  const cap = [...texts].filter(([, t]) => t.split('\n').some(hasCapLine)).map(([f]) => f);
   const against = noCap.find((x) => cap.some((y) => y !== x));
   if (against) {
     add('conflicting-rules', against, firstLine(texts.get(against), NO_CAP), `"No <500L file-size gates" in ${against} contradicts a 500-line cap in ${cap.filter((f) => f !== against).join(', ')}`);
+  } else if (cap.length) {
+    for (const f of cap) {
+      const line = texts.get(f).split('\n').findIndex(hasCapLine) + 1;
+      add('conflicting-rules', f, line, `500-line file cap in ${f} conflicts with self-loop token-mass & completeness design (D-NO-500L)`);
+    }
   }
   const doNot = [...texts].filter(([, t]) => t.split('\n').some((l) => DO_NOT_COMMIT.test(l) && !BUILDER_OVERRIDE.test(l))).map(([f]) => f);
   const must = having(MUST_COMMIT);

@@ -161,7 +161,7 @@ fi
 # $INSTALL_DIR is outside what an agent sandbox grants to its skills directory (Permission denied).
 # Re-running install.sh refreshes the copy; an older symlink is removed first, never written through.
 # Any retired `warp` skill directory is actively removed.
-for base in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills"; do
+for base in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills" "$HOME/.pi/agent/skills"; do
   if [ -d "$(dirname "$base")" ]; then
     if [ -f "$INSTALL_DIR/skills/intent-negotiator/SKILL.md" ]; then
       if [ -L "$base/intent-negotiator" ]; then rm -f "$base/intent-negotiator"; fi

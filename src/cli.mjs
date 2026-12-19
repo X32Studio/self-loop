@@ -12,7 +12,7 @@ import { openStore } from './store.mjs';
 import { createWorktreePool, createAgentRunner, detectDefaultModelPool, inspectCommitDiff } from './runners.mjs';
 import { runUntilIdle } from './scheduler.mjs';
 import { compileAuditPack, evaluateEntropyDue, registerAuditFindings } from './audit.mjs';
-import { discoverTestFixtures, evaluateEntropyGate, harvestShortcuts, measureCleanliness, measureDelta, planConsolidation, scanEntropyDebt, scanStructuralCleanliness, scanTree } from './debt.mjs';
+import { discoverTestFixtures, evaluateEntropyGate, harvestShortcuts, measureCleanliness, measureDelta, planConsolidation, scanContextHygiene, scanEntropyDebt, scanStructuralCleanliness, scanTree } from './debt.mjs';
 import * as probeMod from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
 import * as trainMod from './train.mjs';
@@ -24,7 +24,6 @@ export { ENVELOPE_RULES, isAuthenticOwnerInput, sha256Hex, ownerFrame, normalize
   renderNorthStar, syncNorthStarFile, reconcileInterpretations, resolveIntentQuestion, classifyWitnesses, recordOwnerPromptHook,
   verifyOwnerLedgerSeal, detectTrustTier, draftStoreCharter, sealStoreCharter, gatePathY } from './intent.mjs';
 import * as graphMod from './graph.mjs';
-
 const hooks = {
   ...probeMod,
   ...clusterMod,
@@ -34,7 +33,6 @@ const hooks = {
   ...graphMod,
   admitToCandidateTrain: admitTracked,
 };
-
 function parseArgs(argv) {
   const positional = [];
   const flags = {};
@@ -48,7 +46,6 @@ function parseArgs(argv) {
   }
   return { positional, flags };
 }
-
 const PROBE_FLAGS = {
   'timeout-ms <n>': 'Kill the probe after n ms (default: config probe.timeoutMs, else 30000)',
   'git-refs <glob,..>': 'Host refs the probe may read as a private snapshot, e.g. "refs/tags/*" or "*" (default: config probe.gitRefs)',
@@ -145,7 +142,9 @@ export const CLI_COMMANDS = [
   { cmd: 'hook', usage: 'self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]', summary: 'Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches',
     flags: { 'harness <h>': 'auto (default) | antigravity | claude' } },
   { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
-  { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]', summary: 'Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate', flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs' } },
+  { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--context] [--json]', summary: 'Architecture layer DAG, domain boundaries, iterative SCC cycle ratchet, doc sync & context hygiene gate',
+    flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs',
+      'context': 'Also audit prompt-injection context files for dead paths, dangling links, shadow briefs & conflicting rules' } },
   { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks', flags: { 'check': 'Exit 1 on drift', 'sync': 'Rewrite the generated blocks' } },
   { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
   { cmd: 'entropy', usage: 'self-loop entropy [--base <sha>] [--commit <sha>] [--json]', summary: 'Measure token mass, clones and structural debt, or changes since a base',
@@ -161,15 +160,11 @@ export const CLI_COMMANDS = [
 ];
 const GLOBAL_FLAGS = { 'repo <dir>': 'Repository (default: cwd)', 'state <dir>': 'Kernel state directory (default: <repo>/.warp)', 'json': 'Machine-readable output', 'help': 'Show this command\'s flags' };
 const flagName = (spec) => spec.split(' ')[0];
-
-/** Usage, summary and every flag of one command: what `self-loop <cmd> --help` prints. */
 export function renderCommandHelp(cmd) {
   const c = CLI_COMMANDS.find((entry) => entry.cmd === cmd);
   const rows = (table) => Object.entries(table).map(([spec, text]) => `  --${spec.padEnd(26)} ${text}`);
   return [c.usage, c.summary, '', 'Flags:', ...rows(c.flags), '', 'Global:', ...rows(GLOBAL_FLAGS)].join('\n');
 }
-
-/** A flag the command does not read is an error, never a silent no-op. */
 function unknownFlags(cmd, flags) {
   const known = new Set([...Object.keys(CLI_COMMANDS.find((c) => c.cmd === cmd).flags), ...Object.keys(GLOBAL_FLAGS)].map(flagName));
   known.add('--');
@@ -180,7 +175,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v3.7';
+const BANNER = 'Self-Loop v3.8';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -197,13 +192,11 @@ export function renderGeneratedDocBlocks(repoDir) {
       mods.map((m) => `- \`${m.file}\` (L${layer}): ${m.exports.map((e) => `\`${e}\``).join(', ')}`))),
     '<!-- /warp:module-contracts -->',
   ].join('\n');
-
   const cliLines = [
     '<!-- warp:cli-commands -->',
     ...CLI_COMMANDS.filter((c) => c.cmd !== 'help').map((c) => `- \`${c.usage}\` — ${c.summary}`),
     '<!-- /warp:cli-commands -->',
   ].join('\n');
-
   return { moduleContractsBlock: moduleLines, cliCommandsBlock: cliLines };
 }
 
@@ -235,7 +228,6 @@ export function syncGeneratedDocs(repoDir, { checkOnly = false, files = ['ARCHIT
   }
   return { ok: driftedFiles.length === 0, driftedFiles, updatedFiles };
 }
-
 function ensureGitExclude(repoDir) {
   try {
     const excludeFile = path.resolve(repoDir, git(repoDir, ['rev-parse', '--git-common-dir']).trim(), 'info', 'exclude');
@@ -244,26 +236,21 @@ function ensureGitExclude(repoDir) {
     if (!cur.split('\n').some((l) => ['.warp', '.warp/'].includes(l.trim()))) fs.appendFileSync(excludeFile, (cur.endsWith('\n') || !cur ? '' : '\n') + '.warp/\n', 'utf8');
   } catch { /* not a git directory */ }
 }
-
 function gitSha(repoDir, ref = 'HEAD') {
   return execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8' }).trim();
 }
-
 function updateGitRef(repoDir, refName, sha) {
   if (sha) try { git(repoDir, ['update-ref', refName, sha]); } catch { /* a repository without refs */ }
 }
-
 function git(repoDir, args, extraEnv = {}) {
   return execFileSync('git', args, { cwd: repoDir, env: cleanGitEnv(extraEnv), encoding: 'utf8', stdio: 'pipe', maxBuffer: 64 * 1024 * 1024 });
 }
-
 function branchTip(repoDir, branch) {
   const ref = 'refs/heads/' + branch;
   git(repoDir, ['check-ref-format', ref]);
   return git(repoDir, ['for-each-ref', '--format=%(refname) %(objectname)', ref])
     .split('\n').find(line => line.startsWith(ref + ' '))?.split(' ')[1] ?? null;
 }
-
 function promoteBranchToSha(repoDir, branch, sha, expected) {
   const ref = 'refs/heads/' + branch;
   const deferred = reason => ({ published: false, syncDeferred: true, reason });
@@ -274,8 +261,6 @@ function promoteBranchToSha(repoDir, branch, sha, expected) {
   }
   const current = git(repoDir, ['branch', '--show-current']).trim();
   if (current === branch) {
-    // Git's fast-forward checkout checks local edits and updates HEAD with
-    // the old oid as a guard. Never move HEAD behind a dirty index.
     const files = (...args) => git(repoDir, ['diff', '--name-only', '--no-renames', '-z', ...args]).split('\0').filter(Boolean);
     const incoming = new Set(files(expected, sha));
     if ([...files('--cached'), ...files()].some(file => incoming.has(file))) return deferred('worktree-not-ready');
@@ -298,7 +283,6 @@ function promoteBranchToSha(repoDir, branch, sha, expected) {
   }
   return { published: true, syncDeferred: false };
 }
-
 async function runTwin(repoDir, sub, flags) {
   const cassettePath = path.resolve(repoDir, flags.cassette);
   const boundary = flags.boundary;
@@ -321,7 +305,6 @@ async function runTwin(repoDir, sub, flags) {
             cwd: repoDir, encoding: 'utf8', timeout: 30_000,
             env: { ...process.env, WARP_TWIN_BOUNDARY: boundary, WARP_TWIN_REQUEST: JSON.stringify(request) },
           }, (error, stdout) => error ? reject(error) : resolve(stdout));
-          // Environment-only adapters can finish before reading stdin. Still require a successful exit and JSON.
           child.stdin.on('error', error => { if (error.code !== 'EPIPE') reject(error); });
           child.stdin.end(JSON.stringify({ boundary, request }));
         });
@@ -332,16 +315,13 @@ async function runTwin(repoDir, sub, flags) {
   console.log(JSON.stringify(result, null, 2));
   return result.drifted ? 1 : 0;
 }
-
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
-
 function positiveInteger(raw, name) {
   if (raw === true || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) {
     throw new Error('Expected a positive integer for --' + name);
   }
   return Number(raw);
 }
-
 function cleanupFields(repoDir, flags, occam = false) {
   const paths = value => {
     if (value === true) throw new Error('Expected a path list for --retire or --mutate');
@@ -364,20 +344,14 @@ function cleanupFields(repoDir, flags, occam = false) {
     testBudget: budget === undefined ? null : Number(budget), retireTests: enabled(flags['retire-tests']),
   };
 }
-
-/** A refusal `runCli` reports as `{ ok: false, reason }` with exit 1; thrown inside a store tx it also rolls the tx back. */
 const refusal = (reason, hint, detail = {}) => Object.assign(new Error(hint), { refusal: { reason, ...detail } });
 const trackedFiles = (repoDir, ref) => git(repoDir, ['ls-tree', '-r', '--name-only', '-z', ref]).split('\0').filter(Boolean);
 const tipRef = (front) => front.candidateHead ?? front.verifiedHead ?? 'HEAD';
-
-/** Files a recorded retirement owes the deletion of that the candidate tree still has. */
 function pendingRetirementFiles(store, repoDir) {
   const owed = new Set(store.listRetirements().flatMap((r) => r.files ?? []));
   return owed.size ? trackedFiles(repoDir, tipRef(store.getFrontier())).filter((f) => owed.has(f)).sort() : [];
 }
-
 let retirementCarried = false; // a wave whose own claims execute the owed retirement registers as one unit
-/** Why a claim may not be registered: a procedural title, or an owed retirement it does not execute. */
 function registrationRefusal(claims, pendingFiles) {
   for (const { id, title } of claims) {
     const t = typeof title === 'string' ? title.trim() : '';
@@ -391,7 +365,6 @@ function registrationRefusal(claims, pendingFiles) {
   return refusal('unexecuted-retirement', `retired file(s) still in the candidate tree: ${pendingFiles.slice(0, 5).join(', ')}. `
     + 'Register a --subtract / --retire claim scoped to them first', { pendingFiles });
 }
-
 function msFlag(flags, name, fallback) {
   if (flags[name] === undefined) return fallback;
   const raw = String(flags[name]).trim();
@@ -402,29 +375,21 @@ function msFlag(flags, name, fallback) {
   }
   return ms;
 }
-
-// What every probe-registering command shares; the repo profile supplies what a flag does not.
 const probeEnv = (flags, cfg) => ({
   timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs),
   gitRefs: flags['git-refs'] ? String(flags['git-refs']).split(',') : [],
   ...(flags.ratchet || flags['ratchet-target'] !== undefined || flags['ratchet-up']
     ? { ratchet: { direction: flags['ratchet-up'] ? 'up' : 'down', target: flags['ratchet-target'] !== undefined ? Number(flags['ratchet-target']) : null } } : {}),
 });
-
-// Leave omitted tiers to the store's atomic upsert.
 function probeTier(flags) {
   if (flags.tier === undefined) return undefined;
   if (!PROBE_TIERS.includes(flags.tier)) throw new Error(`Invalid --tier: ${flags.tier} (expected ${PROBE_TIERS.join(' | ')})`);
   return flags.tier;
 }
-
-/** The pack's `@SEAMS` map: which exports of the claim's scope are used where, read from the tree the pack is pinned to. */
 function seamLinesFor(repoDir, claim, baseSha) {
   const graph = baseSha ? graphMod.scanCommitGraph(repoDir, baseSha) : graphMod.scanModuleGraph(repoDir);
   return graphMod.compileSeamMap(graph, claim.scope ?? []).lines;
 }
-
-/** `where` for a reader with no context to spare: every list is capped and says how much it cut, under 150 tokens in all. */
 function renderWhere(res, role) {
   if (!res.found) return `WHERE ${res.query}: not found (no symbol, claim or probe matches)`;
   if (res.redactedHoldout) return `WHERE ${res.query} [probe]: holdout probe, redacted for role ${role}`;
@@ -447,32 +412,22 @@ function renderWhere(res, role) {
   }
   return clip(render(1), 596);
 }
-
-// A claim that serves a decision owes that decision's probes: an invariant with a probe is never prose.
 const decisionProbes = (store, decisionIds) => decisionIds
   .flatMap((id) => store.getDecision(id)?.probeIds ?? []).filter((id) => store.getProbe(id));
-
 const listFlag = (value) => (value === undefined || value === null || value === true ? [] : String(value).split(',').map((s) => s.trim()).filter(Boolean));
-
-// A claim may only name a contract that exists: a typo would silently pin nothing.
 function claimContracts(store, flags) {
   const ids = listFlag(flags.contracts);
   const unknown = ids.filter((id) => !store.getContract(id));
   if (unknown.length) throw new Error(`Unknown contract(s): ${unknown.join(', ')}. Freeze first: self-loop contract freeze --id <C> --owns <f,..>`);
   return ids;
 }
-
-// The scheduler's wording, so a builder reads one format whichever path refused its change.
 function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [] }) {
   const changes = [];
   if (removedExports.length) changes.push(`removed ${removedExports.join(', ')}`);
   if (addedExports.length) changes.push(`added ${addedExports.join(', ')}`);
   return `Contract drift on ${contractId} (${owns.join(', ')}): ${changes.join(', ') || 'exported files changed'}`;
 }
-
 const flatSurface = (surface) => Object.entries(surface ?? {}).flatMap(([file, names]) => names.map((name) => `${file}:${name}`)).sort();
-
-/** A contract's pinned surface against the same files at `commitSha`: what `admit` would hold a change to. */
 function contractDrift(repoDir, contract, commitSha) {
   const actual = graphMod.extractCommitContractSurface(repoDir, commitSha, contract.owns);
   const pinned = contract.surfaceExports ?? (contract.pinnedSha ? graphMod.extractCommitContractSurface(repoDir, contract.pinnedSha, contract.owns).exports : null);
@@ -485,14 +440,6 @@ function contractDrift(repoDir, contract, commitSha) {
     addedExports: pinned ? actual.flatExports.filter((name) => !before.includes(name)) : [],
   };
 }
-
-/**
- * The four quantities that bound the work once writing code costs nothing: how fast the oracle
- * verifies, how much of the owner's intent something executable enforces, how wide the frozen
- * contracts let the claim graph run in parallel, and how clean the repository stays while it does
- * (obligations anchored to a decision or contract, probes that pay rent, no duplicate or dead code).
- * The first three are read from the store; cleanliness also reads the working tree.
- */
 function fourQuantities(store, repoDir) {
   const o = store.oracleMetrics();
   const ratio = (n, d, digits = 4) => (d > 0 ? Number((n / d).toFixed(digits)) : 0);
@@ -500,7 +447,6 @@ function fourQuantities(store, repoDir) {
     verificationThroughput: {
       totalReceipts: o.totalReceipts, passReceipts: o.passReceipts, failReceipts: o.failReceipts, unknownReceipts: o.unknownReceipts,
       flakyProbes: o.flakyProbes, medianProbeMs: o.medianProbeMs, totalProbeMs: o.totalProbeMs,
-      // Receipts per second of probe time: independent of how many probes ran side by side.
       probesPerSec: ratio(o.totalReceipts * 1000, o.totalProbeMs, 2),
       totalAdmissions: o.totalAdmissions, occZeroRetestAdmissions: o.zeroRetestAdmissions,
       occZeroRetestRate: ratio(o.zeroRetestAdmissions, o.totalAdmissions),
@@ -510,9 +456,6 @@ function fourQuantities(store, repoDir) {
     cleanliness: measureCleanliness(cleanlinessInputs(store, repoDir)),
   };
 }
-
-// Cleanliness needs just the graph's export names. Keep one working set by blob and
-// extension, so a warm metrics/status call need not parse the entire monorepo again.
 function cleanlinessInputs(store, repoDir) {
   const stateDir = store.rootDir;
   const file = path.join(stateDir, 'cache', 'exports-v1.json');
@@ -539,7 +482,6 @@ function cleanlinessInputs(store, repoDir) {
   const nodes = new Map(sources.map(([name, e]) => [name, { exports: current.get(e.blob) }]));
   return { store, repoDir, stateDir, graph: { nodes }, knownCommands: CLI_COMMANDS.map(c => c.cmd) };
 }
-
 const percent = (r) => `${(r * 100).toFixed(1)}%`;
 function renderFourQuantities({ verificationThroughput: v, intentBitrate: i, contractGraphWidth: w, cleanliness: c }) {
   return [
@@ -552,15 +494,11 @@ function renderFourQuantities({ verificationThroughput: v, intentBitrate: i, con
     ...(w.blockedIds.length ? [`   BLOCKED: ${w.blockedIds.join(', ')}`] : []),
   ].join('\n');
 }
-
-/** Every admission of this CLI (`admit` and `run`) goes through here, so the OCC fast path is counted where the train decides it. */
 async function admitTracked(options) {
   const { store, change } = options;
   const adm = await trainMod.admitToCandidateTrain(options);
   if (!adm.admitted) return adm;
   if (adm.zeroRetest) store.recordZeroRetest?.();
-  // A provider's admission re-pins the surface it changed. The flat export list that packs and
-  // `contract list` show is the one `contract freeze` wrote: keep it the list of the new pin.
   if (store.getClaim(change.claimId)?.allowContractUpdate) {
     for (const c of store.listContracts()) {
       const exports = flatSurface(c.surfaceExports);
@@ -569,7 +507,6 @@ async function admitTracked(options) {
   }
   return adm;
 }
-
 const UNFINISHED = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN'];
 const ticketStem = (claimId) => {
   const raw = String(claimId);
@@ -589,8 +526,6 @@ function removeTicketFiles(stateDir, claimId, ticket = null) {
 function readTicket(stateDir, claimId) {
   try { return JSON.parse(fs.readFileSync(ticketFile(stateDir, claimId), 'utf8')); } catch { return null; }
 }
-
-/** A ticket lives as long as its claim can still be admitted; the worktree and pack of any other are removed. */
 function reapTickets(store, repoDir, stateDir) {
   const dir = path.join(stateDir, 'dispatch');
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json')) : []) {
@@ -602,15 +537,11 @@ function reapTickets(store, repoDir, stateDir) {
     fs.rmSync(path.join(dir, name), { force: true });
   }
 }
-
-/** Coordinated mode: the lead has handed work out (a dispatch ticket or a wave is live). Latched by its own commands, not guessed. */
 function coordinated(store, repoDir, stateDir) {
   reapTickets(store, repoDir, stateDir);
   const dir = path.join(stateDir, 'dispatch');
   return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => name.endsWith('.json'));
 }
-
-/** Tracked files edited in the orchestrator's own checkout while more than one claim is in flight. */
 function leadEdits(store, repoDir) {
   if (store.listClaims({ states: UNFINISHED }).length < 2) return [];
   try {
@@ -619,11 +550,6 @@ function leadEdits(store, repoDir) {
     return [];
   }
 }
-
-/**
- * Liveness as the kernel sees it: the command's stdout is timestamped on arrival here, so a product
- * cannot report its own latency. Fails when it stays silent longer than the bound while running.
- */
 async function watch(flags) {
   const command = (flags['--'] ?? []).join(' ');
   const maxGap = msFlag(flags, 'max-gap-ms');
@@ -661,7 +587,6 @@ async function watch(flags) {
     recordLines([pending], endedAt);
     pending = '';
   }
-  // Always charge trailing silence up to window completion or early process exit.
   worst = Math.max(worst, endedAt - last);
   try { process.kill(-child.pid, 'SIGKILL'); } catch { /* already gone */ }
   const exitOk = ended.kind === 'window' ? true : (!requireFullWindow && ended.code === 0 && !ended.signal);
@@ -679,7 +604,6 @@ async function watch(flags) {
     : `WATCH ${ok ? 'OK' : 'FAILED'}: ${events} event(s), longest silence ${out.longestSilenceMs}ms (bound ${maxGap}ms) over ${out.observedMs}ms${ended.kind === 'exit' && !exitOk ? ` [exit=${ended.code ?? ended.signal}]` : ''}`);
   return ok ? 0 : 1;
 }
-
 function writeManifest(file, claim, probes, stateDir) {
   const visibleProbes = probes.filter(p => !p.holdout && !p.flaky);
   if (!claim.consolidate && path.basename(file) === manifestName) {
@@ -690,7 +614,6 @@ function writeManifest(file, claim, probes, stateDir) {
   const visibleClaim = { id, subtract, consolidate, retire, bad, minTokens, mutate, allowClone, requiredProbeIds: visibleProbes.map(p => p.id) };
   fs.writeFileSync(file, JSON.stringify({ v: 1, kind: 'warp-selfcheck', claimId: id, claim: visibleClaim, visibleProbes, stateDir }, null, 2) + '\n');
 }
-
 function snapshotWorktree(repoDir, tmp, excluded) {
   const indexEnv = { GIT_INDEX_FILE: path.join(tmp, 'index') };
   const spawnEnv = cleanGitEnv(indexEnv);
@@ -698,7 +621,6 @@ function snapshotWorktree(repoDir, tmp, excluded) {
   git(repoDir, ['read-tree', parent], indexEnv);
   const excludes = [...new Set(excluded.map(file => path.relative(repoDir, file)))]
     .filter(rel => rel && !rel.startsWith('..' + path.sep) && rel !== '..')
-    // Git rejects explicit ignored paths, even in negative pathspecs.
     .filter(rel => spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: repoDir, env: spawnEnv }).status !== 0)
     .map(rel => ':(exclude,literal)' + rel);
   git(repoDir, ['add', '-A', '--', '.', ...excludes], indexEnv);
@@ -706,11 +628,9 @@ function snapshotWorktree(repoDir, tmp, excluded) {
   return git(repoDir, ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local',
     'commit-tree', tree, '-p', parent, '-m', 'Self-check snapshot'], indexEnv).trim();
 }
-
 const entropyLine = d => 'ENTROPY: ' + d.nonTest + ' non-test tokens | ' + d.test.mass + ' test | ' + d.total + ' total';
 const alarmLines = alarms => alarms.map(a => '  ATTENTION: ' + a.detail);
 const nonTestWrites = files => files.filter(file => !isTestFilePath(file));
-
 async function selfcheck(repoDir, stateDir, flags) {
   const file = path.resolve(repoDir, flags.manifest ?? manifestName);
   const id = flags.claim;
@@ -720,14 +640,11 @@ async function selfcheck(repoDir, stateDir, flags) {
   const home = doc?.stateDir ?? stateDir;
   let claimMeta = doc?.claim;
   let probes = doc?.visibleProbes ?? doc?.probes;
-
-  // Preview receipts belong only to this scratch store.
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-selfcheck-'));
   const store = openStore(tmp);
   try {
     const profile = loadConfig(home).probe;
     if (profile) {
-      // Same setups, same content-addressed cache: a setup is keyed by commit content, not by who asks.
       fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ probe: { ...profile, cacheDir: path.resolve(home, profile.cacheDir ?? 'cache/setup') } }));
     }
     const commitSha = snapshotWorktree(repoDir, tmp, [tmp, stateDir, file, path.join(repoDir, '.warp'), path.join(repoDir, manifestName)]);
@@ -768,7 +685,6 @@ async function selfcheck(repoDir, stateDir, flags) {
     const res = await probeMod.evaluateClaimProbes({
       store, repoDir, commitSha, claim: { id, requiredProbeIds }, includeHoldout: false, jobs: flags.jobs,
     });
-    // The scratch store is removed below. Return useful previews, never dangling paths.
     for (const r of res.receipts) r.witnessPath = null;
     console.log(flags.json ? JSON.stringify({ commitSha, ...res, alarms, delta }, null, 2)
       : ['SELFCHECK ' + id + ' ' + res.outcome, ...res.receipts.filter(r => !r.passed).map(r => r.stderrPreview), ...alarmLines(alarms)].join('\n'));
@@ -778,7 +694,6 @@ async function selfcheck(repoDir, stateDir, flags) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
-
 function extractChangedLinesMap(repoDir, baseSha, commitSha) {
   if (!baseSha || !commitSha || baseSha === commitSha) return null;
   try {
@@ -804,7 +719,6 @@ function extractChangedLinesMap(repoDir, baseSha, commitSha) {
     return null;
   }
 }
-
 async function strength(store, repoDir, claim, flags) {
   const commitSha = gitSha(repoDir, flags.commit ?? 'HEAD');
   const baseSha = flags.base ? gitSha(repoDir, flags.base) : store.getFrontier().verifiedHead;
@@ -841,7 +755,6 @@ async function strength(store, repoDir, claim, flags) {
     fs.rmSync(root, { recursive: true, force: true });
   }
 }
-
 function trunkSince(store, repoDir, base, tip) {
   if (!tip || tip === base) return [];
   if (typeof store.listAdmissions === 'function') {
@@ -850,12 +763,9 @@ function trunkSince(store, repoDir, base, tip) {
       .map(row => store.getChange(row.changeId));
     if (changes.length && changes.every(Boolean)) return changes;
   }
-  // Older stores have no integration SHAs. Limit the fallback to the
-  // candidate side of the fork, even if the proposed base is on a side branch.
   const writes = git(repoDir, ['diff', '--no-renames', '--name-only', '-z', base + '...' + tip]).split('\0').filter(Boolean);
   return writes.length ? [{ writes }] : [];
 }
-
 async function admitChange(store, repoDir, change, verifyRebasedFn, onAdmitTx, entropyGateFn) {
   const tip = store.getFrontier().candidateHead;
   return admitTracked({
@@ -865,11 +775,9 @@ async function admitChange(store, repoDir, change, verifyRebasedFn, onAdmitTx, e
     onAdmitTx,
   });
 }
-
 function isUnknownEvaluation(ev) {
   return Boolean(ev && (ev.verdict === 'UNKNOWN' || ev.outcome === 'UNKNOWN'));
 }
-
 function rejectClaim(store, claim, reason, evaluation) {
   if (reason === 'write-conflict' || reason === 'REBASE') {
     return store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'rebase' });
@@ -883,12 +791,6 @@ function rejectClaim(store, claim, reason, evaluation) {
     lastFailureSummary: failed?.stderrPreview || failed?.stdoutPreview || (evaluation?.overfitDetected ? 'Holdout failed' : null),
   });
 }
-
-/**
- * What each probe cost and caught in one promotion, for `consolidate`. The tip certification is the
- * observation (one run per probe, a FAIL is a catch); a probe that is green on the tree that was
- * promoted (`promotedEval`, null when nothing was) is credited one more green promotion in a row.
- */
 function recordPromotionRent(store, tipEval, promotedEval) {
   const receiptsOf = (ev) => new Map(Object.values(ev?.receiptsByClaim ?? {}).flat().map((r) => [r.probeId, r]));
   const observed = receiptsOf(tipEval);
@@ -900,10 +802,6 @@ function recordPromotionRent(store, tipEval, promotedEval) {
     }
   });
 }
-
-// Both CLI paths settle exactly one row inside the train's frontier transaction.
-// The train's compatibility counters omit data and generated files. Price all classes
-// from the actual surviving range, even after bisection changes the tip.
 function recordPromotionEntropy(store, repoDir, { baseSha, headSha }, decisionId) {
   if (!baseSha || baseSha === headSha) return null;
   const delta = measureDelta(repoDir, { baseSha, headSha, stateDir: store.rootDir });
@@ -916,7 +814,6 @@ function recordPromotionEntropy(store, repoDir, { baseSha, headSha }, decisionId
   });
   return delta;
 }
-
 function entropyDueFor(store, repoDir, stock) {
   const history = store.getWaveEntropyHistory();
   const latest = history.at(-1);
@@ -928,15 +825,12 @@ function entropyDueFor(store, repoDir, stock) {
   }
   return evaluateEntropyDue({ store, history, testToSrcRatio: stock?.src ? stock.test / stock.src : 0 });
 }
-
 async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(repoDir, '.warp')) {
   const { candidateHead, verifiedHead } = store.getFrontier();
   const tip = candidateHead ?? verifiedHead;
   if (!tip) throw new Error('Initialize the train before promotion');
   const expected = flags.target ? branchTip(repoDir, flags.target) : null;
   const standing = store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] });
-  // Ratchet: a live decision whose probes are green on Verified Head is a standing obligation of every
-  // later promotion, cited by a claim or not. The train attributes a regression like any other.
   const unmet = [];
   for (const d of store.listDecisions({ statuses: ['live'] })) {
     const probes = (d.probeIds ?? []).map((id) => store.getProbe(id)).filter(Boolean);
@@ -956,13 +850,11 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     console.log(flags.json ? JSON.stringify({ advancedTo: null, refused: true, reason, ...detail }, null, 2) : `PROMOTION REFUSED (${reason}): ${line}`);
     return 1;
   };
-  // Cross-vendor review: each pending change was challenged on its own commit by a vendor other than its builder.
   if (flags['require-review'] || cfg.review?.requireCrossVendor) {
     const unreviewed = pendingChanges.filter((ch) => !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
       && x.proberVendor && x.proberVendor !== (ch.builderVendor ?? ch.vendor))).map((ch) => ({ changeId: ch.id, claimId: ch.claimId }));
     if (unreviewed.length) return refused('missing-independent-review', { unreviewed }, unreviewed.map((u) => u.claimId).join(', ') + ' lack a challenge from a vendor other than the builder');
   }
-  // Standing ratchets: the tip may not regress past the promoted watermark (or, before one exists, the Verified Head).
   const ratchets = [];
   for (const probe of [...new Set(standing.flatMap((c) => c.requiredProbeIds))].map((id) => store.getProbe(id)).filter((p) => p?.ratchet)) {
     const value = async (commitSha, ratchetBound) => (await probeMod.evaluateProbe({ store, repoDir, commitSha, probe, ratchetBound })).receipt;
@@ -971,13 +863,8 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     if (!at.passed && Number.isFinite(bound)) return refused('ratchet-regressed', { probeId: probe.id, bound, value: at.ratchetValue }, `${probe.id} ${at.ratchetValue ?? '?'} regressed past ${bound}`);
     ratchets.push({ probe, value, tipVal: at.ratchetValue });
   }
-
-  // One session for the tip and every bisection prefix: evidence observed cold once in this
-  // promotion answers each later trial whose probes read the same content.
   const session = probeMod.createCertificationSession();
   const jobs = flags.jobs ? Number(flags.jobs) : Math.max(1, Math.min(os.cpus().length, 8));
-  // A red or unknown tip observation is said the moment it ends, not when the bisection after it
-  // returns. stderr, so stdout stays the result; the result repeats them all as `tipFailures`.
   const tipFailures = [];
   const tipFailLine = (f) => `  TIP FAIL [${f.claimId}/${f.probeId}]: ${f.diagnostic || f.summary} (${f.witnessPath ?? 'no witness'})`;
   const onTipFailure = (failure) => {
@@ -996,14 +883,12 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
       jobs,
       forceRun: true,
       preferClaimIds: context.preferClaimIds ?? null,
-      // The red set a bisection prefix is searched for; a tip is always certified in full.
       onlyClaimIds: context.onlyClaimIds ?? null,
       includeDemoted: Boolean(flags['full-sweep']),
       failFast: Boolean(context.failFast ?? isPrefix),
       onFailure: context.phase === 'tip' ? onTipFailure : null,
     });
   };
-
   const tipEval = await runCertify(pendingChanges, tip, { phase: 'tip', failFast: false });
   if (tipEval.verdict === 'UNKNOWN') {
     const result = {
@@ -1015,7 +900,6 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     console.log(flags.json ? JSON.stringify(result, null, 2) : ['PROMOTION DEFERRED (UNKNOWN / INFRA)', ...tipFailures.map(tipFailLine)].join('\n'));
     return 1;
   }
-
   let result;
   let delta;
   const recordWaveEntropy = wave => {
@@ -1026,8 +910,6 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     if (store.getFrontier().candidateHead !== candidateHead) throw new Error('Candidate changed during promotion');
     result = await trainMod.advanceVerifiedTrain({
       store: { ...store, recordWaveEntropy }, repoDir, pendingChanges, isolationMode: 'bisect', syncCandidate: true,
-      // The train is handed the whole certification, so it knows which claims the tip was red on
-      // and searches the prefixes for those alone (`ctx.onlyClaimIds` is non-enumerable: read by name).
       batchVerifierFn: async (batch, sha, ctx = {}) => {
         if (sha === tip && !ctx.onlyClaimIds) return tipEval;
         const ev = await runCertify(batch, sha, {
@@ -1073,7 +955,6 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
       if (Number.isFinite(v)) store.setProbeWatermark(r.probe.id, v);
     }
   }
-  // The test:src line ratio is read from non-enumerable fields of the scan.
   const scan = scanStructuralCleanliness(repoDir, { commitSha: result.advancedTo ?? tip, stateDir });
   Object.assign(result, { testToSrcRatio: scan.testToSrcRatio, totalTestLines: scan.totalTestLines, totalSrcLines: scan.totalSrcLines });
   result.regressedDecisions = tipEval.failedClaimIds.filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
@@ -1093,8 +974,6 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     ...result.attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
   return result.advancedTo && !result.syncDeferred ? 0 : 1;
 }
-
-// Foreground reads never initialize a store or run migrations.
 function readLedger(stateDir, inspect) {
   const file = path.join(stateDir, 'warp.sqlite');
   const db = fs.existsSync(file) ? new DatabaseSync(file, { readOnly: true }) : null;
@@ -1110,7 +989,6 @@ function senseRequest(repoDir, stateDir, flags) {
     const rows = sql => db?.prepare(sql).all().map(r => JSON.parse(r.json)) ?? [];
     const failures = rows('SELECT c.json FROM claims c WHERE NOT EXISTS (SELECT 1 FROM json_each(c.json, \'$.requiredProbeIds\') i JOIN probes p ON p.id=i.value WHERE p.holdout)')
       .filter(c => c.lastFailureSummary || c.lastWitnessPath).map(c => ({ ref: c.id, fact: c.lastFailureSummary ?? c.lastWitnessPath }));
-    // A mixed claim can still contribute the visible probe's own receipt.
     for (const r of rows('SELECT r.json FROM receipts r JOIN probes p ON p.id=r.probe_id WHERE NOT r.passed AND NOT p.holdout ORDER BY r.rowid DESC LIMIT 20')) {
       failures.push({ ref: r.probeId, fact: r.stderrPreview || r.diagnostic || r.stdoutPreview || r.witnessPath });
     }
@@ -1123,12 +1001,10 @@ function senseRequest(repoDir, stateDir, flags) {
     snapshot.hotFiles = Array.from(churn, ([path, churn]) => ({ path, churn }));
     const focal = scope.length ? scope : [...churn.keys()].slice(0, 5);
     snapshot.seams = seamLinesFor(repoDir, { scope: focal }, 'HEAD').map(fact => ({ ref: '@SEAMS', fact }));
-    // A non-existent cache directory selects scanTree's in-memory cache.
     const fixtures = discoverTestFixtures(repoDir, focal, { commitSha: 'HEAD', stateDir: path.join(os.devNull, 'cache') });
     snapshot.fixtures = fixtures.fixtures?.map(({ file, exports }) => ({ path: file, fact: '@FIXTURES ' + exports.join(', ') }));
   } catch { /* A host can also sense in an unborn repository. */ }
   const ranked = intentMod.harvestHints(snapshot, intentMod.normalizeAsrText(text));
-  // Preserve a representative of every source even in a busy repository.
   const kinds = new Set();
   const hints = ranked.filter((h, i) => {
     const first = !kinds.has(h.kind);
@@ -1173,7 +1049,6 @@ function negotiate(sub, flags, repoDir, stateDir, store = null) {
   return { trust: { tier: trust.tier, enforced: trust.enforced }, charters, witnesses, intentBitrate: intentMod.measureIntentBitrate(store, files),
     gaps: Object.keys(witnesses).filter(id => !witnesses[id].probes.length && !witnesses[id].fences.length) };
 }
-
 function loadConfig(stateDir) {
   const cfgPath = path.join(stateDir, 'config.json');
   if (fs.existsSync(cfgPath)) {
@@ -1185,11 +1060,8 @@ function loadConfig(stateDir) {
   }
   return {};
 }
-
 const hookLock = 'host supervisor hook configuration (~/.gemini/config/hooks.json, ~/.claude/settings.json) is human-only; agents may never modify or disarm their own hooks.';
 const pushLock = "direct 'git push' is blocked. Certify changes with 'self-loop promote' and publish via 'self-loop push'.";
-
-// Resolve existing parents even when a tool is about to create the rest of the path.
 function canonicalPath(file) {
   let parent = file;
   while (parent !== path.dirname(parent)) {
@@ -1198,11 +1070,9 @@ function canonicalPath(file) {
   }
   return file;
 }
-
 function toolPath(cwd, file, home = os.homedir()) {
   return path.resolve(cwd, file.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
 }
-
 function hostHook(file) {
   const parent = canonicalPath(path.dirname(file));
   const target = path.join(parent, path.basename(file));
@@ -1212,7 +1082,6 @@ function hostHook(file) {
     return target.startsWith(real) || canonicalPath(file) === canonicalPath(hook);
   });
 }
-
 const ownerLock = 'Owner trust root and hook user-prompt are reserved for the host.';
 function ownerTarget(file) {
   const key = process.env.SELF_LOOP_OWNER_KEY;
@@ -1253,14 +1122,10 @@ function orchestratorLock(file, dispatch = true) {
       return role === 'builder' && wtDir && fs.existsSync(path.resolve(root, wtDir));
     } catch { return false; }
   });
-  // check-ignore already excludes tracked files, including tracked files matching ignore rules.
   if (active && spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: root, env: cleanGitEnv() }).status !== 0) {
     return rel + ' is in the orchestrator checkout (' + root + ") while builder worktree(s) are active. Edit inside the dispatched builder worktree or harvest with 'self-loop admit'.";
   }
 }
-
-// A substitution has its own command positions, including inside double quotes.
-// Keep redirects separate from arguments so a quoted ">" is just text.
 function shellSegments(source) {
   const segments = [];
   let i = 0;
@@ -1309,7 +1174,6 @@ function shellSegments(source) {
   scan();
   return segments;
 }
-
 function directPush(args) {
   let i = 0;
   while (args[i]?.startsWith('-')) {
@@ -1318,7 +1182,6 @@ function directPush(args) {
   }
   return args[i] === 'push' && !args.slice(i + 1).some(arg => arg === '--help' || arg === '-h');
 }
-
 const hookOptions = ['--migrate-v09', '--enable-v3-hooks', '--disable-v3-hooks'];
 const mutationOptions = [...hookOptions, '--write', '--delete', '--remove', '--install', '--in-place', '--output'];
 function modifiesHook(command, args, home, cwd) {
@@ -1341,7 +1204,6 @@ function modifiesHook(command, args, home, cwd) {
   }
   return false;
 }
-
 function shellLock(source, cwd) {
   for (const { words, outputs } of shellSegments(source)) {
     const tokens = [...words, ...outputs];
@@ -1371,7 +1233,6 @@ function shellLock(source, cwd) {
     }
   }
 }
-
 function preToolHook(sub, harness) {
   if (sub === 'user-prompt') {
     try {
@@ -1419,13 +1280,11 @@ function preToolHook(sub, harness) {
   }
   return 0;
 }
-
 function refusePush(flags, reason, details = {}) {
   if (flags.json) console.log(JSON.stringify({ ok: false, reason, ...details }));
   else console.error(`PUSH REFUSED (${reason}): ${details.stderr || details.hint || details.ref || ''}`.trim());
   return 1;
 }
-
 function pushVerified(repoDir, stateDir, flags, refs) {
   const unverified = () => refusePush(flags, 'unverified-frontier', { hint: "run 'self-loop promote' before pushing" });
   if (!fs.existsSync(path.join(stateDir, 'warp.sqlite'))) return unverified();
@@ -1438,15 +1297,12 @@ function pushVerified(repoDir, stateDir, flags, refs) {
       try { refs.push(git(repoDir, ['symbolic-ref', '--short', '-q', 'HEAD']).trim()); }
       catch { return refusePush(flags, 'detached-head', { hint: 'pass an explicit ref such as HEAD:main' }); }
     }
-
     const remote = typeof flags.remote === 'string' ? flags.remote : 'origin';
     const options = { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8' };
     const resolvedRefs = [], refspecs = [];
     for (const ref of refs) {
       const [src, dest, extra] = ref.split(':');
       if (extra !== undefined || dest === '' || !ref) return refusePush(flags, 'invalid-ref', { ref });
-      // Pin the object sent to Git, preserving annotated tags even if a local ref moves.
-      // Never forward an empty source to Git, where it would mean deletion.
       let object, commitSha, fullName;
       try {
         const resolve = (...args) => git(repoDir, ['rev-parse', '--verify', ...args, '--end-of-options', src || 'HEAD']).trim();
@@ -1463,7 +1319,6 @@ function pushVerified(repoDir, stateDir, flags, refs) {
       refspecs.push(`${object}:${target}`);
       resolvedRefs.push({ ref, commitSha });
     }
-
     const dryRun = Boolean(flags['dry-run']);
     const result = spawnSync('git', ['push', ...(dryRun ? ['--dry-run'] : []), '--', remote, ...refspecs], options);
     if (result.status !== 0) return refusePush(flags, 'git-push-failed', { stderr: result.stderr?.trim() || result.error?.message });
@@ -1480,7 +1335,6 @@ export async function runCli(argv = process.argv.slice(2)) {
   const { positional, flags } = parseArgs(argv);
   const cmd = positional[0] ?? 'status';
   const sub = positional[1];
-
   if (cmd === 'push' && argv.some(arg => arg.startsWith('+') || ['-f', '--force', '--force-with-lease'].includes(arg.split('=')[0]))) {
     return refusePush(flags, 'force-push-forbidden');
   }
@@ -1497,7 +1351,6 @@ export async function runCli(argv = process.argv.slice(2)) {
     ].join('\n'));
     return 0;
   }
-
   if (!VALID_COMMAND_SET.has(cmd)) {
     const msg = `Unknown command: ${cmd}. Run 'self-loop help' for available commands.`;
     if (flags.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2));
@@ -1511,7 +1364,6 @@ export async function runCli(argv = process.argv.slice(2)) {
     else console.error(msg);
     return 2;
   }
-
   const repoDir = path.resolve(flags.repo ?? process.cwd());
   const stateDir = path.resolve(flags.state ?? path.join(repoDir, '.warp'));
   if (cmd === 'push') return pushVerified(repoDir, stateDir, flags, positional.slice(1).concat(flags['--'] ?? []));
@@ -1541,58 +1393,59 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   if (cmd === 'check') {
     const cfg = loadConfig(stateDir);
-    const layerRules = cfg.layerRules ?? cfg.architecture?.layers ?? {};
+    const layerRules = cfg.layerRules ?? cfg.architecture?.layers ?? cfg.layers ?? {};
     const strict = Boolean(flags.strict || cfg.strictRatchet || cfg.architecture?.strict);
-    const headGraph = flags.commit ? graphMod.scanCommitGraph(repoDir, gitSha(repoDir, flags.commit)) : graphMod.scanModuleGraph(repoDir);
+    const headCommitSha = flags.commit ? gitSha(repoDir, flags.commit) : null;
+    const headGraph = headCommitSha ? graphMod.scanCommitGraph(repoDir, headCommitSha) : graphMod.scanModuleGraph(repoDir);
     let baseSha = flags.base ? gitSha(repoDir, flags.base) : null;
     if (!baseSha && fs.existsSync(path.join(stateDir, 'warp.sqlite'))) {
       const roStore = openStore(stateDir);
       try { baseSha = roStore.getFrontier().verifiedHead; } finally { roStore.close(); }
     }
-    let ratchet = null;
-    let lv;
+    let ratchet = null, baseDomains = null, lv;
     if (baseSha) {
       try {
-        const headSha = flags.commit ? gitSha(repoDir, flags.commit) : gitSha(repoDir, 'HEAD');
+        const headSha = headCommitSha ?? gitSha(repoDir, 'HEAD');
         const baseGraph = graphMod.scanCommitGraph(repoDir, baseSha);
         const renames = graphMod.detectGitRenames(repoDir, baseSha, headSha);
         ratchet = graphMod.diffArchitectureRatchet(baseGraph, headGraph, { renames, layerRules, strict });
         lv = { ok: ratchet.violations.length === 0, violations: ratchet.violations, coveredEdges: ratchet.coveredEdges, totalEdges: ratchet.totalEdges };
-      } catch {
-        lv = graphMod.checkLayerViolations(headGraph, layerRules);
-      }
-    } else {
-      lv = graphMod.checkLayerViolations(headGraph, layerRules);
-    }
+        const bd = graphMod.analyzeDomainArchitecture(repoDir, { graph: baseGraph, commitSha: baseSha });
+        if (bd.configured) baseDomains = bd;
+      } catch { lv = graphMod.checkLayerViolations(headGraph, layerRules); }
+    } else { lv = graphMod.checkLayerViolations(headGraph, layerRules); }
+    const domains = graphMod.analyzeDomainArchitecture(repoDir, { graph: headGraph, commitSha: headCommitSha });
     const scc = graphMod.findStronglyConnectedComponents(headGraph);
     const docsRes = flags.docs ? syncGeneratedDocs(repoDir, { checkOnly: true }) : null;
+    const context = flags.context ? scanContextHygiene(repoDir) : null;
+    const vacuous = Boolean(lv.vacuous || (Object.keys(layerRules).length > 0 && lv.coveredEdges === 0 && lv.totalEdges > 0));
     const findings = [
       ...lv.violations,
+      ...(strict && vacuous && Object.keys(layerRules).length > 0 ? [{ from: '.', to: '.', kind: 'vacuous-layer-check', fixHint: 'Layer rules matched zero edges; check layer rules in .warp/config.json.' }] : []),
+      ...(strict && domains.configured && domains.deepImports > (baseDomains?.deepImports ?? Infinity) ? domains.deepImportEdges.map((e) => ({
+        from: e.from, to: e.to, kind: 'domain-deep-import-growth',
+        fixHint: `Domain ${e.domain} deep imports grew (${baseDomains.deepImports} -> ${domains.deepImports}); import via domain entry.`,
+      })) : []),
       ...(strict && ratchet ? ratchet.grownCycleModules.map((g) => ({
         from: g.file, to: g.file, kind: 'cycle-growth',
         fixHint: `Cycle size for ${g.file} grew (${g.baseCycleSize} -> ${g.headCycleSize}); break the new cycle edge.`,
       })) : []),
       ...(docsRes && !docsRes.ok ? docsRes.driftedFiles.map((f) => ({
-        from: f, to: f, kind: 'doc-drift',
-        fixHint: `Run 'self-loop docs --sync' to update generated blocks in ${f}.`,
+        from: f, to: f, kind: 'doc-drift', fixHint: `Run 'self-loop docs --sync' to update generated blocks in ${f}.`,
       })) : []),
+      ...(context && !context.ok ? context.issues.map((i) => ({ from: `${i.file}:${i.line}`, to: i.kind, kind: `context-${i.kind}`, fixHint: i.detail })) : []),
     ];
-    const ok = findings.length === 0;
+    const ok = findings.length === 0 && (!context || context.ok);
     const payload = {
-      ok,
-      findings,
-      coveredEdges: lv.coveredEdges,
-      totalEdges: lv.totalEdges,
-      cycles: scc.cycleComponents.length,
+      ok, findings, coveredEdges: lv.coveredEdges, totalEdges: lv.totalEdges, cycles: scc.cycleComponents.length, domains,
       ...(ratchet ? { grownCycleModules: ratchet.grownCycleModules, newCycleEdges: ratchet.newCycleEdges, removedExports: ratchet.removedExports } : {}),
       ...(docsRes ? { docsInSync: docsRes.ok, driftedDocs: docsRes.driftedFiles } : {}),
+      ...(context ? { context } : {}),
     };
-    console.log(flags.json ? JSON.stringify(payload, null, 2)
-      : ok ? 'WARP CHECK: CLEAN'
+    console.log(flags.json ? JSON.stringify(payload, null, 2) : ok ? 'WARP CHECK: CLEAN'
       : `WARP CHECK FAILED:\n${findings.map((f) => `  ${f.from} -> ${f.to}: ${f.fixHint}`).join('\n')}`);
     return ok ? 0 : 1;
   }
-
   if (cmd === 'entropy') {
     const commitSha = flags.commit ? gitSha(repoDir, flags.commit) : null;
     if (flags.base) {
@@ -1629,8 +1482,6 @@ export async function runCli(argv = process.argv.slice(2)) {
     const batch = claims.map(c => c.requiredProbeIds ? { ...c, risk: Math.max(c.risk, c.declaredRisk ?? 0),
       reads: c.requiredProbeIds.flatMap(id => store.getProbe(id)?.reads ?? []) } : c);
     const gate = intentMod.gatePathY(store, { ...plan, claims: batch }, { trust, charterId });
-    // A user-supplied decision reference must not exempt an unrelated claim
-    // from the ledger's next batch count.
     if (gate.enforced) for (const c of claims) {
       const goals = listFlag(c.decisions ?? c.decision ?? c.goalDecisionIds);
       if (active.some(ch => goals.includes(ch.decisionId) && ch.claims?.length && !ch.claims.includes(c.id))) {
@@ -1642,7 +1493,6 @@ export async function runCli(argv = process.argv.slice(2)) {
     const explicit = active.find(c => c.id === charterId && !c.claims?.length);
     return { ...gate, charterId: gate.charterId ?? explicit?.id ?? matching?.id };
   }
-
   try {
     if (cmd === 'audit') {
       if (flags.commit || flags.since || flags['max-packs']) throw new Error('--file takes a pinned plan and cannot override its range');
@@ -1664,16 +1514,12 @@ export async function runCli(argv = process.argv.slice(2)) {
       const probeCfg = { gitRefs: ['refs/tags/*'], ...cfg.probe };
       if (flags['timeout-ms'] !== undefined) probeCfg.timeoutMs = msFlag(flags, 'timeout-ms');
       if (flags['git-refs'] !== undefined) probeCfg.gitRefs = String(flags['git-refs']).split(',').map((s) => s.trim()).filter(Boolean);
-      // The install the lockfile implies. Written only when asked for: a setup runs `npm ci` in a
-      // clean checkout, which a repository without a reachable registry or offline cache cannot do.
       const lockSetup = probeMod.defaultLockfileSetup(repoDir);
       const suggestedSetup = lockSetup && { id: lockSetup.id, command: lockSetup.cmd, reads: lockSetup.reads, outputs: lockSetup.owns };
       const declared = (probeCfg.setup ?? []).filter((entry) => entry.id !== suggestedSetup?.id);
-      // A setup that already builds the same root keeps it: two owners of node_modules would overwrite each other.
       const setupApplied = Boolean(flags['auto-setup'] && suggestedSetup
         && !declared.some((entry) => (entry.outputs ?? []).some((root) => suggestedSetup.outputs.includes(root))));
       if (setupApplied) probeCfg.setup = [...declared, suggestedSetup];
-      // Tags of the commit's own history are visible to probes of a repository set up here (git describe).
       const written = { ...cfg, models, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6), probe: probeCfg };
       fs.writeFileSync(cfgPath, JSON.stringify(written, null, 2) + '\n', 'utf8');
       try {
@@ -1685,12 +1531,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       const snap = store.statusSnapshot();
       const out = { ok: true, repoDir, stateDir, models: written.models, frontier: snap.frontier,
         ...(suggestedSetup ? { suggestedSetup } : {}), ...(flags['auto-setup'] ? { setupApplied } : {}) };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Warp v3 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v3.8 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
         ...(setupApplied ? [`  probe.setup: ${suggestedSetup.id} = ${suggestedSetup.command} (builds ${suggestedSetup.outputs.join(', ')} per commit)`]
           : flags['auto-setup'] ? [`  probe.setup unchanged: ${suggestedSetup ? `a declared setup already builds ${suggestedSetup.outputs.join(', ')}` : 'no pnpm-lock.yaml, yarn.lock or package-lock.json here'}`] : [])].join('\n'));
       return 0;
     }
-
     if (cmd === 'intent') {
       if (sub === 'add') {
         const probeIds = (flags.probes ?? flags.probe) ? String(flags.probes ?? flags.probe).split(',').map((s) => s.trim()).filter(Boolean) : [];
@@ -1732,7 +1577,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           denyWrites: flags['deny-writes'] ? listFlag(flags['deny-writes']) : undefined,
         });
         intentMod.syncNorthStarFile(store, stateDir);
-        // What the answer ended: the claims whose every goal it superseded.
         const out = { ...res, retiredClaimIds: [...retired()].filter((id) => !before.has(id)) };
         console.log(flags.json ? JSON.stringify(out, null, 2)
           : `RESOLVED ${flags.id} -> ${res.resolvedDecision.id} (${res.resolvedDecision.kind})${res.supersededId ? ` | superseded ${res.supersededId}` : ''}${out.retiredClaimIds.length ? ` | retired ${out.retiredClaimIds.join(', ')}` : ''}`);
@@ -1742,7 +1586,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(intentMod.renderNorthStar(store.listDecisions(), { probeLookup: (id) => store.getProbe(id) }));
       return 0;
     }
-
     if (cmd === 'contract') {
       const front = store.getFrontier();
       const at = () => gitSha(repoDir, flags.commit ?? front.candidateHead ?? front.verifiedHead ?? 'HEAD');
@@ -1766,7 +1609,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         if (flags.id && !only) throw new Error(`Unknown contract: ${flags.id}`);
         const commitSha = at();
         const contracts = (only ? [only] : store.listContracts()).map((c) => contractDrift(repoDir, c, commitSha));
-        // Only a frozen surface binds; an unfrozen one is reported as it is.
         const drifted = contracts.filter((c) => c.frozen && c.drifted);
         const out = { ok: drifted.length === 0, commitSha, checked: contracts.length, driftedIds: drifted.map((c) => c.contractId), contracts };
         console.log(flags.json ? JSON.stringify(out, null, 2) : out.ok
@@ -1780,8 +1622,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         : contracts.map((c) => `${c.id}  ${c.frozen !== false ? 'frozen  ' : 'unfrozen'}  @ ${(c.pinnedSha ?? '-').slice(0, 10)}  ${c.owns.join(',')}  (${c.exports.length} export(s)${c.depends.length ? `, depends ${c.depends.join(',')}` : ''})`).join('\n'));
       return 0;
     }
-
-    // In an enforced repo an owner act (retire, supersede) quotes a MAC'd owner word, unless the host signs.
     const ownerWord = (reason) => {
       const trust = intentMod.detectTrustTier({ repoDir, stateDir, config: cfg });
       const seen = !trust.enforced || trust.tier === 'host-signed' ? { ok: true }
@@ -1812,7 +1652,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         console.log(flags.json ? JSON.stringify(res.newProbe, null, 2) : `Registered Probe ${res.newProbe.id} (supersedes ${flags.supersedes})`);
         return 0;
       }
-      // A bound probe is append-only; the store guards LANDED/MOOT, the CLI also PROVEN.
       const oracle = (p) => JSON.stringify(['command', 'cwd', 'reads', 'pinnedOracleSha', 'pinnedPaths', 'ratchet', 'holdout', 'surface', 'twinCassette'].map((k) => p?.[k] ?? null));
       const p = store.tx(() => {
         const before = store.getProbe(next.id), stored = store.putProbe(next);
@@ -1824,7 +1663,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(flags.json ? JSON.stringify(p, null, 2) : `Registered Probe ${p.id}`);
       return 0;
     }
-
     if (cmd === 'fix' || (cmd === 'claim' && sub === 'add')) {
       const fix = cmd === 'fix', id = fix ? String(flags.id) : flags.id;
       const allowAmend = Boolean(flags['allow-amend']);
@@ -1838,7 +1676,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         after: listFlag(flags.after ?? flags['depends-on']), risk: flags.risk ? Number(flags.risk) : 0.2,
         allowOracleUpdate: Boolean(flags['allow-oracle-update']), allowContractUpdate: Boolean(flags['allow-contract-update']),
         contracts: claimContracts(store, flags), ...cleanupFields(repoDir, flags),
-        // Amending a REPAIR/QUARANTINE claim keeps its spent budget: an amendment never replenishes it.
         ...(allowAmend && existing?.repairBudgetRemaining < 1 ? { repairBudgetRemaining: existing.repairBudgetRemaining } : {}),
       };
       const refused = registrationRefusal([{ ...claim, title: flags.title }], pendingRetirementFiles(store, repoDir));
@@ -1860,7 +1697,6 @@ export async function runCli(argv = process.argv.slice(2)) {
             pinnedPaths: flags['pin-paths'] ? listFlag(flags['pin-paths']) : (pin ? reads : []) });
           if (flags['holdout-probe']) store.putProbe({ ...common, id: probeId + '-holdout', command: flags['holdout-probe'], holdout: true });
         }
-        // A ratchet's bound is the owner's to loosen: an oracle update on one quotes an owner directive.
         if (claim.allowOracleUpdate && requiredProbeIds.some((pid) => store.getProbe(pid)?.ratchet)
           && !goalDecisionIds.some((d) => store.getDecision(d)?.tier === 'owner_directive')) {
           throw refusal('unverified-oracle-update', `${id} may update the oracle of a ratchet probe only when --decisions cites an owner_directive card`);
@@ -1871,7 +1707,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         : 'Registered Claim ' + c.id + (fix ? ' with probe(s) ' + requiredProbeIds.join(', ') : ''));
       return 0;
     }
-
     if (cmd === 'matrix') {
       const baseSha = flags.base ? gitSha(repoDir, flags.base) : (store.getFrontier().candidateHead ?? gitSha(repoDir, 'HEAD'));
       const open = store.listClaims().filter((c) => ['OPEN', 'ARMED'].includes(c.state));
@@ -1881,13 +1716,11 @@ export async function runCli(argv = process.argv.slice(2)) {
         : `Failure Matrix @ ${baseSha.slice(0, 10)}: ${res.alreadySatisfiedClaimIds.length} MOOT (already green), ${res.clusters.length} root-cause cluster(s) from ${open.length} ticket(s)`);
       return 0;
     }
-
     if (cmd === 'strength') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
       return await strength(store, repoDir, claim, flags);
     }
-
     if (cmd === 'where') {
       const query = typeof flags.query === 'string' ? flags.query : sub;
       if (!query) throw new Error('where requires a <query>: a symbol name, a claim id or a probe id');
@@ -1897,7 +1730,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(flags.json ? JSON.stringify(res, null, 2) : renderWhere(res, role));
       return res.found ? 0 : 1;
     }
-
     if (cmd === 'pack') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
@@ -1906,7 +1738,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       if (!baseSha) {
         try { baseSha = gitSha(repoDir, 'HEAD'); } catch { baseSha = undefined; }
       }
-      // The compiler reads the page and the tree to read from `options`, beside the seam map.
       const packOptions = { preferWorktree: Boolean(flags.worktree), decisionPage: flags.page ? Number(flags.page) : 0 };
       const commitSha = flags.worktree ? null : baseSha;
       const pack = packMod.compileContextPack({
@@ -1917,7 +1748,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(flags.json ? JSON.stringify(pack, null, 2) : `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
       return 0;
     }
-
     if (cmd === 'wave') {
       const plan = JSON.parse(fs.readFileSync(path.resolve(String(flags.file)), 'utf8'));
       const kebab = (key) => key.replace(/[A-Z]/g, (ch) => '-' + ch.toLowerCase());
@@ -1939,7 +1769,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         delete copy.dependsOn;
         return copy;
       });
-      // Levels of the slice DAG. A cycle or an unknown prerequisite is refused before anything is registered.
       const left = new Map(claims.map((c) => [c.id, Array.isArray(c.after) ? c.after : (c.after ? String(c.after).split(',') : [])]));
       if (left.size !== claims.length) throw new Error('wave: duplicate claim id');
       const levels = [];
@@ -1978,7 +1807,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log = () => {};
       retirementCarried = wavePending.length > 0;
       try {
-        // Every entry is the flags of the command it stands for: a probe is `probe add`, a decision is `intent add`, a claim is `fix`.
         for (const p of plan.probes ?? []) if (await runCli(['probe', 'add', '--repo', repoDir, '--state', stateDir, ...argv(p)]) !== 0) throw new Error(`wave: probe ${p.id} was refused`);
         for (const d of decisions) if (await runCli(['intent', 'add', '--repo', repoDir, '--state', stateDir, ...argv(d)]) !== 0) throw new Error(`wave: decision ${d.id} was refused`);
         for (const c of plan.contracts ?? []) if (await runCli(['contract', 'freeze', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: contract ${c.id} was refused`);
@@ -1998,7 +1826,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         ...out.serialBottlenecks.map((b) => `  WIDEN: ${b.claimId} holds back ${b.dependentsCount} claim(s); freeze its surface under "contracts" to build them in parallel`)].join('\n'));
       return 0;
     }
-
     if (cmd === 'dispatch') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
@@ -2062,7 +1889,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         ...out.attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
       return 0;
     }
-
     if (cmd === 'verify') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
@@ -2071,7 +1897,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(flags.json ? JSON.stringify(res, null, 2) : `VERIFY ${claim.id} @ ${commitSha.slice(0, 10)}: ${res.passed ? 'GREEN' : res.outcome === 'UNKNOWN' ? 'UNKNOWN' : res.overfitDetected ? 'REJECTED (OVERFIT ON HOLDOUT)' : 'RED'}`);
       return res.passed ? 0 : 1;
     }
-
     if (cmd === 'challenge') {
       const candidateSha = gitSha(repoDir, flags.commit ?? 'HEAD');
       const baseSha = flags.base ? gitSha(repoDir, flags.base) : (store.getFrontier().verifiedHead ?? candidateSha);
@@ -2089,7 +1914,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(flags.json ? JSON.stringify(adj, null, 2) : `CHALLENGE DISPOSITION: ${adj.disposition} (${adj.reason})`);
       return 0;
     }
-
     if (cmd === 'admit') {
       let claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
@@ -2109,7 +1933,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         else console.error(['ADMIT REFUSED (' + reason + '): ' + detail.hint, ...entropyLines()].join('\n'));
         return code;
       };
-      // Without --commit the change is whatever the dispatched builder left in its worktree.
       const ticket = readTicket(stateDir, claim.id);
       const workPool = ticket ? createWorktreePool(repoDir, path.join(stateDir, 'worktrees')) : null;
       if (!flags.commit && !ticket) return refuse('no-commit', { hint: 'pass --commit <sha>, or hand the claim to a builder first: self-loop dispatch --claim ' + claim.id });
@@ -2128,12 +1951,8 @@ export async function runCli(argv = process.argv.slice(2)) {
       if (!flags.commit && ticket && headSha === baseSha) {
         return refuse('empty-dispatch-diff', { worktree: ticket.wtDir, hint: `dispatched builder made zero file changes in ${ticket.wtDir}` });
       }
-      // A hand-made commit lands as one structured commit too; refused before any budget is spent.
       const shape = flags.commit && (flags['require-commit-shape'] || cfg.admit?.requireCommitShape) ? trainMod.validateCommitShape(repoDir, baseSha, headSha) : null;
       if (shape && !shape.ok) return refuse('commit-shape', { commitCount: shape.commitCount, hint: `${headSha.slice(0, 10)}: ${shape.reason}` });
-      // Lead guard. A commit that already sits on the orchestrator's own HEAD was written in the
-      // orchestrator's checkout. With one claim in flight that is a small solo task; with several
-      // it is the lead doing the builders' work in the shared tree, and it has to say so.
       const onLeadHead = headSha !== baseSha
         && spawnSync('git', ['merge-base', '--is-ancestor', headSha, 'HEAD'], { cwd: repoDir, env: cleanGitEnv() }).status === 0;
       if (onLeadHead && !flags.solo && coordinated(store, repoDir, stateDir)) {
@@ -2147,24 +1966,19 @@ export async function runCli(argv = process.argv.slice(2)) {
       if (flags.solo) requireIntent([{ ...claim, writeScope: [...claim.writeScope, ...diff.writes] }]);
       if (!front.verifiedHead) store.setVerifiedHead(baseSha, null);
       if (!front.candidateHead) store.setCandidateHead(baseSha, null);
-
       if (claim.state === 'OPEN') claim = store.transitionClaim(claim.id, 'ARMED');
       if (claim.state === 'ARMED') claim = store.transitionClaim(claim.id, 'RACING');
       if (ticket && !flags.commit) fs.writeFileSync(ticketFile(stateDir, claim.id), JSON.stringify({ ...ticket, harvested: true }));
-
       const verify = commitSha => probeMod.evaluateClaimProbes({
         store, repoDir, commitSha, claim, requireComplete: true, jobs: flags.jobs,
         allowOracleUpdate: Boolean(claim.allowOracleUpdate),
       });
-      // Boundaries first: they are certain, cost no probe run, and no green probe outweighs them.
       const fenced = intentMod.checkWriteFences(store, claim, diff.writes);
       if (fenced.length) {
         const summary = fenced.map(intentMod.describeFenceViolation).join('\n');
         const updated = store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', { lastFailureSummary: summary, lastWitnessPath: null });
         return refuse('fence-violation', { violations: fenced, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining, hint: summary });
       }
-      // A frozen contract surface is a boundary too. `mergeOnly`: the change's own range keeps every
-      // surface and only the merge onto a moved head drifts, which is a rebase and costs no budget.
       const refuseDrift = ({ violations = [], mergeOnly = false }) => {
         const summary = violations.map(describeContractDrift).join('\n') || 'Contract drift on the candidate head';
         const patch = { lastFailureSummary: summary, lastWitnessPath: null };
@@ -2174,14 +1988,10 @@ export async function runCli(argv = process.argv.slice(2)) {
           hint: `${summary}\n${mergeOnly ? `Rebuild on the current candidate head: self-loop dispatch --claim ${claim.id} --reset`
             : 'Keep the frozen exports, or register the provider claim with --allow-contract-update.'}` });
       };
-      // While the candidate head is still the builder's base, the integrated tree is its own head:
-      // this is the train's verdict, known before a probe runs. On a moved head the train judges the merge.
       if ((front.candidateHead ?? baseSha) === baseSha) {
         const { violations } = trainMod.checkContractSurfaces({ store, repoDir, claim, parentSha: baseSha, integratedSha: headSha, writes: diff.writes });
         if (violations.length) return refuseDrift({ violations });
       }
-      // A consolidation claim merges or removes tests. It changes no product file, and the probes
-      // that stand after it kill every mutant the probes standing before it killed.
       const refuseConsolidation = (dom) => {
         const missed = (dom.witnessResults ?? []).filter((w) => w.status === 'missed').map((w) => w.id);
         const summary = dom.modifiedSourceFiles?.length ? `Consolidation claim ${claim.id} is test-only, but the change edits ${dom.modifiedSourceFiles.join(', ')}`
@@ -2195,7 +2005,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         });
       };
       if (claim.consolidate) {
-        // Certain from the diff alone, so it is said before any probe or mutant runs.
         const modifiedSourceFiles = nonTestWrites(diff.writes);
         if (modifiedSourceFiles.length) return refuseConsolidation({ reason: 'source-modified-in-test-consolidation', modifiedSourceFiles });
       }
@@ -2207,7 +2016,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           { spendBudget: !free, cause: reason });
         return refuse(reason, { violations, hint, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining });
       };
-      // Keep the integrated verdict for reporting if the candidate moves under the builder.
       const observeGate = (repo, options) => (gate = evaluateEntropyGate(repo, options));
       observeGate(repoDir, { baseSha, headSha, claim, stateDir });
       if (!gate.ok) return refuseEntropy(gate);
@@ -2218,7 +2026,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         console.log(flags.json ? JSON.stringify(out, null, 2) : `ADMIT REFUSED (${updated.state}): probes failed on ${headSha.slice(0, 10)}`);
         return 1;
       }
-      // A ratchet holds against the tree it lands on: the value measured on the parent bounds the candidate.
       for (const probe of claim.requiredProbeIds.map((id) => store.getProbe(id)).filter((p) => p?.ratchet)) {
         const at = (commitSha, ratchetBound) => probeMod.evaluateProbe({ store, repoDir, commitSha, probe, ratchetBound, allowOracleUpdate: Boolean(claim.allowOracleUpdate) }).then((r) => r.receipt);
         const parent = await at(front.candidateHead ?? baseSha, null);
@@ -2226,11 +2033,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         const cand = await at(headSha, parent.ratchetValue);
         if (!cand.passed) return refuseEntropy({ reason: 'ratchet-regressed', detail: `${probe.id}: ${cand.ratchetValue ?? 'no value'} regressed past the parent's ${parent.ratchetValue} (${probe.ratchet.direction})` });
       }
-
-      // RED first, mechanically: probes that were all green before the change say nothing about it.
-      // Certain: the receipts for this commit ARE the receipts of its base (same evidence keys), so
-      // nothing any probe reads was changed. Uncertain: green before and after with different
-      // evidence (a new test added with its code, a refactor) is said, not refused.
       let greenBase = false;
       if (!gate.subtraction.active && !flags['allow-green-base'] && headSha !== baseSha) {
         const before = await verify(baseSha);
@@ -2258,10 +2060,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         if (!dom.ok) return refuseConsolidation(dom);
         consolidation = { dominated: true, totalMutants: dom.totalMutants, beforeKills: dom.beforeKills.length, afterKills: dom.afterKills.length, gainedKills: dom.gainedKills.length, zeroRentProbeIds: dom.zeroRentProbeIds };
       }
-
-      // Cross-change seams. A sibling admission that is not promoted yet may use an export this
-      // change alters, or alter one this change uses, with both claims green on their own probes.
-      // The sibling's probes are observed again on the tree that would become the candidate head.
       let brokenSeam = null;
       const seamChecked = [];
       const verifySeams = async (commitSha) => {
@@ -2271,7 +2069,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           if (sibling.claimId === claim.id || !other || !['MOOT', 'LANDED', 'PROVEN'].includes(other.state)) continue;
           let seams = null; // stays null when the commits cannot be compared: a seam is then not ruled out
           try {
-            // An admission carried over from an earlier train may predate the builder's base.
             const commonBase = sibling.baseCommit === baseSha ? baseSha : git(repoDir, ['merge-base', baseSha, sibling.baseCommit]).trim();
             ({ seams } = graphMod.detectCrossChangeSeams(repoDir, commonBase, headSha, sibling.headCommit));
           } catch { /* observe the sibling */ }
@@ -2288,14 +2085,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       const refuseSeam = () => {
         const { claimId, seams, outcome } = brokenSeam;
         const summary = `Seam regression: ${claimId} is ${outcome === 'FAIL' ? 'red' : 'unknown'} on the tree this change integrates into (${seams.slice(0, 3).map((seam) => `${seam.providerFile}:${seam.symbol} used by ${seam.consumerFile}`).join('; ') || 'the two changes could not be compared'})`;
-        // Like a merge conflict it is nobody's single fault: re-armed, no budget spent.
         const updated = store.transitionClaim(claim.id, 'ARMED', { lastFailureSummary: summary, lastWitnessPath: null }, { spendBudget: false, cause: 'rebase' });
         return refuse('seam-regression', { brokenSibling: claimId, seams, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining,
           hint: `${summary}\nKeep the export compatible with its consumer, or rebuild on the current candidate head: self-loop dispatch --claim ${claim.id} --reset` });
       };
-      // On an unmoved head the train verifies nothing more: the builder's head is the trial tree.
       if ((store.getFrontier().candidateHead ?? baseSha) === baseSha && !(await verifySeams(headSha))) return refuseSeam();
-
       const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
       const change = store.putChange({
         ...diff, // both commits, the diff hash, its line and export counts and the write set
@@ -2309,7 +2103,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       });
       store.recordTokenUsage({ claimId: claim.id, role: 'builder', vendor: change.vendor, model: change.model,
         tokens: measuredTokens, cacheHitTokens: flags['cache-tokens'] ? Number(flags['cache-tokens']) : 0 });
-
       let rebased;
       const adm = await admitChange(store, repoDir, change, async ({ commitSha }) => {
         rebased = await verify(commitSha);
@@ -2325,7 +2118,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         console.log(flags.json ? JSON.stringify({ ...adm, ...entropyFields(), state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining }, null, 2) : `ADMIT CONFLICT (${adm.reason}) -> ${updated.state}`);
         return 1;
       }
-
       if (store.getClaim(claim.id)?.state !== 'PROVEN') {
         store.transitionClaim(claim.id, 'PROVEN');
       }
@@ -2339,8 +2131,6 @@ export async function runCli(argv = process.argv.slice(2)) {
           changeId: change.id,
           evaluateProbeFn: probeMod.evaluateProbe,
         });
-      // A cluster is a hypothesis. Siblings this fix observed as deterministic FAIL leave the cluster;
-      // UNKNOWN/timed-out siblings stay deferred instead of being falsely refuted.
       const refutedIds = Array.isArray(sweep.refutedClaimIds)
         ? sweep.refutedClaimIds
         : (claim.rootCauseCluster
@@ -2352,7 +2142,6 @@ export async function runCli(argv = process.argv.slice(2)) {
         workPool.release(ticket);
         removeTicketFiles(stateDir, claim.id, ticket);
       }
-      // Never a veto, never silent: what this green does not show.
       const attention = [];
       const probes = claim.requiredProbeIds.map((id) => store.getProbe(id)).filter(Boolean);
       if (claim.risk >= 0.5 && !probes.some((p) => p.holdout) && !store.listChallenges(claim.id).some((c) => c.disposition === 'BLOCK')) {
@@ -2374,27 +2163,21 @@ export async function runCli(argv = process.argv.slice(2)) {
         ...entropyLines(), ...out.clusterRefuted.map((id) => `  NOT FIXED BY THIS CHANGE (left the cluster, dispatch it): ${id}`), ...attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
       return 0;
     }
-
     if (cmd === 'promote') return await promote(store, repoDir, flags, cfg, stateDir);
-
     if (cmd === 'gc') {
       const stats = typeof store.compact === 'function' ? store.compact() : { compacted: false };
       console.log(flags.json ? JSON.stringify(stats, null, 2) : `WARP GC: ${JSON.stringify(stats)}`);
       return 0;
     }
-
     if (cmd === 'debt') {
       const items = harvestShortcuts(repoDir);
       console.log(flags.json ? JSON.stringify({ count: items.length, items }, null, 2) : items.length === 0 ? 'SHORTCUT LEDGER: 0 deliberate shortcuts' : items.map((x) => `${x.file}:${x.line} [${x.kind}] ${x.note}`).join('\n'));
       return 0;
     }
-
     if (cmd === 'consolidate') {
       const minGreenPromotes = flags['min-promotes'] === undefined ? 5 : Number(flags['min-promotes']);
       if (!Number.isInteger(minGreenPromotes) || minGreenPromotes < 1) throw new Error(`Invalid --min-promotes: ${flags['min-promotes']} (expected a positive integer)`);
       const plan = planConsolidation({ ...cleanlinessInputs(store, repoDir), minGreenPromotes });
-      // The plan is read-only. `--apply` takes the one step that is safe to automate: a demoted
-      // probe still runs at `promote --full-sweep` and when its claim lands, and a red re-activates it.
       const out = flags.apply ? { ...plan, demotedProbeIds: store.demoteZeroRentProbes({ minGreenPromotes, dryRun: false }).demotedProbeIds } : plan;
       const target = (t) => (typeof t === 'string' ? t : t.symbol ? `${t.file}:${t.symbol}` : t.command ? `${t.file}: ${t.command}`
         : t.locations ? t.locations.map((at) => `${at.file}:${at.startLine}`).join(' = ') : `${t.file}:${t.line}`);
@@ -2406,7 +2189,6 @@ export async function runCli(argv = process.argv.slice(2)) {
       ].join('\n'));
       return 0;
     }
-
     if (cmd === 'run') {
       const expected = flags.target ? branchTip(repoDir, flags.target) : null;
       const workPool = createWorktreePool(repoDir, path.join(stateDir, 'worktrees'));
@@ -2424,13 +2206,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       console.log(JSON.stringify(report.snapshot, null, 2));
       return report.snapshot.publication?.syncDeferred ? 1 : 0;
     }
-
     if (cmd === 'metrics') {
       const quantities = fourQuantities(store, repoDir);
       console.log(flags.json ? JSON.stringify(quantities, null, 2) : renderFourQuantities(quantities));
       return 0;
     }
-
     const snap = store.statusSnapshot();
     const entropyDue = entropyDueFor(store, repoDir);
     if (flags.json) {
@@ -2469,7 +2249,6 @@ export async function runCli(argv = process.argv.slice(2)) {
     store.close();
   }
 }
-
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   runCli().then(async (code) => {
     process.exitCode = code;

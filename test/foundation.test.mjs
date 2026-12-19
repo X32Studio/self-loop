@@ -6,13 +6,14 @@ import path from 'node:path';
 import {
   KERNEL_MINT,
   computeEvidenceKey,
+  normalizeClaim,
   normalizeReceipt,
   normalizeChallenge,
 } from '../src/schema.mjs';
 import { openStore } from '../src/store.mjs';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 import { analyzeDomainArchitecture, checkLayerViolations, scanCommitGraph, scanModuleGraph } from '../src/graph.mjs';
-import { scanContextHygiene } from '../src/debt.mjs';
+import { evaluateEntropyGate, scanContextHygiene } from '../src/debt.mjs';
 
 test('repository fixture starts clean and keeps the baseline pinned across commits', t => {
   const { git, baseSha, commit } = createTempGitRepoFixture(t);
@@ -192,4 +193,16 @@ test('hygiene · dead paths, legacy scripts, dangling links and imports, contrad
   assert.deepEqual(scanContextHygiene(repoDir, { extraFiles: ['extra.txt'] }), report, 'deterministic');
   write('AGENTS.md', 'Builder worktree rule: builders commit in their worktree; follow this pack.\n');
   assert.equal(scanContextHygiene(repoDir).issues.some(i => /do not commit/.test(i.detail)), false, 'a builder override settles the commit rule');
+
+  // Standalone dogmatic <500 lines / 不超过 500 行 cap in AGENTS.md / CLAUDE.md conflicts with D-NO-500L even without SKILL.md.
+  const solo = createTempGitRepoFixture(t, { 'AGENTS.md': '单文件不超过 500 行。\n' });
+  const soloReport = scanContextHygiene(solo.repoDir);
+  assert.equal(soloReport.ok, false);
+  assert.deepEqual(soloReport.issues.map(i => [i.kind, i.file, i.line]), [['conflicting-rules', 'AGENTS.md', 1]]);
+
+  // D-NO-500L: normalizeClaim has no maxFileLines and evaluateEntropyGate never emits line-ratchet-exceeded.
+  assert.equal('maxFileLines' in normalizeClaim({ id: 'C-NO-CAP', maxFileLines: 5 }), false);
+  const noCapRepo = createTempGitRepoFixture(t, { 'src/a.mjs': 'export const a = 1;\n' });
+  const big = noCapRepo.commit('grow', { 'src/a.mjs': Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n' });
+  assert.equal(evaluateEntropyGate(noCapRepo.repoDir, { baseSha: noCapRepo.baseSha, headSha: big }).ok, true);
 });

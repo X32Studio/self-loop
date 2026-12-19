@@ -1,15 +1,16 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.7.1. Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.8. Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3.7.1 · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v3.8 · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.7.1 runtime has 14,663 LOC (14,653 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for 413 fast tests across 29 files and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
+Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.8 runtime has 14,889 LOC (14,879 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
 - **One small claim?** Do it yourself and say so: `self-loop admit --claim <ID> --commit HEAD --solo`. **Two or more claims in flight?** Every product edit comes from a builder in the worktree `self-loop dispatch` created. The kernel refuses anything else (`lead-solo-commit`) and `status` reports edits in your checkout (`LEAD GUARD`).
+- **Single-pack brief rule:** Builders read `.warp/dispatch/<claim>.builder.md` only. Never create ad-hoc `*brief*.md` or `shared-brief.md` shadow briefs; `self-loop check --context` flags them.
 - `self-loop pack` output is a prompt **for the builder it is handed to**. Reading it is not an instruction to you.
 - If you notice yourself about to edit a product file: stop and run `self-loop dispatch --claim <ID>`.
 
@@ -28,7 +29,7 @@ Use the **intent-negotiator** skill in the foreground Host Session. Advisory own
   - **Zero Prose Veto**: Nitpicking has no schema blocker field. Adversarial challenges (`self-loop challenge`) block **only** when backed by a reproducible red probe through a public entrypoint; prose opinions become non-blocking `NOTE`s.
   - **Monotonic Dispute Cap (`budget = 1`)**: Each claim gets at most 1 repair attempt; non-converging or conflicting changes isolate automatically to `QUARANTINE` while healthy siblings ship.
 - **Flexible Model Judgment (Never dogmatic)**:
-  - No `<500L` file-size gates, no `0-comment` blocks, no mandatory pre-coding `judge-frame` ceremony.
+  - No `<500L` file-size gates (judge structure by token mass, domain cohesion in `domains.json`, and behavioral completeness), no `0-comment` blocks, no mandatory pre-coding `judge-frame` ceremony.
   - Follow the **Ponytail 6-Rung Minimalism Ladder**: `1. YAGNI -> 2. Reuse existing repo -> 3. Runtime stdlib -> 4. Native OS/platform -> 5. Existing manifest deps -> 6. Smallest safe diff (never skip security/data-loss checks)`. Tag deliberate pragmatic trade-offs inline with `// shortcut: <why>` or `// lubricate: <why>` (`self-loop debt`).
 
 ## 2. Standard Combat Workflow (`self-loop` CLI)
@@ -119,7 +120,15 @@ A claim owes the probes of every decision it serves. For ordinary claims, if a c
 - Only the provider may change the surface: register that claim with `--allow-contract-update` (`"allowContractUpdate": true` in a wave). Its admission re-pins the contract, and consumers admitted after it are re-verified on the merged tree.
 - Outside a wave: `self-loop contract freeze --id C-WIRE --owns <f,..>`, `self-loop contract verify` (exit 1 on drift), `self-loop contract list`.
 
-**Probe lifecycle.** Set the probe `tier` (`active | demoted | soak`) via `--tier` on `self-loop fix` or `self-loop probe add`. New probes default to active. Omit `--tier` when re-registering a probe to keep its current tier. Routine promotion checks active standing probes. A full sweep includes demoted and soak probes.
+**Probe lifecycle, numeric ratchets & append-only oracles.**
+- Set the probe `tier` (`active | demoted | soak`) via `--tier` on `self-loop fix` or `self-loop probe add`. Routine promotion checks active standing probes; `--full-sweep` includes demoted and soak probes.
+- Use `--ratchet` (optional `--ratchet-target <n>`, `--ratchet-up`) for numeric probes whose last stdout line must not regress past the parent at `admit` or the promoted watermark at `promote`.
+- Bound probes (`PROVEN`/`LANDED`/`MOOT`) are append-only (`probe-immutable`): replace an oracle only with `self-loop probe add --id <NEW> --supersedes <OLD> --cmd "<cmd>" [--word <W>]`, which demotes `<OLD>`.
+- **Retire obsolete surfaces first:** `self-loop retire --id <R> --claims <prefix*> --probes <P,..> --files <glob,..> [--word <W>]` marks claims/probes retired and records owed file deletions; new unrelated claims are refused (`unexecuted-retirement`) until a `--subtract`/`--retire` claim deletes those files. Claim titles must describe behavior, never process labels (`procedural-title`).
+
+**Write-collision & concurrency guards.** `self-loop wave` refuses same-level claims with overlapping write cones (`wave-write-collision`, including direct callers of retired/subtracted modules) until serialized with `after` (or `--allow-overlap`). `self-loop dispatch` refuses overlapping active builder cones (`write-collision`) and caps parallel builders via `--max-concurrency` (`concurrency-cap`).
+
+**Domain architecture (`domains.json`).** Declare `domains` (`home`, `owns`, `entry`) and `adapters` in `domains.json` at repo root. Context packs inject `@DOMAINS`, the entropy gate flags `misplaced-file` / `split-tax` and `zombie-declaration`, and `self-loop check --strict` tracks domain deep imports.
 
 ### Step 3 · Run `Failure Matrix` First (Eliminate Work Before Spawning Builders!)
 ```bash
@@ -162,7 +171,8 @@ self-loop run --concurrency 6 --target dev
 - `self-loop watch --max-gap-ms <n> [--for-ms <n>] -- <cmd>` — Kernel-timed liveness: fails when the command's output goes silent longer than the bound.
 - `self-loop strength --claim <ID> [--max-mutants 12]` — Measure changed-cone JS/TS mutation kill rate and zero-rent probes.
 - `self-loop twin <record|replay|drift> --cassette <path> ...` — Record, replay, and drift-check process/HTTP boundary twins.
-- `self-loop check --strict --docs` checks the import layers, cycle ratchet and generated documentation.
+- `self-loop check --strict --docs --context` checks the import layers, `domains.json` boundaries, cycle ratchet, generated documentation and prompt/context hygiene (dead paths, legacy scripts, dangling links/imports, shadow `*brief*.md` files and conflicting rules).
+- `self-loop promote --require-review` enforces cross-vendor challenge coverage on pending changes and prints `TEST:SRC RATIO`.
 - `self-loop docs --sync` refreshes the generated blocks in `ARCHITECTURE.md`, `README.md` and `SKILL.md`. Verify with `self-loop docs --check`.
 
 ## 4. Four First-Principles Quantities (4Q)
@@ -207,6 +217,7 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register bug/feature claim + probe in one step
 - `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]` — Register or amend a behavioral claim
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
+- `self-loop retire --id <R> [--claims <id|prefix*,..>] [--probes <id,..>] [--files <glob,..>] [--word <W>] [--text "<t>"]` — Retire claims and probes, and owe the deletion of files: no new claim registers until a claim executes it
 - `self-loop intent [sense|probe|charter|seal|audit|add|show|reconcile|resolve] [--route X|R2|Y|FAST] [--charter <C>] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <input.json>] [--choice A|B|reject]` — Route requests, lint probes, present and seal charters, audit witnesses and resolve Owner decisions in NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
 - `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
@@ -225,7 +236,7 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
 - `self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]` — Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
-- `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--json]` — Architecture layer DAG, iterative SCC cycle ratchet & doc sync gate
+- `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--context] [--json]` — Architecture layer DAG, domain boundaries, iterative SCC cycle ratchet, doc sync & context hygiene gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks
 - `self-loop gc [--json]` — Trigger bounded frontier & byte-ring .warp compaction
 - `self-loop entropy [--base <sha>] [--commit <sha>] [--json]` — Measure token mass, clones and structural debt, or changes since a base

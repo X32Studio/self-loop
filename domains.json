@@ -1,0 +1,67 @@
+{
+  "domains": {
+    "foundation": {
+      "home": "src/foundation/",
+      "owns": [
+        "src/schema.mjs",
+        "src/store.mjs",
+        "src/negotiator.mjs"
+      ],
+      "entry": [
+        "src/schema.mjs",
+        "src/store.mjs",
+        "src/negotiator.mjs"
+      ]
+    },
+    "context": {
+      "home": "src/context/",
+      "owns": [
+        "src/graph.mjs",
+        "src/intent.mjs",
+        "src/pack.mjs",
+        "src/risk.mjs",
+        "src/debt.mjs"
+      ],
+      "entry": [
+        "src/graph.mjs",
+        "src/intent.mjs",
+        "src/pack.mjs",
+        "src/risk.mjs",
+        "src/debt.mjs"
+      ]
+    },
+    "oracle": {
+      "home": "src/oracle/",
+      "owns": [
+        "src/probe.mjs",
+        "src/twin.mjs",
+        "src/strength.mjs",
+        "src/cluster.mjs",
+        "src/audit.mjs"
+      ],
+      "entry": [
+        "src/probe.mjs",
+        "src/twin.mjs",
+        "src/strength.mjs",
+        "src/cluster.mjs",
+        "src/audit.mjs"
+      ]
+    },
+    "execution": {
+      "home": "src/execution/",
+      "owns": [
+        "src/train.mjs",
+        "src/runners.mjs",
+        "src/scheduler.mjs"
+      ],
+      "entry": [
+        "src/train.mjs",
+        "src/runners.mjs",
+        "src/scheduler.mjs"
+      ]
+    }
+  },
+  "adapters": [
+    "src/cli.mjs"
+  ]
+}
