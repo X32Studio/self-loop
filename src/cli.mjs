@@ -12,7 +12,7 @@ import { openStore } from './store.mjs';
 import { createWorktreePool, createAgentRunner, detectDefaultModelPool, inspectCommitDiff } from './runners.mjs';
 import { runUntilIdle } from './scheduler.mjs';
 import { compileAuditPack, evaluateEntropyDue, registerAuditFindings } from './audit.mjs';
-import { discoverTestFixtures, evaluateEntropyGate, harvestShortcuts, measureCleanliness, measureDelta, planConsolidation, scanEntropyDebt, scanTree } from './debt.mjs';
+import { discoverTestFixtures, evaluateEntropyGate, harvestShortcuts, measureCleanliness, measureDelta, planConsolidation, scanEntropyDebt, scanStructuralCleanliness, scanTree } from './debt.mjs';
 import * as probeMod from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
 import * as trainMod from './train.mjs';
@@ -39,25 +39,12 @@ function parseArgs(argv) {
   const positional = [];
   const flags = {};
   for (let i = 0; i < argv.length; i++) {
-    const a = argv[i];
-    if (a === '--') {
-      flags['--'] = argv.slice(i + 1);
-      break;
-    }
-    if (a.startsWith('--') && a.includes('=')) {
-      flags[a.slice(2, a.indexOf('='))] = a.slice(a.indexOf('=') + 1);
-    } else if (a.startsWith('--')) {
-      const key = a.slice(2);
-      const next = argv[i + 1];
-      if (!next || next.startsWith('--') || key === 'json' || key === 'dry-run') {
-        flags[key] = true;
-      } else {
-        flags[key] = next;
-        i++;
-      }
-    } else {
-      positional.push(a);
-    }
+    const [a, next] = [argv[i], argv[i + 1]];
+    if (a === '--') { flags['--'] = argv.slice(i + 1); break; }
+    if (!a.startsWith('--')) positional.push(a);
+    else if (a.includes('=')) flags[a.slice(2, a.indexOf('='))] = a.slice(a.indexOf('=') + 1);
+    else if (!next || next.startsWith('--') || a === '--json' || a === '--dry-run') flags[a.slice(2)] = true;
+    else { flags[a.slice(2)] = next; i++; }
   }
   return { positional, flags };
 }
@@ -70,6 +57,7 @@ const PROBE_FLAGS = {
   'shareable': 'One run may serve several claims', 'exclusive': 'Never run concurrently with another probe',
   'pin-sha <sha>': 'Commit the oracle files are restored from', 'pin-paths <f,..>': 'Oracle files restored before the probe runs',
   'tier <t>': 'active (owed at every promote; default, or the tier the probe already has) | demoted | soak (owed only at promote --full-sweep and when its claim lands)',
+  'ratchet': 'Numeric probe: its last stdout line may never rise above the parent / promoted watermark', 'ratchet-target <n>': 'Value the ratchet works toward', 'ratchet-up': 'The value may never fall instead',
 };
 const CLEANUP_FLAGS = {
   'subtract': 'Require a net token reduction outside tests, or in tests for a test-only cut',
@@ -80,6 +68,7 @@ const CLEANUP_FLAGS = {
   'mutate <f,..>': 'Product files to mutate for test consolidation',
   'allow-clone': 'Allow an intentional copy of a large code block',
   'consolidate': 'Test-only consolidation: admit refuses a product edit, and a mutant the standing probes killed that the consolidated ones no longer kill',
+  'test-budget <n>': 'Most test lines the change may add', 'retire-tests': 'The change retires tests: it may add none',
 };
 const CLAIM_FLAGS = {
   'charter <C>': 'Sealed charter covering this claim',
@@ -103,7 +92,11 @@ export const CLI_COMMANDS = [
   { cmd: 'claim', usage: 'self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>] [--consolidate] [--mutate <f,..>] [--allow-clone]', summary: 'Register or amend a behavioral claim',
     flags: { ...CLAIM_FLAGS, 'probes <P,..>': 'Required probe ids' } },
   { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]', summary: 'Register an executable probe',
-    flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache its receipts', ...PROBE_FLAGS } },
+    flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache its receipts', ...PROBE_FLAGS,
+      'supersedes <id>': 'Replace bound probe <id>: claims in flight and live decisions follow, the old one is demoted', 'word <W>': 'Owner word authorizing --supersedes (verified in an enforced repo)' } },
+  { cmd: 'retire', usage: 'self-loop retire --id <R> [--claims <id|prefix*,..>] [--probes <id,..>] [--files <glob,..>] [--word <W>] [--text "<t>"]', summary: 'Retire claims and probes, and owe the deletion of files: no new claim registers until a claim executes it',
+    flags: { 'id <R>': 'Retirement id', 'claims <id|prefix*,..>': 'Claims to retire', 'probes <id,..>': 'Probes to unbind and demote', 'files <glob,..>': 'Tracked files whose deletion is owed',
+      'word <W>': 'Owner word authorizing it (verified in an enforced repo)', 'text "<t>"': 'Why, in the owner\'s words' } },
   { cmd: 'intent', usage: 'self-loop intent [sense|probe|charter|seal|audit|add|show|reconcile|resolve] [--route X|R2|Y|FAST] [--charter <C>] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <input.json>] [--choice A|B|reject]',
     summary: 'Route requests, lint probes, present and seal charters, audit witnesses and resolve Owner decisions in NORTH_STAR.md',
     flags: { 'route <path>': 'Host advisory X | R2 | Y | FAST', 'claims <n|ids>': 'Planned count for sense or charter claim ids', 'risk <0..1>': 'Planned risk',
@@ -140,10 +133,12 @@ export const CLI_COMMANDS = [
   { cmd: 'admit', usage: 'self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]', summary: 'Atomic candidate admission via merge-first OCC + collateral sweep',
     flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Builder commit (default: the HEAD of the worktree `dispatch` created)', 'base <sha>': 'Commit the builder started from', 'tokens <n>': 'Measured tokens',
       'solo': 'The lead wrote this change itself in the orchestrator checkout (recorded as vendor=lead)', 'allow-green-base': 'Admit although every probe was already green on the base (behavior-preserving change)',
-      'change-id <id>': 'Change id', 'strategy <s>': 'direct | repair | arena_*', 'reads <f,..>': 'OCC read set', 'vendor <v>': 'Builder vendor', 'model <m>': 'Builder model', 'cache-tokens <n>': 'Cache-hit tokens', 'sweep': 'Sweep every open claim, not only the cluster', 'jobs <n>': 'Parallel probes' } },
+      'change-id <id>': 'Change id', 'strategy <s>': 'direct | repair | arena_*', 'reads <f,..>': 'OCC read set', 'vendor <v>': 'Builder vendor', 'model <m>': 'Builder model', 'cache-tokens <n>': 'Cache-hit tokens', 'sweep': 'Sweep every open claim, not only the cluster', 'jobs <n>': 'Parallel probes',
+      'require-commit-shape': 'With --commit: refuse unless it is one commit with a structured message (config admit.requireCommitShape)' } },
   { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]', summary: 'Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head',
     flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward',
-      'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'budget-decision <id>': 'Live owner directive authorizing this growth budget', 'full-sweep': 'Also certify demoted and soak probes' } },
+      'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'budget-decision <id>': 'Live owner directive authorizing this growth budget', 'full-sweep': 'Also certify demoted and soak probes',
+      'require-review': 'Refuse unless every pending change has a challenge from a vendor other than its builder (config review.requireCrossVendor)' } },
   { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)',
     flags: { 'remote <name|url>': 'Git remote name or URL (default: origin)', 'dry-run': 'Verify frontier & remote fast-forward eligibility without pushing' } },
   { cmd: 'hook', usage: 'self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]', summary: 'Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches',
@@ -242,21 +237,11 @@ export function syncGeneratedDocs(repoDir, { checkOnly = false, files = ['ARCHIT
 
 function ensureGitExclude(repoDir) {
   try {
-    const gitCommon = execFileSync('git', ['rev-parse', '--git-common-dir'], {
-      cwd: repoDir,
-      env: cleanGitEnv(),
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    const excludeFile = path.resolve(repoDir, gitCommon, 'info', 'exclude');
+    const excludeFile = path.resolve(repoDir, git(repoDir, ['rev-parse', '--git-common-dir']).trim(), 'info', 'exclude');
     fs.mkdirSync(path.dirname(excludeFile), { recursive: true });
     const cur = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
-    if (!cur.split('\n').some((l) => l.trim() === '.warp' || l.trim() === '.warp/')) {
-      fs.appendFileSync(excludeFile, (cur.endsWith('\n') || !cur ? '' : '\n') + '.warp/\n', 'utf8');
-    }
-  } catch {
-    // Non-git directory; ignore
-  }
+    if (!cur.split('\n').some((l) => ['.warp', '.warp/'].includes(l.trim()))) fs.appendFileSync(excludeFile, (cur.endsWith('\n') || !cur ? '' : '\n') + '.warp/\n', 'utf8');
+  } catch { /* not a git directory */ }
 }
 
 function gitSha(repoDir, ref = 'HEAD') {
@@ -264,12 +249,7 @@ function gitSha(repoDir, ref = 'HEAD') {
 }
 
 function updateGitRef(repoDir, refName, sha) {
-  if (!sha) return;
-  try {
-    execFileSync('git', ['update-ref', refName, sha], { cwd: repoDir, env: cleanGitEnv(), stdio: 'ignore' });
-  } catch {
-    // Ignore if repo has no git refs
-  }
+  if (sha) try { git(repoDir, ['update-ref', refName, sha]); } catch { /* a repository without refs */ }
 }
 
 function git(repoDir, args, extraEnv = {}) {
@@ -373,13 +353,42 @@ function cleanupFields(repoDir, flags, occam = false) {
   if ((occam || /^OCCAM[-_]/i.test(String(flags.id).trim())) && !subtract && !consolidate) {
     throw new Error('OCCAM claim ' + flags.id + ' requires --subtract, --retire <path[#sym],..> or --consolidate');
   }
-  const min = flags['min-tokens'];
+  const min = flags['min-tokens'], budget = flags['test-budget'];
   if (flags.bad === true || flags.bad === '') throw new Error('--bad requires a commit');
+  if (budget !== undefined && !(String(budget).trim() !== '' && Number.isSafeInteger(Number(budget)) && Number(budget) >= 0)) throw new Error('Expected a non-negative integer for --test-budget');
   return {
     subtract, consolidate, retire, mutate: paths(flags.mutate), allowClone: enabled(flags['allow-clone']),
     minTokens: min == null ? 1 : positiveInteger(min, 'min-tokens'),
     bad: flags.bad ? gitSha(repoDir, flags.bad) : null,
+    testBudget: budget === undefined ? null : Number(budget), retireTests: enabled(flags['retire-tests']),
   };
+}
+
+/** A refusal `runCli` reports as `{ ok: false, reason }` with exit 1; thrown inside a store tx it also rolls the tx back. */
+const refusal = (reason, hint, detail = {}) => Object.assign(new Error(hint), { refusal: { reason, ...detail } });
+const trackedFiles = (repoDir, ref) => git(repoDir, ['ls-tree', '-r', '--name-only', '-z', ref]).split('\0').filter(Boolean);
+const tipRef = (front) => front.candidateHead ?? front.verifiedHead ?? 'HEAD';
+
+/** Files a recorded retirement owes the deletion of that the candidate tree still has. */
+function pendingRetirementFiles(store, repoDir) {
+  const owed = new Set(store.listRetirements().flatMap((r) => r.files ?? []));
+  return owed.size ? trackedFiles(repoDir, tipRef(store.getFrontier())).filter((f) => owed.has(f)).sort() : [];
+}
+
+let retirementCarried = false; // a wave whose own claims execute the owed retirement registers as one unit
+/** Why a claim may not be registered: a procedural title, or an owed retirement it does not execute. */
+function registrationRefusal(claims, pendingFiles) {
+  for (const { id, title } of claims) {
+    const t = typeof title === 'string' ? title.trim() : '';
+    if (t && (t.toLowerCase() === String(id ?? '').trim().toLowerCase() || /^(?:v\d+[-_.:]|wave\s*\d+|track\s*\d+|s\d+[-_]t\d+)\b/i.test(t))) {
+      return refusal('procedural-title', `claim ${id}: "${t}" names the process, not the behavior; state what the change makes true`, { claimId: id });
+    }
+  }
+  const executes = (c) => (c.subtract || c.retireTests || c.retire?.length)
+    && pendingFiles.some((f) => [...(c.retire ?? []).map((r) => r.split('#')[0]), ...listFlag(c.scope), ...listFlag(c.writeScope)].some((t) => scopeCovers(t, f)));
+  if (!pendingFiles.length || retirementCarried || claims.some(executes)) return null;
+  return refusal('unexecuted-retirement', `retired file(s) still in the candidate tree: ${pendingFiles.slice(0, 5).join(', ')}. `
+    + 'Register a --subtract / --retire claim scoped to them first', { pendingFiles });
 }
 
 function msFlag(flags, name, fallback) {
@@ -397,6 +406,8 @@ function msFlag(flags, name, fallback) {
 const probeEnv = (flags, cfg) => ({
   timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs),
   gitRefs: flags['git-refs'] ? String(flags['git-refs']).split(',') : [],
+  ...(flags.ratchet || flags['ratchet-target'] !== undefined || flags['ratchet-up']
+    ? { ratchet: { direction: flags['ratchet-up'] ? 'up' : 'down', target: flags['ratchet-target'] !== undefined ? Number(flags['ratchet-target']) : null } } : {}),
 });
 
 // Leave omitted tiers to the store's atomic upsert.
@@ -940,6 +951,25 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     if (!change) throw new Error('Missing admitted change ' + row.changeId);
     return change;
   });
+  const refused = (reason, detail, line) => {
+    console.log(flags.json ? JSON.stringify({ advancedTo: null, refused: true, reason, ...detail }, null, 2) : `PROMOTION REFUSED (${reason}): ${line}`);
+    return 1;
+  };
+  // Cross-vendor review: each pending change was challenged on its own commit by a vendor other than its builder.
+  if (flags['require-review'] || cfg.review?.requireCrossVendor) {
+    const unreviewed = pendingChanges.filter((ch) => !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
+      && x.proberVendor && x.proberVendor !== (ch.builderVendor ?? ch.vendor))).map((ch) => ({ changeId: ch.id, claimId: ch.claimId }));
+    if (unreviewed.length) return refused('missing-independent-review', { unreviewed }, unreviewed.map((u) => u.claimId).join(', ') + ' lack a challenge from a vendor other than the builder');
+  }
+  // Standing ratchets: the tip may not regress past the promoted watermark (or, before one exists, the Verified Head).
+  const ratchets = [];
+  for (const probe of [...new Set(standing.flatMap((c) => c.requiredProbeIds))].map((id) => store.getProbe(id)).filter((p) => p?.ratchet)) {
+    const value = async (commitSha, ratchetBound) => (await probeMod.evaluateProbe({ store, repoDir, commitSha, probe, ratchetBound })).receipt;
+    const bound = store.getProbeWatermark(probe.id) ?? (verifiedHead ? (await value(verifiedHead, null)).ratchetValue : null);
+    const at = await value(tip, bound);
+    if (!at.passed && Number.isFinite(bound)) return refused('ratchet-regressed', { probeId: probe.id, bound, value: at.ratchetValue }, `${probe.id} ${at.ratchetValue ?? '?'} regressed past ${bound}`);
+    ratchets.push({ probe, value, tipVal: at.ratchetValue });
+  }
 
   // One session for the tip and every bisection prefix: evidence observed cold once in this
   // promotion answers each later trial whose probes read the same content.
@@ -1037,7 +1067,14 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     updateGitRef(repoDir, 'refs/warp/verified', result.advancedTo);
     updateGitRef(repoDir, 'refs/warp/candidate', store.getFrontier().candidateHead);
     if (flags.target) Object.assign(result, promoteBranchToSha(repoDir, flags.target, result.advancedTo, expected));
+    for (const r of ratchets) {
+      const v = result.advancedTo === tip ? r.tipVal : (await r.value(result.advancedTo, null)).ratchetValue;
+      if (Number.isFinite(v)) store.setProbeWatermark(r.probe.id, v);
+    }
   }
+  // The test:src line ratio is read from non-enumerable fields of the scan.
+  const scan = scanStructuralCleanliness(repoDir, { commitSha: result.advancedTo ?? tip, stateDir });
+  Object.assign(result, { testToSrcRatio: scan.testToSrcRatio, totalTestLines: scan.totalTestLines, totalSrcLines: scan.totalSrcLines });
   result.regressedDecisions = tipEval.failedClaimIds.filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
   result.attention = unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`);
   if (delta && result.advancedTo !== verifiedHead) {
@@ -1049,6 +1086,7 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   result.certificationStats = session.stats;
   const status = result.advancedTo ? 'PROMOTED ' + result.advancedTo : 'PROMOTION REFUSED';
   console.log(flags.json ? JSON.stringify(result, null, 2) : [status + (result.syncDeferred ? ' | target deferred: ' + result.reason : ''),
+    ...(scan.totalSrcLines ? ['  TEST:SRC RATIO: ' + scan.totalTestLines + ':' + scan.totalSrcLines + ' (' + scan.testToSrcRatio + 'x)'] : []),
     ...tipFailures.map(tipFailLine),
     ...result.regressedDecisions.map((id) => `  REGRESSED: decision ${id} was green on Verified Head and is red on the candidate`),
     ...result.attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
@@ -1664,6 +1702,7 @@ export async function runCli(argv = process.argv.slice(2)) {
           probeIds,
           denyWrites: flags['deny-writes'] ? String(flags['deny-writes']).split(',') : [],
           supersedes: flags.supersedes ? String(flags.supersedes).trim() : null,
+          trust: intentMod.detectTrustTier({ repoDir, stateDir, config: cfg }), explicitWord: Boolean(flags.word),
         });
         intentMod.syncNorthStarFile(store, stateDir);
         console.log(flags.json ? JSON.stringify(d, null, 2) : `Recorded Decision ${d.id}`);
@@ -1741,21 +1780,45 @@ export async function runCli(argv = process.argv.slice(2)) {
       return 0;
     }
 
+    // In an enforced repo an owner act (retire, supersede) quotes a MAC'd owner word, unless the host signs.
+    const ownerWord = (reason) => {
+      const trust = intentMod.detectTrustTier({ repoDir, stateDir, config: cfg });
+      const seen = !trust.enforced || trust.tier === 'host-signed' ? { ok: true }
+        : intentMod.verifyOwnerWordInLedger({ wordId: flags.word, keyPath: trust.keyPath, ledgerPath: trust.ledgerPath });
+      if (!seen.ok) throw refusal(reason, `owner word ${flags.word ?? '(none)'} is not in the owner ledger (${seen.reason})`);
+      return trust;
+    };
+    if (cmd === 'retire') {
+      const trust = ownerWord('unverified-retire-word');
+      const at = tipRef(store.getFrontier()), patterns = listFlag(flags.files);
+      const files = patterns.length ? trackedFiles(repoDir, at).filter((f) => patterns.some((pat) => scopeCovers(pat, f))).sort() : [];
+      const rec = store.retireClaimsAndProbes({ id: flags.id, wordId: flags.word ?? null, claimIds: listFlag(flags.claims), probeIds: listFlag(flags.probes),
+        files, sealed: Boolean(trust.enforced || flags.word) });
+      intentMod.syncNorthStarFile(store, stateDir);
+      const out = { ...rec, ...(typeof flags.text === 'string' ? { text: flags.text } : {}), unsealed: !trust.enforced };
+      console.log(flags.json ? JSON.stringify(out, null, 2) : `RETIRED ${rec.id}: ${rec.claimIds.length} claim(s), ${rec.probeIds.length} probe(s), ${files.length} file(s) owed${out.unsealed ? ' (unsealed)' : ''}`);
+      return 0;
+    }
     if (cmd === 'probe' && sub === 'add') {
-      const p = store.putProbe({
-        id: flags.id,
-        surface: flags.surface ?? 'cli',
-        command: flags.cmd,
-        twinCassette: flags.twin,
-        reads: flags.reads ? String(flags.reads).split(',') : [],
-        pure: flags.pure !== 'false' && flags.pure !== false,
-        shareable: Boolean(flags.shareable),
-        exclusive: Boolean(flags.exclusive),
-        holdout: Boolean(flags.holdout),
-        pinnedOracleSha: flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : null,
-        pinnedPaths: flags['pin-paths'] ? String(flags['pin-paths']).split(',') : [],
-        tier: probeTier(flags),
-        ...probeEnv(flags, cfg),
+      const next = { id: flags.id, surface: flags.surface ?? 'cli', command: flags.cmd, twinCassette: flags.twin, reads: flags.reads ? String(flags.reads).split(',') : [],
+        pure: flags.pure !== 'false' && flags.pure !== false, shareable: Boolean(flags.shareable), exclusive: Boolean(flags.exclusive), holdout: Boolean(flags.holdout),
+        pinnedOracleSha: flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : null, pinnedPaths: flags['pin-paths'] ? String(flags['pin-paths']).split(',') : [],
+        tier: probeTier(flags), ...probeEnv(flags, cfg) };
+      if (flags.supersedes) {
+        ownerWord('unverified-supersede-word');
+        const res = store.supersedeProbe({ oldId: String(flags.supersedes), newProbe: next, wordId: flags.word ?? null });
+        intentMod.syncNorthStarFile(store, stateDir);
+        console.log(flags.json ? JSON.stringify(res.newProbe, null, 2) : `Registered Probe ${res.newProbe.id} (supersedes ${flags.supersedes})`);
+        return 0;
+      }
+      // A bound probe is append-only; the store guards LANDED/MOOT, the CLI also PROVEN.
+      const oracle = (p) => JSON.stringify(['command', 'cwd', 'reads', 'pinnedOracleSha', 'pinnedPaths', 'ratchet', 'holdout', 'surface', 'twinCassette'].map((k) => p?.[k] ?? null));
+      const p = store.tx(() => {
+        const before = store.getProbe(next.id), stored = store.putProbe(next);
+        if (before && oracle(before) !== oracle(stored) && store.isProbeBound(next.id, { includeProven: true }).bound) {
+          throw refusal('probe-immutable', `probe ${next.id} is bound and cannot be rewritten in place; use --supersedes ${next.id} with a new --id`);
+        }
+        return stored;
       });
       console.log(flags.json ? JSON.stringify(p, null, 2) : `Registered Probe ${p.id}`);
       return 0;
@@ -1774,7 +1837,11 @@ export async function runCli(argv = process.argv.slice(2)) {
         after: listFlag(flags.after ?? flags['depends-on']), risk: flags.risk ? Number(flags.risk) : 0.2,
         allowOracleUpdate: Boolean(flags['allow-oracle-update']), allowContractUpdate: Boolean(flags['allow-contract-update']),
         contracts: claimContracts(store, flags), ...cleanupFields(repoDir, flags),
+        // Amending a REPAIR/QUARANTINE claim keeps its spent budget: an amendment never replenishes it.
+        ...(allowAmend && existing?.repairBudgetRemaining < 1 ? { repairBudgetRemaining: existing.repairBudgetRemaining } : {}),
       };
+      const refused = registrationRefusal([{ ...claim, title: flags.title }], pendingRetirementFiles(store, repoDir));
+      if (refused) throw refused;
       const probeId = flags['probe-id'] ?? 'P-' + id;
       const requiredProbeIds = fix ? [probeId] : listFlag(flags.probes);
       if (flags['holdout-probe']) requiredProbeIds.push(probeId + '-holdout');
@@ -1792,6 +1859,11 @@ export async function runCli(argv = process.argv.slice(2)) {
             pinnedPaths: flags['pin-paths'] ? listFlag(flags['pin-paths']) : (pin ? reads : []) });
           if (flags['holdout-probe']) store.putProbe({ ...common, id: probeId + '-holdout', command: flags['holdout-probe'], holdout: true });
         }
+        // A ratchet's bound is the owner's to loosen: an oracle update on one quotes an owner directive.
+        if (claim.allowOracleUpdate && requiredProbeIds.some((pid) => store.getProbe(pid)?.ratchet)
+          && !goalDecisionIds.some((d) => store.getDecision(d)?.tier === 'owner_directive')) {
+          throw refusal('unverified-oracle-update', `${id} may update the oracle of a ratchet probe only when --decisions cites an owner_directive card`);
+        }
         return store.putClaim({ ...claim, goalDecisionIds, requiredProbeIds }, { allowAmend });
       });
       console.log(flags.json ? JSON.stringify(fix ? { claim: c, requiredProbeIds } : c, null, 2)
@@ -1802,23 +1874,10 @@ export async function runCli(argv = process.argv.slice(2)) {
     if (cmd === 'matrix') {
       const baseSha = flags.base ? gitSha(repoDir, flags.base) : (store.getFrontier().candidateHead ?? gitSha(repoDir, 'HEAD'));
       const open = store.listClaims().filter((c) => ['OPEN', 'ARMED'].includes(c.state));
-      const res = await clusterMod.buildFailureMatrix({
-        store,
-        repoDir,
-        baseSha,
-        claims: open,
-        jobs: flags.jobs,
-        evaluateProbeFn: probeMod.evaluateProbe,
-      });
-      for (const c of open) {
-        const cur = store.getClaim(c.id);
-        if (cur && cur.state === 'OPEN') store.transitionClaim(c.id, 'ARMED');
-      }
-      console.log(
-        flags.json
-          ? JSON.stringify(res, null, 2)
-          : `Failure Matrix @ ${baseSha.slice(0, 10)}: ${res.alreadySatisfiedClaimIds.length} MOOT (already green), ${res.clusters.length} root-cause cluster(s) from ${open.length} ticket(s)`
-      );
+      const res = await clusterMod.buildFailureMatrix({ store, repoDir, baseSha, claims: open, jobs: flags.jobs, evaluateProbeFn: probeMod.evaluateProbe });
+      for (const c of open) if (store.getClaim(c.id)?.state === 'OPEN') store.transitionClaim(c.id, 'ARMED');
+      console.log(flags.json ? JSON.stringify(res, null, 2)
+        : `Failure Matrix @ ${baseSha.slice(0, 10)}: ${res.alreadySatisfiedClaimIds.length} MOOT (already green), ${res.clusters.length} root-cause cluster(s) from ${open.length} ticket(s)`);
       return 0;
     }
 
@@ -1875,6 +1934,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const rawClaims = plan.claims ?? plan.steps ?? [];
       const claims = rawClaims.map((c) => {
         const copy = { ...c };
+        if (String(c.title ?? '').trim() === String(c.id)) delete copy.title; // the default title, as if omitted
         for (const [key, value] of Object.entries(defaults)) {
           if (!Object.keys(c).some(k => kebab(k) === key)) copy[key] = value;
         }
@@ -1893,6 +1953,9 @@ export async function runCli(argv = process.argv.slice(2)) {
         ready.forEach((id) => left.delete(id));
         levels.push(ready);
       }
+      const wavePending = pendingRetirementFiles(store, repoDir);
+      const waveRefused = registrationRefusal(claims.map((c) => ({ ...c, ...cleanupFields(repoDir, parseArgs(argv(c)).flags), writeScope: c.writeScope ?? c['write-scope'] })), wavePending);
+      if (waveRefused) throw waveRefused;
       const intentGate = requireIntent(claims.map(c => ({ ...c, scope: listFlag(c.scope),
         writeScope: listFlag(c.writeScope ?? c['write-scope']), reads: listFlag(c.reads) })), plan);
       const decisions = [...(plan.decisions ?? [])];
@@ -1908,13 +1971,14 @@ export async function runCli(argv = process.argv.slice(2)) {
       if (plan.probe) fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ ...cfg, probe: { ...cfg.probe, ...plan.probe } }, null, 2) + '\n');
       const say = console.log;
       console.log = () => {};
+      retirementCarried = wavePending.length > 0;
       try {
         // Every entry is the flags of the command it stands for: a probe is `probe add`, a decision is `intent add`, a claim is `fix`.
         for (const p of plan.probes ?? []) if (await runCli(['probe', 'add', '--repo', repoDir, '--state', stateDir, ...argv(p)]) !== 0) throw new Error(`wave: probe ${p.id} was refused`);
         for (const d of decisions) if (await runCli(['intent', 'add', '--repo', repoDir, '--state', stateDir, ...argv(d)]) !== 0) throw new Error(`wave: decision ${d.id} was refused`);
         for (const c of plan.contracts ?? []) if (await runCli(['contract', 'freeze', '--repo', repoDir, '--state', stateDir, ...argv(c)]) !== 0) throw new Error(`wave: contract ${c.id} was refused`);
         for (const c of claims) if (await runCli(['fix', '--repo', repoDir, '--state', stateDir, ...argv({ ...c, charter: intentGate.charterId })]) !== 0) throw new Error(`wave: claim ${c.id} was refused`);
-      } finally { console.log = say; }
+      } finally { console.log = say; retirementCarried = false; }
       fs.mkdirSync(path.join(stateDir, 'dispatch'), { recursive: true });
       fs.writeFileSync(path.join(stateDir, 'dispatch', 'wave.json'), JSON.stringify({ wave: claims.map((c) => c.id), intentGate }));
       const next = (levels[0] ?? []).map((id) => `self-loop dispatch --claim ${id}`);
@@ -2060,11 +2124,14 @@ export async function runCli(argv = process.argv.slice(2)) {
         });
       }
       const headSha = flags.commit ? gitSha(repoDir, flags.commit)
-        : workPool.extractDiff({ wtDir: ticket.wtDir, baseSha: ticket.baseSha }, `warp(${claim.id}): ${ticket.role}`).headCommit;
+        : workPool.extractDiff({ wtDir: ticket.wtDir, baseSha: ticket.baseSha, claim }, { claim }).headCommit;
       const baseSha = flags.base ? gitSha(repoDir, flags.base) : (!flags.commit && ticket ? ticket.baseSha : gitSha(repoDir, `${headSha}^1`));
       if (!flags.commit && ticket && headSha === baseSha) {
         return refuse('empty-dispatch-diff', { worktree: ticket.wtDir, hint: `dispatched builder made zero file changes in ${ticket.wtDir}` });
       }
+      // A hand-made commit lands as one structured commit too; refused before any budget is spent.
+      const shape = flags.commit && (flags['require-commit-shape'] || cfg.admit?.requireCommitShape) ? trainMod.validateCommitShape(repoDir, baseSha, headSha) : null;
+      if (shape && !shape.ok) return refuse('commit-shape', { commitCount: shape.commitCount, hint: `${headSha.slice(0, 10)}: ${shape.reason}` });
       // Lead guard. A commit that already sits on the orchestrator's own HEAD was written in the
       // orchestrator's checkout. With one claim in flight that is a small solo task; with several
       // it is the lead doing the builders' work in the shared tree, and it has to say so.
@@ -2150,6 +2217,14 @@ export async function runCli(argv = process.argv.slice(2)) {
         const out = { ...entropyFields(), admitted: false, outcome: ev.verdict ?? ev.outcome, state: updated.state, overfitDetected: ev.overfitDetected, repairBudgetRemaining: updated.repairBudgetRemaining };
         console.log(flags.json ? JSON.stringify(out, null, 2) : `ADMIT REFUSED (${updated.state}): probes failed on ${headSha.slice(0, 10)}`);
         return 1;
+      }
+      // A ratchet holds against the tree it lands on: the value measured on the parent bounds the candidate.
+      for (const probe of claim.requiredProbeIds.map((id) => store.getProbe(id)).filter((p) => p?.ratchet)) {
+        const at = (commitSha, ratchetBound) => probeMod.evaluateProbe({ store, repoDir, commitSha, probe, ratchetBound, allowOracleUpdate: Boolean(claim.allowOracleUpdate) }).then((r) => r.receipt);
+        const parent = await at(front.candidateHead ?? baseSha, null);
+        if (!Number.isFinite(parent.ratchetValue)) continue;
+        const cand = await at(headSha, parent.ratchetValue);
+        if (!cand.passed) return refuseEntropy({ reason: 'ratchet-regressed', detail: `${probe.id}: ${cand.ratchetValue ?? 'no value'} regressed past the parent's ${parent.ratchetValue} (${probe.ratchet.direction})` });
       }
 
       // RED first, mechanically: probes that were all green before the change say nothing about it.
@@ -2393,6 +2468,12 @@ export async function runCli(argv = process.argv.slice(2)) {
     }
     return 0;
   } catch (error) {
+    const refused = error.refusal ?? (error.message.startsWith('probe-immutable:') ? { reason: 'probe-immutable' } : null);
+    if (refused) {
+      if (flags.json) console.log(JSON.stringify({ ok: false, error: refused.reason, ...refused, hint: error.message }, null, 2));
+      else console.error(`REFUSED (${refused.reason}): ${error.message}`);
+      return 1;
+    }
     if (!error.intentGate) throw error;
     console.log(flags.json ? JSON.stringify({ ok: false, reason: 'intent-gate', intentGate: error.intentGate }) : 'INTENT GATE REFUSED: ' + error.message);
     return 1;

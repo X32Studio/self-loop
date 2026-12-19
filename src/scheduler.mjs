@@ -479,7 +479,7 @@ export async function runKernelTick({
             durationMs: runRes.durationMs,
             attemptId,
           });
-          const diff = workPool.extractDiff(wt, `warp(${claim.id}): ${strategy}`);
+          const diff = workPool.extractDiff({ ...wt, claim }, { claim });
           if (!diff.changed) {
             // An agent that died without touching anything is an outage, not an answer.
             if (Number.isInteger(runRes.exitCode) && runRes.exitCode !== 0) throw new Error(`Agent exited ${runRes.exitCode} without a diff`);
