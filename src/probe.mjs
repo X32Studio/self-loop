@@ -1054,7 +1054,7 @@ export async function evaluateProbe(options) {
 
 async function observeProbe({
   store, repoDir, commitSha, probe, computeClosureHashFn, env = {}, forceRun = false,
-  allowOracleUpdate = false, writeGreenWitness = false, freshSetup = false, setupTrial = null,
+  allowOracleUpdate = false, writeGreenWitness = false, freshSetup = false, setupTrial = null, ratchetBound = undefined,
 }, batch = null, session = null) {
   if (!store) throw new TypeError('evaluateProbe requires a store');
   const p = normalizeProbe(probe);
@@ -1114,9 +1114,13 @@ async function observeProbe({
       env = { ...env, WARP_TWIN_CASSETTE: cassette };
       envHash = sha256({ env, cassetteHash: sha256(await fs.promises.readFile(cassette)) });
     }
+    // A ratchet verdict depends on the bound it was held to, so the bound is part of the evidence.
+    const bound = !p.ratchet ? null : ratchetBound !== undefined ? ratchetBound
+      : (typeof store.getProbeWatermark === 'function' ? store.getProbeWatermark(p.id) : null);
     const evidenceKey = computeEvidenceKey({
       probeId: p.id, command: p.command, inputClosureHash, envHash,
       cwd: p.cwd, timeoutMs: p.timeoutMs, dependencyDigest: deps.digest,
+      ratchet: p.ratchet && { ...p.ratchet, bound: Number.isFinite(bound) ? bound : null },
     });
     // The store is the authority on quarantine: a stale probe object must not revive a flaky cache.
     const knownFlaky = p.flaky || store.getProbe(p.id)?.flaky === true;
@@ -1173,7 +1177,23 @@ async function observeProbe({
         timeoutMs: p.timeoutMs,
         env: { ...env, GIT_CEILING_DIRECTORIES: root },
       }));
-      const verdict = run.timedOut || run.spawnError ? 'UNKNOWN' : run.exitCode === 0 ? 'PASS' : 'FAIL';
+      let verdict = run.timedOut || run.spawnError ? 'UNKNOWN' : run.exitCode === 0 ? 'PASS' : 'FAIL';
+      let ratchetValue = null;
+      let ratchetWhy = '';
+      if (p.ratchet && verdict === 'PASS' && !setupFailed) {
+        const line = run.stdout.split('\n').map(l => l.trim()).filter(Boolean).at(-1);
+        const val = line === undefined ? NaN : Number(line);
+        if (!Number.isFinite(val)) {
+          verdict = 'FAIL';
+          ratchetWhy = `ratchet: last stdout line ${JSON.stringify(line ?? '')} is not a number`;
+        } else {
+          ratchetValue = val;
+          if (Number.isFinite(bound) && !(p.ratchet.direction === 'up' ? val >= bound : val <= bound)) {
+            verdict = 'FAIL';
+            ratchetWhy = `ratchet: ${val} moved ${p.ratchet.direction === 'up' ? 'below' : 'above'} the bound ${bound}`;
+          }
+        }
+      }
       const passed = verdict === 'PASS';
       let flakyQuarantined = false;
       const before = store.getCachedReceipt(evidenceKey);
@@ -1209,8 +1229,10 @@ async function observeProbe({
         stdoutDigest: run.stdoutDigest,
         stdoutPreview: preview(stdout),
         stderrPreview: preview(stderr),
-        diagnostic: passed ? '' : scrub(run.diagnostic ?? ''),
+        diagnostic: passed ? '' : ratchetWhy || scrub(run.diagnostic ?? ''),
         timedOut: run.timedOut,
+        ...(ratchetWhy ? { passed: false } : {}),
+        ratchetValue,
         setupFailed: Boolean(setupFailed),
         verdict,
         inputClosureHash,
@@ -1583,5 +1605,8 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
   }
   if (!registered) store.putProbe(probe);
   store.putChallenge(norm, 'BLOCK');
+  // A blocking probe binds the claim: it stays required until the claim is green on it.
+  const claim = typeof store.getClaim === 'function' ? store.getClaim(norm.claimId) : null;
+  if (claim && !claim.requiredProbeIds.includes(probe.id)) store.putClaim({ ...claim, requiredProbeIds: [...claim.requiredProbeIds, probe.id] });
   return verdict;
 }

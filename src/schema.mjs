@@ -138,6 +138,31 @@ export function collectCommitChangedPaths(repoDir, fromSha, toSha) {
   return [...new Set(out.split('\0').filter(Boolean))].sort();
 }
 
+/** The one commit a candidate lands as: what the claim is, then what it changed, deleted and retired. */
+export function formatClaimCommitMessage({ claim, writes = [], deleted = [], testAdded = 0, testDeleted = 0, srcAdded = 0, srcDeleted = 0 } = {}) {
+  const id = claim?.id ?? 'change';
+  const title = claim?.title?.replace(/\s+/g, ' ').trim() || ('claim ' + id);
+  return `${title} [${id}]\n\n`
+    + `Changed: ${writes.length} file(s) (${writes.slice(0, 6).join(', ')})\n`
+    + `Deleted: ${deleted.join(', ') || 'none'}\n`
+    + `Retired: ${(claim?.retire ?? []).join(', ') || 'none'}\n`
+    + `Tests: +${testAdded}/-${testDeleted} lines | Src: +${srcAdded}/-${srcDeleted} lines`;
+}
+
+/** A landed candidate is exactly one commit with a structured, non-procedural message. */
+export function validateCommitShape(repoDir, baseCommit, headCommit) {
+  if ([baseCommit, headCommit].some((ref) => !ref || String(ref).startsWith('-'))) throw new RangeError('validateCommitShape requires two commits');
+  const git = args => execFileSync('git', args, { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
+  const commitCount = Number(git(['rev-list', '--count', `${baseCommit}..${headCommit}`]));
+  const message = git(['log', '-1', '--format=%B', headCommit]);
+  const subject = message.split('\n')[0];
+  const body = message.slice(subject.length);
+  const reason = commitCount !== 1 ? `expected 1 commit, found ${commitCount}`
+    : /^(?:warp\(|wip\b)/i.test(subject) ? `procedural subject: ${subject}`
+      : !(body.includes('Changed:') && body.includes('Deleted:')) ? 'message body lacks Changed:/Deleted: lines' : null;
+  return { ok: !reason, reason, commitCount, message };
+}
+
 export function normalizeScopePath(raw) {
   const s = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
   if (!s || s === '.' || s === '*' || s === '**' || s === '**/*') return '*';
@@ -209,12 +234,13 @@ export function sha256(input) {
 }
 
 export function computeEvidenceKey({
-  probeId, command, inputClosureHash, envHash = 'default', cwd = '.', timeoutMs = 30_000, dependencyDigest = 'none',
+  probeId, command, inputClosureHash, envHash = 'default', cwd = '.', timeoutMs = 30_000, dependencyDigest = 'none', ratchet = null,
 }) {
   assertNonEmpty(probeId, 'probeId');
   assertNonEmpty(command, 'command');
   assertNonEmpty(inputClosureHash, 'inputClosureHash');
-  return sha256({ v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash, cwd, timeoutMs, dependencyDigest });
+  return sha256({ v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash, cwd, timeoutMs, dependencyDigest,
+    ...(ratchet ? { ratchet } : {}) });
 }
 
 function assertNonEmpty(val, name) {
@@ -222,6 +248,21 @@ function assertNonEmpty(val, name) {
     throw new TypeError(`Invalid ${name}: expected non-empty string`);
   }
   return val.trim();
+}
+
+const finiteOrNull = (v) => {
+  const n = typeof v === 'string' && v.trim() ? Number(v) : v;
+  return typeof n === 'number' && Number.isFinite(n) ? n : null;
+};
+
+// A ratchet probe prints a number as its last stdout line; it may never move past the bound in `direction`.
+function normalizeRatchet(raw) {
+  if (!raw) return null;
+  if (raw === true) return { direction: 'down', target: null };
+  if (typeof raw !== 'object') throw new TypeError('probe.ratchet must be true or an object');
+  const direction = raw.direction ?? 'down';
+  if (direction !== 'down' && direction !== 'up') throw new RangeError(`Unsupported probe.ratchet.direction: ${direction}`);
+  return { direction, target: finiteOrNull(raw.target) };
 }
 
 function cleanArray(arr) {
@@ -306,6 +347,8 @@ export function normalizeProbe(input) {
     twinCassette: input.twinCassette ? String(input.twinCassette).trim() : null,
     pinnedOracleSha: input.pinnedOracleSha ? String(input.pinnedOracleSha).trim() : null,
     pinnedPaths: cleanArray(input.pinnedPaths),
+    ratchet: normalizeRatchet(input.ratchet),
+    supersedes: input.supersedes ? String(input.supersedes).trim() : null,
   };
 }
 
@@ -363,6 +406,9 @@ export function normalizeClaim(input) {
     minTokens: Number.isFinite(Number(input.minTokens)) && Number(input.minTokens) > 0 ? Math.floor(Number(input.minTokens)) : 1,
     mutate: cleanArray(input.mutate),
     allowClone: Boolean(input.allowClone),
+    testBudget: finiteOrNull(input.testBudget),
+    maxFileLines: finiteOrNull(input.maxFileLines),
+    retireTests: input.retireTests === true,
     risk,
     declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
     lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,
@@ -455,6 +501,7 @@ export function normalizeReceipt(input, mintToken) {
     envHash: input.envHash ? String(input.envHash).trim() : 'default',
     witnessPath: input.witnessPath ? String(input.witnessPath).trim() : null,
     dependencyDigest: input.dependencyDigest ? String(input.dependencyDigest).trim() : 'none',
+    ratchetValue: finiteOrNull(input.ratchetValue),
     observedAt: input.observedAt ?? new Date().toISOString(),
   };
 }

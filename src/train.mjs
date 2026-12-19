@@ -6,6 +6,7 @@ import { isCleanupClaim } from './cluster.mjs';
 import { lex, readCommitBlobs, extractCommitContractSurface } from './graph.mjs';
 import { checkWriteFences } from './intent.mjs';
 import { evaluateProbe, certifyStanding, detectLockfileEpochFloor, probeProfile } from './probe.mjs';
+export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
 
 const { cleanGitEnv, collectCommitChangedPaths, normalizeScopePath, scopesIntersect, sha256 } = schemaMod;
 
@@ -23,15 +24,15 @@ export function checkOccCompatibility({ trunkChanges, candidateChange }) {
 }
 
 const KERNEL_IDENTITY = {
-  GIT_AUTHOR_NAME: 'Warp Kernel',
-  GIT_AUTHOR_EMAIL: 'warp@local',
-  GIT_COMMITTER_NAME: 'Warp Kernel',
-  GIT_COMMITTER_EMAIL: 'warp@local',
+  GIT_AUTHOR_NAME: 'Self-Loop Kernel',
+  GIT_AUTHOR_EMAIL: 'self-loop@local',
+  GIT_COMMITTER_NAME: 'Self-Loop Kernel',
+  GIT_COMMITTER_EMAIL: 'self-loop@local',
 };
 
 function git(repoDir, args, extraEnv = {}) {
   const env = cleanGitEnv({ ...KERNEL_IDENTITY, ...extraEnv });
-  return execFileSync('git', ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', ...args],
+  return execFileSync('git', ['-c', 'user.name=Self-Loop Kernel', '-c', 'user.email=self-loop@local', ...args],
     { cwd: repoDir, env, encoding: 'utf8', stdio: 'pipe', maxBuffer: 64 << 20 }).trim();
 }
 
@@ -184,27 +185,7 @@ function lexicalDelta(changes) {
   return delta;
 }
 
-function standaloneGate(repoDir, { baseSha, headSha, claim }) {
-  const changes = changedBlobs(repoDir, baseSha, headSha);
-  const delta = lexicalDelta(changes);
-  const violation = (reason, detail) => ({ ok: false, reason, violations: [{ code: reason, detail }] });
-  const large = changes.filter(row => row.after.length >= 400);
-  if (large.length && !claim?.allowClone) {
-    const tree = git(repoDir, ['ls-tree', '-rz', headSha]).split('\0');
-    for (const { file, b } of large) {
-      if (tree.some(row => row.startsWith('100') && row.includes(' blob ' + b + '\t') && !row.endsWith('\t' + file))) {
-        return violation('clone-added', 'Duplicate code blob added in ' + file);
-      }
-    }
-  }
-  if (claim?.subtract && delta.netSrcTokens > -Math.max(1, claim.minTokens ?? 1)) {
-    return violation('subtraction-violated', 'Expected a non-test token reduction, observed delta ' + delta.netSrcTokens);
-  }
-  const leak = retiredLeak(changes, targets(claim), true);
-  return leak ? violation('subtraction-violated', 'Retirement not proven: ' + leak) : { ok: true, delta };
-}
-
-const defaultGate = debtMod.evaluateEntropyGate ?? standaloneGate;
+const defaultGate = debtMod.evaluateEntropyGate;
 async function probeVerdict(store, repoDir, probe, commitSha) {
   // A narrow declared read set cannot establish a historical counterexample.
   const { receipt, flakyQuarantined } = await evaluateProbe({ store, repoDir, commitSha, probe: { ...probe, reads: [] } });

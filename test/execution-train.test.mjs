@@ -10,6 +10,9 @@ import {
 } from '../src/graph.mjs';
 import { buildFailureMatrix, sweepCollateralFixes } from '../src/cluster.mjs';
 import { checkOccCompatibility, admitToCandidateTrain, advanceVerifiedTrain, ddminFaults } from '../src/train.mjs';
+import { normalizeProbe, computeEvidenceKey } from '../src/schema.mjs';
+import { evaluateProbe, adjudicateChallenge } from '../src/probe.mjs';
+import { createWorktreePool, formatClaimCommitMessage, validateCommitShape } from '../src/runners.mjs';
 
 function fixture(t, files = { shared: 'base' }) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-train-'));
@@ -315,4 +318,109 @@ test('a probe added during evaluation prevents stale MOOT and PROVEN transitions
   assert.equal(result.canceledCount, 0);
   assert.equal(store.statusSnapshot().duplicateWorkSavedCount, 0);
   assert.equal(store.getClaim(claim.id).state, 'OPEN');
+});
+
+test('a ratchet probe is held to its bound by the number its last stdout line prints', async t => {
+  const { store, repoDir, git } = fixture(t, { 'count.txt': 'lines\n5\n\n', 'word.txt': 'many\n' });
+  const head = git('rev-parse', 'HEAD');
+  assert.deepEqual(normalizeProbe({ id: 'P', command: 'x', ratchet: true }).ratchet, { direction: 'down', target: null });
+  assert.equal(normalizeProbe({ id: 'P', command: 'x' }).ratchet, null);
+  const keyOf = ratchet => computeEvidenceKey({ probeId: 'P', command: 'x', inputClosureHash: 'h', ratchet });
+  assert.notEqual(keyOf({ direction: 'down', target: null }), keyOf(null));
+  const run = (probe, extra = {}) => evaluateProbe({ store, repoDir, commitSha: head, probe: { id: 'P-COUNT', command: 'cat count.txt', ...probe }, ...extra })
+    .then(r => r.receipt);
+  const within = await run({ ratchet: true }, { ratchetBound: 7 });
+  assert.deepEqual([within.verdict, within.passed, within.ratchetValue], ['PASS', true, 5]);
+  const above = await run({ ratchet: true }, { ratchetBound: 4 });
+  assert.deepEqual([above.verdict, above.passed, above.ratchetValue], ['FAIL', false, 5]);
+  const up = await run({ ratchet: { direction: 'up' } }, { ratchetBound: 6 });
+  assert.deepEqual([up.verdict, up.ratchetValue], ['FAIL', 5]);
+  const unbounded = await run({ ratchet: true }, { ratchetBound: null });
+  assert.deepEqual([unbounded.verdict, unbounded.ratchetValue], ['PASS', 5]);
+  const words = await run({ id: 'P-WORD', command: 'cat word.txt', ratchet: true });
+  assert.deepEqual([words.verdict, words.passed, words.ratchetValue], ['FAIL', false, null]);
+  // Without an explicit bound the store's watermark holds the probe.
+  const watermarked = { ...store, getProbeWatermark: id => (id === 'P-COUNT' ? 3 : null) };
+  const held = await evaluateProbe({ store: watermarked, repoDir, commitSha: head, probe: { id: 'P-COUNT', command: 'cat count.txt', ratchet: true } });
+  assert.deepEqual([held.receipt.verdict, held.receipt.ratchetValue], ['FAIL', 5]);
+  const plain = await run({ id: 'P-PLAIN', command: 'cat word.txt' });
+  assert.deepEqual([plain.verdict, plain.ratchetValue], ['PASS', null]);
+});
+
+test('a challenge that BLOCKs binds its probe to the claim it blocked', async t => {
+  const { store, repoDir, baseSha } = fixture(t);
+  store.putClaim({ id: 'C-BIND', requiredProbeIds: [] });
+  const verdict = await adjudicateChallenge({
+    store, repoDir, candidateSha: baseSha,
+    challenge: { id: 'ch-1', claimId: 'C-BIND', probe: { id: 'P-RED', command: 'test -f missing.txt' } },
+  });
+  assert.equal(verdict.disposition, 'BLOCK');
+  assert.deepEqual(store.getClaim('C-BIND').requiredProbeIds, [verdict.probeId]);
+  const note = await adjudicateChallenge({
+    store, repoDir, candidateSha: baseSha,
+    challenge: { id: 'ch-2', claimId: 'C-BIND', probe: { id: 'P-GREEN', command: 'test -f shared' } },
+  });
+  assert.equal(note.disposition, 'NOTE');
+  assert.deepEqual(store.getClaim('C-BIND').requiredProbeIds, ['P-RED']);
+});
+
+test('a structured commit message names the claim and what it changed, deleted and retired', t => {
+  const { repoDir, git, baseSha } = fixture(t);
+  const claim = { id: 'C-1', title: '  Drop the\nlegacy  path ', retire: ['old.mjs'] };
+  const message = formatClaimCommitMessage({ claim, writes: ['a', 'b'], deleted: ['old.mjs'], testAdded: 3, srcAdded: 1, srcDeleted: 9 });
+  assert.equal(message, 'Drop the legacy path [C-1]\n\nChanged: 2 file(s) (a, b)\nDeleted: old.mjs\nRetired: old.mjs\n'
+    + 'Tests: +3/-0 lines | Src: +1/-9 lines');
+  assert.equal(formatClaimCommitMessage({ claim: { id: 'X' }, writes: ['1', '2', '3', '4', '5', '6', '7'] }).split('\n')[2],
+    'Changed: 7 file(s) (1, 2, 3, 4, 5, 6)');
+  assert.match(formatClaimCommitMessage({ claim: null }), /^claim change \[change\]\n\nChanged: 0 file\(s\) \(\)\nDeleted: none\nRetired: none/);
+  fs.writeFileSync(path.join(repoDir, 'f'), '1');
+  git('add', '.');
+  git('commit', '-qm', 'wip: halfway');
+  const wip = validateCommitShape(repoDir, baseSha, 'HEAD');
+  assert.deepEqual([wip.ok, wip.commitCount], [false, 1]);
+  assert.match(wip.reason, /procedural/);
+  fs.writeFileSync(path.join(repoDir, 'f'), '2');
+  git('add', '.');
+  git('commit', '-qm', message);
+  assert.deepEqual([validateCommitShape(repoDir, baseSha, 'HEAD').ok, validateCommitShape(repoDir, baseSha, 'HEAD').commitCount], [false, 2]);
+  assert.equal(validateCommitShape(repoDir, 'HEAD~1', 'HEAD').ok, true);
+  git('commit', '-q', '--allow-empty', '-m', 'Tidy up [C-2]\n\nno details');
+  assert.match(validateCommitShape(repoDir, 'HEAD~1', 'HEAD').reason, /Changed:\/Deleted:/);
+});
+
+test('extractDiff squashes a builder wip commit and dirty edits into one kernel commit', t => {
+  const { repoDir, git } = fixture(t, { 'src/keep.mjs': 'a\n', 'src/old.mjs': 'x\ny\n', 'test/t.test.mjs': 'one\n' });
+  const base = git('rev-parse', 'HEAD');
+  const pool = createWorktreePool(repoDir, path.join(repoDir, '..', 'wt'));
+  const wt = pool.acquire('slot', base);
+  t.after(() => pool.release(wt));
+  const wtGit = (...args) => execFileSync('git', args, { cwd: wt.wtDir, encoding: 'utf8', stdio: 'pipe' }).trim();
+  fs.writeFileSync(path.join(wt.wtDir, 'src/keep.mjs'), 'a\nb\n');
+  fs.rmSync(path.join(wt.wtDir, 'src/old.mjs'));
+  wtGit('add', '-A');
+  wtGit('-c', 'user.name=Builder', '-c', 'user.email=b@x', 'commit', '-qm', 'wip');
+  fs.writeFileSync(path.join(wt.wtDir, 'test/t.test.mjs'), 'two\nthree\n');
+  const diff = pool.extractDiff(wt, { claim: { id: 'C-SQ', title: 'Squash builder commits', retire: ['src/old.mjs'] } });
+  assert.equal(diff.changed, true);
+  assert.deepEqual(diff.writes, ['src/keep.mjs', 'src/old.mjs', 'test/t.test.mjs']);
+  assert.equal(wtGit('rev-list', '--count', `${base}..${diff.headCommit}`), '1');
+  assert.equal(wtGit('log', '-1', '--format=%an <%ae>', diff.headCommit), 'Self-Loop Kernel <self-loop@local>');
+  assert.equal(wtGit('log', '-1', '--format=%B', diff.headCommit), 'Squash builder commits [C-SQ]\n\n'
+    + 'Changed: 3 file(s) (src/keep.mjs, src/old.mjs, test/t.test.mjs)\nDeleted: src/old.mjs\nRetired: src/old.mjs\n'
+    + 'Tests: +2/-1 lines | Src: +1/-2 lines');
+  assert.equal(validateCommitShape(wt.wtDir, base, diff.headCommit).ok, true);
+  // A procedural label still yields a structured commit; a reverted builder commit is no change at all.
+  const again = pool.acquire('slot2', base);
+  t.after(() => pool.release(again));
+  fs.writeFileSync(path.join(again.wtDir, 'src/keep.mjs'), 'z\n');
+  const labelled = pool.extractDiff(again, 'warp(C-LBL): direct');
+  assert.equal(validateCommitShape(again.wtDir, base, labelled.headCommit).ok, true);
+  assert.match(execFileSync('git', ['log', '-1', '--format=%s', labelled.headCommit], { cwd: again.wtDir, encoding: 'utf8' }), /\[C-LBL\]/);
+  const reverted = pool.acquire('slot3', base);
+  t.after(() => pool.release(reverted));
+  const revGit = (...args) => execFileSync('git', ['-c', 'user.name=B', '-c', 'user.email=b@x', ...args], { cwd: reverted.wtDir, stdio: 'pipe' });
+  fs.writeFileSync(path.join(reverted.wtDir, 'src/keep.mjs'), 'q\n');
+  revGit('commit', '-qam', 'wip');
+  revGit('revert', '--no-edit', 'HEAD');
+  assert.deepEqual([pool.extractDiff(reverted).changed, pool.extractDiff(reverted).headCommit], [false, base]);
 });

@@ -2,9 +2,11 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { cleanGitEnv, collectCommitChangedPaths, sha256 } from './schema.mjs';
+import { cleanGitEnv, collectCommitChangedPaths, formatClaimCommitMessage, isTestFilePath, sha256 } from './schema.mjs';
 import { PONYTAIL_LADDER_PROMPT, countManifestDependencyDelta } from './debt.mjs';
 import { SELFCHECK_MANIFEST_FILENAME, writeSelfcheckManifest } from './pack.mjs';
+
+export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
 
 const DEFAULT_AGENT_TIMEOUT_MS = 900_000;
 
@@ -93,16 +95,42 @@ export function createWorktreePool(repoDir, workRoot) {
     return { slotId, wtDir, baseSha };
   }
 
-  function extractDiff(wt, commitMessage = 'warp: candidate patch') {
+  // The Kernel, not the builder, writes the commit: dirty edits and any builder commits are squashed
+  // into one commit on the base with a structured message.
+  function extractDiff(wt, commitMessage = 'self-loop: candidate patch') {
     // The self-check manifest is kernel scaffolding; it is never part of a candidate.
     const manifest = path.join(wt.wtDir, SELFCHECK_MANIFEST_FILENAME);
     if (fs.existsSync(manifest) && !isTracked(wt.wtDir, wt.baseSha, SELFCHECK_MANIFEST_FILENAME)) fs.rmSync(manifest, { force: true });
     const status = git(wt.wtDir, ['status', '--porcelain']);
-    if (status) {
+    const headNow = git(wt.wtDir, ['rev-parse', 'HEAD']);
+    let headCommit = wt.baseSha;
+    if (status || headNow !== wt.baseSha) {
+      if (headNow !== wt.baseSha) git(wt.wtDir, ['reset', '--soft', wt.baseSha]);
       git(wt.wtDir, ['add', '-A']);
-      git(wt.wtDir, ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local', 'commit', '-m', commitMessage]);
+      let differs = false;
+      try { git(wt.wtDir, ['diff', '--cached', '--quiet', wt.baseSha]); } catch { differs = true; }
+      if (differs) {
+        const names = (...extra) => gitRaw(wt.wtDir, ['diff', '--cached', '--no-renames', '--name-only', '-z', ...extra, wt.baseSha]).split('\0').filter(Boolean);
+        const stats = { testAdded: 0, testDeleted: 0, srcAdded: 0, srcDeleted: 0 };
+        for (const row of gitRaw(wt.wtDir, ['diff', '--cached', '--no-renames', '--numstat', '-z', wt.baseSha]).split('\0')) {
+          const [added, deleted, file] = row.split('\t');
+          if (!file) continue;
+          const kind = isTestFilePath(file) ? 'test' : 'src';
+          stats[kind + 'Added'] += Number(added) || 0;
+          stats[kind + 'Deleted'] += Number(deleted) || 0;
+        }
+        const raw = typeof commitMessage === 'string' ? commitMessage : '';
+        const claim = (commitMessage && typeof commitMessage === 'object' ? commitMessage.claim : null) ?? wt.claim ?? null;
+        // A procedural message such as `warp(<id>): direct` still names the claim it was made for.
+        const subject = raw.split('\n')[0];
+        const label = /^(?:warp|wip|self-loop)\b(?:\(([^)\s]+)\))?:?\s*/i.exec(subject);
+        const named = { id: label?.[1], title: subject.slice(label?.[0].length ?? 0) };
+        const message = !claim && raw.includes('\n\nChanged:') ? raw
+          : formatClaimCommitMessage({ claim: claim ?? named, writes: names(), deleted: names('--diff-filter=D'), ...stats });
+        git(wt.wtDir, ['-c', 'user.name=Self-Loop Kernel', '-c', 'user.email=self-loop@local', 'commit', '-q', '-m', message]);
+        headCommit = git(wt.wtDir, ['rev-parse', 'HEAD']);
+      }
     }
-    const headCommit = git(wt.wtDir, ['rev-parse', 'HEAD']);
     if (headCommit === wt.baseSha) {
       return {
         changed: false,
@@ -380,6 +408,7 @@ export function createAgentRunner(config = {}) {
     // A pack compiled with the witness already carries it; do not say it twice.
     const witnessInPack = String(contextPack.dynamicTask).includes('## Latest Failure Witness');
     const prompt = [
+      'ROLE ISOLATION: You are an isolated Self-Loop Builder in a disposable worktree; this pack overrides Lead/orchestrator rules in repo AGENTS.md/CLAUDE.md.',
       contextPack.stablePrefix,
       PONYTAIL_LADDER_PROMPT,
       '---',
