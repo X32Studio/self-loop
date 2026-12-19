@@ -682,20 +682,119 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     return db.prepare('SELECT json FROM contracts ORDER BY rowid ASC').all().map((r) => JSON.parse(r.json));
   }
 
-  function putProbe(input) {
-    const hasExplicitTier = input?.tier != null;
-    const p = normalizeProbe(input);
-    // Registration without an explicit tier must not undo a concurrent demotion or late red.
-    const row = db.prepare(`
-      INSERT INTO probes (id, surface, holdout, flaky, json) VALUES (?, ?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET surface=excluded.surface, holdout=excluded.holdout, flaky=excluded.flaky,
-        json=CASE WHEN ? = 0 AND json_extract(probes.json, '$.tier') IS NOT NULL
-          THEN json_set(excluded.json, '$.tier', json_extract(probes.json, '$.tier')) ELSE excluded.json END
-      RETURNING json
-    `).get(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p), hasExplicitTier ? 1 : 0);
-    noteWrite();
-    return parseRow(row);
+  // The oracle of a probe: what it runs and what it reads. Tier and flakiness are bookkeeping.
+  const ORACLE_FIELDS = ['command', 'cwd', 'reads', 'pinnedOracleSha', 'pinnedPaths', 'ratchet', 'holdout', 'surface', 'twinCassette'];
+  const oracleOf = (p) => canonicalJson(Object.fromEntries(ORACLE_FIELDS.map((k) => [k, p?.[k] ?? null])));
+  const probeOf = (input) => {
+    const nextInput = typeof input?.ratchet === 'number' && Number.isFinite(input.ratchet)
+      ? { ...input, ratchet: { direction: 'down', target: input.ratchet } }
+      : input;
+    return normalizeProbe(nextInput);
+  };
+
+  /** Is `probeId` the oracle of a settled claim (LANDED/MOOT, PROVEN on request) or a live decision? */
+  function isProbeBound(probeId, { includeProven = false } = {}) {
+    const states = includeProven ? [...STANDING_STATES] : ['LANDED', 'MOOT'];
+    const claimIds = db.prepare(`SELECT id FROM claims WHERE state IN (${marks(states)})
+      AND EXISTS (SELECT 1 FROM json_each(claims.json, '$.requiredProbeIds') WHERE value = ?) ORDER BY rowid ASC`)
+      .all(...states, probeId).map((r) => r.id);
+    const decisionIds = db.prepare(`SELECT id FROM decisions WHERE status = 'live'
+      AND EXISTS (SELECT 1 FROM json_each(decisions.json, '$.probeIds') WHERE value = ?) ORDER BY rowid ASC`)
+      .all(probeId).map((r) => r.id);
+    return { bound: claimIds.length > 0 || decisionIds.length > 0, claimIds, decisionIds };
   }
+
+  /** A bound probe is append-only: its oracle changes only through `supersedeProbe` (or `allowSupersede`). */
+  function putProbe(input, { allowSupersede = false } = {}) {
+    const hasExplicitTier = input?.tier != null;
+    const p = probeOf(input);
+    return tx(() => {
+      const existing = getProbe(p.id);
+      if (existing && !allowSupersede && oracleOf(existing) !== oracleOf(p) && isProbeBound(p.id).bound) {
+        throw new Error('probe-immutable: probe ' + p.id + ' is bound and cannot be rewritten in place; use --supersedes');
+      }
+      // Registration without an explicit tier must not undo a concurrent demotion or late red.
+      const row = db.prepare(`
+        INSERT INTO probes (id, surface, holdout, flaky, json) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET surface=excluded.surface, holdout=excluded.holdout, flaky=excluded.flaky,
+          json=CASE WHEN ? = 0 AND json_extract(probes.json, '$.tier') IS NOT NULL
+            THEN json_set(excluded.json, '$.tier', json_extract(probes.json, '$.tier')) ELSE excluded.json END
+        RETURNING json
+      `).get(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p), hasExplicitTier ? 1 : 0);
+      noteWrite();
+      return parseRow(row);
+    });
+  }
+
+  // Rewrites the probe list of every live decision; the cards change, so NORTH_STAR.md is stale.
+  function rewriteDecisionProbes(map, cause) {
+    const updated = [];
+    for (const d of listDecisions({ statuses: ['live'] })) {
+      const probeIds = [...new Set(d.probeIds.flatMap(map))];
+      if (canonicalJson(probeIds) === canonicalJson(d.probeIds)) continue;
+      db.prepare('UPDATE decisions SET json = ? WHERE id = ?').run(JSON.stringify({ ...d, probeIds }), d.id);
+      updated.push(d.id);
+    }
+    if (updated.length) {
+      const policyRevision = getPolicyState().policyRevision + 1;
+      setMeta('policy_revision', policyRevision);
+      setMeta('north_star_dirty', '1');
+      appendEvent('decision.probes_rewritten', { decisionIds: updated, cause, policyRevision });
+    }
+    return updated;
+  }
+
+  /** Replace bound probe `oldId` by a new one: live decisions and unsettled claims follow, the old one is demoted. */
+  function supersedeProbe({ oldId, newProbe, wordId = null }) {
+    return tx(() => {
+      const oldProbe = getProbe(oldId);
+      if (!oldProbe) throw new Error(`Unknown probe: ${oldId}`);
+      const next = probeOf({ ...newProbe, supersedes: oldId });
+      if (next.id === oldId) throw new Error(`supersedeProbe: ${oldId} cannot supersede itself`);
+      const stored = putProbe(next, { allowSupersede: true });
+      const swap = (id) => (id === oldId ? [stored.id] : [id]);
+      const updatedDecisionIds = rewriteDecisionProbes(swap, `probe-superseded:${oldId}`);
+      for (const c of listClaims({ states: ['OPEN', 'ARMED', 'RACING', 'REPAIR'] })) {
+        if (c.requiredProbeIds.includes(oldId)) putClaim({ ...c, requiredProbeIds: [...new Set(c.requiredProbeIds.flatMap(swap))] });
+      }
+      setProbeTier.run('demoted', oldId);
+      appendEvent('probe.superseded', { oldId, newId: stored.id, wordId, decisionIds: updatedDecisionIds });
+      return { oldProbe, newProbe: stored, updatedDecisionIds };
+    });
+  }
+
+  const probeWatermarks = () => JSON.parse(getMeta('probe_watermarks', '{}'));
+  function getProbeWatermark(probeId) {
+    const v = probeWatermarks()[probeId];
+    return typeof v === 'number' ? v : null;
+  }
+  function setProbeWatermark(probeId, value) {
+    const v = Number(value);
+    if (!Number.isFinite(v)) throw new RangeError(`Probe watermark must be a finite number: ${value}`);
+    return tx(() => {
+      setMeta('probe_watermarks', JSON.stringify({ ...probeWatermarks(), [requireText(probeId, 'probeId')]: v }));
+      return v;
+    });
+  }
+
+  /** Retire claims (exact ids or `prefix*`) whether or not a goal holds them, and unbind and demote probes. */
+  function retireClaimsAndProbes({ id, wordId = null, claimIds = [], probeIds = [], files = [], sealed = false } = {}) {
+    return tx(() => {
+      const match = (cid) => claimIds.some((pat) => (pat.endsWith('*') ? cid.startsWith(pat.slice(0, -1)) : cid === pat));
+      const matched = listClaims().filter((c) => match(c.id));
+      for (const c of matched) {
+        if (c.state !== 'RETIRED') transitionClaim(c.id, 'RETIRED', {}, { caller: 'owner', spendBudget: false, cause: 'retired' });
+      }
+      const drop = new Set(probeIds);
+      rewriteDecisionProbes((pid) => (drop.has(pid) ? [] : [pid]), 'probe-retired');
+      for (const pid of drop) if (getProbe(pid)) setProbeTier.run('demoted', pid);
+      const record = { id: id || 'RET-' + Date.now(), wordId, claimIds: matched.map((c) => c.id), probeIds: [...probeIds], files: [...files], sealed: Boolean(sealed), createdAt: new Date().toISOString() };
+      setMeta('sealed_retirements', JSON.stringify([...listRetirements(), record]));
+      appendEvent('retirement.recorded', { id: record.id, wordId, claimIds: record.claimIds, probeIds: record.probeIds });
+      return record;
+    });
+  }
+  const listRetirements = () => JSON.parse(getMeta('sealed_retirements', '[]'));
 
   function getProbe(id) {
     const row = db.prepare('SELECT json FROM probes WHERE id = ?').get(id);
@@ -1519,6 +1618,12 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     putProbe,
     getProbe,
     listProbes,
+    isProbeBound,
+    supersedeProbe,
+    getProbeWatermark,
+    setProbeWatermark,
+    retireClaimsAndProbes,
+    listRetirements,
     recordProbeRent,
     getProbeRent,
     listProbeRents,

@@ -327,9 +327,9 @@ test('promote checks all standing obligations and verify-cmd on the exact candid
   assert.equal(lines[3], 'global ' + tip);
   for (const id of states) {
     const probe = store.getProbe(id);
-    store.putProbe({ ...probe, command: 'false' });
+    store.putProbe({ ...probe, command: 'false' }, { allowSupersede: true });
     assert.equal(cli([...promote, verify], 1).advancedTo, null);
-    store.putProbe(probe);
+    store.putProbe(probe, { allowSupersede: true });
   }
   assert.equal(cli([...promote, verify]).advancedTo, tip);
   assert.equal(git('rev-parse', 'release'), tip);

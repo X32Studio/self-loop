@@ -347,7 +347,7 @@ test('C4 · a --consolidate claim is refused for a product edit or a lost mutant
   assert.deepEqual(merged.consolidation, { dominated: true, totalMutants: 2, beforeKills: 2, afterKills: 2, gainedKills: 0, zeroRentProbeIds: [] });
   assert.deepEqual(merged.attention.filter((line) => line.startsWith('consolidation')), []);
   // The standing probes follow their assertions into the merged file, and the consolidation lands.
-  for (const id of ['P-LEFT', 'P-RIGHT']) cli(['probe', 'add', '--id', id, '--cmd', 'node test/merged.mjs'], { expect: 0 });
+  for (const id of ['P-LEFT', 'P-RIGHT']) inStore((s) => s.putProbe({ ...s.getProbe(id), command: 'node test/merged.mjs' }, { allowSupersede: true }));
   const promoted = cli(['promote'], { expect: 0 });
   assert.deepEqual([promoted.promotedIds, promoted.tipFailures], [[merged.changeId], []]);
   assert.deepEqual(cli(['status']).byState, { MOOT: 2, REPAIR: 2, LANDED: 1, OPEN: 1 });
@@ -400,7 +400,8 @@ test('C4 · consolidate plans from probe rent, --apply demotes zero-rent probes,
   assert.match(run(['consolidate', '--min-promotes', '0'], { expect: 1 }).stderr, /Invalid --min-promotes: 0/);
 
   // Registering a probe again without --tier keeps its tier; --tier sets it, and only to a tier that exists.
-  assert.equal(cli(['probe', 'add', '--id', 'P-IDLE', '--cmd', 'test -f src/gone.mjs'], { expect: 0 }).tier, 'demoted');
+  assert.match(run(['probe', 'add', '--id', 'P-IDLE', '--cmd', 'test -f src/gone.mjs'], { expect: 1 }).stderr, /probe-immutable/);
+  assert.equal(inStore((s) => s.putProbe({ ...s.getProbe('P-IDLE'), command: 'test -f src/gone.mjs' }, { allowSupersede: true })).tier, 'demoted');
   assert.equal(cli(['fix', '--id', 'NIGHTLY', '--probe', 'true', '--holdout-probe', 'true', '--tier', 'soak'], { expect: 0 }).requiredProbeIds.length, 2);
   assert.deepEqual([tier('P-NIGHTLY'), tier('P-NIGHTLY-holdout')], ['soak', 'soak']);
   assert.equal(cli(['probe', 'add', '--id', 'P-NIGHTLY', '--cmd', 'true', '--tier', 'active'], { expect: 0 }).tier, 'active');

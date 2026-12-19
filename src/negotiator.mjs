@@ -347,7 +347,7 @@ export function renderCharter(charter, { status = null } = {}) {
   ].join('\n');
 }
 // ---- Reading the owner's reply to a presented charter: affirm only when the whole reply affirms. ----
-const AFFIRM = '没问题|开整|开干|干吧|就这么干|这么干|就这么办|就这样|就按这个来|就按这个|按这个来|好的|可以|同意|确认|批准|是的|不错|稳|妥|好|行|对|可|\\b(?:lgtm|okay|ok|yes|yep|yeah|ship it|go ahead|sounds good|approved?|confirm(?:ed)?|go)\\b';
+const AFFIRM = '没问题|开工|开始|动手|走起|搞起|开整|开干|冲|干吧|就这么干|这么干|就这么办|就这样|就按这个来|就按这个|按这个来|好的|可以|同意|确认|批准|是的|不错|稳|妥|好|行|对|可|\\b(?:lgtm|okay|ok|yes|yep|yeah|ship it|go ahead|sounds good|approved?|confirm(?:ed)?|go)\\b';
 const [AFFIRM_ANY, AFFIRM_ALL] = [new RegExp(AFFIRM, 'i'), new RegExp(AFFIRM, 'gi')];
 const REPLY_FILLER = /[吧啊呀哈了的嘛呢嗯\s，,。.!！~～;；、:：…]+/g;
 const NEGATE = /不可以|不行|不好|不对|不要|不同意|先别|别急|别动|等等|等一下|再想想|再说|算了|个屁|才怪|想得美|\bno\b|\bnope\b|\bnot\b|\bdon'?t\b|\bwait\b|\bhold on\b|\bstop\b/i;

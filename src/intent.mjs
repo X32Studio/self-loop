@@ -11,16 +11,22 @@ import { charterDecision, charterDigest, gateDispatch, isAuthenticOwnerInput, is
 export { ENVELOPE_RULES, isAuthenticOwnerInput, sha256Hex, ownerFrame, normalizeAsrText, senseIntent, routeWithAdvisory, overlap, harvestHints, composeProbe,
   lintProbe, isVacuousCommand, charterDigest, lintCharter, renderCharter, charterDecision, readReply, dispatchNeedsCharter, gateDispatch, createNegotiator } from './negotiator.mjs';
 
-export function ingestOwnerDirective(store, { id, wordId, rawText, scope = ['*'], kind = 'goal', probeIds = [], denyWrites = [], supersedes = null, meta = {} }) {
+/**
+ * A directive is `owner_directive` only when it is an explicit owner word and, under an enforced
+ * HMAC trust root, that word is MAC'd in the owner ledger; otherwise it is recorded as `derived_policy`.
+ */
+export function ingestOwnerDirective(store, { id, wordId, rawText, scope = ['*'], kind = 'goal', probeIds = [], denyWrites = [], supersedes = null, meta = {}, trust = null, explicitWord = true }) {
   const verdict = isAuthenticOwnerInput(rawText, meta);
   if (!verdict.ok) {
     throw new Error(`Rejected owner directive ${wordId ?? id ?? '(no id)'}: not authentic owner input (${verdict.reason})`);
   }
+  const unverified = trust?.enforced && trust.tier !== 'host-signed' && !verifyOwnerWordInLedger({ wordId, keyPath: trust.keyPath, ledgerPath: trust.ledgerPath }).ok;
+  const tier = unverified || !explicitWord ? 'derived_policy' : 'owner_directive';
   return store.putDecision(
     {
       id: id ?? `D-${sha256({ wordId, text: verdict.cleanText }).slice(0, 10)}`,
       kind,
-      tier: 'owner_directive',
+      tier,
       status: 'live',
       text: verdict.cleanText,
       sourceWordId: wordId,
@@ -560,6 +566,21 @@ export function recordOwnerPromptHook(input = {}, { now = Date.now(), ...options
   const word = { id: `OW-${seq}`, seq, timeMs: now, cwd: realDir(input.cwd ?? process.cwd()), text: verdict.cleanText, sha256: sha256(raw), codes: answeredCodes(input, raw) };
   fs.appendFileSync(ledgerPath, `${JSON.stringify({ ...word, mac: macOf(key, word) })}\n`, { mode: 0o600 });
   return { ok: true, recorded: true, word };
+}
+
+/** Is `wordId` (an `OW-<seq>` id or its seq) an owner word recorded in the ledger under a valid MAC? */
+export function verifyOwnerWordInLedger({ wordId, keyPath, ledgerPath } = {}) {
+  const paths = trustPaths({ keyPath: keyPath ?? undefined, ledgerPath });
+  const key = ownerKey(paths.keyPath);
+  if (!key) return { ok: false, reason: 'no-owner-key' };
+  if (wordId == null || wordId === '') return { ok: false, reason: 'no-word-id' };
+  const want = String(wordId);
+  const lines = fs.existsSync(paths.ledgerPath) ? fs.readFileSync(paths.ledgerPath, 'utf8').split('\n') : [];
+  const same = lines.map((line) => { try { return JSON.parse(line); } catch { return null; } })
+    .filter((w) => w && typeof w === 'object' && (w.id === want || (w.seq != null && [String(w.seq), `OW-${w.seq}`].includes(want))));
+  if (!same.length) return { ok: false, reason: 'unknown-word' };
+  const word = same.find((w) => macOk(key, w));
+  return word ? { ok: true, word } : { ok: false, reason: 'mac-mismatch' };
 }
 
 /** HMAC tier: does owner word `wordId` seal `charter`? MAC'd, spoken after presentation (ms, not s), answering its #code, unconsumed, wholly affirmative. */
