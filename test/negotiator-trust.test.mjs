@@ -1,22 +1,15 @@
-// Self-Loop v3.7.0 · Track 1 (S5-T1-CORE-LEDGER): the Layer-0 negotiator and the intent ledger it seals into.
-//   (a) `self-loop/intent/core` runs with web globals only (a vm sandbox with no Node import), and Outis and Loki
-//       hosts without Git negotiate through `self-loop/intent`
-//   (b) the Intent Court: 30 scripted cases, 24 adversarial replies (0/13 false seals), the charter court
-//   (c) the three-tier trust root (Ed25519 host-signed, HMAC same-uid with #code binding, unenrolled)
-//   (d) honest Quantity 2 and a confirmed card whose integrity still holds and still catches tampering
-//   (e) 20,000 rounds in memory and 4,000 in SQLite: bounded, round-1 replay refused, late rounds as fast as early ones
+// Layer-0 negotiator, three-tier trust root, intent ledger, CLI parity & steady-state charter retention.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 import { scratch } from './helpers/store-fixture.mjs';
 import * as core from '../src/negotiator.mjs';
-import * as intent from '../src/intent.mjs';
+import * as intentMod from '../src/intent.mjs';
 import {
   createNegotiator, charterDigest, dispatchNeedsCharter, gateDispatch, harvestHints, lintCharter, lintProbe, normalizeAsrText, ownerFrame, readReply,
   routeWithAdvisory, senseIntent, sha256Hex,
@@ -25,9 +18,10 @@ import {
   classifyWitnesses, detectTrustTier, draftStoreCharter, gatePathY, ingestOwnerDirective, isAuthenticOwnerInput, measureIntentBitrate, recordOwnerPromptHook,
   renderNorthStar, resolveIntentQuestion, sealStoreCharter, verifyDecisionLedgerIntegrity, verifyOwnerLedgerSeal,
 } from '../src/intent.mjs';
-import { sha256 } from '../src/schema.mjs';
+import { cleanGitEnv, sha256 } from '../src/schema.mjs';
+import { openStore } from '../src/store.mjs';
 
-const REPO = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const REPO = path.resolve(import.meta.dirname, '..');
 const tmpDir = (t, prefix) => {
   const dir = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), prefix));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
@@ -145,7 +139,6 @@ function fastFinish(c, n) {
   assert.deepEqual([n.decision(d.charterId).tier, n.decision(d.charterId).status], ['hypothesis', 'assumed']);
   return d.charterId;
 }
-// A store-shaped ledger of decision cards for the meter (no SQLite needed to judge witnesses).
 function ledger(cards, probes = [], extra = {}) {
   const byId = new Map(probes.map((p) => [p.id, p]));
   return { listDecisions: () => cards.map((d) => ({ status: 'live', tier: 'owner_directive', kind: 'goal', scope: ['*'], probeIds: [], denyWrites: [], ...d })), getProbe: (id) => byId.get(id) ?? null, ...extra };
@@ -337,7 +330,7 @@ test('ASR homophones are read as meant while the owner\'s words stay verbatim', 
 test('the routing law: advice routes, structure forces Y, FAST is only ever assumed, taste dark zones open a probe', () => {
   assert.equal(routeWithAdvisory('把第 310 行版本号改了', { advisory: 'X', planned: { claims: 2 } }).path, 'Y', 'a structural floor overrides the advice');
   for (const planned of [{ risk: 0.5 }, { contractBreak: true }, { deletesPublicApi: true }, { retires: ['x'] }, { crossPackage: true }, { irreversible: true },
- { claims: [{ id: 'A', writeScope: ['outis/src/a.js', 'loki/src/b.js'] }] }, { claims: [{ id: 'A', scope: ['packages/a/x.js', 'packages/b/y.js'] }] }]) {
+    { claims: [{ id: 'A', writeScope: ['outis/src/a.js', 'loki/src/b.js'] }] }, { claims: [{ id: 'A', scope: ['packages/a/x.js', 'packages/b/y.js'] }] }]) {
     assert.equal(routeWithAdvisory('推送吧', { advisory: 'X', planned }).path, 'Y', JSON.stringify(planned));
   }
   assert.equal(dispatchNeedsCharter({ claims: [{ id: 'A', scope: ['src/a.mjs', 'test/a.test.mjs'] }] }).required, false, 'one package root is not cross-package');
@@ -385,7 +378,6 @@ test('charter court: H1, H2, H3, H5 and H6 are refused at drafting, L1 and L2 pa
   }
   assert.ok(lintCharter({ ...B1_CHARTER, verify: 'true' }).problems.includes('verify:vacuous-command'));
   assert.ok(lintCharter({ ...B1_CHARTER, verify: 'npm test' }).problems.includes('verify:generic-suite-only'));
-  // Claim ids are the plan's own names: they never make a copied charter relevant to the words.
   const h3 = CHARTER_COURT[2][2];
   assert.ok(lintCharter({ ...h3, claims: ['RECV-UI', 'RECV-ANSWER'] }, { utterance: 'Outis 的收货流程体验太差了，搞一下', answers: [RECV_OPTIONS[1]] }).problems.includes('charter:unrelated-to-the-words'));
 });
@@ -442,7 +434,6 @@ function hostKeys(t) {
   const publicKeyPath = path.join(dir, 'warp-owner.pub');
   fs.writeFileSync(publicKeyPath, publicKey.export({ type: 'spki', format: 'pem' }));
   const signFrame = (frame, key = privateKey) => crypto.sign(null, Buffer.from(frame), key).toString('base64');
-  // What a host (Outis, Loki) does: sign the challenge it showed together with the owner's reply.
   const signed = (drafted, { seq, text, wordId = `HW-${seq}` }, key = privateKey) => {
     const word = { seq, wordId, role: 'owner', text };
     return { ...word, signature: signFrame(ownerFrame({ charterId: drafted.charterId, digest: drafted.digest, presentedSeq: drafted.presentedSeq }, word), key) };
@@ -477,12 +468,10 @@ test('tier 1 host-signed: an Ed25519 key pinned in .git seals; a foreign key, an
   assert.deepEqual([card.tier, card.status, card.sourceWordId], ['approved_principle', 'live', 'HW-1']);
   assert.deepEqual(claims.map((id) => store.getClaim(id).goalDecisionIds), [[card.id], [card.id]], 'the card is linked to the claims it serves');
   assert.deepEqual(pick(gatePathY(store, plan(claims), { trust }), ['ok', 'status', 'enforced', 'trustTier']), [true, 'sealed', true, 'host-signed']);
-  // The same signed word cannot seal a second charter: the watermark has passed it.
   const d2 = draftStoreCharter(store, { ...B1_CHARTER, claims }, { utterance: 'Outis 的收货流程体验太差了，搞一下' });
   assert.equal(d2.presentedSeq, 1);
   assert.equal(sealStoreCharter(store, { charterId: d2.charterId, word: keys.signed(d, { seq: 1, text: '可以' }), trust }).reason, 'host-signature-refused');
   assert.equal(sealStoreCharter(store, { charterId: d2.charterId, word: keys.signed(d2, { seq: 1, text: '可以' }), trust }).reason, 'replay:word-precedes-presentation');
-  // One owner bit rejects the card: the wave it served retires with it.
   resolveIntentQuestion(store, { decisionId: card.id, wordId: 'W-NO', rawText: '这版不要了', choice: 'reject' });
   assert.deepEqual(claims.map((id) => store.getClaim(id).state), ['RETIRED', 'RETIRED']);
   assert.match(gatePathY(store, plan(['NEXT-1', 'NEXT-2']), { trust, charterId: d.charterId }).reason, /charter-revoked/);
@@ -501,7 +490,6 @@ test('tier 1 in memory: a host verify hook makes the negotiator seal only on a r
   const challenge = { charterId: ch.id, digest: ch.presentedDigest, presentedSeq: ch.presentedSeq };
   const unsigned = n.hear({ role: 'owner', text: '可以' });
   assert.equal(unsigned.reason, 'host-verify-refused');
-  // The unsigned turn took the adjacent slot (fail-safe): the signed reply now has to name the charter's #code.
   const text = `可以 #${ch.presentedDigest.slice(0, 6)}`;
   const seq = n.snapshot().seq + 1;
   assert.equal(n.hear({ role: 'owner', text: '可以', signature: keys.signFrame(ownerFrame(challenge, { seq, role: 'owner', text: '可以' })) }).kind, 'demand');
@@ -531,7 +519,6 @@ test('tier 2 hmac-same-uid: MAC\'d owner words, #code binding, a word 800 ms bef
 
   const { open } = scratch(t);
   const store = open();
-  // Wave-splitting: one claim at a time still adds up to a wave since the owner's last word.
   assert.deepEqual(pick(gatePathY(store, plan(['S-1']), { trust }), ['ok', 'required']), [true, false]);
   store.putClaim({ id: 'S-1', title: 'one' });
   const split = gatePathY(store, plan(['S-2']), { trust });
@@ -560,7 +547,6 @@ test('tier 2 hmac-same-uid: MAC\'d owner words, #code binding, a word 800 ms bef
   const ledgerLines = fs.readFileSync(ledgerPath, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
   assert.deepEqual(Object.keys(ledgerLines.at(-1)).sort(), ['codes', 'cwd', 'id', 'mac', 'seq', 'sha256', 'text', 'timeMs']);
 
-  // The codes come from the transcript when the hook is handed only its path.
   const transcript = path.join(dir, 'transcript.jsonl');
   fs.writeFileSync(transcript, [{ type: 'user', message: { content: '旧问题' } }, { type: 'assistant', message: { content: [{ type: 'text', text: `【定音单 #${d.code}】` }] } },
     { type: 'user', message: { content: '可以' } }].map((e) => JSON.stringify(e)).join('\n'));
@@ -580,7 +566,6 @@ test('tier 3 unenrolled: the gate reports and never blocks; `intent.gate: enforc
   const enforced = detectTrustTier({ repoDir: repo.repoDir, keyPath, config: { intent: { gate: 'enforce' } } });
   assert.deepEqual([enforced.tier, enforced.enforced], ['hmac-same-uid', true]);
   assert.equal(gatePathY(store, plan(['U-4']), { trust: enforced }).ok, false);
-  // An unenrolled seal is never more than an assumption, and an enforced gate does not take it.
   const d = draftStoreCharter(store, { ...PAGE_CHARTER, claims: ['U-1', 'U-2'] }, { utterance: '先按你理解做一版 Outis 收货页' });
   const s = sealStoreCharter(store, { charterId: d.charterId, word: { text: '可以' } });
   assert.deepEqual([s.ok, s.status, store.getDecision(s.decisionId).tier], [true, 'assumed', 'hypothesis']);
@@ -638,7 +623,6 @@ test('honest Q2: 5×P-LAYER-DAG on the real ledger, 5×`true`, `nowhere/**` fenc
   assert.deepEqual(pick(measureIntentBitrate(control, { trackedFiles: TRACKED }), ['probeBackedDecisions', 'fenceBackedDecisions', 'executableIntentRatio']), [5, 5, 1]);
   const witnesses = classifyWitnesses(control.listDecisions(), control.getProbe, { trackedFiles: TRACKED });
   assert.deepEqual([...witnesses.values()].flatMap((w) => w.hollow), [], '"Decision confirmation copy" and `npx -y node@22.14.0` are not flagged');
-  // A fence on a path the card is about counts even before the path exists (a boundary for a future directory).
   const future = ledger([{ id: 'D-K', text: 'never write the kernel', denyWrites: ['kernel/**'] }]);
   assert.equal(measureIntentBitrate(future, { trackedFiles: ['impl.txt'] }).fenceBackedDecisions, 1);
   assert.deepEqual(Object.keys(measureIntentBitrate(control)), ['liveDecisions', 'assumedDecisions', 'probeBackedDecisions', 'fenceBackedDecisions', 'executableDecisions',
@@ -659,7 +643,6 @@ test('confirm keeps the card\'s shape, its integrity audit passes, and a later e
   store.putDecision({ ...resolvedDecision, text: 'Enforce a soft 5000-line cap per file' }, { caller: 'owner' });
   assert.deepEqual(verifyDecisionLedgerIntegrity(store).violations, [{ decisionId: 'D-CAP', reason: 'sourceSha256-mismatch' }]);
   assert.ok(verifyDecisionLedgerIntegrity(store, { recordedWords: { 'W-ANS-A': 'A' } }).violations.some((v) => v.reason === 'recorded-word-mismatch'));
-  // A directive recorded word for word stays clean, as before.
   ingestOwnerDirective(store, { id: 'D-WORD', wordId: 'W-2', rawText: 'Receipts are immutable', kind: 'invariant' });
   assert.deepEqual(verifyDecisionLedgerIntegrity(store, { recordedWords: { 'W-2': 'Receipts are immutable', 'W-ANS-A': 'A' } }).violations.filter((v) => v.decisionId === 'D-WORD'), []);
 });
@@ -735,7 +718,6 @@ test('4,000 SQLite rounds: draft, host-signed seal, enforced gate, landed claims
   assert.equal(store.getIntentWatermark(), 4_000);
   const [early, late] = [median(blockMs.slice(1, 4)), median(blockMs.slice(-3))];
   assert.ok(late <= early * 2.5 + 50, `cost per 500 rounds drifted: ${early.toFixed(0)}ms -> ${late.toFixed(0)}ms (${blockMs.map((x) => x.toFixed(0)).join(' ')})`);
-  // Round 1's signed word, replayed on a fresh charter, is refused by the watermark.
   const again = draftStoreCharter(store, { scene: '运行 node bin/retry.mjs --id R-0 时输出「retryLimit = 0」', fence: '不改 src/store.mjs 的 openStore 导出', verify: '运行 node --test test/retry.test.mjs 看到 retry 0' });
   assert.ok(again.ok, again.reason);
   assert.equal(sealStoreCharter(store, { charterId: again.charterId, word: keys.signed(again, { seq: 1, text: '可以' }), trust }).reason, 'replay:word-precedes-presentation');
@@ -784,9 +766,9 @@ test('`self-loop/intent/core` and `self-loop/intent` resolve through the package
   const selfCore = await import('self-loop/intent/core');
   const selfIntent = await import('self-loop/intent');
   assert.equal(selfCore, core);
-  assert.equal(selfIntent, intent);
-  assert.deepEqual(Object.keys(core).filter((k) => intent[k] !== core[k]), [], 'every negotiator export is served by self-loop/intent');
-  assert.equal(intent.isAuthenticOwnerInput, isAuthenticOwnerInput);
+  assert.equal(selfIntent, intentMod);
+  assert.deepEqual(Object.keys(core).filter((k) => intentMod[k] !== core[k]), [], 'every negotiator export is served by self-loop/intent');
+  assert.equal(intentMod.isAuthenticOwnerInput, isAuthenticOwnerInput);
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'));
   assert.deepEqual([pkg.name, pkg.version, pkg.engines.node, pkg.exports], ['self-loop', '3.8.0', '>=22.14.0',
     { '.': './src/cli.mjs', './intent': './src/intent.mjs', './intent/core': './src/negotiator.mjs', './package.json': './package.json' }]);
@@ -836,4 +818,266 @@ test('Outis and Loki, without Git, negotiate through `import(\'self-loop/intent\
     console.log(JSON.stringify({ probe: probe.kind, anchor: probe.anchor.ref, copied: copied.ok, but: but.kind, gate: resumed.gate({ claims: ${JSON.stringify(b6.claims.map((id) => ({ id })))} }).ok,
       route: intent.routeWithAdvisory('Loki 前台太烂了', { advisory: 'X' }).lowered }));`);
   assert.deepEqual(loki, { probe: 'ab-sample', anchor: 'D-LOKI-TONE', copied: false, but: 'amend', gate: false, route: true });
+});
+
+// ---- CLI trust parity & hooks. ----
+const JOBS_CHARTER = {
+  id: 'C-JOBS', claims: ['A', 'B'], scope: ['src/queue.mjs'],
+  scene: 'When src/queue.mjs loses its connection, retry delivery after 500 ms',
+  fence: 'Never overwrite data/pending.csv',
+  verify: 'Run node --test test/redelivery.test.mjs and observe a single receipt',
+};
+const JOBS_CLAIMS = ['A', 'B'].map((id) => ({ id, probe: 'test -f README.md' }));
+const SANDBOX_HOME = '--import=data:text/javascript,' + encodeURIComponent(
+  "import os from 'node:os';const user=os.userInfo();os.userInfo=()=>({...user,homedir:process.env.HOME})",
+);
+
+function fixture(t) {
+  const fx = createTempGitRepoFixture(t, {
+    'src/queue.mjs': 'export function deliverJob() {}',
+    'test/helpers/jobs.mjs': "import { deliverJob } from '../../src/queue.mjs'; export const send = () => deliverJob();",
+    'README.md': 'Transport', 'src/other.mjs': 'export const other = 0;',
+  });
+  const { root, repoDir, write } = fx;
+  const home = path.join(root, 'home');
+  fs.mkdirSync(home);
+  const env = cleanGitEnv({ HOME: home, SELF_LOOP_OWNER_KEY: path.join(home, 'owner.key') });
+  const state = path.join(repoDir, '.warp');
+  function run(args, status = 0, input = '') {
+    const result = spawnSync(process.execPath, ['--no-warnings', SANDBOX_HOME, path.join(REPO, 'src/cli.mjs'), ...args], {
+      cwd: repoDir, env, encoding: 'utf8', input,
+    });
+    assert.equal(result.status, status, [args.join(' '), result.stdout, result.stderr].join('\n'));
+    return result.stdout.trim();
+  }
+  const json = (args, status) => JSON.parse(run([...args, '--json'], status));
+  const intent = (...args) => json(['intent', ...args]);
+  const file = (name, data) => (write(name, JSON.stringify(data)), name);
+  const draft = () => intent('charter', '--file', file('draft.json', JOBS_CHARTER));
+  const wave = (wPlan, status) => json(['wave', '--file', file('plan.json', wPlan)], status);
+  const enforce = () => file('.warp/config.json', { intent: { gate: 'enforce' } });
+  const hook = (payload) => run(['hook', 'pre-tool'], 0, JSON.stringify({ cwd: repoDir, ...payload }));
+  const prompt = (data) => assert.equal(run(['hook', 'user-prompt'], 0, JSON.stringify(data)), '');
+  const fix = (id, risk = '0.2', status) => json(['fix', '--id', id, '--risk', risk, '--probe', 'test -f README.md'], status);
+  const inspect = (fn) => {
+    const db = openStore(state);
+    try { return fn(db); } finally { db.close(); }
+  };
+  return { ...fx, home, env, state, run, json, intent, file, draft, wave, enforce, hook, prompt, fix, inspect };
+}
+
+test('sense is read-only, repairs ASR and respects both advisory and structural blast', (t) => {
+  const { intent, state } = fixture(t);
+  const sense = (...args) => intent('sense', '--text', '老板的行道的比特币', ...args);
+  const r = sense('--route', 'R2', '--scope', 'src/queue.mjs');
+  assert.equal(r.normalized, '老板信道的比特率');
+  assert.ok(r.needsProbe && r.probe.anchor);
+  for (const kind of ['hot-file', 'seam', 'fixture']) assert.ok(r.hints.some((h) => h.kind === kind), kind);
+  assert.equal(sense('--route', 'X').path, 'X');
+  assert.equal(sense('--route', 'X', '--claims', '2').path, 'Y');
+  assert.equal(sense('--route', 'FAST', '--risk', '0.7').sealAs, 'assumed');
+  assert.equal(fs.existsSync(state), false);
+});
+
+test('recon includes visible failures, frozen contracts and decisions but hides holdouts', (t) => {
+  const { intent, inspect, json } = fixture(t);
+  json(['contract', 'freeze', '--id', 'C-Q', '--owns', 'src/queue.mjs']);
+  intent('add', '--id', 'D-Q', '--text', 'queue delivery', '--word', 'W-Q');
+  inspect((db) => {
+    for (const holdout of [true, false]) {
+      const id = holdout ? 'HIDDEN' : 'VISIBLE';
+      db.putProbe({ id, command: 'false', holdout });
+      db.putClaim({ id, requiredProbeIds: [id], lastFailureSummary: id + ' queue timeout' });
+    }
+  });
+  const hints = JSON.stringify(intent('sense', '--text', 'queue timeout bug').hints);
+  for (const token of ['VISIBLE', 'D-Q', 'C-Q']) assert.ok(hints.includes(token), hints);
+  assert.doesNotMatch(hints, /HIDDEN/);
+});
+
+test('probe checks anchored dilemmas and rejects questionnaires, indistinct options and long samples', (t) => {
+  const { intent, file, json } = fixture(t);
+  const options = 'Retry in 10 ms|Show a Cancel button';
+  assert.ok(intent('probe', '--text', 'src/queue.mjs is offline', '--options', options, '--dilemma', 'Keep 1 pending job in data/jobs.csv?').ok);
+  const bad = (prompt, a, b) => json(['intent', 'probe', '--file', file('probe.json',
+    { kind: 'ab-sample', prompt, options: [{ label: 'A', text: a }, { label: 'B', text: b }] })], 1).problems;
+  assert.ok(bad('Please describe your requirements', '', 'B').includes('abstract-questionnaire'));
+  assert.ok(bad('Choose', 'Retry in 10 ms', 'Cancel button').includes('no-concrete-anchor'));
+  assert.ok(bad('src/queue.mjs', 'Retry in 10 ms', 'Retry in 10 ms').includes('options-indistinct'));
+  assert.ok(bad('src/queue.mjs', '1\n2\n3\n4\n5\n6', 'Cancel button').includes('option-A-longer-than-5-lines'));
+});
+
+test('a MACed prompt answering the rendered code seals before registration and links both claims', (t) => {
+  const { intent, prompt, repoDir, wave, inspect, state, json } = fixture(t);
+  const d = intent('charter', '--id', JOBS_CHARTER.id, '--scene', JOBS_CHARTER.scene, '--verify', JOBS_CHARTER.verify,
+    '--fence', JOBS_CHARTER.fence, '--claims', 'A,B', '--text', 'retry delivery');
+  assert.ok(d.text.includes('#' + d.code));
+  prompt({ cwd: repoDir, prompt: 'yes #' + d.code });
+  const seal = intent('seal', '--charter', d.charterId, '--word', 'OW-1');
+  assert.equal(seal.status, 'sealed');
+  assert.equal(wave({ claims: JOBS_CLAIMS }).intentGate.status, 'sealed');
+  assert.ok(fs.readFileSync(path.join(state, 'NORTH_STAR.md'), 'utf8').includes(d.code));
+  assert.ok(inspect((db) => db.listClaims().every((c) => c.goalDecisionIds.includes(seal.decisionId))));
+  assert.equal(json(['run']).prerequisiteBlocked, undefined);
+  assert.deepEqual(inspect((db) => db.listClaims().map((c) => c.state)), ['MOOT', 'MOOT']);
+  assert.equal(intent('audit').charters.at(-1).status, 'settled');
+});
+
+test('host signature is verified against the pinned key, ignoring trust embedded in an event', (t) => {
+  const { draft, file, write, json, intent } = fixture(t);
+  const keys = crypto.generateKeyPairSync('ed25519');
+  write('.git/warp-owner.pub', keys.publicKey.export({ type: 'spki', format: 'pem' }));
+  const { charterId, digest, presentedSeq } = draft();
+  const word = { role: 'owner', text: 'yes', seq: 1, wordId: 'HW-1' };
+  const args = ['seal', '--charter', charterId, '--file', file('event.json', { ...word, trust: { tier: 'unenrolled' } })];
+  assert.equal(json(['intent', ...args], 1).reason, 'host-signature-refused');
+  const frame = ownerFrame({ charterId, digest, presentedSeq }, word);
+  file('event.json', { ...word, signature: crypto.sign(null, Buffer.from(frame), keys.privateKey).toString('base64') });
+  assert.equal(intent(...args).trustTier, 'host-signed');
+});
+
+test('wave never self-seals and refuses before any configuration, decisions or claims', (t) => {
+  const { wave, enforce, inspect, state } = fixture(t);
+  enforce();
+  const wPlan = { claims: JOBS_CLAIMS, charter: { ...JOBS_CHARTER, status: 'sealed' }, trust: { enforced: false },
+    probe: { timeoutMs: 4 }, decisions: [{ id: 'D', text: 'yes' }], probes: [{ id: 'P', cmd: 'true' }] };
+  assert.equal(wave(wPlan, 1).reason, 'intent-gate');
+  assert.deepEqual(inspect((db) => [db.listClaims(), db.listDecisions(), db.listProbes()]), [[], [], []]);
+  assert.ok(!JSON.parse(fs.readFileSync(path.join(state, 'config.json'))).probe);
+});
+
+test('fix and claim add share a batch until the next authentic owner word', (t) => {
+  const { fix, enforce, json, prompt, repoDir, inspect } = fixture(t);
+  enforce();
+  assert.equal(fix('R', '0.9', 1).reason, 'intent-gate');
+  fix('A');
+  assert.deepEqual(fix('B', '0.2', 1).intentGate.batch, ['A']);
+  assert.ok(!inspect((db) => db.getProbe('P-B')));
+  const add = ['claim', 'add', '--id', 'B', '--probes', 'P-A'];
+  assert.equal(json(add, 1).reason, 'intent-gate');
+  prompt({ prompt: 'Please continue with delivery', cwd: repoDir });
+  assert.equal(json(add).id, 'B');
+  prompt({ prompt: 'Switch to the contract', cwd: repoDir });
+  assert.equal(json(['claim', 'add', '--id', 'C', '--probes', 'P-A', '--allow-contract-update'], 1).reason, 'intent-gate');
+});
+
+test('a second single-claim wave cannot bypass enforcement', (t) => {
+  const { wave, enforce } = fixture(t);
+  enforce();
+  wave({ claims: [JOBS_CLAIMS[0]] });
+  assert.deepEqual(wave({ steps: [JOBS_CLAIMS[1]] }, 1).intentGate.batch, ['A']);
+});
+
+test('unenrolled waves report unsealed and high-risk dispatch stops on enrollment', (t) => {
+  const { wave, enforce, json, state } = fixture(t);
+  assert.equal(wave({ claims: [{ ...JOBS_CLAIMS[0], risk: 0.9 }] }).intentGate.status, 'unsealed');
+  enforce();
+  assert.equal(json(['dispatch', '--claim', 'A'], 1).reason, 'intent-gate');
+  assert.ok(!fs.existsSync(path.join(state, 'dispatch/A.json')));
+});
+
+test('run isolates Path Y before observation and allows one tactical claim across ticks', (t) => {
+  const { fix, enforce, json, inspect } = fixture(t);
+  fix('R', '0.8');
+  fix('X');
+  fix('SPLIT');
+  enforce();
+  const run = () => json(['run', '--max-ticks', '4']).prerequisiteBlocked;
+  for (let i = 0; i < 2; i++) {
+    assert.deepEqual(run().map((b) => [b.claimId, b.reason]), [['R', 'intent-gate'], ['SPLIT', 'intent-gate']]);
+    assert.deepEqual(inspect((db) => db.listClaims().map((c) => c.state)), ['OPEN', 'MOOT', 'OPEN']);
+  }
+});
+
+test('solo admission checks declared risk and the actual cross-package diff', (t) => {
+  const { fix, enforce, json, commit, inspect } = fixture(t);
+  fix('R', '0.8');
+  const head = commit('cross-package changes', { 'packages/a/index.js': '1', 'packages/b/index.js': '2' });
+  enforce();
+  const admit = () => json(['admit', '--solo', '--claim', 'R', '--commit', head], 1).intentGate;
+  assert.ok(admit().why.includes('risk 0.8'));
+  inspect((db) => db.putClaim({ ...db.getClaim('R'), risk: 0.2, declaredRisk: 0.2 }));
+  assert.ok(admit().why.includes('cross-package'));
+  assert.equal(inspect((db) => db.getClaim('R').state), 'OPEN');
+});
+
+test('both pre-tool formats deny trust-root access and prompt self-invocation', (t) => {
+  const { hook, run } = fixture(t);
+  for (const file of ['~/.config/self-loop/owner.key', '$HOME/.config/self-loop/owner-words.jsonl', '.git/warp-owner.pub']) {
+    assert.match(hook({ tool_name: 'Read', tool_input: { file_path: file } }), /trust root/);
+    assert.match(hook({ toolCall: { name: 'edit_file', args: { Path: file } } }), /trust root/);
+    assert.match(hook({ tool_name: 'Bash', tool_input: { command: 'cat ' + file } }), /trust root/);
+  }
+  assert.match(hook({ toolCall: { name: 'run_command', args: { CommandLine: './bin/self-loop hook user-prompt' } } }), /trust root/);
+  assert.equal(run(['hook', 'user-prompt'], 0, 'invalid input'), '');
+});
+
+test('a presented charter locks only its tracked scope and claim writes in an enforced repo', (t) => {
+  const { hook, json, draft, enforce } = fixture(t);
+  json(['fix', '--id', 'A', '--write-scope', 'src/other.mjs', '--probe', 'true']);
+  draft();
+  const edit = (file_path) => hook({ tool_name: 'Edit', tool_input: { file_path } });
+  assert.equal(edit('src/queue.mjs'), '');
+  enforce();
+  assert.match(edit('src/queue.mjs'), /intent-lock/);
+  assert.match(edit('src/other.mjs'), /intent-lock/);
+  assert.match(hook({ tool_name: 'Bash', tool_input: { command: 'echo data > src/queue.mjs' } }), /intent-lock/);
+  assert.equal(edit('README.md'), '');
+  assert.equal(hook({ tool_name: 'Read', tool_input: { file_path: 'src/queue.mjs' } }), '');
+});
+
+test('Antigravity transcript fast-pass stays ASSUMED and one rejection retires its wave', (t) => {
+  const { draft, prompt, intent, wave, file, inspect, state, repoDir } = fixture(t);
+  const d = draft();
+  const transcriptPath = file('history.jsonl', { type: 'assistant', message: { content: d.text } });
+  prompt({ workingDirectory: repoDir, lastUserInput: '别问了直接干', transcriptPath });
+  const seal = intent('seal', '--charter', d.charterId, '--word', 'OW-1');
+  assert.equal(seal.status, 'assumed');
+  assert.match(fs.readFileSync(path.join(state, 'NORTH_STAR.md'), 'utf8'), /ASSUMED/);
+  assert.ok(wave({ claims: JOBS_CLAIMS }).intentGate.assumed);
+  intent('resolve', '--id', seal.decisionId, '--word', 'W-NO', '--text', 'Stop the retry', '--choice', 'reject');
+  assert.deepEqual(inspect((db) => db.listClaims().map((c) => c.state)), ['RETIRED', 'RETIRED']);
+  assert.equal(intent('audit').charters.at(-1).status, 'revoked');
+});
+
+test('audit identifies true, nowhere/** and five detached P-LAYER-DAG bindings', (t) => {
+  const { json, intent } = fixture(t);
+  json(['probe', 'add', '--id', 'P-T', '--cmd', 'true']);
+  json(['probe', 'add', '--id', 'P-LAYER-DAG', '--cmd', 'node src/cli.mjs check --repo . --strict']);
+  const add = (id, ...args) => intent('add', '--id', id, '--word', 'W-' + id, '--text', 'Retry delivery after disconnect', ...args);
+  add('T', '--probes', 'P-T');
+  add('F', '--deny-writes', 'nowhere/**');
+  for (let i = 1; i <= 5; i++) add('Q' + i, '--probes', 'P-LAYER-DAG');
+  const audit = intent('audit');
+  assert.equal(audit.intentBitrate.uncheckedDecisions, 7);
+  assert.equal(audit.witnesses.T.hollow[0].why, 'vacuous-command');
+  assert.equal(audit.witnesses.F.hollow[0].why, 'vacuous-fence');
+  assert.equal(audit.gaps.filter((id) => audit.witnesses[id].hollow[0].why === 'detached-probe').length, 5);
+  assert.equal(json(['metrics']).intentBitrate.executableDecisions, 2);
+});
+
+test('offline installer copies the negotiator as a regular 0644 file', (t) => {
+  const { home, env, repoDir, commit } = fixture(t);
+  const skill = 'skills/intent-negotiator/SKILL.md';
+  for (const item of ['src', 'bin', 'install.sh', 'SKILL.md', 'skills']) {
+    fs.cpSync(path.join(REPO, item), path.join(repoDir, item), { recursive: true });
+  }
+  fs.mkdirSync(path.join(home, '.agents/skills/warp'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.agents/skills/warp/SKILL.md'), 'legacy');
+  fs.mkdirSync(path.join(home, '.warp-loop/.git'), { recursive: true });
+  fs.mkdirSync(path.join(home, 'bin'), { recursive: true });
+  for (const legacyBin of ['warp', 'self-loop-v3']) fs.writeFileSync(path.join(home, 'bin', legacyBin), '');
+  commit('local skill', { 'package.json': JSON.stringify({ scripts: { test: './bin/self-loop intent --help' } }) });
+  execFileSync('bash', ['install.sh', '--local'], {
+    cwd: repoDir, stdio: 'pipe',
+    env: { ...env, SELF_LOOP_LOCAL_SRC: repoDir, SELF_LOOP_HOME: '', WARP_HOME: '', SELF_LOOP_BIN_DIR: path.join(home, 'bin') },
+  });
+  const target = path.join(home, '.agents', skill);
+  assert.ok(fs.lstatSync(target).isFile());
+  assert.equal(fs.statSync(target).mode & 0o777, 0o644);
+  assert.deepEqual(fs.readFileSync(target), fs.readFileSync(path.join(REPO, skill)));
+  assert.equal(fs.realpathSync(path.join(home, 'bin/self-loop')), fs.realpathSync(path.join(home, '.self-loop/bin/self-loop')));
+  for (const retired of ['bin/warp', 'bin/self-loop-v3', '.agents/skills/warp', '.warp-loop']) {
+    assert.ok(!fs.existsSync(path.join(home, retired)), retired);
+  }
 });

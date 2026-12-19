@@ -1,13 +1,11 @@
-// Self-Loop v3.2 · Track B regression suite: the store's obligation lifecycle, persistent dispatch
-// breaker and retention; the commit-pinned, budget-capped context pack; and the scheduler's use of
-// both, including the standing-regression hole in promotion. Every test here fails on v3.1.
+// Store obligation lifecycle, dispatch breaker, compaction, commit-pinned context pack & standing-claim scheduler guards.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
+import { cleanGitEnv } from '../src/schema.mjs';
 import { compileContextPack } from '../src/pack.mjs';
 import { admitToCandidateTrain } from '../src/train.mjs';
 import { createWorktreePool, createAgentRunner } from '../src/runners.mjs';
@@ -18,12 +16,10 @@ import { scratch, sql, count, bytes, events, eventsOf, gunzipEvents, consecutive
 import { checkDispatchBreaker, checkPromotions, checkFailedAttempts, checkPrefix } from './helpers/steady-state.mjs';
 
 const N = 400;
-const SELF_LOOP_BIN = fileURLToPath(new URL('../bin/self-loop', import.meta.url));
+const SELF_LOOP_BIN = path.resolve(import.meta.dirname, '../bin/self-loop');
 const KERNEL_HOOKS = {
-  evaluateProbe: probeMod.evaluateProbe,
-  evaluateClaimProbes: probeMod.evaluateClaimProbes,
-  adjudicateChallenge: probeMod.adjudicateChallenge,
-  runShellCommand: probeMod.runShellCommand,
+  evaluateProbe: probeMod.evaluateProbe, evaluateClaimProbes: probeMod.evaluateClaimProbes,
+  adjudicateChallenge: probeMod.adjudicateChallenge, runShellCommand: probeMod.runShellCommand,
 };
 
 function repo(t, files) {
@@ -31,7 +27,6 @@ function repo(t, files) {
   return { ...createTempGitRepoFixture(t, files), open, stateDir };
 }
 
-/** A repository, a store and a worktree pool: what one `self-loop run` works with. */
 function kernelFixture(t, files) {
   const fx = repo(t, files);
   const store = fx.open();
@@ -39,7 +34,6 @@ function kernelFixture(t, files) {
   return { ...fx, store, workPool, run: (runner, config = {}, hooks = KERNEL_HOOKS, on = store) => ({ store: on, repoDir: fx.repoDir, runner, workPool, hooks, config }) };
 }
 
-/** `node -e` probe: exits 0 iff `expr` (which may use the imported module `m`) is true. */
 const libProbe = (file, expr) => `node -e "import('./${file}').then(m => process.exit(${expr} ? 0 : 1))"`;
 
 // ---------------------------------------------------------------------------------------------
@@ -900,25 +894,10 @@ test('scheduler: a repair that turns a red probe green is recorded as progress, 
   assert.deepEqual(progress.map((p) => [p.claimId, p.milestone]), [['CL-duo', 'green:p-one']]);
 });
 
-// ---------------------------------------------------------------------------------------------
-// Layer 5 · the command a coordinator actually runs
-// ---------------------------------------------------------------------------------------------
 
 test('cli: `run --target` does not publish a change that breaks a standing claim', (t) => {
-  const { root } = scratch(t);
-  const proj = path.join(root, 'proj');
+  const { root, repoDir: proj, git } = createTempGitRepoFixture(t, { 'calc.mjs': calc({ mul: 'a + b' }) });
   fs.mkdirSync(path.join(proj, '.warp'), { recursive: true });
-  const git = (...args) => execFileSync('git', args, { cwd: proj, encoding: 'utf8', stdio: 'pipe' }).trim();
-  git('init', '-q', '-b', 'main');
-  git('config', 'user.name', 'V32 Test');
-  git('config', 'user.email', 'v32@example.invalid');
-  git('config', 'commit.gpgsign', 'false');
-  fs.writeFileSync(path.join(proj, 'calc.mjs'), calc({ mul: 'a + b' }));
-  git('add', 'calc.mjs');
-  git('commit', '-qm', 'base');
-
-  // The only model configured is this script, so no installed agent CLI can be started from here.
-  // Its first build fixes mul and breaks add; any later build gets both right.
   const agentLog = path.join(root, 'agent.log');
   const agent = path.join(root, 'agent.mjs');
   fs.writeFileSync(agent, `
@@ -935,8 +914,7 @@ test('cli: `run --target` does not publish a change that breaks a standing claim
   `);
   const models = [{ tier: 'strong', vendor: 'custom', model: 'scripted', adapter: 'shell', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(agent)}` }];
   fs.writeFileSync(path.join(proj, '.warp', 'config.json'), JSON.stringify({ models, maxConcurrency: 2 }));
-  const env = { ...process.env };
-  for (const key of ['NODE_TEST_CONTEXT', 'WARP_AGENT_CMD', 'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE']) delete env[key];
+  const env = cleanGitEnv({ NODE_TEST_CONTEXT: null, WARP_AGENT_CMD: null });
   const selfLoop = (...args) => execFileSync(SELF_LOOP_BIN, args, { cwd: proj, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
 
   selfLoop('init', '--json');
@@ -951,7 +929,6 @@ test('cli: `run --target` does not publish a change that breaks a standing claim
   const builds = fs.readFileSync(agentLog, 'utf8').split('\n').filter(Boolean);
   assert.ok(builds.length >= 2, 'the first build was refused');
   assert.deepEqual([builds[0], ...new Set(builds.slice(1))], ['blind', 'told'], 'and the repair was told which standing claim it broke');
-  // Nothing on the published branch ever had the regression in it.
   for (const sha of git('log', '--format=%H', 'main').split('\n')) {
     assert.ok(git('show', `${sha}:calc.mjs`).includes('export const add = (a, b) => a + b;'), `add is broken in ${sha}`);
   }

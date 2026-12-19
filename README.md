@@ -33,7 +33,7 @@ npm run benchmark   # Replay the 25-ticket batch
 ./bin/self-loop check --repo . --strict --docs --context
 ```
 
-In the [scripted 25-ticket replay](./test/e2e-replay-benchmark.test.mjs), 15 reports share three root causes. The kernel skips 4 already-fixed tickets, promotes 19 and isolates 2 incompatible cache changes. The replay used **10 agent calls** (86.7% fewer than the estimated 75-call baseline). The 20-minute stall and 100-wave backlog illustrate the risks. The [lockfile tests](./test/v35-c1-throughput-isolation.test.mjs) and [cleanup tests](./test/v35-c3-lifecycle-cleanliness.test.mjs) exercise the safeguards.
+In the [scripted 25-ticket replay](./test/e2e-replay-benchmark.test.mjs), 15 reports share three root causes. The kernel skips 4 already-fixed tickets, promotes 19 and isolates 2 incompatible cache changes. The replay used **10 agent calls** (86.7% fewer than the estimated 75-call baseline). The 20-minute stall and 100-wave backlog illustrate the risks. The [lockfile tests](./test/seams-contracts.test.mjs) and [cleanup tests](./test/entropy-lifecycle.test.mjs) exercise the safeguards.
 
 ### 2. Install the CLI and agent skills
 
@@ -85,10 +85,10 @@ Run these commands from the repository root. The first four rows use test fixtur
 
 | Quantity or capability | What to check | Reproduce locally |
 | :--- | :--- | :--- |
-| **1. Verification Throughput** | `verificationThroughput` reports probes per second of probe time, median duration and the share of admissions needing no retest. Promotion reuses evidence for unchanged inputs. | `node --test test/v34-q1-*.test.mjs test/v35-c1-*.test.mjs` |
-| **2. Intent Channel Bitrate** | `intentBitrate` counts live decisions backed by probes or write fences. Conflicting interpretations produce a ranked A/B question for the owner. | `node --test test/v34-q2-*.test.mjs test/v35-c2-*.test.mjs` |
-| **3. Contract Graph Width** | `contractGraphWidth` shows peak parallel width, critical path depth and serial bottlenecks. Frozen exports let consumers build alongside providers. | `node --test test/v34-q3-*.test.mjs` |
-| **4. Full-Lifecycle Cleanliness** | `cleanliness` tracks claims linked to decisions or contracts, probe tiers, duplicates, unused exports and obsolete command examples. | `node --test test/v35-c3-*.test.mjs test/v35-c4-*.test.mjs` |
+| **1. Verification Throughput** | `verificationThroughput` reports probes per second of probe time, median duration and the share of admissions needing no retest. Promotion reuses evidence for unchanged inputs. | `node --test test/seams-contracts.test.mjs` |
+| **2. Intent Channel Bitrate** | `intentBitrate` counts live decisions backed by probes or write fences. Conflicting interpretations produce a ranked A/B question for the owner. | `node --test test/seams-contracts.test.mjs` |
+| **3. Contract Graph Width** | `contractGraphWidth` shows peak parallel width, critical path depth and serial bottlenecks. Frozen exports let consumers build alongside providers. | `node --test test/seams-contracts.test.mjs` |
+| **4. Full-Lifecycle Cleanliness** | `cleanliness` tracks claims linked to decisions or contracts, probe tiers, duplicates, unused exports and obsolete command examples. | `node --test test/entropy-lifecycle.test.mjs test/cli-lifecycle-court.test.mjs` |
 | Context compilation | Inspect the definition, callers and obligations for a symbol. | `./bin/self-loop where compileContextPack --json` |
 | Consolidation | Review cleanup proposals and check that `cleanliness.deadDocCommandCount` is zero. | `./bin/self-loop consolidate --json` |
 | Runtime | **14,889 LOC** across 17 source modules (**14,879 LOC**) and `bin/self-loop` (10 LOC). | `cat bin/* src/*.mjs \| wc -l` and `cat src/*.mjs \| wc -l` |
@@ -146,7 +146,7 @@ Check `@FIXTURES` in the pack before writing a new test harness. `self-loop self
 
 - `self-loop entropy --json` measures the working tree. Add `--commit HEAD` for a pinned census or `--base HEAD~1 --commit HEAD` for a delta.
 - When promotion or status reports a due audit, `self-loop audit --json` returns read-only package briefs pinned to Verified Head. Use `--since` to choose the start of the churn interval. Check duplicate blobs, repeated additive changes and opportunities to reuse fixtures.
-- `self-loop audit --file findings.json` registers `CUT-*` claims for the pinned head. Use existing visible probe IDs. The kernel rejects stale heads, unknown probes, holdouts and command fields. [The CLI court](./test/v36-court-and-parity.test.mjs) exercises the complete workflow.
+- `self-loop audit --file findings.json` registers `CUT-*` claims for the pinned head. Use existing visible probe IDs. The kernel rejects stale heads, unknown probes, holdouts and command fields. [The CLI court](./test/cli-lifecycle-court.test.mjs) exercises the complete workflow.
 
 ## Find affected code and consolidate tests
 

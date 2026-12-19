@@ -40,7 +40,7 @@ jobs:
           ./bin/self-loop debt --repo .
           ./bin/self-loop metrics --repo .
 
-      - name: Run 413 fast tests across 29 files, including intent gates, hooks, offline installation and the 25-ticket replay
+      - name: Run 438 fast tests across 13 suites, including intent gates, hooks, offline installation and the 25-ticket replay
         run: npm test
 
       - name: Run 7 steady-state soak tests at 20,000 rounds each including charter retention

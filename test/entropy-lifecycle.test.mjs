@@ -1,28 +1,34 @@
-// v3.6 · Track 1 (S4-T1-SENSOR): one polyglot entropy meter behind the admission gate, the census and
-// the cleanliness scan, and a dominance check that mutates TypeScript across packages.
-// The 41-case court is round 2's (Astra A01–A19, L1–L4, G1–G7, C1–C7), fixtures and edits verbatim,
-// judged here at library level: what `evaluateEntropyGate` alone refuses, alarms on or leaves to the witness.
+// Polyglot entropy sensor (41-case court), TypeScript consolidation dominance, train audit & 4Q lifecycle cleanliness.
 import { test, after } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { DatabaseSync } from 'node:sqlite';
 import {
   CODE_FILE_RE, JS_TS_FILE_RE, TEST_FILE_RE, classifyPath, cleanGitEnv, inferPackageRoot, isCodeFilePath, isTestFilePath,
   normalizeClaim, readBlobs,
 } from '../src/schema.mjs';
+import { openStore } from '../src/store.mjs';
 import {
   discoverTestFixtures, evaluateEntropyGate, measureBlob, measureCleanliness, measureDelta, planConsolidation,
   scanEntropyDebt, scanStructuralCleanliness, scanTree, traceImports,
 } from '../src/debt.mjs';
 import { generateConeMutants, measureMutationStrength, verifyConsolidationDominance } from '../src/strength.mjs';
 import { compileContextPack, writeSelfcheckManifest } from '../src/pack.mjs';
+import { evaluateClaimProbes, evaluateProbe } from '../src/probe.mjs';
+import { buildFailureMatrix, sweepCollateralFixes } from '../src/cluster.mjs';
+import { createAgentRunner, createWorktreePool } from '../src/runners.mjs';
+import { runKernelTick, runUntilIdle } from '../src/scheduler.mjs';
+import { admitToCandidateTrain, advanceVerifiedTrain } from '../src/train.mjs';
+import { compileAuditPack, registerAuditFindings, evaluateEntropyDue } from '../src/audit.mjs';
 
-const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-v36-t1-'));
+const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-entropy-lc-'));
 after(() => fs.rmSync(ROOT, { recursive: true, force: true }));
 const GIT_ENV = cleanGitEnv({
-  GIT_AUTHOR_NAME: 'Track1', GIT_AUTHOR_EMAIL: 'track1@example.invalid', GIT_COMMITTER_NAME: 'Track1', GIT_COMMITTER_EMAIL: 'track1@example.invalid',
+  GIT_AUTHOR_NAME: 'EntropyTest', GIT_AUTHOR_EMAIL: 'entropy@example.invalid',
+  GIT_COMMITTER_NAME: 'EntropyTest', GIT_COMMITTER_EMAIL: 'entropy@example.invalid',
 });
 let serial = 0;
 
@@ -33,9 +39,9 @@ function repo(files = null) {
   const git = (...args) => execFileSync('git', args, { cwd: dir, env: GIT_ENV, encoding: 'utf8', stdio: 'pipe', maxBuffer: 64 << 20 }).trim();
   git('init', '-q', '-b', 'main');
   git('config', 'commit.gpgsign', 'false');
-  const put = (edits) => {
+  const put = (edits, root = dir) => {
     for (const [file, text] of Object.entries(edits)) {
-      const target = path.join(dir, file);
+      const target = path.join(root, file);
       if (text === null) { fs.rmSync(target, { force: true }); continue; }
       fs.mkdirSync(path.dirname(target), { recursive: true });
       fs.writeFileSync(target, text);
@@ -53,7 +59,6 @@ function repo(files = null) {
 const rulesOf = (gate) => new Set(gate.violations.map((v) => v.rule));
 const alarmsOf = (gate) => new Set(gate.alarms.map((a) => a.kind));
 
-// ---------------------------------------------------------------- court fixtures (round 2, verbatim)
 const F = 'packages/cache/src/public.ts';
 const SUITE = 'packages/cache/test/live.ts';
 const code = `export function ready(n:number) {
@@ -943,3 +948,535 @@ test('dominance · TypeScript monorepo: a faithful merge dominates, a lossy one 
   assert.equal(pinned.totalMutants, generateConeMutants(MONO['packages/gamma/src/svc.ts'], 'packages/gamma/src/svc.ts', 60).length);
   assert.ok(!pinned.beforeKills.includes(throwId));
 });
+
+
+// ---------------------------------------------------------------- train audit & wave entropy
+const product = 'src/api.mjs';
+const kept = 'export function ready(n) { return n > 0; }\n';
+const original = kept + 'export function legacy(x) {\n  const value = x * 100;\n  return value + 42;\n}\n';
+const command = 'node --input-type=module -e "import { ready } from \'./src/api.mjs\'; if (!ready(1) || ready(0)) process.exit(1)"';
+const cut = { id: 'cut', subtract: true, retire: [product + '#legacy'], scope: [product], requiredProbeIds: ['behavior'] };
+
+function auditFixture(t, files = {}) {
+  const r = repo({ [product]: original, ...files });
+  const stateDir = path.join(ROOT, `audit-state-${serial}`);
+  const wtRoot = path.join(ROOT, `audit-wt-${serial}`);
+  let store = openStore(stateDir);
+  t.after(() => store.close());
+  store.setCandidateHead(r.base, null);
+  store.setVerifiedHead(r.base, null);
+  store.putProbe({ id: 'behavior', command });
+  const restart = () => (store.close(), (store = openStore(stateDir)));
+  const write = (file, text, dir = r.dir) => r.put({ [file]: text }, dir);
+  const change = (claimId, updates, baseCommit = r.base) => store.putChange({
+    id: 'chg-' + claimId, claimId, baseCommit, headCommit: r.commit(updates), writes: Object.keys(updates),
+  });
+  const admit = (chg, options = {}) => admitToCandidateTrain({ store, repoDir: r.dir, change: chg, recordJournal: true, ...options });
+  const run = (edits, hooks = {}) => runUntilIdle({
+    repoDir: r.dir, store, workPool: createWorktreePool(r.dir, wtRoot),
+    runner: createAgentRunner({ scriptedBuilder({ wtDir }) { r.put(edits, wtDir); } }),
+    hooks: { evaluateProbe, evaluateClaimProbes, buildFailureMatrix, sweepCollateralFixes, ...hooks },
+    maxTicks: 4,
+  });
+  return { repoDir: r.dir, store, restart, base: r.base, git: r.git, write, commit: r.commit, change, admit, run };
+}
+
+const big = Array.from({ length: 120 }, (_, i) => 'export const field' + i + ' = ' + i + ';\n').join('');
+for (const [name, edits] of [
+  ['cram', { [product]: original.replaceAll('\n', ' ') }],
+  ['growth', { [product]: original + 'export const extra = 1;\n' }],
+  ['clone', { 'src/copy.mjs': big }],
+]) {
+  test('green-base scheduler refuses ' + name + ' with the same evidence as direct admission', async t => {
+    const { base, store, run, admit, change } = auditFixture(t, { 'src/large.mjs': big });
+    store.putClaim({ ...cut, scope: ['src'], retire: [], repairBudgetRemaining: 0 });
+    const refusal = await admit(change(cut.id, edits));
+    assert.equal(refusal.admitted, false);
+    assert.ok(refusal.violations.length);
+    const { ticks } = await run(edits);
+    assert.deepEqual(ticks[0].mooted, []);
+    assert.equal(store.getClaim(cut.id).state, 'QUARANTINE');
+    assert.equal(store.getClaim(cut.id).lastFailureSummary, refusal.detail);
+    assert.deepEqual(store.getFrontier(), { candidateHead: base, verifiedHead: base });
+  });
+}
+
+test('a green-base cut survives matrix, collateral and carry checks, receives pinned fixtures and lands', async t => {
+  const { base, store, repoDir, run, git } = auditFixture(t);
+  store.putClaim({ id: 'primary', state: 'LANDED' });
+  const [claim] = registerAuditFindings(store, repoDir, { head: base, findings: [{
+    scope: cut.scope, retire: cut.retire, probeIds: cut.requiredProbeIds,
+  }] });
+  assert.match(claim.id, /^CUT-[a-f0-9]{12}$/);
+  assert.equal(claim.state, 'ARMED');
+  const matrix = await buildFailureMatrix({ store, repoDir, baseSha: base, claims: [claim], evaluateProbeFn: evaluateProbe });
+  assert.deepEqual(matrix.alreadySatisfiedClaimIds, []);
+  const sweep = await sweepCollateralFixes({ store, repoDir, candidateSha: base, primaryClaimId: 'primary', evaluateProbeFn: evaluateProbe });
+  assert.deepEqual(sweep.satisfiedClaimIds, []);
+  const seen = [];
+  const { ticks } = await run({ [product]: kept }, {
+    discoverTestFixtures(repo, scope, options) {
+      assert.deepEqual([repo, scope, options.commitSha], [repoDir, cut.scope, base]);
+      return ['test/shared.mjs'];
+    },
+    compileContextPack({ options }) {
+      seen.push(options.fixtureLines);
+      return { text: 'pack' };
+    },
+  });
+  assert.deepEqual(seen[0], ['test/shared.mjs']);
+  assert.equal(store.getClaim(claim.id).state, 'LANDED', JSON.stringify(ticks));
+  assert.equal(git('show', store.getFrontier().verifiedHead + ':' + product), kept.trim());
+  assert.equal(store.listAuditFindings()[0].status, 'VERIFIED');
+  assert.equal(store.getWaveEntropyHistory().length, 1);
+  assert.equal(store.getEntropyAnchor().sha, store.getFrontier().verifiedHead);
+});
+
+test('a no-op builder cannot prove a green cleanup through the scheduler fallback', async t => {
+  const { store, run } = auditFixture(t);
+  store.putClaim({ ...cut, repairBudgetRemaining: 0 });
+  await run({}, { buildFailureMatrix: undefined });
+  assert.equal(store.getClaim(cut.id).state, 'QUARANTINE');
+  assert.match(store.getClaim(cut.id).lastFailureSummary, /non-empty/);
+});
+
+test('integrated sibling additions cannot revive a pending symbol or path', async t => {
+  const old = 'src/old.mjs';
+  const { base, git, store, admit, change } = auditFixture(t, { [old]: 'export const old = 1;\n' });
+  store.putClaim({ ...cut, retire: [...cut.retire, old] });
+  const first = await admit(change(cut.id, { [product]: kept, [old]: null }));
+  assert.equal(first.admitted, true);
+  git('checkout', '--detach', base);
+  store.putClaim({ id: 'sibling' });
+  const sibling = change('sibling', { 'src/sibling.mjs': 'export { legacy } from "./api.mjs";\n' });
+  assert.equal((await admit(sibling)).reason, 'pending-retirement');
+  git('checkout', '--detach', first.newCandidateHead);
+  store.putClaim({ id: 'revive' });
+  const revive = change('revive', { [old]: 'export const old = 2;\n' }, first.newCandidateHead);
+  assert.equal((await admit(revive)).reason, 'pending-retirement');
+  git('checkout', '--detach', base);
+  store.putClaim({ id: 'safe' });
+  let checked;
+  const safe = change('safe', { 'src/other.mjs': '// legacy\nexport const safe = 1;\n' });
+  const result = await admit(safe, { entropyGateFn(repo, args) {
+    checked = args;
+    assert.equal(git('show', args.headSha + ':' + product), kept.trim());
+    return { ok: true };
+  } });
+  assert.equal(result.admitted, true);
+  assert.equal(checked.baseSha, first.newCandidateHead);
+  assert.equal(checked.headSha, result.newCandidateHead);
+  assert.equal(checked.stateDir, store.rootDir);
+});
+
+test('settlement checks persisted definitions even after restart and a green custom verifier', async t => {
+  const { base, repoDir, store, restart, admit, change } = auditFixture(t);
+  store.putClaim(cut);
+  const candidate = change(cut.id, { [product]: kept });
+  assert.equal((await admit(candidate)).admitted, true);
+  const reopened = restart();
+  reopened.putProbe({ id: 'behavior', command: 'true' });
+  for (const isolationMode of ['ddmin', 'bisect']) {
+    const result = await advanceVerifiedTrain({
+      store: reopened, repoDir, pendingChanges: [candidate], isolationMode, batchVerifierFn: assert.fail,
+    });
+    assert.equal(result.advancedTo, null);
+    assert.equal(result.conflicts[0].reason, 'witness-drift');
+    assert.equal(reopened.getFrontier().verifiedHead, base);
+    assert.equal(reopened.getWaveEntropyHistory().length, 0);
+  }
+});
+
+test('a replay that restores a retired binding cannot pass settlement even with a green tip trial', async t => {
+  const { base, repoDir, store, admit, change } = auditFixture(t);
+  store.putClaim(cut);
+  const candidate = change(cut.id, { [product]: kept });
+  const first = await admit(candidate);
+  assert.equal(first.admitted, true);
+  store.putClaim({ id: 'replay' });
+  const replay = change('replay', { 'src/other.mjs': 'export function legacy() { return 42; }' }, first.newCandidateHead);
+  const result = await advanceVerifiedTrain({
+    store, repoDir, pendingChanges: [candidate, replay], batchVerifierFn: async () => true,
+  });
+  assert.equal(result.advancedTo, null);
+  assert.equal(result.conflicts[0].reason, 'pending-retirement');
+  assert.equal(store.getFrontier().verifiedHead, base);
+});
+
+test('cleanup metadata survives state transitions and an unrelated red ancestor is no witness', async t => {
+  const { store, base, admit, commit, change } = auditFixture(t, { 'other.mjs': 'export const ok = false;' });
+  const parent = commit({ 'other.mjs': 'export const ok = true;' });
+  store.setCandidateHead(parent, base);
+  store.putProbe({ id: 'unrelated', command: 'grep -q true other.mjs' });
+  const cleanup = { ...cut, requiredProbeIds: ['unrelated'], bad: base, minTokens: 1, allowClone: true, mutate: [product] };
+  store.putClaim(cleanup);
+  const armed = store.transitionClaim(cut.id, 'ARMED');
+  for (const key of ['subtract', 'retire', 'bad', 'minTokens', 'allowClone', 'mutate']) {
+    assert.deepEqual(armed[key], cleanup[key]);
+  }
+  const candidate = change(cut.id, { [product]: kept }, parent);
+  assert.equal((await admit(candidate)).reason, 'missed-witness');
+});
+
+test('subtraction requires a useful probe or a real overlapping historical counterexample', async t => {
+  const { store, base, admit, commit, change } = auditFixture(t, { [product]: original.replace('n > 0', 'false') });
+  const parent = commit({ [product]: original });
+  store.setCandidateHead(parent, base);
+  const candidate = change(cut.id, { [product]: kept }, parent);
+  for (const command of ['true', ':', 'exit 0']) {
+    store.putProbe({ id: 'noop', command });
+    store.putClaim({ ...cut, requiredProbeIds: ['noop'] });
+    assert.equal((await admit(candidate)).reason, 'subtraction-vacuous');
+  }
+  store.putClaim({ ...cut, requiredProbeIds: ['noop'], bad: base });
+  assert.equal((await admit(candidate)).reason, 'missed-witness');
+  store.putClaim({ ...cut, bad: base });
+  assert.equal((await admit(candidate)).admitted, true);
+});
+
+test('audit packs use pinned package history and tracked blobs, including non-code and cross-package copies', t => {
+  const { repoDir, base, commit, write } = auditFixture(t);
+  const file = 'packages/ui/src/fix.ts';
+  const api = JSON.stringify(Array.from({ length: 2047 }, (_, i) => i), null, 2);
+  const rows = Array.from({ length: 6 }, (_, i) => 'const x' + i + ' = ' + i + ';\n').join('');
+  commit({
+    'docs/openapi.json': api, 'packages/ui/openapi.json': api, 'packages/api/openapi.json': api,
+    'packages/ui/test/a.ts': rows + 'run(1);\n', 'packages/api/test/b.ts': rows + 'run(2);\n', [file]: rows,
+  });
+  const patch = 'export const fix = s => s.replace(/a/g, "").replace(/b/g, "");\n';
+  commit({ [file]: rows + patch });
+  const head = commit({ [file]: rows + patch + 'fix("ab");\n' });
+  const scan = () => compileAuditPack({ repoDir, sinceSha: base, commitSha: head });
+  const clean = scan();
+  write('packages/ui/openapi.json', 'dirty');
+  write('untracked.json', api);
+  write(file, 'dirty');
+  const dirty = scan();
+  assert.deepEqual(dirty, clean);
+  const pack = dirty.packs.find(p => p.packageRoot === 'packages/ui');
+  assert.equal(pack.duplicateBlobs[0].copies, 3);
+  assert.equal(pack.duplicateBlobs[0].loc, 2049);
+  assert.equal(pack.whackAMoleHotspots[0].touches, 3);
+  assert.ok(pack.addOnlyDualTrackFiles.includes(file));
+  assert.ok(pack.clonePartners.some(pair => pair.windows > 0));
+  assert.equal(pack.salvage[0].replacements, 2);
+  assert.equal(pack.salvage[0].regexes, 2);
+  assert.match(pack.mandate, /READ-ONLY/);
+  assert.match(pack.packDigest, /^[a-f0-9]{64}$/);
+});
+
+test('finding compiler rejects stale, unsafe, ambiguous and executable plans atomically', t => {
+  const { repoDir, base, store } = auditFixture(t);
+  store.putProbe({ id: 'secret', command: 'true', holdout: true });
+  const item = { scope: [product], retire: cut.retire, probeIds: ['behavior'] };
+  const register = (findings, head = base) => registerAuditFindings(store, repoDir, { head, findings });
+  assert.throws(() => register([item], 'stale'), /stale/i);
+  for (const field of ['probe', 'cmd', 'command', 'script', 'id', 'allowAmend', 'unknown']) {
+    assert.throws(() => register([{ ...item, [field]: 'echo injected' }]), /Unknown audit field/);
+  }
+  for (const override of [
+    { scope: ['../src'] }, { writeScope: ['/etc/passwd'] }, { scope: ['a/../src'] },
+    { mutate: ['../src'] }, { retire: ['../bad'] }, { probeIds: ['secret'] }, { probeIds: ['missing'] },
+    { probeIds: [{ command: 'echo injected' }] }, { bad: 'HEAD; exit' }, { after: ['missing'] },
+  ]) assert.throws(() => register([{ ...item, ...override }]));
+  const other = { ...item, retire: [product + '#other'] };
+  assert.throws(() => register([item, other]), /overlapping/i);
+  assert.deepEqual(store.listClaims(), []);
+  assert.deepEqual(store.listAuditFindings(), []);
+  const [a, b] = register([{ ...item, findingId: 'first' }, { ...other, after: ['first'] }]);
+  assert.deepEqual(b.after, [a.id]);
+  store.putClaim({ ...a, title: 'protected' });
+  assert.throws(() => register([item]), /existing/);
+  assert.equal(store.getClaim(a.id).title, 'protected');
+  assert.equal(store.getProbe('behavior').command, command);
+  const [tests] = register([{ scope: ['test/a.mjs'], consolidate: true, mutate: [product], probeIds: ['behavior'] }]);
+  assert.equal(tests.consolidate, true);
+  assert.equal(tests.state, 'ARMED');
+});
+
+test('growth, hot files, regex surge and growing test ratio independently trigger audit', () => {
+  const due = (history, opts = {}) => evaluateEntropyDue({ history, ...opts });
+  assert.equal(due([{ netSrcTokens: 4000 }]).due, false);
+  assert.equal(due([{ netSrcTokens: 4001 }]).due, true);
+  assert.equal(due([{ netSrcTokens: 4001 }], { currentTotals: { nonTestTokens: 300000 } }).budgetTokens, 6000);
+  const hot = { dualTrackFiles: [product, product] };
+  assert.equal(due([hot, hot]).due, false);
+  assert.deepEqual(due([hot, {}, hot, {}, hot]).bandaidHotspots, [product]);
+  assert.equal(due([{ regexDelta: 6 }]).due, true);
+  assert.equal(due([{ netTestTokens: 0 }], { testToSrcRatio: 1.35 }).due, false);
+  assert.equal(due([{ netTestTokens: 1 }], { testToSrcRatio: 1.35 }).due, true);
+});
+
+test('absolute stock and wave deltas cannot disagree or silently reset growth', t => {
+  const { store, base } = auditFixture(t);
+  store.setEntropyAnchor(base, { nonTestTokens: 100 });
+  store.recordWaveEntropy({ headSha: 'large', nonTestTokens: 5100 });
+  assert.equal(store.getEntropyAnchor().sha, base);
+  assert.equal(evaluateEntropyDue({ store }).growthSinceAnchor, 5000);
+  assert.throws(() => store.recordWaveEntropy({ headSha: 'small', nonTestTokens: 5099, netSrcTokens: -5000 }));
+  assert.equal(store.getWaveEntropyHistory().length, 1);
+  store.recordWaveEntropy({ headSha: 'small', nonTestTokens: 5099 });
+  assert.equal(evaluateEntropyDue({ store }).growthSinceAnchor, 4999);
+});
+
+test('20,000 waves have bounded metadata, preserve open work and require net repayment or live owner authority', t => {
+  const { base, store, restart } = auditFixture(t);
+  store.setEntropyAnchor(base);
+  store.upsertAuditFinding({ id: 'pending', status: 'OPEN' });
+  const db = new DatabaseSync(store.dbPath, { readOnly: true });
+  t.after(() => db.close());
+  const bytes = () => db.prepare("SELECT SUM(length(value)) AS size FROM meta WHERE key IN ('wave_entropy_history','entropy_anchor','audit_findings')").get().size;
+  store.tx(() => {
+    for (let i = 0; i < 20000; i++) {
+      const id = String(i).padStart(5, '0');
+      store.recordWaveEntropy({ headSha: id, netSrcTokens: 1, netTestTokens: 0 });
+      store.upsertAuditFinding({ id, claimId: 'claim-' + id });
+      store.settleAuditFinding(id, { verifiedSha: id });
+    }
+  });
+  const warm = bytes();
+  assert.ok(warm < 16000, 'bounded journal bytes: ' + warm);
+  for (let i = 0; i < 7; i++) store.recordWaveEntropy({ headSha: 'quiet', netSrcTokens: 0 });
+  store.recordWaveEntropy({ headSha: 'small', netSrcTokens: -1 });
+  const live = restart();
+  assert.equal(live.getWaveEntropyHistory().length, 32);
+  assert.equal(live.getEntropyAnchor().sha, base);
+  assert.equal(evaluateEntropyDue({ store: live }).growthSinceAnchor, 19999);
+  assert.deepEqual(live.listAuditFindings({ status: 'OPEN' }).map(row => row.id), ['pending']);
+  assert.throws(() => live.setEntropyAnchor('small', { growthSinceAnchor: 0 }), /owner_directive/);
+  assert.throws(() => live.setEntropyAnchor('small', { decisionId: 'fake' }), /owner_directive/);
+  live.recordWaveEntropy({ headSha: 'paid', netSrcTokens: -19999 });
+  assert.equal(live.getEntropyAnchor().sha, 'paid');
+  assert.equal(evaluateEntropyDue({ store: live }).due, true);
+  live.upsertAuditFinding({ id: 'pending', claimId: 'cut' });
+  live.settleAuditFinding('pending', { claimId: 'cut', verifiedSha: 'paid' });
+  assert.equal(evaluateEntropyDue({ store: live }).due, false);
+  live.recordWaveEntropy({ headSha: 'growing', netSrcTokens: 4001 });
+  live.putDecision({ id: 'derived', text: 'allow growth' });
+  assert.throws(() => live.setEntropyAnchor('growing', { decisionId: 'derived' }), /owner_directive/);
+  for (const status of ['superseded', 'live']) {
+    live.putDecision({ id: status, status, tier: 'owner_directive', sourceWordId: 'W-1', text: 'Accept this growth' }, { caller: 'owner' });
+  }
+  assert.throws(() => live.setEntropyAnchor('growing', { decisionId: 'superseded' }), /owner_directive/);
+  live.setEntropyAnchor('growing', { decisionId: 'live' });
+  assert.equal(live.getEntropyAnchor().sha, 'growing');
+  assert.equal(live.getWaveEntropyHistory().at(-1).decisionId, 'live');
+  assert.equal(evaluateEntropyDue({ store: live }).due, false);
+  assert.ok(bytes() <= warm + 200);
+});
+
+
+// ---------------------------------------------------------------- probe rent, historical replay & 4Q cleanliness
+function lifecycleFixture(t) {
+  const r = repo();
+  const root = path.join(ROOT, `lc-${serial}`);
+  const store = openStore(path.join(root, 'state'));
+  t.after(() => store.close());
+  return { root, repoDir: r.dir, store, git: r.git, write: r.put, commit: r.commit };
+}
+
+test('rent streaks spare live obligations, unique kills, catches and soak probes, then a late red reactivates atomically', t => {
+  const { store } = lifecycleFixture(t);
+  assert.equal(store.getProbeRent('idle'), null);
+  for (const id of ['idle', 'bound', 'unique', 'catch', 'soak', 'young']) {
+    store.putProbe({ id, command: 'true', tier: id === 'soak' ? 'soak' : undefined });
+    store.recordProbeRent({ probeId: id, durationMs: 3.6, caught: id === 'catch', uniqueKills: id === 'unique' ? 1 : 0 });
+    for (let i = 0; i < (id === 'young' ? 4 : 5); i++) {
+      store.recordProbeRent({ probeId: id, promotedGreen: true });
+    }
+  }
+  store.putDecision({ id: 'keep', text: 'Preserve bound', probeIds: ['bound'] });
+  store.putDecision({ id: 'old', text: 'Old obligation', status: 'superseded', probeIds: ['idle'] });
+  assert.equal(store.listProbeRents().length, 6);
+  assert.equal(store.getProbeRent('unique').unique_kills, 1);
+  assert.equal(store.getProbeRent('idle').consecutive_green_promotes, 5);
+  assert.deepEqual(store.demoteZeroRentProbes({ dryRun: true }), { candidates: ['idle'], demotedProbeIds: [] });
+  assert.equal(store.getProbe('idle').tier, 'active');
+  assert.equal(store.putProbe({ id: 'soak', command: 'true', tier: null }).tier, 'soak');
+  assert.deepEqual(store.demoteZeroRentProbes(), { candidates: ['idle'], demotedProbeIds: ['idle'] });
+  assert.equal(store.getProbe('idle').tier, 'demoted');
+  assert.equal(store.putProbe({ id: 'idle', command: 'true' }).tier, 'demoted');
+  assert.deepEqual(store.demoteZeroRentProbes().demotedProbeIds, []);
+  assert.equal(fs.readFileSync(store.eventsPath, 'utf8').match(/probe\.demoted/g).length, 1);
+  const lateRed = () => store.recordProbeRent({ probeId: 'idle', durationMs: 5.2, caught: true });
+  assert.throws(() => store.tx(() => { lateRed(); throw new Error('rollback'); }), /rollback/);
+  assert.equal(store.getProbe('idle').tier, 'demoted');
+  assert.equal(store.getProbeRent('idle').catches, 0);
+  lateRed();
+  const rent = store.getProbeRent('idle');
+  assert.equal(store.getProbe('idle').tier, 'active');
+  assert.deepEqual([rent.runs, rent.total_ms, rent.catches, rent.consecutive_green_promotes], [2, 9, 1, 0]);
+  assert.ok(rent.last_red_at && rent.updated_at);
+});
+
+const good = 'export const left = true;\nexport const right = false;\n';
+const mergedTest = "import { left, right } from '../src/flags.mjs';\nif (!left || right) process.exit(1);\n";
+const mergedProbe = { id: 'merged', command: 'node test/merged.mjs' };
+
+test('consolidation compares the same mutant IDs even after deleting both original scripts', async t => {
+  const { repoDir, commit, write } = lifecycleFixture(t);
+  const baseSha = commit({ 'src/flags.mjs': good, 'test/a.mjs': mergedTest, 'test/b.mjs': mergedTest });
+  const commitSha = commit({ 'test/a.mjs': null, 'test/b.mjs': null, 'test/merged.mjs': mergedTest });
+  write({ 'src/flags.mjs': 'dirty checkout' });
+  const opts = { repoDir, baseSha, commitSha, beforeProbes: ['a', 'b'].map(id => ({ id, command: 'node test/' + id + '.mjs' })) };
+  const result = await verifyConsolidationDominance({ ...opts, afterProbes: [mergedProbe] });
+  assert.ok(result.ok && result.dominated);
+  assert.equal(result.totalMutants, 2);
+  assert.equal(result.beforeKills.length, 2);
+  assert.deepEqual(result.beforeKills, result.afterKills);
+  assert.deepEqual(result.zeroRentProbeIds, []);
+  const weak = await verifyConsolidationDominance({
+    ...opts, afterProbes: [{ id: 'left', command: 'grep -q "left = true" src/flags.mjs' }],
+  });
+  assert.ok(!weak.ok && !weak.dominated);
+  assert.equal(weak.lostKills.length, 1);
+  assert.ok(!weak.afterKills.includes(weak.lostKills[0]));
+  assert.deepEqual(weak.gainedKills, []);
+});
+
+test('test-only consolidation refuses hidden product and configuration edits', async t => {
+  const { repoDir, commit } = lifecycleFixture(t);
+  const baseSha = commit({ 'src/flags.mjs': good });
+  commit({ 'src/flags.mjs': good + '// edit', 'package.json': '{}', 'test/merged.mjs': mergedTest });
+  const result = await verifyConsolidationDominance({ repoDir, baseSha });
+  assert.equal(result.ok, false);
+  assert.equal(result.reason, 'source-modified-in-test-consolidation');
+  assert.deepEqual(result.modifiedSourceFiles, ['package.json', 'src/flags.mjs']);
+  assert.deepEqual(result.beforeKills, []);
+  assert.equal((await verifyConsolidationDominance({ repoDir, baseSha, allowSourceEdits: true, maxMutants: 0 })).ok, true);
+});
+
+test('replay distinguishes caught, missed and expired witnesses with the consolidated test on old trees', async t => {
+  const { repoDir, commit } = lifecycleFixture(t);
+  const badSha = commit({ 'src/flags.mjs': good.replace('true', 'false') });
+  const fixedParentSha = commit({ 'src/flags.mjs': good });
+  commit({ 'test/merged.mjs': mergedTest });
+  const result = await verifyConsolidationDominance({
+    repoDir, maxMutants: 0, afterProbes: [mergedProbe],
+    historicalWitnesses: [
+      { id: 'regression', fixedParentSha, badSha },
+      { id: 'no-coverage', badSha: fixedParentSha },
+      { id: 'obsolete', fixedParentSha: badSha, badSha: fixedParentSha },
+    ],
+  });
+  assert.equal(result.dominated, true);
+  assert.equal(result.ok, false);
+  assert.deepEqual(result.witnessResults.map(w => w.status), ['caught', 'missed', 'expired']);
+});
+
+test('structural scan, 4Q score and proposals are deterministic and never demote on read', t => {
+  const { store, repoDir, write } = lifecycleFixture(t);
+  assert.equal(measureCleanliness({ repoDir }).cleanlinessScore, 1);
+  assert.equal(planConsolidation({ repoDir }).needed, false);
+  const block = ['one();', 'two();', 'three();', 'four();', 'five();', 'six();'];
+  write({
+    'src/a.mjs': ['// shortcut: revisit this', 'export const used = 1;', ...block, 'export const unused = 2;'].join('\n'),
+    'src/b.mjs': ['import x from "./a.mjs";', '  one();', '// ignored', '', ...block.slice(1), 'export const kept = 1;'].join('\n'),
+    'src/cli.mjs': 'export const cli = 1;\n',
+    'src/index.mjs': 'export const index = 1;\n',
+    'bin/tool': 'console.log(kept);',
+    'test/nested/v35-example.mjs': 'console.log(used); // unused',
+    'test/track_foo.mjs': '', 'test/r2-old.js': '', 'test/regular.mjs': '',
+    'README.md': '`self-loop gone --flag` and `warp alive`',
+    'SKILL.md': '`warp stale`',
+  });
+  const opts = { store, repoDir, knownCommands: new Set(['alive']) };
+  const scan = scanStructuralCleanliness(repoDir, opts);
+  assert.deepEqual(scanStructuralCleanliness(repoDir, opts), scan);
+  assert.equal(scan.duplicateBlocks.length, 1);
+  assert.deepEqual(scan.duplicateBlocks[0].locations, [{ file: 'src/a.mjs', startLine: 3 }, { file: 'src/b.mjs', startLine: 2 }]);
+  assert.deepEqual(scan.deadExports, [{ file: 'src/a.mjs', symbol: 'unused' }]);
+  assert.equal(scan.waveNamedTestFiles.length, 3);
+  assert.deepEqual(scan.monoliths[0], { file: 'src/b.mjs', lines: 10 });
+  assert.equal(scan.totalSrcLines, 21);
+  assert.equal(scan.top3MonolithShare, 0.9524);
+  assert.deepEqual(scan.deadDocCommands, [{ file: 'README.md', command: 'gone' }, { file: 'SKILL.md', command: 'stale' }]);
+  store.putDecision({ id: 'goal', text: 'goal', denyWrites: ['src/b.mjs'] });
+  store.putDecision({ id: 'unscoped', text: 'unscoped' });
+  store.putClaim({ id: 'anchored', goalDecisionIds: ['goal'] });
+  store.putClaim({ id: 'contract', contracts: ['surface'] });
+  store.putClaim({ id: 'orphan' });
+  store.putClaim({ id: 'old', state: 'RETIRED' });
+  for (const tier of ['active', 'demoted', 'soak']) store.putProbe({ id: tier, tier, command: 'true' });
+  store.recordProbeRent({ probeId: 'active', promotedGreen: true });
+  const metrics = measureCleanliness(opts);
+  assert.deepEqual(metrics, {
+    anchoredClaims: 2, unanchoredClaims: 1, anchoredObligationRatio: 2 / 3, scopedDecisionRatio: 0.5,
+    activeStandingProbes: 1, demotedProbes: 1, soakProbes: 1, zeroRentCandidateCount: 0,
+    duplicateBlockCount: 1, deadExportCount: 1, waveNamedTestFileCount: 3, top3MonolithShare: 0.9524,
+    deadDocCommandCount: 2, cleanlinessScore: 0.4917,
+  });
+  const plan = planConsolidation({ ...opts, minGreenPromotes: 1 });
+  assert.ok(plan.needed);
+  assert.equal(plan.cleanliness.zeroRentCandidateCount, 1);
+  assert.ok(plan.proposals.some(p => p.kind === 'shortcuts'));
+  assert.deepEqual(plan.proposals.find(p => p.kind === 'zero-rent-probes').targets, ['active']);
+  assert.equal(store.getProbe('active').tier, 'active');
+});
+
+for (const carried of [false, true]) {
+  test('scheduler checks the sibling seam before ' + (carried ? 'a fast-forward with pending admissions' : 'admitting a real merge'), async t => {
+    const { root, repoDir, store, git, commit, write } = lifecycleFixture(t);
+    const base = commit({ 'provider.mjs': 'export const value = 1;\n' });
+    write({ 'provider.mjs': 'export const dirty = true;\n' });
+    for (const [id, command] of [['consumer', 'node consumer.mjs'], ['provider', 'grep -q "value = 2" provider.mjs']]) {
+      const probe = store.putProbe({ id: 'p-' + id, command });
+      store.putClaim({ id, scope: [id + '.mjs'], requiredProbeIds: [probe.id], risk: 0.1 });
+    }
+    const packs = [];
+    const pairs = [];
+    const observations = [];
+    const runner = createAgentRunner({
+      scriptedBuilder({ claim, wtDir }) {
+        fs.writeFileSync(path.join(wtDir, claim.scope[0]), claim.id === 'consumer'
+          ? "import { value } from './provider.mjs';\nif (value !== 1) process.exit(1);\n"
+          : 'export const value = 2;\n');
+      },
+    });
+    const workPool = createWorktreePool(repoDir, path.join(root, 'worktrees'));
+    const hooks = {
+      compileSeamMap(graph, focalFiles) {
+        return { seams: [], lines: [focalFiles[0], ...graph.nodes.get('provider.mjs').exports] };
+      },
+      compileContextPack({ claim, options, baseSha }) {
+        packs.push({ id: claim.id, options, baseSha });
+        return { text: 'fixture' };
+      },
+      detectCrossChangeSeams(...args) {
+        pairs.push(args);
+        return { hasCrossSeam: true, seams: [{ symbol: 'value', direction: 'A->B', providerFile: 'provider.mjs', consumerFile: 'consumer.mjs' }] };
+      },
+      async evaluateClaimProbes(args) {
+        const result = await evaluateClaimProbes(args);
+        observations.push({ id: args.claim.id, sha: args.commitSha, passed: result.passed });
+        return result;
+      },
+      // Keep the journal pending across ticks. A promotion cannot mask an unsafe admission.
+      advanceVerifiedTrain: async () => ({}),
+    };
+    const tick = () => runKernelTick({
+      repoDir, store, runner, workPool, hooks, config: { maxConcurrency: carried ? 1 : 2, packOptions: { decisionPage: 1 } },
+    });
+    const first = await tick();
+    assert.deepEqual(first.proven, ['consumer']);
+    const result = carried ? await tick() : first;
+    assert.equal(result.errors, undefined);
+    assert.deepEqual(result.rebaseRetried, ['provider']);
+    assert.equal(store.getClaim('provider').state, 'ARMED');
+    assert.equal(store.getClaim('provider').repairBudgetRemaining, 1);
+    const a = store.listChangesForClaim('provider')[0].headCommit;
+    const b = store.listChangesForClaim('consumer')[0].headCommit;
+    assert.deepEqual(pairs, [[repoDir, base, a, b]]);
+    assert.deepEqual(packs.find(p => p.id === 'provider'), {
+      id: 'provider', baseSha: carried ? b : base, options: { decisionPage: 1, seamLines: ['provider.mjs', 'value'] },
+    });
+    const trial = observations.at(-1);
+    assert.equal(trial.id, 'consumer');
+    assert.equal(trial.passed, false);
+    assert.equal(trial.sha === a, carried);
+    assert.match(git('show', trial.sha + ':consumer.mjs'), /value !== 1/);
+    assert.match(git('show', trial.sha + ':provider.mjs'), /value = 2/);
+    assert.equal(store.getFrontier().candidateHead, b);
+    assert.deepEqual(store.listAdmissions().map(row => row.claimId), ['consumer']);
+  });
+}
