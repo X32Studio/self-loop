@@ -894,25 +894,22 @@ export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = n
   };
 }
 
+// The file of a retire target `path`, `path#sym` or `path:sym`.
 const retirePath = target => {
-  const raw = String(target ?? '');
-  const at = raw.lastIndexOf(':');
+  const raw = String(target ?? ''), at = Math.max(raw.lastIndexOf(':'), raw.lastIndexOf('#'));
   const file = at > 0 ? raw.slice(0, at) : raw;
   return /[/.]/.test(file) ? file : null;
 };
 
-/**
- * Write collisions in a dispatch wave. A claim touches its write scope (else its scope) and, when it
- * subtracts, retires or may update a contract, the direct callers of the files it covers. Any two
- * claims whose touch sets intersect (or a `*` beside any other claim) collide.
- */
-export function detectDispatchCollisions(claims, { graph = null } = {}) {
+/** Write collisions in a dispatch wave (reverse callers included for subtract/retire/allowContractUpdate). */
+export function detectDispatchCollisions(claims, { graph = null, ignoreDefaultWildcard = false } = {}) {
   const files = graph ? [...graph.nodes.keys()] : [];
   const touch = claims.map(claim => {
-    const own = asList(claim.writeScope).length ? asList(claim.writeScope) : asList(claim.scope);
-    const set = new Set(own);
+    const ws = asList(claim.writeScope), retire = asList(claim.retire).map(retirePath).filter(Boolean);
+    const sc = ignoreDefaultWildcard ? asList(claim.scope).filter(s => s !== '*') : asList(claim.scope);
+    const set = new Set(ws.length ? ws : sc.length ? sc : retire);
     if (graph && (claim.subtract || asList(claim.retire).length || claim.allowContractUpdate)) {
-      const seeds = [...asList(claim.scope), ...asList(claim.writeScope), ...asList(claim.retire).map(retirePath).filter(Boolean)];
+      const seeds = [...sc, ...ws, ...retire];
       for (const file of files) {
         if (seeds.some(seed => scopeCovers(seed, file))) for (const caller of graph.reverse?.get(file) ?? []) set.add(caller);
       }

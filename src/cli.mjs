@@ -113,9 +113,10 @@ export const CLI_COMMANDS = [
     flags: { 'id <C>': 'Contract id (verify: only this one)', 'owns <f,..>': 'Files/dirs whose exported symbols are the contract', 'depends <C,..>': 'Contracts this one builds on',
       'commit <sha>': 'Commit the surface is read from (default: candidate head, else verified head, else HEAD)', 'unfrozen': 'Pin the surface for OCC without refusing a change to it' } },
   { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile',
-    flags: { ...CLEANUP_FLAGS, 'charter <C>': 'Sealed charter covering the wave', 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
+    flags: { ...CLEANUP_FLAGS, 'charter <C>': 'Sealed charter covering the wave', 'allow-overlap': 'Allow overlapping write cones in the same parallel wave level', 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
-    flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly' } },
+    flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly',
+      'max-concurrency <n>': 'Max concurrent active builder worktrees (default: config maxConcurrency, else 4)', 'allow-overlap': 'Override active write-cone collision check' } },
   { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)',
     flags: { 'claim <id>': 'Claim', 'role <r>': 'builder | prober', 'base <sha>': 'Snapshot commit', 'page <n>': 'Decision card page', 'budget <tokens>': 'Token budget', 'worktree': 'Read the working tree instead of a commit', 'manifest [path]': 'Also write the selfcheck manifest' } },
   { cmd: 'where', usage: 'self-loop where <query> [--base <sha>] [--role builder|prober|lead] [--json]', summary: 'Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions',
@@ -1909,12 +1910,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const packOptions = { preferWorktree: Boolean(flags.worktree), decisionPage: flags.page ? Number(flags.page) : 0 };
       const commitSha = flags.worktree ? null : baseSha;
       const pack = packMod.compileContextPack({
-        store,
-        repoDir,
-        claim,
-        role: flags.role ?? 'builder',
-        tokenBudget: flags.budget ? Number(flags.budget) : 3000,
-        baseSha,
+        store, repoDir, claim, role: flags.role ?? 'builder', tokenBudget: flags.budget ? Number(flags.budget) : 3000, baseSha,
         options: { ...packOptions, seamLines: seamLinesFor(repoDir, claim, commitSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha, stateDir }) },
       });
       if (flags.manifest) writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes, stateDir);
@@ -1954,19 +1950,28 @@ export async function runCli(argv = process.argv.slice(2)) {
         levels.push(ready);
       }
       const wavePending = pendingRetirementFiles(store, repoDir);
-      const waveRefused = registrationRefusal(claims.map((c) => ({ ...c, ...cleanupFields(repoDir, parseArgs(argv(c)).flags), writeScope: c.writeScope ?? c['write-scope'] })), wavePending);
+      const norm = new Map(claims.map((c) => [c.id, { ...c, ...cleanupFields(repoDir, parseArgs(argv(c)).flags), scope: listFlag(c.scope),
+        writeScope: listFlag(c.writeScope ?? c['write-scope']), allowContractUpdate: Boolean(c.allowContractUpdate ?? c['allow-contract-update']) }]));
+      const waveRefused = registrationRefusal([...norm.values()], wavePending);
       if (waveRefused) throw waveRefused;
+      const waveHead = () => { const f = store.getFrontier(); return f.candidateHead ?? f.verifiedHead ?? gitSha(repoDir, 'HEAD'); };
+      let coneGraph = null;
+      if (!flags['allow-overlap'] && !plan.allowOverlap) {
+        const collisions = levels.filter((ids) => ids.length >= 2).flatMap((ids) => graphMod.detectDispatchCollisions(
+          ids.map((id) => norm.get(id)), { graph: (coneGraph ??= graphMod.scanCommitGraph(repoDir, waveHead())), ignoreDefaultWildcard: true },
+        ).collisions);
+        if (collisions.length) {
+          const hint = collisions.map((c) => `${c.claimA} x ${c.claimB} on ${c.sharedPaths.join(', ')}`).join('; ') + ': add "after" to serialize colliding claims';
+          if (flags.json) console.log(JSON.stringify({ ok: false, reason: 'wave-write-collision', collisions, hint }, null, 2)); else console.error(`WAVE REFUSED (wave-write-collision): ${hint}`);
+          return 1;
+        }
+      }
       const intentGate = requireIntent(claims.map(c => ({ ...c, scope: listFlag(c.scope),
         writeScope: listFlag(c.writeScope ?? c['write-scope']), reads: listFlag(c.reads) })), plan);
       const decisions = [...(plan.decisions ?? [])];
       if (plan.denyWrites && !decisions.some((d) => d.id === 'D-WAVE-FENCE')) {
-        decisions.unshift({
-          id: 'D-WAVE-FENCE',
-          kind: 'non-goal',
-          word: plan.word ?? 'W-wave',
-          denyWrites: plan.denyWrites,
-          text: `Wave write fence: do not write ${Array.isArray(plan.denyWrites) ? plan.denyWrites.join(', ') : plan.denyWrites}`,
-        });
+        decisions.unshift({ id: 'D-WAVE-FENCE', kind: 'non-goal', word: plan.word ?? 'W-wave', denyWrites: plan.denyWrites,
+          text: `Wave write fence: do not write ${Array.isArray(plan.denyWrites) ? plan.denyWrites.join(', ') : plan.denyWrites}` });
       }
       if (plan.probe) fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ ...cfg, probe: { ...cfg.probe, ...plan.probe } }, null, 2) + '\n');
       const say = console.log;
@@ -1982,10 +1987,11 @@ export async function runCli(argv = process.argv.slice(2)) {
       fs.mkdirSync(path.join(stateDir, 'dispatch'), { recursive: true });
       fs.writeFileSync(path.join(stateDir, 'dispatch', 'wave.json'), JSON.stringify({ wave: claims.map((c) => c.id), intentGate }));
       const next = (levels[0] ?? []).map((id) => `self-loop dispatch --claim ${id}`);
-      // How wide the work in flight can now run (the number `metrics` reports), and which slice a
-      // frozen contract would stop holding the others back.
       const width = graphMod.analyzeWorkGraphWidth(store.listClaims(), store.listContracts());
-      const out = { levels, next, intentGate, contracts: (plan.contracts ?? []).map((c) => c.id), maxParallelWidth: width.maxParallelWidth, serialBottlenecks: width.serialBottlenecks };
+      const maxParallelWidth = Math.max(0, ...width.levels.map((ids) => (ids.length < 2 ? ids.length : graphMod.detectDispatchCollisions(
+        ids.map((id) => store.getClaim(id)).filter(Boolean), { graph: (coneGraph ??= graphMod.scanCommitGraph(repoDir, waveHead())), ignoreDefaultWildcard: true },
+      ).conflictFreeMaxWidth)));
+      const out = { levels, next, intentGate, contracts: (plan.contracts ?? []).map((c) => c.id), maxParallelWidth, serialBottlenecks: width.serialBottlenecks };
       console.log(flags.json ? JSON.stringify(out, null, 2) : [`WAVE: ${claims.length} claim(s) in ${levels.length} level(s), max width ${out.maxParallelWidth}${out.contracts.length ? `, ${out.contracts.length} contract(s) frozen` : ''}`,
         '  Intent: ' + intentGate.status + ' (' + intentGate.trustTier + ')',
         ...levels.map((ids, i) => `  ${i + 1}. ${ids.join(' | ')}`), ...out.next.map((line) => `  next: ${line}`),
@@ -2000,30 +2006,41 @@ export async function runCli(argv = process.argv.slice(2)) {
       const role = flags.role ?? 'builder';
       if (!['builder', 'prober'].includes(role)) throw new Error(`Invalid --role: ${role} (expected builder or prober)`);
       reapTickets(store, repoDir, stateDir);
-      const pending = (claim.after ?? []).filter((id) => !['PROVEN', 'LANDED', 'MOOT'].includes(store.getClaim(id)?.state));
-      if (pending.length) {
-        const hint = `${claim.id} builds on ${pending.join(', ')}, which ${pending.length > 1 ? 'are' : 'is'} not admitted yet. Dispatch ${pending.join(', ')} first.`;
-        console.log(flags.json ? JSON.stringify({ dispatched: false, reason: 'prerequisite-pending', pending, hint }, null, 2) : `DISPATCH REFUSED (prerequisite-pending): ${hint}`);
+      const refuse = (reason, hint, detail) => {
+        console.log(flags.json ? JSON.stringify({ dispatched: false, reason, ...detail, hint }, null, 2) : `DISPATCH REFUSED (${reason}): ${hint}`);
         return 1;
-      }
+      };
+      const pending = (claim.after ?? []).filter((id) => !['PROVEN', 'LANDED', 'MOOT'].includes(store.getClaim(id)?.state));
+      if (pending.length) return refuse('prerequisite-pending', `${claim.id} builds on ${pending.join(', ')}, which ${pending.length > 1 ? 'are' : 'is'} not admitted yet. Dispatch ${pending.join(', ')} first.`, { pending });
       const prior = readTicket(stateDir, claim.id);
-      const workPool = createWorktreePool(repoDir, path.join(stateDir, 'worktrees'));
       if (prior && !flags.reset && prior.wtDir && fs.existsSync(prior.wtDir)) {
-        const wtDirty = git(prior.wtDir, ['status', '--porcelain']).split('\n')
-          .filter(Boolean).some((row) => row.slice(3).trim() !== manifestName);
-        const wtHead = gitSha(prior.wtDir, 'HEAD');
-        if (wtDirty || wtHead !== prior.baseSha) {
-          const hint = `${claim.id} already has active unharvested edits in ${prior.wtDir}. Run 'self-loop admit --claim ${claim.id}' to harvest them, or pass '--reset' to discard and re-dispatch.`;
-          console.log(flags.json ? JSON.stringify({ dispatched: false, reason: 'already-dispatched', worktree: prior.wtDir, hint }, null, 2) : `DISPATCH REFUSED (already-dispatched): ${hint}`);
-          return 1;
+        const wtDirty = git(prior.wtDir, ['status', '--porcelain']).split('\n').filter(Boolean).some((row) => row.slice(3).trim() !== manifestName);
+        if (wtDirty || gitSha(prior.wtDir, 'HEAD') !== prior.baseSha) {
+          return refuse('already-dispatched', `${claim.id} already has active unharvested edits in ${prior.wtDir}. Run 'self-loop admit --claim ${claim.id}' to harvest them, or pass '--reset' to discard and re-dispatch.`, { worktree: prior.wtDir });
         }
       }
-      if (prior) {
-        workPool.release(prior);
-        removeTicketFiles(stateDir, claim.id, prior);
+      const front = store.getFrontier(), baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
+      if (role === 'builder') {
+        const dispatchDir = path.join(stateDir, 'dispatch');
+        const active = (fs.existsSync(dispatchDir) ? fs.readdirSync(dispatchDir).sort() : []).filter((n) => n.endsWith('.json') && n !== 'wave.json')
+          .map((n) => { try { return JSON.parse(fs.readFileSync(path.join(dispatchDir, n), 'utf8')); } catch { return null; } })
+          .filter((tk) => tk?.claimId && tk.claimId !== claim.id && !tk.harvested && (tk.role ?? 'builder') === 'builder' && tk.wtDir && fs.existsSync(path.resolve(repoDir, tk.wtDir)));
+        const activeClaimIds = active.map((tk) => tk.claimId);
+        const maxInFlight = flags['max-concurrency'] !== undefined ? positiveInteger(flags['max-concurrency'], 'max-concurrency') : Number(cfg.maxConcurrency ?? 4);
+        if (active.length >= maxInFlight) {
+          return refuse('concurrency-cap', `${active.length} builder(s) already in flight (${activeClaimIds.join(', ')}), cap ${maxInFlight}. Admit one first or raise --max-concurrency.`, { activeClaimIds, maxInFlight });
+        }
+        const activeClaims = activeClaimIds.map((id) => store.getClaim(id)).filter(Boolean);
+        const mine = flags['allow-overlap'] || !activeClaims.length ? [] : graphMod.detectDispatchCollisions([...activeClaims, claim], {
+          graph: graphMod.scanCommitGraph(repoDir, baseSha), ignoreDefaultWildcard: true,
+        }).collisions.filter((c) => c.claimA === claim.id || c.claimB === claim.id);
+        if (mine.length) {
+          return refuse('write-collision', `${claim.id} shares a write cone with builder(s) in flight: ${mine.map((c) => `${c.claimA === claim.id ? c.claimB : c.claimA} on ${c.sharedPaths.join(', ')}`).join('; ')}. `
+            + `Admit them first, or pass --allow-overlap.`, { collisions: mine });
+        }
       }
-      const front = store.getFrontier();
-      const baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
+      const workPool = createWorktreePool(repoDir, path.join(stateDir, 'worktrees'));
+      if (prior) { workPool.release(prior); removeTicketFiles(stateDir, claim.id, prior); }
       const green = role === 'builder' && !clusterMod.isCleanupClaim(claim) && (await probeMod.evaluateClaimProbes({ store, repoDir, commitSha: baseSha, claim, includeHoldout: false })).verdict === 'PASS';
       const wt = workPool.acquire(claim.id, baseSha);
       const pack = packMod.compileContextPack({
@@ -2050,15 +2067,7 @@ export async function runCli(argv = process.argv.slice(2)) {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
       const commitSha = gitSha(repoDir, flags.commit ?? 'HEAD');
-      const res = await probeMod.evaluateClaimProbes({
-        store,
-        repoDir,
-        commitSha,
-        claim,
-        includeHoldout: !flags['no-holdout'],
-        jobs: flags.jobs,
-        requireComplete: Boolean(flags['require-complete']),
-      });
+      const res = await probeMod.evaluateClaimProbes({ store, repoDir, commitSha, claim, includeHoldout: !flags['no-holdout'], jobs: flags.jobs, requireComplete: Boolean(flags['require-complete']) });
       console.log(flags.json ? JSON.stringify(res, null, 2) : `VERIFY ${claim.id} @ ${commitSha.slice(0, 10)}: ${res.passed ? 'GREEN' : res.outcome === 'UNKNOWN' ? 'UNKNOWN' : res.overfitDetected ? 'REJECTED (OVERFIT ON HOLDOUT)' : 'RED'}`);
       return res.passed ? 0 : 1;
     }
@@ -2067,20 +2076,10 @@ export async function runCli(argv = process.argv.slice(2)) {
       const candidateSha = gitSha(repoDir, flags.commit ?? 'HEAD');
       const baseSha = flags.base ? gitSha(repoDir, flags.base) : (store.getFrontier().verifiedHead ?? candidateSha);
       const challenge = {
-        id: flags.id ?? `chal-${Date.now()}`,
-        claimId: flags.claim,
-        proberVendor: flags.vendor ?? 'independent',
-        proberModel: flags.model ?? 'prober',
-        notes: flags.notes ?? '',
-        probe: flags.cmd
-          ? {
-              id: flags['probe-id'] ?? `P-chal-${Date.now()}`,
-              surface: flags.surface ?? 'cli',
-              command: flags.cmd,
-              holdout: Boolean(flags.holdout),
-              timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs),
-            }
-          : null,
+        id: flags.id ?? `chal-${Date.now()}`, claimId: flags.claim,
+        proberVendor: flags.vendor ?? 'independent', proberModel: flags.model ?? 'prober', notes: flags.notes ?? '',
+        probe: flags.cmd ? { id: flags['probe-id'] ?? `P-chal-${Date.now()}`, surface: flags.surface ?? 'cli',
+          command: flags.cmd, holdout: Boolean(flags.holdout), timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs) } : null,
       };
       const adj = await probeMod.adjudicateChallenge({
         store, repoDir, candidateSha, baseSha, challenge,
@@ -2151,6 +2150,7 @@ export async function runCli(argv = process.argv.slice(2)) {
 
       if (claim.state === 'OPEN') claim = store.transitionClaim(claim.id, 'ARMED');
       if (claim.state === 'ARMED') claim = store.transitionClaim(claim.id, 'RACING');
+      if (ticket && !flags.commit) fs.writeFileSync(ticketFile(stateDir, claim.id), JSON.stringify({ ...ticket, harvested: true }));
 
       const verify = commitSha => probeMod.evaluateClaimProbes({
         store, repoDir, commitSha, claim, requireComplete: true, jobs: flags.jobs,
@@ -2307,14 +2307,8 @@ export async function runCli(argv = process.argv.slice(2)) {
         model: flags.model ?? 'default',
         tokensUsed: measuredTokens,
       });
-      store.recordTokenUsage({
-        claimId: claim.id,
-        role: 'builder',
-        vendor: change.vendor,
-        model: change.model,
-        tokens: measuredTokens,
-        cacheHitTokens: flags['cache-tokens'] ? Number(flags['cache-tokens']) : 0,
-      });
+      store.recordTokenUsage({ claimId: claim.id, role: 'builder', vendor: change.vendor, model: change.model,
+        tokens: measuredTokens, cacheHitTokens: flags['cache-tokens'] ? Number(flags['cache-tokens']) : 0 });
 
       let rebased;
       const adm = await admitChange(store, repoDir, change, async ({ commitSha }) => {
@@ -2419,14 +2413,8 @@ export async function runCli(argv = process.argv.slice(2)) {
       const runner = createAgentRunner(cfg);
       const report = await runUntilIdle({
         store: { ...store, recordWaveEntropy: wave => recordPromotionEntropy(store, repoDir, wave) },
-        repoDir,
-        runner,
-        workPool,
-        hooks,
-        config: {
-          ...cfg,
-          maxConcurrency: flags.concurrency ? Number(flags.concurrency) : (cfg.maxConcurrency ?? 6),
-        },
+        repoDir, runner, workPool, hooks,
+        config: { ...cfg, maxConcurrency: flags.concurrency ? Number(flags.concurrency) : (cfg.maxConcurrency ?? 6) },
         maxTicks: flags['max-ticks'] ? Number(flags['max-ticks']) : 20,
       });
       const front = report.snapshot.frontier;

@@ -193,3 +193,66 @@ test('a dispatched worktree lands as one structured commit; promote --require-re
   assert.match(status, /^PROMOTED [0-9a-f]{40}$/);
   assert.match(ratio, /^ {2}TEST:SRC RATIO: 1:1 \(1x\)$/);
 });
+
+// Two modules moved out from under one caller: a retirement also writes every direct caller of what it retires.
+const coneFiles = {
+  'src/a.mjs': 'export const a = 1;\n', 'src/b.mjs': 'export const b = 2;\n', 'src/ui.mjs': 'export const ui = 3;\n', 'src/c.mjs': 'export const c = 4;\n',
+  'src/app.mjs': "import { a } from './a.mjs';\nimport { b } from './b.mjs';\nexport const app = a + b;\n",
+};
+
+test('wave refuses same-level claims whose write cones meet (shared write scope or a common caller of retired modules) until "after" serializes them', (t) => {
+  const { run, inStore, root } = gateRepo(t, coneFiles);
+  const wave = (claims, extra = [], expect = 0) => {
+    fs.writeFileSync(path.join(root, 'plan.json'), JSON.stringify({ claims: claims.map((c) => ({ probe: 'true', ...c })) }));
+    return run(['wave', '--file', path.join(root, 'plan.json'), ...extra, '--json'], expect).json;
+  };
+  const ui = [{ id: 'UI-1', title: 'Header renders', writeScope: ['src/ui.mjs'] }, { id: 'UI-2', title: 'Footer renders', writeScope: ['src/ui.mjs', 'src/c.mjs'] }];
+  const shared = wave(ui, [], 1);
+  assert.deepEqual([shared.ok, shared.reason, shared.collisions], [false, 'wave-write-collision', [{ claimA: 'UI-1', claimB: 'UI-2', sharedPaths: ['src/ui.mjs'] }]]);
+  const moves = [{ id: 'MOVE-A', title: 'Module a is gone', retire: ['src/a.mjs#a'], scope: ['src/a.mjs'] }, { id: 'MOVE-B', title: 'Module b is gone', retire: ['src/b.mjs:b'] }];
+  const cone = wave(moves, [], 1);
+  assert.deepEqual([cone.reason, cone.collisions], ['wave-write-collision', [{ claimA: 'MOVE-A', claimB: 'MOVE-B', sharedPaths: ['src/app.mjs'] }]]);
+  const subs = wave([{ id: 'SUB-A', title: 'Module a shrinks', subtract: true, scope: ['src/a.mjs'] }, { id: 'SUB-B', title: 'Module b shrinks', subtract: true, scope: ['src/b.mjs'] }], [], 1);
+  assert.deepEqual([subs.reason, subs.collisions], ['wave-write-collision', [{ claimA: 'SUB-A', claimB: 'SUB-B', sharedPaths: ['src/app.mjs'] }]]);
+  assert.match(run(['wave', '--file', path.join(root, 'plan.json')], 1).stderr, /^WAVE REFUSED \(wave-write-collision\): SUB-A x SUB-B on src\/app\.mjs: add "after"/);
+  const star = wave([{ id: 'ALL', title: 'Everything is linted', writeScope: ['*'] }, { id: 'FREE', title: 'Free claim answers' }], [], 1);
+  assert.deepEqual(star.collisions.map((c) => c.sharedPaths), [['*']]);
+  assert.equal(inStore((s) => s.listClaims().length), 0, 'a refused wave registers nothing');
+
+  const forced = wave([{ id: 'OV-1', title: 'Overlap one answers', writeScope: ['src/c.mjs'] }, { id: 'OV-2', title: 'Overlap two answers', writeScope: ['src/c.mjs'] }], ['--allow-overlap']);
+  assert.deepEqual([forced.levels, forced.maxParallelWidth], [[['OV-1', 'OV-2']], 1]);
+  // Claims with no declared write scope do not block each other; "after" puts colliding claims on separate levels.
+  const ok = wave([...ui.map((c, i) => (i ? { ...c, after: 'UI-1' } : c)), moves[0], { ...moves[1], after: 'MOVE-A' }, { id: 'FREE', title: 'Free claim answers' }, { id: 'FREE-2', title: 'Other free claim answers' }], ['--allow-overlap']);
+  assert.deepEqual([ok.levels, ok.maxParallelWidth], [[['UI-1', 'MOVE-A', 'FREE', 'FREE-2'], ['UI-2', 'MOVE-B']], 5]);
+});
+
+test('dispatch refuses a builder whose write cone meets one in flight (write-collision) and one past --max-concurrency (concurrency-cap); disjoint builders run in parallel', (t) => {
+  const { run } = gateRepo(t, coneFiles);
+  const fix = (id, title, ...flags) => run(['fix', '--id', id, '--title', title, '--probe', 'true', ...flags]);
+  fix('UI-1', 'Header renders', '--scope', 'src/ui.mjs');
+  fix('UI-2', 'Footer renders', '--scope', 'src/ui.mjs');
+  fix('MOVE-A', 'Module a is gone', '--retire', 'src/a.mjs#a', '--scope', 'src/a.mjs');
+  fix('MOVE-B', 'Module b is gone', '--retire', 'src/b.mjs:b');
+  fix('C-1', 'Module c answers', '--scope', 'src/c.mjs');
+  fix('ALL', 'Everything is linted', '--write-scope', '*');
+  fix('FREE', 'Free claim answers');
+  const dispatch = (id, expect = 0, ...extra) => run(['dispatch', '--claim', id, ...extra, '--json'], expect).json;
+
+  assert.equal(dispatch('UI-1').claimId, 'UI-1');
+  const scope = dispatch('UI-2', 1);
+  assert.deepEqual([scope.dispatched, scope.reason, scope.collisions], [false, 'write-collision', [{ claimA: 'UI-1', claimB: 'UI-2', sharedPaths: ['src/ui.mjs'] }]]);
+  assert.equal(dispatch('MOVE-A').claimId, 'MOVE-A', 'disjoint from UI-1');
+  const cone = dispatch('MOVE-B', 1);
+  assert.deepEqual([cone.reason, cone.collisions], ['write-collision', [{ claimA: 'MOVE-A', claimB: 'MOVE-B', sharedPaths: ['src/app.mjs'] }]]);
+  assert.match(run(['dispatch', '--claim', 'MOVE-B'], 1).stdout, /^DISPATCH REFUSED \(write-collision\): MOVE-B shares a write cone/);
+  assert.deepEqual(dispatch('ALL', 1).collisions.map((c) => [c.claimA, c.sharedPaths]), [['MOVE-A', ['*']], ['UI-1', ['*']]]);
+
+  const capped = dispatch('C-1', 1, '--max-concurrency', '2');
+  assert.deepEqual([capped.dispatched, capped.reason, capped.activeClaimIds, capped.maxInFlight], [false, 'concurrency-cap', ['MOVE-A', 'UI-1'], 2]);
+  assert.match(run(['dispatch', '--claim', 'C-1', '--max-concurrency', '2'], 1).stdout, /^DISPATCH REFUSED \(concurrency-cap\): 2 builder\(s\) already in flight/);
+  assert.equal(dispatch('UI-1', 0, '--reset', '--max-concurrency', '2').claimId, 'UI-1', 'a re-dispatch does not count itself');
+  assert.equal(dispatch('C-1').claimId, 'C-1');
+  assert.equal(dispatch('FREE').claimId, 'FREE', 'a claim with no declared scope collides with nothing');
+  assert.equal(dispatch('UI-2', 0, '--allow-overlap').claimId, 'UI-2');
+  assert.equal(dispatch('MOVE-B', 0, '--role', 'prober').role, 'prober', 'a prober writes nothing');
+});
