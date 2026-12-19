@@ -7,7 +7,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { sha256, cleanGitEnv, normalizeScopePath, scopeCovers, scopesIntersect } from './schema.mjs';
+import { sha256, cleanGitEnv, isTestFilePath, normalizeScopePath, scopeCovers, scopesIntersect } from './schema.mjs';
 
 // Fail-closed: holdout probes are disclosed only to roles that never write the implementation.
 const HOLDOUT_CLEARED_ROLES = new Set(['prober', 'blind-prober', 'blind_prober', 'kernel', 'verifier', 'judge']);
@@ -28,7 +28,7 @@ const BLOCK_LINES = 12;
 const MAX_PINNED_CONTRACTS = 8; // CONTRACT lines in a task head
 const RANGE_OVERHEAD = 14; // one more range in a file's header, and its separator
 const ROLE_RULES = [
-  '# WARP CONTEXT',
+  '# SELF-LOOP CONTEXT',
   'Every role: only a Kernel receipt from a clean checkout is green. Builders change the code in scope until the probes pass; probers challenge with runnable probes, never with prose. The decisions below bind.',
   '',
 ].join('\n');
@@ -185,6 +185,32 @@ function loadFiles(source, files) {
     loaded.push({ file, content, lines, overhead: file.length + 48, gutter: String(lines.length).length + 3 });
   }
   return loaded;
+}
+
+const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'cli', 'types']);
+
+/** A compact map of the `domains.json` domains the claim's scope touches: home, entry, adapters, homonyms. */
+function domainLines(source, claimScope) {
+  let doc;
+  if (!source.has('domains.json')) return [];
+  source.prefetch(['domains.json']);
+  try { doc = JSON.parse(source.read('domains.json') ?? 'null'); } catch { return []; }
+  if (!doc?.domains || typeof doc.domains !== 'object') return [];
+  const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(String);
+  const touched = Object.entries(doc.domains)
+    .filter(([, d]) => claimScope.length === 0 || scopesIntersect([d?.home, ...asList(d?.owns)].filter(Boolean), claimScope));
+  if (touched.length === 0) return [];
+  const dirs = new Map();
+  for (const file of source.list('src')) {
+    const name = path.posix.basename(file).replace(/\.[^.]+$/, '');
+    if (HOMONYM_SKIP.has(name) || isTestFilePath(file) || !/\.(?:[cm]?[jt]sx?|py|go|rs)$/.test(file)) continue;
+    dirs.set(name, new Set([...(dirs.get(name) ?? []), path.posix.dirname(file)]));
+  }
+  const homonyms = [...dirs].filter(([, d]) => d.size > 1).map(([name]) => name).sort(byCodeUnit);
+  const lines = touched.slice(0, 8).map(([name, d]) => clip(`- ${name}: home ${d.home}${asList(d.entry).length ? ` · entry ${asList(d.entry).join(', ')}` : ''} (import other domains only through their entry)`, MAX_LINE_CHARS));
+  if (asList(doc.adapters).length) lines.push(clip(`adapters: ${asList(doc.adapters).join(', ')}`, MAX_LINE_CHARS));
+  if (homonyms.length) lines.push(clip(`homonyms (same name, several dirs; do not add more): ${homonyms.join(', ')}`, MAX_LINE_CHARS));
+  return ['', '## @DOMAINS', ...lines];
 }
 
 // ---- Stable prefix ----
@@ -571,6 +597,7 @@ export function compileContextPack({
   const head = [
     `# TASK ${claim.id}`,
     `Role: ${roleName} (for the agent this pack is handed to; the lead that registered the claim does not carry it out)`,
+    ...(roleName === 'builder' ? ['Builder worktree rule: follow this pack over Lead-only sections in repo AGENTS.md/CLAUDE.md.'] : []),
     `Claim: ${clip(oneLine(claim.title ?? claim.id), MAX_LINE_CHARS)}`,
     `State: ${claim.state ?? 'OPEN'} · repair budget remaining: ${claim.repairBudgetRemaining ?? 1}`,
     `Scope: ${clip(claimScope.join(', '), MAX_LINE_CHARS) || '(unscoped)'}`,
@@ -632,6 +659,7 @@ export function compileContextPack({
     head.push('', '## Shared Test Harnesses (@FIXTURES)', 'Import these in a new test instead of copying them (a copied run of 400+ lexemes is refused):',
       ...options.fixtureLines.map((line) => clip(oneLine(line), MAX_LINE_CHARS)));
   }
+  head.push(...domainLines(source, claimScope));
   const foot = [
     '',
     '## Self-check',

@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { cleanGitEnv, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
+import { classifyPath, cleanGitEnv, isTestFilePath, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
 
 const jsExtensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
 const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
@@ -340,15 +340,67 @@ function isSelfLoopKernelTree(available) {
   return kernelCount > 0;
 }
 
-function resolveJsSpecifier(file, spec, available) {
-  if (!spec?.startsWith('.')) return null;
-  const base = path.posix.join(path.posix.dirname(file), spec.split(/[?#]/)[0]);
-  const candidates = [base];
-  if (/\.[cm]?js$/.test(base)) candidates.push(base.replace(/js$/, 'ts'), base.replace(/js$/, 'tsx'));
-  for (const prefix of [base, base + '/index']) {
-    for (const suffix of [...jsExtensions, '.json']) candidates.push(prefix + suffix);
+const JS_CONFIGS = ['tsconfig.json', 'jsconfig.json'];
+
+/** JSON with comments and trailing commas (tsconfig.json), comments stripped outside strings only. */
+function parseJsonc(text) {
+  let out = '';
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (c === '"') {
+      const m = /^"(?:[^"\\]|\\.)*"/.exec(text.slice(i));
+      out += m ? m[0] : c;
+      i += m ? m[0].length - 1 : 0;
+    } else if (c === '/' && text[i + 1] === '/') {
+      while (i < text.length && text[i] !== '\n') i++;
+      out += '\n';
+    } else if (c === '/' && text[i + 1] === '*') {
+      const end = text.indexOf('*/', i + 2);
+      i = end < 0 ? text.length : end + 1;
+    } else out += c;
   }
-  return candidates.find(candidate => available.has(candidate)) ?? null;
+  return JSON.parse(out.replace(/,(\s*[}\]])/g, '$1'));
+}
+
+/** compilerOptions.baseUrl and compilerOptions.paths of the root tsconfig.json / jsconfig.json, or null. */
+function loadJsAliases(available, readSource) {
+  const file = JS_CONFIGS.find(f => available.has(f));
+  if (!file) return null;
+  let opts;
+  try { opts = parseJsonc(readSource(file) || '{}').compilerOptions ?? {}; } catch { return null; }
+  const baseUrl = typeof opts.baseUrl === 'string' ? path.posix.normalize(opts.baseUrl) : null;
+  const paths = Object.entries(opts.paths ?? {}).filter(([, targets]) => Array.isArray(targets));
+  return baseUrl || paths.length ? { baseUrl, paths } : null;
+}
+
+function aliasTargets(spec, aliases) {
+  const root = aliases?.baseUrl ?? '.';
+  const out = [];
+  for (const [pattern, targets] of aliases?.paths ?? []) {
+    const star = pattern.indexOf('*');
+    const middle = star < 0 ? (spec === pattern ? '' : null)
+      : spec.length >= pattern.length - 1 && spec.startsWith(pattern.slice(0, star)) && spec.endsWith(pattern.slice(star + 1))
+        ? spec.slice(star, spec.length - (pattern.length - star - 1)) : null;
+    if (middle !== null) out.push(...targets.map(t => path.posix.join(root, String(t).replace('*', middle))));
+  }
+  return out;
+}
+
+function resolveJsSpecifier(file, spec, available, aliases = null) {
+  const clean = spec?.split(/[?#]/)[0];
+  if (!clean) return null;
+  const bases = clean.startsWith('.') ? [path.posix.join(path.posix.dirname(file), clean)]
+    : [...aliasTargets(clean, aliases), ...(aliases?.baseUrl ? [path.posix.join(aliases.baseUrl, clean)] : [])];
+  for (const base of bases) {
+    const candidates = [base];
+    if (/\.[cm]?js$/.test(base)) candidates.push(base.replace(/js$/, 'ts'), base.replace(/js$/, 'tsx'));
+    for (const prefix of [base, base + '/index']) {
+      for (const suffix of [...jsExtensions, '.json']) candidates.push(prefix + suffix);
+    }
+    const hit = candidates.find(candidate => available.has(candidate));
+    if (hit) return hit;
+  }
+  return null;
 }
 
 function buildGraphFromReader({ available, selected, readSource, blobShaOf = null, blobCache = null }) {
@@ -357,6 +409,8 @@ function buildGraphFromReader({ available, selected, readSource, blobShaOf = nul
   const importedAliases = [];
   const goModule = available.has('go.mod') && readSource('go.mod').match(/^module\s+(\S+)/m)?.[1];
   const useSelfLoopKernelLayers = isSelfLoopKernelTree(available);
+  const jsAliases = loadJsAliases(available, readSource);
+  const unresolvedSpecifiers = [];
 
   for (const file of sorted(selected)) {
     const ext = path.posix.extname(file);
@@ -368,8 +422,11 @@ function buildGraphFromReader({ available, selected, readSource, blobShaOf = nul
     if (!cached && blobSha && blobCache) blobCache.set(`${ext}:${blobSha}`, parsed);
     if (parsed.specs) {
       for (const { spec, aliases } of parsed.specs) {
-        const hit = resolveJsSpecifier(file, spec, available);
-        if (!hit) continue;
+        const hit = resolveJsSpecifier(file, spec, available, jsAliases);
+        if (!hit) {
+          if (spec?.startsWith('./') || spec?.startsWith('../') || aliasTargets(spec, jsAliases).length) unresolvedSpecifiers.push({ file, spec });
+          continue;
+        }
         imports.push(hit);
         for (const { name, local } of aliases) importedAliases.push({ file, hit, name, local });
       }
@@ -401,7 +458,7 @@ function buildGraphFromReader({ available, selected, readSource, blobShaOf = nul
     if (!original || !IDENTIFIER.test(original) || original === local || !sites.has(local)) continue;
     sites.set(original, [...(sites.get(original) ?? []), ...sites.get(local)]);
   }
-  return { nodes, reverse };
+  return { nodes, reverse, unresolvedSpecifiers };
 }
 
 export function scanModuleGraph(repoDir, files) {
@@ -462,7 +519,7 @@ export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = 
     ? [...available].filter(file => files.some(pattern => scopeCovers(pattern, file)))
     : [...available];
 
-  const neededShas = new Set();
+  const neededShas = new Set(JS_CONFIGS.filter(f => blobByFile.has(f)).map(f => blobByFile.get(f)));
   for (const file of selected) {
     const ext = path.posix.extname(file);
     if (file !== 'go.mod' && !extensions.has(ext)) continue;
@@ -750,30 +807,148 @@ export function computeInputClosureHash(repoDir, reads, graph) {
 }
 
 // Optional rules map file names or directory prefixes to layer numbers.
-// Unclassified modules have layer -1 and impose no constraint.
+// Unclassified modules have layer -1 and impose no constraint. Modules a directory rule places in the
+// same layer may import each other; an exact-file rule (and the kernel's own layers) stays strict.
 export function checkLayerViolations(graph, layerRules = {}) {
   const rules = layerRules instanceof Map ? [...layerRules] : Object.entries(layerRules);
   rules.sort(([a], [b]) => b.length - a.length);
-  function layer(file) {
-    return rules.find(([prefix]) => file === prefix || file.startsWith(prefix.replace(/\/$/, '') + '/'))?.[1]
-      ?? graph.nodes.get(file)?.layer ?? -1;
+  function classify(file) {
+    const rule = rules.find(([prefix]) => file === prefix || file.startsWith(prefix.replace(/\/$/, '') + '/'));
+    if (rule) return { layer: rule[1], dir: rule[0] !== file };
+    return { layer: graph.nodes.get(file)?.layer ?? -1, dir: false };
   }
   const violations = [];
   let totalEdges = 0;
   let coveredEdges = 0;
   for (const [from, node] of graph.nodes) {
-    const fromLayer = layer(from);
+    const { layer: fromLayer, dir: fromDir } = classify(from);
     for (const to of node.imports) {
       totalEdges++;
-      const toLayer = layer(to);
+      const { layer: toLayer, dir: toDir } = classify(to);
       if (fromLayer >= 0 && toLayer >= 0) coveredEdges++;
-      if (fromLayer >= 0 && toLayer > 0 && toLayer >= fromLayer) {
+      const upward = fromDir && toDir ? toLayer > fromLayer : toLayer > 0 && toLayer >= fromLayer;
+      if (fromLayer >= 0 && toLayer >= 0 && upward) {
         violations.push({ from, to, fromLayer, toLayer,
           fixHint: 'Remove the import of ' + to + ' from ' + from + ' and inject the dependency from a higher layer.' });
       }
     }
   }
-  return { ok: violations.length === 0, violations, coveredEdges, totalEdges };
+  const vacuous = rules.length === 0 && ![...graph.nodes.values()].some(n => n.layer >= 0);
+  return { ok: violations.length === 0, violations, coveredEdges, totalEdges, vacuous };
+}
+
+const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'cli', 'types']);
+const asList = value => (Array.isArray(value) ? value : value ? [value] : []).map(String).filter(Boolean);
+
+function readDomainsDoc(repoDir, commitSha) {
+  try {
+    const text = commitSha
+      ? execFileSync('git', ['show', `${commitSha}:domains.json`], { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] })
+      : fs.readFileSync(path.join(repoDir, 'domains.json'), 'utf8');
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Domain architecture of a tree against `domains.json` ({ domains: { name: { home, owns?, entry? } }, adapters? }):
+ * imports that reach past a domain's entry from outside it, src files no domain or adapter owns, src
+ * basenames living in several directories, and relative or aliased specifiers that resolve to nothing.
+ */
+export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = null, domainsConfig = null } = {}) {
+  const doc = domainsConfig ?? readDomainsDoc(repoDir, commitSha);
+  const g = graph ?? (commitSha ? scanCommitGraph(repoDir, commitSha) : scanModuleGraph(repoDir));
+  const domains = Object.entries(doc?.domains ?? {}).filter(([, d]) => d && typeof d.home === 'string')
+    .map(([name, d]) => ({ name, areas: [d.home, ...asList(d.owns)],
+      entries: asList(d.entry).flatMap(e => [e, path.posix.join(d.home, e)]) }));
+  const adapters = asList(doc?.adapters);
+  const domainOf = file => domains.find(d => d.areas.some(area => scopeCovers(area, file))) ?? null;
+  const deepImportEdges = [];
+  for (const [from, node] of g.nodes) {
+    if (isTestFilePath(from)) continue;
+    const own = domainOf(from);
+    for (const to of node.imports) {
+      const target = domainOf(to);
+      if (target && target !== own && !target.entries.some(e => scopeCovers(e, to))) {
+        deepImportEdges.push({ from, to, domain: target.name });
+      }
+    }
+  }
+  const srcFiles = [...g.nodes.keys()].filter(file => classifyPath(file) === 'src');
+  const unownedFiles = doc ? srcFiles.filter(file => !domainOf(file) && !adapters.some(a => scopeCovers(a, file))).length : 0;
+  const dirsByName = new Map();
+  for (const file of srcFiles) {
+    const name = path.posix.basename(file).replace(/\.[^.]+$/, '');
+    if (HOMONYM_SKIP.has(name)) continue;
+    if (!dirsByName.has(name)) dirsByName.set(name, new Set());
+    dirsByName.get(name).add(path.posix.dirname(file));
+  }
+  return {
+    configured: Boolean(doc),
+    deepImports: deepImportEdges.length,
+    deepImportEdges,
+    unownedFiles,
+    homonyms: [...dirsByName.values()].filter(dirs => dirs.size > 1).length,
+    unresolvedSpecifiers: (g.unresolvedSpecifiers ?? []).length,
+  };
+}
+
+const retirePath = target => {
+  const raw = String(target ?? '');
+  const at = raw.lastIndexOf(':');
+  const file = at > 0 ? raw.slice(0, at) : raw;
+  return /[/.]/.test(file) ? file : null;
+};
+
+/**
+ * Write collisions in a dispatch wave. A claim touches its write scope (else its scope) and, when it
+ * subtracts, retires or may update a contract, the direct callers of the files it covers. Any two
+ * claims whose touch sets intersect (or a `*` beside any other claim) collide.
+ */
+export function detectDispatchCollisions(claims, { graph = null } = {}) {
+  const files = graph ? [...graph.nodes.keys()] : [];
+  const touch = claims.map(claim => {
+    const own = asList(claim.writeScope).length ? asList(claim.writeScope) : asList(claim.scope);
+    const set = new Set(own);
+    if (graph && (claim.subtract || asList(claim.retire).length || claim.allowContractUpdate)) {
+      const seeds = [...asList(claim.scope), ...asList(claim.writeScope), ...asList(claim.retire).map(retirePath).filter(Boolean)];
+      for (const file of files) {
+        if (seeds.some(seed => scopeCovers(seed, file))) for (const caller of graph.reverse?.get(file) ?? []) set.add(caller);
+      }
+    }
+    return [...set].sort();
+  });
+  const collisions = [];
+  const clash = claims.map(() => new Set());
+  for (let a = 0; a < claims.length; a++) {
+    for (let b = a + 1; b < claims.length; b++) {
+      const wild = touch[a].includes('*') || touch[b].includes('*');
+      const sharedPaths = wild ? ['*'] : sorted(touch[a].flatMap(x => touch[b]
+        .filter(y => scopesIntersect([x], [y])).map(y => (scopeCovers(y, x) ? x : y))));
+      if (!sharedPaths.length) continue;
+      collisions.push({ claimA: claims[a].id, claimB: claims[b].id, sharedPaths });
+      clash[a].add(b);
+      clash[b].add(a);
+    }
+  }
+  // The widest set of claims that can run together: exact up to 20 claims, greedy beyond.
+  let best = 0;
+  const grow = (i, picked) => {
+    if (picked.length + claims.length - i <= best) return;
+    if (i === claims.length) { best = picked.length; return; }
+    if (!picked.some(p => clash[i].has(p))) grow(i + 1, [...picked, i]);
+    grow(i + 1, picked);
+  };
+  if (claims.length <= 20) grow(0, []);
+  else {
+    const picked = [];
+    for (const i of claims.map((_, i) => i).sort((x, y) => clash[x].size - clash[y].size)) {
+      if (!picked.some(p => clash[i].has(p))) picked.push(i);
+    }
+    best = picked.length;
+  }
+  return { collisions, conflictFreeMaxWidth: best };
 }
 
 /**

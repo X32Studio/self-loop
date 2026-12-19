@@ -481,7 +481,7 @@ test('context pack: a task head pins the contracts its claim builds against and 
     '',
   ].join('\n');
   for (const pack of [plain, citing, unfenced]) {
-    assert.ok(pack.stablePrefix.startsWith('# WARP CONTEXT\n'));
+    assert.ok(pack.stablePrefix.startsWith('# SELF-LOOP CONTEXT\n'));
     assert.ok(pack.stablePrefix.endsWith(expectedPolicy), 'decisions and contract surfaces are rendered as before');
     assert.equal(pack.stablePrefix.includes('CONTRACT ['), false);
     assert.equal(pack.stablePrefix, plain.stablePrefix);

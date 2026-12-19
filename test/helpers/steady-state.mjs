@@ -215,7 +215,7 @@ export function checkPrefix(t, N) {
 
   const all = relevant(N);
   const p = pack();
-  assert.ok(p.stablePrefix.startsWith('# WARP CONTEXT\n'), 'the invariant role rules come first');
+  assert.ok(p.stablePrefix.startsWith('# SELF-LOOP CONTEXT\n'), 'the invariant role rules come first');
   assert.ok(p.stablePrefix.length <= cap, `prefix is ${p.stablePrefix.length} chars, cap ${cap}`);
   assert.ok(p.fullPrompt.length <= tokenBudget * 4);
   assert.equal(p.fullPrompt, p.stablePrefix + p.dynamicTask);

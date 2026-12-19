@@ -11,6 +11,8 @@ import {
 } from '../src/schema.mjs';
 import { openStore } from '../src/store.mjs';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
+import { analyzeDomainArchitecture, checkLayerViolations, scanCommitGraph, scanModuleGraph } from '../src/graph.mjs';
+import { scanContextHygiene } from '../src/debt.mjs';
 
 test('repository fixture starts clean and keeps the baseline pinned across commits', t => {
   const { git, baseSha, commit } = createTempGitRepoFixture(t);
@@ -90,4 +92,104 @@ test('Layer 0 hard invariants: kernel-only receipt minting, zero-veto schema, mo
     store.close();
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test('graph · tsconfig paths and baseUrl resolve aliases on disk and at a commit; dangling relative and alias specifiers are recorded', t => {
+  const { repoDir, baseSha } = createTempGitRepoFixture(t, {
+    'tsconfig.json': '{\n  // aliases\n  "compilerOptions": { /* root */ "baseUrl": ".", "paths": { "@/*": ["src/*"], "#url": ["src/lib/http://x.ts"], }, },\n}\n',
+    'src/app.ts': "import { a } from '@/lib/a';\nimport 'lib/b';\nimport '@/missing';\nimport './gone.js';\nimport 'react';\n",
+    'src/lib/a.ts': 'export const a = 1;\n',
+    'lib/b.ts': 'export const b = 2;\n',
+  });
+  for (const graph of [scanModuleGraph(repoDir), scanCommitGraph(repoDir, baseSha)]) {
+    assert.deepEqual(graph.nodes.get('src/app.ts').imports, ['lib/b.ts', 'src/lib/a.ts']);
+    assert.deepEqual(graph.unresolvedSpecifiers, [{ file: 'src/app.ts', spec: '@/missing' }, { file: 'src/app.ts', spec: './gone.js' }]);
+    assert.deepEqual(graph.reverse.get('src/lib/a.ts'), ['src/app.ts']);
+  }
+});
+
+test('graph · directory layer rules allow imports inside a layer, exact-file and kernel layers stay strict, no rules is vacuous', t => {
+  const { repoDir } = createTempGitRepoFixture(t, {
+    'app/a.mjs': "import './b.mjs'; import '../core/c.mjs';",
+    'app/b.mjs': '',
+    'core/c.mjs': "import './d.mjs';",
+    'core/d.mjs': "import '../app/b.mjs';",
+  });
+  const graph = scanModuleGraph(repoDir);
+  const dirs = checkLayerViolations(graph, { 'core/': 0, app: 1 });
+  assert.deepEqual(dirs.violations.map(({ from, to }) => [from, to]), [['core/d.mjs', 'app/b.mjs']]);
+  assert.equal(dirs.vacuous, false);
+  assert.deepEqual(checkLayerViolations(graph, { 'app/a.mjs': 1, 'app/b.mjs': 1 }).violations.map(v => v.to), ['app/b.mjs']);
+  const none = checkLayerViolations(graph);
+  assert.equal(none.ok, true);
+  assert.equal(none.vacuous, true);
+});
+
+test('graph · domain architecture counts deep imports past an entry, unowned files, homonyms and unresolved specifiers', t => {
+  const domains = {
+    domains: {
+      billing: { home: 'src/billing/', entry: 'index.ts' },
+      users: { home: 'src/users/', owns: ['src/shared/user-format.ts'], entry: ['src/users/api.ts'] },
+    },
+    adapters: ['protocol/'],
+  };
+  const { repoDir, commit } = createTempGitRepoFixture(t, {
+    'src/billing/index.ts': "export * from './invoice';\n",
+    'src/billing/invoice.ts': "import { fmt } from '../shared/user-format';\nexport const invoice = fmt;\n",
+    'src/users/api.ts': "import { invoice } from '../billing/index';\nexport const api = invoice;\n",
+    'src/users/format.ts': "import { invoice } from '../billing/invoice';\nexport const f = invoice;\n",
+    'src/shared/user-format.ts': 'export const fmt = 1;\n',
+    'src/shared/format.ts': "import './nowhere';\nexport const g = 1;\n",
+    'protocol/http.ts': "import { api } from '../src/users/api';\nimport { f } from '../src/users/format';\n",
+    'test/users.test.ts': "import { f } from '../src/users/format';\n",
+  });
+  const unconfigured = analyzeDomainArchitecture(repoDir);
+  assert.deepEqual({ ...unconfigured, deepImportEdges: unconfigured.deepImportEdges.length },
+    { configured: false, deepImports: 0, deepImportEdges: 0, unownedFiles: 0, homonyms: 1, unresolvedSpecifiers: 1 });
+  const sha = commit('domains', { 'domains.json': JSON.stringify(domains) });
+  for (const report of [analyzeDomainArchitecture(repoDir), analyzeDomainArchitecture(repoDir, { commitSha: sha }), analyzeDomainArchitecture(repoDir, { domainsConfig: domains })]) {
+    assert.equal(report.configured, true);
+    assert.deepEqual(report.deepImportEdges, [
+      { from: 'protocol/http.ts', to: 'src/users/format.ts', domain: 'users' },
+      { from: 'src/billing/invoice.ts', to: 'src/shared/user-format.ts', domain: 'users' },
+      { from: 'src/users/format.ts', to: 'src/billing/invoice.ts', domain: 'billing' },
+    ]);
+    assert.equal(report.deepImports, 3);
+    assert.equal(report.unownedFiles, 1, 'src/shared/format.ts belongs to no domain; protocol/ is an adapter');
+    assert.equal(report.homonyms, 1);
+    assert.equal(report.unresolvedSpecifiers, 1);
+  }
+});
+
+test('hygiene · dead paths, legacy scripts, dangling links and imports, contradictory rules and shadow briefs; a clean set is ok', t => {
+  const { repoDir, write } = createTempGitRepoFixture(t, {
+    'AGENTS.md': '# Agents\nSee [[notes]] and @docs/rules.md.\n',
+    'notes.md': 'n\n', 'docs/rules.md': 'r\n',
+  });
+  assert.deepEqual(scanContextHygiene(repoDir), { ok: true, issues: [], scannedFiles: ['AGENTS.md'] });
+  write('CLAUDE.md', [
+    'Run /home/nobody-here/bin/tool.sh first, then call.mjs and .warp-loop.',
+    'Read [[missing-page]] and @docs/gone.md.',
+    'Keep every file < 500 lines. Do not commit.',
+  ].join('\n'));
+  write('skills/x/SKILL.md', 'No <500L file-size gates. You must run git commit when done.\n');
+  write('.warp/BRIEF-old.md', 'old brief\n');
+  write('extra.txt', 'self-loop-release\n');
+  const report = scanContextHygiene(repoDir, { extraFiles: ['extra.txt'] });
+  assert.equal(report.ok, false);
+  assert.deepEqual(report.scannedFiles, ['.warp/BRIEF-old.md', 'AGENTS.md', 'CLAUDE.md', 'extra.txt', 'skills/x/SKILL.md']);
+  assert.deepEqual(report.issues.map(i => [i.kind, i.file, i.line]), [
+    ['shadow-brief', '.warp/BRIEF-old.md', 1],
+    ['dead-path', 'CLAUDE.md', 1],
+    ['legacy-script', 'CLAUDE.md', 1],
+    ['legacy-script', 'CLAUDE.md', 1],
+    ['dangling-link', 'CLAUDE.md', 2],
+    ['dangling-import', 'CLAUDE.md', 2],
+    ['conflicting-rules', 'CLAUDE.md', 3],
+    ['legacy-script', 'extra.txt', 1],
+    ['conflicting-rules', 'skills/x/SKILL.md', 1],
+  ]);
+  assert.deepEqual(scanContextHygiene(repoDir, { extraFiles: ['extra.txt'] }), report, 'deterministic');
+  write('AGENTS.md', 'Builder worktree rule: builders commit in their worktree; follow this pack.\n');
+  assert.equal(scanContextHygiene(repoDir).issues.some(i => /do not commit/.test(i.detail)), false, 'a builder override settles the commit rule');
 });

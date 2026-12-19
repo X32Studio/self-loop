@@ -5,6 +5,7 @@
 // is a pure function of a blob, cached by blob SHA: a commit costs its diff. Clones are runs of lexemes
 // a change adds that another file already holds; the subtraction contract is checked on the same scans.
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
@@ -1583,6 +1584,135 @@ function checkSubtraction(ctx, delta, claim) {
   return violations;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Lifecycle ratchets: file length, domain placement, zombie declarations, the test budget.
+
+function readConfigMaxLines(stateDir) {
+  try { return Number(JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8')).entropy?.maxFileLines) || null; } catch { return null; }
+}
+
+function domainsAt(ctx, tree) {
+  const e = tree.get('domains.json');
+  if (!e) return null;
+  try {
+    const doc = JSON.parse(ctx.read([['domains.json', e]])(e));
+    const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(String).filter(Boolean);
+    const domains = Object.entries(doc?.domains ?? {}).filter(([, d]) => typeof d?.home === 'string')
+      .map(([name, d]) => ({ name, home: d.home, areas: [d.home, ...asList(d.owns)] }));
+    return { domains, adapters: asList(doc?.adapters) };
+  } catch { return null; }
+}
+
+const ZOMBIE_IDENT = /^[A-Za-z_]\w{3,}$/;
+const MAX_ZOMBIE_CANDIDATES = 200;
+const escapeRe = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+function checkLifecycle(ctx, delta, claim, cap) {
+  const { base, head, touched } = ctx;
+  const violations = [];
+  const say = (rule, detail, extra = {}) => violations.push({ reason: rule, rule, code: rule, detail: `${rule}: ${detail}`, ...extra });
+  const srcCode = (e) => e && e.cls === 'src' && e.rec.code;
+
+  // (a) Length ratchet: no touched src file crosses the cap, and one already past it does not grow.
+  if (cap > 0) {
+    const over = touched.filter((t) => srcCode(t.after) && t.after.rec.lines > cap
+      && (!t.before || t.before.rec.lines <= cap || t.after.rec.lines > t.before.rec.lines));
+    if (over.length) say('line-ratchet-exceeded', `${list(over.map((t) => `${t.file} ${t.before ? `${t.before.rec.lines} -> ` : ''}${t.after.rec.lines} lines`), 4)} (cap ${cap}): split by responsibility, or shrink a file already past the cap before adding to it`, { files: over.map((t) => t.file), cap });
+  }
+
+  // (b) Placement: a new src file outside every declared domain home and adapter.
+  const baseDomains = domainsAt(ctx, base);
+  if (baseDomains) {
+    const headDomains = domainsAt(ctx, head) ?? baseDomains;
+    const domains = [...baseDomains.domains, ...headDomains.domains];
+    const adapters = [...baseDomains.adapters, ...headDomains.adapters];
+    const domainOf = (file) => domains.find((d) => d.areas.some((area) => scopeCovers(area, file))) ?? null;
+    const graph = ctx.imports();
+    for (const t of touched) {
+      if (t.before || !srcCode(t.after) || domainOf(t.file) || adapters.some((a) => scopeCovers(a, t.file))) continue;
+      const votes = new Map();
+      const neighbors = [...(graph.get(t.file) ?? []), ...[...graph].filter(([, targets]) => targets.includes(t.file)).map(([file]) => file)];
+      for (const file of neighbors) {
+        const d = domainOf(file);
+        if (d) votes.set(d, (votes.get(d) ?? 0) + 1);
+      }
+      const dominant = [...votes].sort((a, b) => b[1] - a[1])[0]?.[0];
+      const pkg = inferPackageRoot(t.file);
+      const grown = delta.files.filter((f) => f.cls === 'src' && inferPackageRoot(f.file) === pkg).reduce((n, f) => n + f.mass, 0) > 0;
+      if (dominant) say('misplaced-file', `${t.file} is new outside every domain home, and its imports tie it to domain ${dominant.name}: move it under ${dominant.home}`, { file: t.file, domain: dominant.name, home: dominant.home });
+      else if (grown && !(claim?.contracts ?? []).length) say('split-tax', `${t.file} adds src mass to ${pkg} outside every domain home in domains.json: declare its domain home (or cite a contract) instead of growing an unowned area`, { file: t.file });
+    }
+  }
+
+  // (c) Zombie declarations: the last src read of a name goes while a key still declares it.
+  const changedText = ctx.read(touched.flatMap((t) => [t.before, t.after].filter((e) => e?.rec.code).map((e) => [t.file, e])));
+  const removedFrom = (t) => {
+    const now = new Set(t.after?.rec.ids ?? []);
+    const was = new Set(t.before.rec.ids);
+    const out = new Set();
+    for (const word of changedText(t.before).match(/[A-Za-z_]\w{3,}/g) ?? []) {
+      if (ZOMBIE_IDENT.test(word) && !KEYWORDS.has(word) && was.has(fnv(word)) && !now.has(fnv(word))) out.add(word);
+    }
+    return out;
+  };
+  const candidates = new Set();
+  const testRemoved = new Set();
+  for (const t of touched) {
+    if (!t.before?.rec.code) continue;
+    if (t.before.cls === 'src') for (const w of removedFrom(t)) candidates.add(w);
+    else if (t.before.cls === 'test') for (const w of removedFrom(t)) testRemoved.add(w);
+  }
+  if (candidates.size) {
+    const names = [...candidates].sort().slice(0, MAX_ZOMBIE_CANDIDATES);
+    const hashes = new Set(names.map(fnv));
+    const pick = (tree, withData) => [...tree].filter(([, e]) => (e.cls === 'src' && e.rec.code && e.rec.ids.some((h) => hashes.has(h)))
+      || (withData && e.cls === 'data' && e.rec.lines < 5000));
+    const baseFiles = pick(base, false);
+    const headFiles = pick(head, true);
+    const text = ctx.read([...baseFiles, ...headFiles]);
+    const retired = new Set((claim?.retire ?? claim?.retires ?? []).map((r) => parseTarget(r).symbol).filter(Boolean));
+    const zombies = [];
+    for (const name of names) {
+      const word = new RegExp(`\\b${escapeRe(name)}\\b`, 'g');
+      const key = new RegExp(`(?:^|[{,(;])[ \\t]*(?:readonly[ \\t]+)?["']?${escapeRe(name)}["']?[ \\t]*\\??[ \\t]*:(?!:)`, 'gm');
+      const tally = (files) => {
+        let reads = 0;
+        let keys = 0;
+        for (const [, e] of files) {
+          const body = text(e);
+          const k = body.match(key)?.length ?? 0;
+          keys += k;
+          if (e.cls === 'src') reads += Math.max(0, (body.match(word)?.length ?? 0) - k);
+        }
+        return { reads, keys };
+      };
+      const was = tally(baseFiles.filter(([, e]) => e.rec.ids.includes(fnv(name))));
+      if (was.reads < 1) continue;
+      const now = tally(headFiles.filter(([, e]) => e.cls === 'data' || e.rec.ids.includes(fnv(name))));
+      if (now.reads === 0 && now.keys > 0) zombies.push(name);
+    }
+    if (zombies.length) {
+      say('zombie-declaration', `${list(zombies, 5)} lost its last src read but is still declared as a property, type member or data key: delete the declaration too, or keep a reader`, { symbols: zombies });
+      const codeleted = zombies.filter((name) => testRemoved.has(name) && !retired.has(name));
+      if (codeleted.length) say('witness-codeleted', `the test that witnessed ${list(codeleted, 5)} was deleted together with its reader while the declaration stays: name it in claim.retire, or keep the witness`, { symbols: codeleted });
+    }
+  }
+
+  // (d) Test budget and test retirement.
+  if (Number.isFinite(claim?.testBudget) && delta.test.lines > claim.testBudget) {
+    say('test-budget-exceeded', `adds ${delta.test.lines} test line(s), budget ${claim.testBudget}: extend an existing suite or import a shared fixture`, { lines: delta.test.lines, budget: claim.testBudget });
+  }
+  if (claim?.retireTests) {
+    const listed = (claim.retire ?? []).map((r) => parseTarget(r).file).filter(Boolean);
+    const added = touched.filter((t) => t.status === 'A' && t.after.cls === 'test').map((t) => t.file);
+    const removed = touched.filter((t) => t.status === 'D' && t.before.cls === 'test' && !listed.some((f) => underPath(t.file, f) || scopeCovers(f, t.file))).map((t) => t.file);
+    if (added.length) say('test-added-in-retire', `a test retirement adds test file(s): ${list(added, 4)}`, { files: added });
+    if (delta.test.mass >= 0) say('subtraction-not-negative', `a test retirement must shrink test mass; test mass ${signed(delta.test.mass)}`, { test: delta.test.mass });
+    if (removed.length) say('unlisted-test-removal', `deletes test file(s) the claim does not retire: ${list(removed, 4)}`, { files: removed });
+  }
+  return violations;
+}
+
 function describeAlarms(ctx, delta, clones) {
   const alarms = [];
   const say = (kind, detail, extra = {}) => alarms.push({ kind, detail: `ENTROPY ${kind}: ${detail}`, summary: `ENTROPY ${kind}: ${detail}`, ...extra });
@@ -1611,9 +1741,12 @@ function describeAlarms(ctx, delta, clones) {
  * at the head holds; `claim.allowClone` and `claim.consolidate` are exempt) and, for a claim with
  * `subtract` or `retire`, `subtraction-violated` (mass, targets, references, body return, generated
  * writes, unlisted removals, test-path laundering, dependencies, suppressed checks, dropped guards).
- * Flexible, said: `alarms`.
+ * Lifecycle ratchets: `line-ratchet-exceeded` (cap from `maxFileLines`, the claim or `<stateDir>/config.json`
+ * entropy.maxFileLines), `misplaced-file` / `split-tax` (base has domains.json), `zombie-declaration` /
+ * `witness-codeleted`, `test-budget-exceeded` and, for `retireTests`, `test-added-in-retire`,
+ * `subtraction-not-negative`, `unlisted-test-removal`. Flexible, said: `alarms`.
  */
-export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = null, stateDir = null } = {}) {
+export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = null, stateDir = null, maxFileLines = null } = {}) {
   const ctx = openContext(repoDir, { baseSha, headSha, stateDir });
   const delta = computeDelta(ctx);
   const clones = findClones(ctx);
@@ -1632,6 +1765,8 @@ export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = 
   const active = Boolean(claim?.subtract) || (claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).length > 0;
   const subtractionViolations = active ? checkSubtraction(ctx, delta, claim) : [];
   violations.push(...subtractionViolations);
+  const cap = Number(maxFileLines ?? claim?.maxFileLines ?? readConfigMaxLines(stateDir ?? path.join(repoDir, '.warp'))) || 0;
+  violations.push(...checkLifecycle(ctx, delta, claim, cap));
   const reason = violations[0]?.reason ?? null;
   return {
     ok: violations.length === 0,
@@ -1862,7 +1997,7 @@ export function scanStructuralCleanliness(repoDir, { graph = null, knownCommands
   };
   for (const [file, e] of tree) {
     if (e.cls === 'test') {
-      if (/^(v\d+[-_]|track\d*[-_]|r\d+[-_])/i.test(path.posix.basename(file))) waveNamedTestFiles.push(file);
+      if (/^(v\d+|track\d*|r\d+|wave\d*|s\d+-t\d+)[-_]/i.test(path.posix.basename(file))) waveNamedTestFiles.push(file);
       if (!isCodeFilePath(file)) continue;
       tests.push({ file, rec: e.rec });
       totalTestLines += e.rec.lines;
@@ -1895,6 +2030,7 @@ export function scanStructuralCleanliness(repoDir, { graph = null, knownCommands
   const deadExports = definitions.filter(({ file, symbol }) => ![...used.get(fnv(symbol))].some((f) => f !== file));
   monoliths.sort((a, b) => b.lines - a.lines);
   const top3 = monoliths.slice(0, 3).reduce((total, m) => total + m.lines, 0);
+  const testToSrcLineRatio = totalSrcLines ? Number((totalTestLines / totalSrcLines).toFixed(4)) : 0;
   const result = {
     duplicateBlocks: sharedWindows(product, 6),
     deadExports,
@@ -1912,7 +2048,8 @@ export function scanStructuralCleanliness(repoDir, { graph = null, knownCommands
     testFixtureClones: { value: testFixtureClones, enumerable: false },
     reExportWrappers: { value: product.filter(({ rec }) => rec.wrapper).map(({ file, rec }) => ({ file, lines: rec.lines, target: metaOf(rec).w })), enumerable: false },
     totalTestLines: { value: totalTestLines, enumerable: false },
-    testToSrcRatio: { value: totalSrcLines ? Number((totalTestLines / totalSrcLines).toFixed(4)) : 0, enumerable: false },
+    testToSrcRatio: { value: testToSrcLineRatio, enumerable: false },
+    testToSrcLineRatio: { value: testToSrcLineRatio, enumerable: false },
     packageStats: { value: [...packages.values()].map((p) => ({ ...p, testToSrcRatio: p.srcLines ? Number((p.testLines / p.srcLines).toFixed(4)) : 0 })).sort((a, b) => b.testLines - a.testLines || (a.pkg < b.pkg ? -1 : 1)), enumerable: false },
   });
   return result;
@@ -1970,4 +2107,76 @@ export function planConsolidation({ store = null, repoDir, graph = null, knownCo
   propose('wave-named-tests', 'low', 'Group tests by behavior', scan.waveNamedTestFiles);
   propose('shortcuts', 'low', 'Review recorded shortcuts', harvestShortcuts(repoDir));
   return { needed: proposals.length > 0, cleanliness, proposals };
+}
+
+// ---------------------------------------------------------------------------------------------
+// Context hygiene: the prompt files every agent reads, checked for rot.
+
+const CONTEXT_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.cursorrules', 'SKILL.md', '.warp/NORTH_STAR.md', '.self-loop/NORTH_STAR.md'];
+const LEGACY_SCRIPT = /\bself-loop-release\b|\b(?:call|lead-guard|gated-push|owner-words)\.mjs\b|\.warp-loop\b|\.t3\/projects\b/g;
+const BRIEF_FILE = /brief[^/]*\.md$/i;
+const NO_CAP = /\bno\s*<\s*500\s*L\b|\bno\s+500[- ]line\b/i;
+const CAP = /<\s*500(?!\s*L\b)|不超过\s*500\s*行|(?:under|at most|max(?:imum)?)\s+500\s+lines/i;
+const DO_NOT_COMMIT = /\b(?:do not|don't|never)\s+(?:git\s+)?commit\b|不要提交/i;
+const MUST_COMMIT = /\b(?:must|always|then|required)\b[^.\n]*\bgit commit\b|\bgit commit\b[^.\n]*\b(?:must|required|mandatory)\b/i;
+const BUILDER_OVERRIDE = /\bbuilder[^.\n]*\b(?:commit|override|over lead|follow this pack)\b/i;
+
+/**
+ * Deterministic rot check of the context files agents load (AGENTS.md, CLAUDE.md, SKILL.md, north stars,
+ * briefs, `extraFiles`): dead local paths and legacy scripts, dangling [[wikilinks]] and @file.md imports,
+ * rules that contradict across files, and ad-hoc brief files shadowing `.warp/dispatch/*.builder.md`.
+ */
+export function scanContextHygiene(repoDir, { extraFiles = [] } = {}) {
+  const root = path.resolve(repoDir);
+  const exists = (rel) => fs.existsSync(path.resolve(root, rel));
+  const listDir = (dir) => { try { return fs.readdirSync(path.join(root, dir), { withFileTypes: true }); } catch { return []; } };
+  const skills = [];
+  const walkSkills = (dir, depth) => {
+    for (const ent of listDir(dir)) {
+      const rel = `${dir}/${ent.name}`;
+      if (ent.isDirectory() && depth < 6 && !IGNORED_DIRS.has(ent.name)) walkSkills(rel, depth + 1);
+      else if (ent.isFile() && ent.name === 'SKILL.md') skills.push(rel);
+    }
+  };
+  walkSkills('skills', 0);
+  const briefs = ['', '.warp'].flatMap((dir) => listDir(dir).filter((e) => e.isFile() && BRIEF_FILE.test(e.name)).map((e) => (dir ? `${dir}/${e.name}` : e.name)));
+  const scannedFiles = [...new Set([...CONTEXT_FILES, ...skills, ...briefs, ...extraFiles.map((f) => slashed(path.relative(root, path.resolve(root, f))))])]
+    .filter((f) => fs.statSync(path.join(root, f), { throwIfNoEntry: false })?.isFile()).sort();
+  const issues = [];
+  const add = (kind, file, line, detail) => issues.push({ kind, file, line, detail });
+  const texts = new Map(scannedFiles.map((f) => [f, fs.readFileSync(path.join(root, f), 'utf8')]));
+  const firstLine = (text, re) => text.split('\n').findIndex((l) => re.test(l)) + 1;
+  for (const [file, text] of texts) {
+    const dir = path.posix.dirname(file);
+    text.split('\n').forEach((line, i) => {
+      for (const m of line.matchAll(/\/home\/[^\s`'"()<>\[\],;*]+/g)) {
+        const p = m[0].replace(/[.:]+$/, '');
+        if (!fs.existsSync(p)) add('dead-path', file, i + 1, `${p} does not exist on this machine`);
+      }
+      for (const m of line.matchAll(LEGACY_SCRIPT)) add('legacy-script', file, i + 1, `${m[0]} is a retired script; use self-loop`);
+      for (const m of line.matchAll(/\[\[([^\]|#]+)(?:[|#][^\]]*)?\]\]/g)) {
+        const name = m[1].trim();
+        if (![name, `${name}.md`].some((n) => exists(path.posix.join(dir, n)) || exists(n))) add('dangling-link', file, i + 1, `[[${name}]] resolves to no file`);
+      }
+      for (const m of line.matchAll(/(?:^|\s)@((?:~\/|\/|\.{1,2}\/)?[\w.\/-]+\.md)\b/g)) {
+        const ref = m[1].startsWith('~/') ? path.join(os.homedir(), m[1].slice(2)) : m[1];
+        if (!(path.isAbsolute(ref) ? fs.existsSync(ref) : exists(path.posix.join(dir, ref)) || exists(ref))) add('dangling-import', file, i + 1, `@${m[1]} resolves to no file`);
+      }
+    });
+    if (briefs.includes(file)) add('shadow-brief', file, 1, `${file} shadows the dispatch pack; builders read .warp/dispatch/<claim>.builder.md only`);
+  }
+  const having = (re) => [...texts].filter(([, t]) => t.split('\n').some((l) => re.test(l))).map(([f]) => f);
+  const noCap = having(NO_CAP);
+  const cap = [...texts].filter(([, t]) => t.split('\n').some((l) => CAP.test(l.replace(NO_CAP, '')))).map(([f]) => f);
+  const against = noCap.find((x) => cap.some((y) => y !== x));
+  if (against) {
+    add('conflicting-rules', against, firstLine(texts.get(against), NO_CAP), `"No <500L file-size gates" in ${against} contradicts a 500-line cap in ${cap.filter((f) => f !== against).join(', ')}`);
+  }
+  const doNot = [...texts].filter(([, t]) => t.split('\n').some((l) => DO_NOT_COMMIT.test(l) && !BUILDER_OVERRIDE.test(l))).map(([f]) => f);
+  const must = having(MUST_COMMIT);
+  if (doNot.length && must.length && !having(BUILDER_OVERRIDE).length) {
+    add('conflicting-rules', doNot[0], firstLine(texts.get(doNot[0]), DO_NOT_COMMIT), `"do not commit" in ${doNot.join(', ')} contradicts a mandatory git commit in ${must.join(', ')} and no builder override says which wins`);
+  }
+  issues.sort((a, b) => (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line));
+  return { ok: issues.length === 0, issues, scannedFiles };
 }
