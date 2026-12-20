@@ -3,7 +3,7 @@ import path from 'node:path';
 import * as schemaMod from './schema.mjs';
 import * as debtMod from './debt.mjs';
 import { isCleanupClaim } from './cluster.mjs';
-import { lex, readCommitBlobs, extractCommitContractSurface } from './graph.mjs';
+import { lex, readCommitBlobs, extractCommitContractSurface, diffSurfaceSignatures } from './graph.mjs';
 import { checkWriteFences } from './intent.mjs';
 import { evaluateProbe, certifyStanding, detectLockfileEpochFloor, probeProfile } from './probe.mjs';
 export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
@@ -110,22 +110,30 @@ export function checkContractSurfaces({ store, repoDir, claim, parentSha, integr
   for (const c of contracts) {
     const written = scopesIntersect(c.owns, writes);
     if (!written && !claim?.contracts?.includes(c.id)) continue;
-    const after = readSurface(repoDir, integratedSha, c.owns);
+    const withSigs = Boolean(c.surfaceSignatures);
+    const after = readSurface(repoDir, integratedSha, c.owns, withSigs ? { includeSignatures: true } : undefined);
     hashes.set(c.id, after.hash);
-    const baseExports = written && (c.frozen !== false || claim?.allowContractUpdate)
-      ? c.surfaceExports ?? readSurface(repoDir, c.pinnedSha ?? parentSha, c.owns).exports
+    const pinnedSurf = written && (c.frozen !== false || claim?.allowContractUpdate)
+      ? (c.surfaceExports
+        ? { exports: c.surfaceExports, ...(withSigs ? { signatures: c.surfaceSignatures } : {}) }
+        : readSurface(repoDir, c.pinnedSha ?? parentSha, c.owns, withSigs ? { includeSignatures: true } : undefined))
       : null;
-    const expectedHash = baseExports && sha256(baseExports);
+    const baseExports = pinnedSurf?.exports ?? null;
+    const expectedHash = pinnedSurf
+      ? sha256(withSigs ? { exports: baseExports, signatures: pinnedSurf.signatures ?? {} } : baseExports)
+      : null;
     const changed = baseExports !== null && after.hash !== expectedHash;
     matched?.set(c.id, { contract: c, after, changed });
     if (!changed || claim?.allowContractUpdate) continue;
 
     const before = new Set(Object.entries(baseExports).flatMap(([file, names]) => names.map(name => `${file}:${name}`)));
     const actual = new Set(after.flatExports);
+    const changedSignatures = withSigs ? diffSurfaceSignatures(pinnedSurf.signatures, after.signatures) : [];
     violations.push({
       contractId: c.id, owns: c.owns, expectedHash, actualHash: after.hash,
       removedExports: [...before].filter(name => !actual.has(name)).sort(),
       addedExports: after.flatExports.filter(name => !before.has(name)),
+      ...(changedSignatures.length ? { changedSignatures } : {}),
     });
   }
   return { violations, contractHashes: Object.fromEntries(hashes) };
@@ -269,9 +277,10 @@ export async function admitToCandidateTrain({
   }
 
   const scans = new Map();
-  const readSurface = (repo, sha, owns) => {
-    const key = JSON.stringify([sha, owns]);
-    if (!scans.has(key)) scans.set(key, extractCommitContractSurface(repo, sha, owns));
+  const readSurface = (repo, sha, owns, opts) => {
+    const withSigs = Boolean(opts?.includeSignatures);
+    const key = JSON.stringify([sha, owns, withSigs]);
+    if (!scans.has(key)) scans.set(key, extractCommitContractSurface(repo, sha, owns, { includeSignatures: withSigs }));
     return scans.get(key);
   };
   const inspectContracts = () => {
@@ -317,7 +326,7 @@ export async function admitToCandidateTrain({
   const moved = new Map();
   if (parentSha !== baseSha) {
     for (const [id, { contract, after }] of checked.matched) {
-      const original = readSurface(repoDir, headSha, contract.owns).hash;
+      const original = readSurface(repoDir, headSha, contract.owns, contract.surfaceSignatures ? { includeSignatures: true } : undefined).hash;
       if (original !== after.hash) {
         observed[id] = original;
         moved.set(id, after.hash);
@@ -348,7 +357,10 @@ export async function admitToCandidateTrain({
     if (live.claim?.allowContractUpdate) {
       for (const { contract, after, changed } of live.matched.values()) {
         if (!changed) continue;
-        store.putContract({ ...contract, pinnedSha: commitSha, surfaceExports: after.exports, hash: after.hash, exports: after.flatExports });
+        store.putContract({
+          ...contract, pinnedSha: commitSha, surfaceExports: after.exports, hash: after.hash, exports: after.flatExports,
+          ...(after.signatures ? { surfaceSignatures: after.signatures } : {}),
+        });
       }
     }
     if (live.matched.size) {

@@ -192,10 +192,11 @@ function prerequisiteBlocks(store, claims) {
   return blocks;
 }
 
-function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [] }) {
+function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [], changedSignatures = [] }) {
   const changes = [];
   if (removedExports.length) changes.push(`removed ${removedExports.join(', ')}`);
   if (addedExports.length) changes.push(`added ${addedExports.join(', ')}`);
+  if (changedSignatures.length) changes.push(`changed signature ${changedSignatures.map(s => s.symbol).join(', ')}`);
   return `Contract drift on ${contractId} (${owns.join(', ')}): ${changes.join(', ') || 'exported files changed'}`;
 }
 

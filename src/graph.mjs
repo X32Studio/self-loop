@@ -179,10 +179,279 @@ function javascript(t, add, expose) {
   }
 }
 
-function foreign(t, file, ext, files, imports, goModule) {
-  const dir = path.posix.dirname(file);
-  function first(...choices) {
+function rustVisibilityStart(tokens, i) {
+  let s = i;
+  while (s > 0) {
+    const prev = tokens[s - 1];
+    if (['async', 'unsafe', 'const', 'default'].includes(prev)) { s--; continue; }
+    if (prev === 'extern') { s--; continue; }
+    if (/^['"]/.test(prev) && tokens[s - 2] === 'extern') { s -= 2; continue; }
+    break;
+  }
+  if (tokens[s - 1] === ')') {
+    let depth = 1;
+    let k = s - 2;
+    while (k >= 0 && depth > 0) {
+      if (tokens[k] === ')') depth++;
+      else if (tokens[k] === '(') depth--;
+      k--;
+    }
+    if (tokens[k] === 'pub') return { start: s, exported: false }; // pub(crate), pub(super), pub(in ...)
+  }
+  if (tokens[s - 1] === 'pub') return { start: s - 1, exported: true };
+  return { start: s, exported: false };
+}
+
+function isCfgTestAttr(tokens, start) {
+  let k = start - 1;
+  while (k >= 0 && tokens[k] === ']') {
+    let depth = 1;
+    let j = k - 1;
+    while (j >= 0 && depth > 0) {
+      if (tokens[j] === ']') depth++;
+      else if (tokens[j] === '[') depth--;
+      j--;
+    }
+    if (j >= 0 && tokens[j] === '#') {
+      const inner = tokens.slice(j + 2, k);
+      for (let m = 0; m + 3 < inner.length; m++) {
+        if (inner[m] === 'cfg' && inner[m + 1] === '(' && inner[m + 2] === 'test' && inner[m + 3] === ')') return true;
+      }
+      k = j - 1;
+      continue;
+    }
+    break;
+  }
+  return false;
+}
+
+function rustDeclEnd(tokens, start, kind) {
+  const withBody = kind === 'trait' || kind === 'struct' || kind === 'enum';
+  let depth = 0;
+  for (let i = start; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (depth === 0) {
+      if (tok === ';') return i;
+      if (tok === '{') {
+        if (!withBody) return i > start ? i - 1 : i;
+        let b = 1;
+        for (let j = i + 1; j < tokens.length; j++) {
+          if (tokens[j] === '{') b++;
+          else if (tokens[j] === '}' && --b === 0) return j;
+        }
+        return tokens.length - 1;
+      }
+    }
+    if (['(', '[', '<'].includes(tok)) depth++;
+    else if ([')', ']', '>'].includes(tok) && depth > 0) depth--;
+  }
+  return Math.min(start, tokens.length - 1);
+}
+
+function rustReadIdent(tokens, idx) {
+  if (tokens[idx] === 'r' && tokens[idx + 1] === '#' && IDENTIFIER.test(tokens[idx + 2] ?? '')) {
+    return { name: `r#${tokens[idx + 2]}`, next: idx + 3 };
+  }
+  if (IDENTIFIER.test(tokens[idx] ?? '')) return { name: tokens[idx], next: idx + 1 };
+  return null;
+}
+
+function extractRustUseExportNames(tokens, i, end, prefix = []) {
+  const out = [];
+  let j = i;
+  while (j <= end) {
+    if (tokens[j] === ';') break;
+    const segs = [...prefix];
+    while (j <= end) {
+      if (tokens[j] === '{') {
+        let depth = 1;
+        let k = j + 1;
+        let itemStart = k;
+        while (k <= end && depth > 0) {
+          if (tokens[k] === '{') depth++;
+          else if (tokens[k] === '}') {
+            depth--;
+            if (depth === 0) {
+              if (itemStart < k) out.push(...extractRustUseExportNames(tokens, itemStart, k - 1, segs));
+              break;
+            }
+          } else if (tokens[k] === ',' && depth === 1) {
+            if (itemStart < k) out.push(...extractRustUseExportNames(tokens, itemStart, k - 1, segs));
+            itemStart = k + 1;
+          }
+          k++;
+        }
+        j = k + 1;
+        break;
+      }
+      if (tokens[j] === '*') {
+        out.push([...segs, '*'].join('::'));
+        j++;
+        break;
+      }
+      if (tokens[j] === 'as') {
+        const alias = rustReadIdent(tokens, j + 1);
+        if (alias) { out.push(alias.name); j = alias.next; } else j++;
+        break;
+      }
+      const id = rustReadIdent(tokens, j);
+      if (!id) break;
+      segs.push(id.name);
+      j = id.next;
+      if (tokens[j] === ':' && tokens[j + 1] === ':') { j += 2; continue; }
+      if (tokens[j] === 'as') {
+        const alias = rustReadIdent(tokens, j + 1);
+        if (alias) { out.push(alias.name); j = alias.next; } else j++;
+        break;
+      }
+      const leaf = segs.at(-1);
+      if (leaf === 'self') {
+        const parent = segs.at(-2);
+        if (parent) out.push(parent);
+      } else if (leaf) {
+        out.push(leaf);
+      }
+      break;
+    }
+    if (tokens[j] === ',') { j++; continue; }
+    break;
+  }
+  return out;
+}
+
+function parseRustImplTarget(tokens, i) {
+  let j = i + 1;
+  if (tokens[j] === '<') {
+    let d = 1;
+    j++;
+    while (j < tokens.length && d > 0) {
+      if (tokens[j] === '<') d++;
+      else if (tokens[j] === '>') d--;
+      j++;
+    }
+  }
+  let target = null;
+  let depth = 0;
+  let start = j;
+  while (j < tokens.length) {
+    const tok = tokens[j];
+    if (depth === 0) {
+      if (tok === 'for') return null; // trait impl; inherent impls never have `for`
+      if (tok === 'where' || tok === '{') break;
+      if (tok === '<' && target === null) {
+        target = tokens.slice(start, j).filter(t => t !== ':' && t !== '').join('::').replace(/(::)+/g, '::');
+      }
+    }
+    if (tok === '<' || tok === '(' || tok === '[') depth++;
+    else if ((tok === '>' || tok === ')' || tok === ']') && depth > 0) depth--;
+    j++;
+  }
+  if (target === null) {
+    target = tokens.slice(start, j).filter(t => t !== ':' && t !== '').join('::').replace(/(::)+/g, '::');
+  }
+  return target && /^[\w:]+$/.test(target) ? target.split('::').at(-1) : null;
+}
+
+function parseRustExports(tokens, lineAt, exposed, declarations, bindings) {
+  const RUST_KINDS = new Set(['fn', 'trait', 'struct', 'enum', 'type', 'const', 'static', 'mod']);
+  let depth = 0;
+  let implTarget = null;
+  let implDepth = -1;
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (depth === 0 && tok === 'impl') {
+      implTarget = parseRustImplTarget(tokens, i);
+      implDepth = implTarget ? 1 : -1;
+    }
+    if (tok === '{') { depth++; continue; }
+    if (tok === '}') {
+      depth--;
+      if (implTarget && depth < implDepth) { implTarget = null; implDepth = -1; }
+      continue;
+    }
+    if (depth === 0 && tok === 'use') {
+      const vis = rustVisibilityStart(tokens, i);
+      if (vis.exported && !isCfgTestAttr(tokens, vis.start)) {
+        let end = i;
+        while (end < tokens.length && tokens[end] !== ';') end++;
+        const sig = tokens.slice(vis.start, Math.min(end + 1, tokens.length)).join(' ');
+        for (const name of extractRustUseExportNames(tokens, i + 1, end)) {
+          exposed.set(name, { at: i, local: name });
+          declarations.push({ name, kind: 'export', line: lineAt[vis.start], signature: sig, exported: true });
+        }
+        i = end;
+      }
+      continue;
+    }
+    const atTop = depth === 0;
+    const atImpl = implTarget && depth === implDepth && ['fn', 'const', 'type'].includes(tok);
+    if (!atTop && !atImpl) continue;
+    if (!RUST_KINDS.has(tok)) continue;
+    if (tok === 'const' && tokens[i + 1] === 'fn') continue;
+    const ident = rustReadIdent(tokens, i + 1);
+    if (!ident) continue;
+    const vis = rustVisibilityStart(tokens, i);
+    const exported = vis.exported && !isCfgTestAttr(tokens, vis.start);
+    const kind = tok === 'fn' ? 'function' : tok === 'static' ? 'const' : tok;
+    const name = atImpl ? `${implTarget}::${ident.name}` : ident.name;
+    const endIdx = rustDeclEnd(tokens, vis.start, kind);
+    const signature = tokens.slice(vis.start, Math.max(vis.start, endIdx) + 1).join(' ');
+    if (exported) exposed.set(name, { at: i + 1, local: name });
+    declarations.push({ name, kind, line: lineAt[vis.start], signature, exported });
+    bindings.add(i + 1);
+  }
+}
+
+function resolveRustUseTree(t, start, base, files, imports, isCrateRoot = false) {
+  let j = start;
+  const first = (...choices) => {
     const hit = choices.find(choice => files.has(choice));
+    if (hit) imports.push(hit);
+  };
+  let cur = base;
+  while (j < t.length) {
+    if (t[j] === '{') {
+      j++;
+      while (j < t.length && t[j] !== '}') {
+        if (t[j] === 'self') {
+          first(cur + '.rs', cur + '/mod.rs', isCrateRoot ? cur + '/lib.rs' : null);
+          j++;
+          if (t[j] === 'as') j += 2;
+        } else {
+          j = resolveRustUseTree(t, j, cur, files, imports, isCrateRoot);
+        }
+        if (t[j] === ',') j++;
+      }
+      if (t[j] === '}') j++;
+      return j;
+    }
+    if (t[j] === '*') {
+      first(cur + '.rs', cur + '/mod.rs', isCrateRoot ? cur + '/lib.rs' : null);
+      return j + 1;
+    }
+    if (!/^\w+$/.test(t[j] ?? '')) return j;
+    const seg = t[j++];
+    if (seg === 'self') {
+      first(cur + '.rs', cur + '/mod.rs', isCrateRoot ? cur + '/lib.rs' : null);
+    } else if (seg === 'super') {
+      cur = path.posix.dirname(cur);
+      first(cur + '.rs', cur + '/mod.rs');
+    } else {
+      cur = path.posix.join(cur, seg);
+      first(cur + '.rs', cur + '/mod.rs');
+    }
+    if (t[j] === ':' && t[j + 1] === ':') { j += 2; continue; }
+    if (t[j] === 'as') j += 2;
+    return j;
+  }
+  return j;
+}
+
+function foreign(t, file, ext, files, imports, goModule, cargoWorkspace = null) {
+  const dir = path.posix.dirname(file);
+  const ownerCrate = ext === '.rs' && cargoWorkspace ? cargoWorkspace.crateOfFile(file) : null;
+  function first(...choices) {
+    const hit = choices.find(choice => choice && files.has(choice));
     if (hit) imports.push(hit);
   }
   for (let i = 0; i < t.length; i++) {
@@ -225,18 +494,43 @@ function foreign(t, file, ext, files, imports, goModule) {
         if (!group) break;
       }
     }
-    if (ext === '.rs' && ['mod', 'use'].includes(t[i])) {
-      const root = file.split('/').includes('src') ? file.slice(0, file.lastIndexOf('src/') + 3) : dir;
-      let base = t[j] === 'crate' ? root : dir;
-      if (['crate', 'self', 'super'].includes(t[j])) {
-        if (t[j] === 'super') base = path.posix.dirname(dir);
-        j += 3;
-      }
-      while (j < t.length && /^\w+$/.test(t[j])) {
-        base = path.posix.join(base, t[j++]);
-        first(base + '.rs', base + '/mod.rs');
-        if (t[j] !== ':' || t[j + 1] !== ':') break;
-        j += 2;
+    if (ext === '.rs' && t[i] === 'extern' && t[j] === 'crate' && /^\w+$/.test(t[j + 1] ?? '') && ownerCrate) {
+      const target = ownerCrate.depAliases.get(t[j + 1]);
+      if (target?.entry) imports.push(target.entry);
+      continue;
+    }
+    if (ext === '.rs' && t[i] === 'mod' && /^\w+$/.test(t[j] ?? '') && t[j + 1] === ';') {
+      const name = t[j];
+      const stem = path.posix.basename(file, '.rs');
+      const base = path.posix.join(dir, name);
+      first(base + '.rs', base + '/mod.rs', stem !== 'lib' && stem !== 'main' && stem !== 'mod' ? path.posix.join(dir, stem, name + '.rs') : null);
+      continue;
+    }
+    if (ext === '.rs' && t[i] === 'use') {
+      const root = ownerCrate?.srcDir ?? (file.split('/').includes('src') ? file.slice(0, file.lastIndexOf('src/') + 3) : dir);
+      const firstSeg = t[j];
+      if (firstSeg === 'crate') {
+        j++;
+        if (t[j] === ':' && t[j + 1] === ':') j += 2;
+        resolveRustUseTree(t, j, root, files, imports, true);
+      } else if (firstSeg === 'self') {
+        j++;
+        if (t[j] === ':' && t[j + 1] === ':') j += 2;
+        resolveRustUseTree(t, j, dir, files, imports, false);
+      } else if (firstSeg === 'super') {
+        let base = path.posix.dirname(dir);
+        j++;
+        while (t[j] === ':' && t[j + 1] === ':' && t[j + 2] === 'super') { base = path.posix.dirname(base); j += 3; }
+        if (t[j] === ':' && t[j + 1] === ':') j += 2;
+        resolveRustUseTree(t, j, base, files, imports, false);
+      } else if (ownerCrate && /^\w+$/.test(firstSeg ?? '')) {
+        const target = firstSeg === ownerCrate.rustName ? ownerCrate : ownerCrate.depAliases.get(firstSeg);
+        if (target) {
+          if (target.entry) imports.push(target.entry);
+          if (t[j + 1] === ':' && t[j + 2] === ':') {
+            resolveRustUseTree(t, j + 3, target.srcDir, files, imports, true);
+          }
+        }
       }
     }
   }
@@ -276,6 +570,7 @@ function parseModule(source, ext) {
     (at, name = tokens[at], local = name) => { if (name) exposed.set(name, { at, local }); });
 
   const lines = source.split(/\r?\n/);
+  const isRust = ext === '.rs';
   const declaration = specs ? /^(?:function|class|const|let|var)$/ : /^(?:class|const|let|var|def|fn|func)$/;
   const declarations = [];
   const referenceSites = new Map();
@@ -294,7 +589,7 @@ function parseModule(source, ext) {
     if (token === '{') depth++;
     if (token === '}') depth--;
     if (!IDENTIFIER.test(token)) continue;
-    if (!depth && tokens[i - 1] !== '.' && declaration.test(token)) {
+    if (!isRust && !depth && tokens[i - 1] !== '.' && declaration.test(token)) {
       const at = i + (tokens[i + 1] === '*' ? 2 : 1);
       const name = tokens[at];
       if (IDENTIFIER.test(name ?? '')) {
@@ -313,6 +608,7 @@ function parseModule(source, ext) {
     if (sites.at(-1)?.line === line) sites.at(-1).call ||= call;
     else sites.push({ line, text: lines[line - 1].trim(), call });
   }
+  if (isRust) parseRustExports(tokens, lineAt, exposed, declarations, bindings);
 
   // Explicit export lists, aliases, re-exports, TS types and CommonJS assignments.
   const locals = new Map(declarations.map(d => [d.name, d]));
@@ -403,11 +699,222 @@ function resolveJsSpecifier(file, spec, available, aliases = null) {
   return null;
 }
 
+function stripTomlComment(line) {
+  let quote = null;
+  for (let i = 0; i < line.length; i++) {
+    const c = line[i];
+    if (quote) {
+      if (c === '\\' && quote === '"') { i++; continue; }
+      if (c === quote) quote = null;
+    } else if (c === '"' || c === "'") {
+      quote = c;
+    } else if (c === '#') {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseTomlValue(raw) {
+  const s = raw.trim();
+  if (!s) return null;
+  if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) return s.slice(1, -1);
+  if (s === 'true') return true;
+  if (s === 'false') return false;
+  if (s.startsWith('[') && s.endsWith(']')) {
+    const items = [];
+    const inner = s.slice(1, -1);
+    let quote = null;
+    let start = 0;
+    for (let i = 0; i <= inner.length; i++) {
+      const c = inner[i];
+      if (quote) {
+        if (c === '\\' && quote === '"') { i++; continue; }
+        if (c === quote) quote = null;
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      } else if (c === ',' || i === inner.length) {
+        const val = parseTomlValue(inner.slice(start, i));
+        if (val !== null) items.push(val);
+        start = i + 1;
+      }
+    }
+    return items;
+  }
+  if (s.startsWith('{') && s.endsWith('}')) {
+    const obj = {};
+    const inner = s.slice(1, -1);
+    let quote = null;
+    let depth = 0;
+    let start = 0;
+    for (let i = 0; i <= inner.length; i++) {
+      const c = inner[i];
+      if (quote) {
+        if (c === '\\' && quote === '"') { i++; continue; }
+        if (c === quote) quote = null;
+      } else if (c === '"' || c === "'") {
+        quote = c;
+      } else if (c === '[' || c === '{') {
+        depth++;
+      } else if (c === ']' || c === '}') {
+        if (depth > 0) depth--;
+      } else if ((c === ',' && depth === 0) || i === inner.length) {
+        const part = inner.slice(start, i).trim();
+        const eq = part.indexOf('=');
+        if (eq > 0) {
+          const k = part.slice(0, eq).trim().replace(/^['"]|['"]$/g, '');
+          obj[k] = parseTomlValue(part.slice(eq + 1));
+        }
+        start = i + 1;
+      }
+    }
+    return obj;
+  }
+  return s;
+}
+
+function parseCargoToml(text) {
+  const sections = {};
+  let section = '';
+  const rawLines = String(text ?? '').split(/\r?\n/);
+  for (let i = 0; i < rawLines.length; i++) {
+    let line = stripTomlComment(rawLines[i]).trim();
+    if (!line) continue;
+    const hdr = /^\[([^\]]+)\]$/.exec(line);
+    if (hdr) {
+      section = hdr[1].trim();
+      if (!sections[section]) sections[section] = {};
+      continue;
+    }
+    const eq = line.indexOf('=');
+    if (eq <= 0) continue;
+    const key = line.slice(0, eq).trim().replace(/^['"]|['"]$/g, '');
+    let valStr = line.slice(eq + 1).trim();
+    // Join multi-line arrays and inline tables.
+    while (i + 1 < rawLines.length) {
+      const opens = (valStr.match(/\[/g)?.length ?? 0) - (valStr.match(/\]/g)?.length ?? 0);
+      const braces = (valStr.match(/\{/g)?.length ?? 0) - (valStr.match(/\}/g)?.length ?? 0);
+      if (opens <= 0 && braces <= 0) break;
+      valStr += ' ' + stripTomlComment(rawLines[++i]).trim();
+    }
+    if (!sections[section]) sections[section] = {};
+    sections[section][key] = parseTomlValue(valStr);
+  }
+  return sections;
+}
+
+function depKindOfSection(section) {
+  if (section === 'dependencies' || /^dependencies\./.test(section) || /^target\..*\.dependencies(?:\.|$)/.test(section)) return 'normal';
+  if (section === 'dev-dependencies' || /^dev-dependencies\./.test(section) || /^target\..*\.dev-dependencies(?:\.|$)/.test(section)) return 'dev';
+  if (section === 'build-dependencies' || /^build-dependencies\./.test(section) || /^target\..*\.build-dependencies(?:\.|$)/.test(section)) return 'build';
+  return null;
+}
+
+function collectManifestDeps(sections) {
+  const out = [];
+  for (const [section, table] of Object.entries(sections)) {
+    const kind = depKindOfSection(section);
+    if (!kind) continue;
+    const subMatch = /(?:^|\.)(?:dependencies|dev-dependencies|build-dependencies)\.([^.]+)$/.exec(section);
+    if (subMatch) {
+      out.push({ alias: subMatch[1].replace(/^['"]|['"]$/g, ''), spec: table, kind });
+      continue;
+    }
+    for (const [alias, spec] of Object.entries(table)) {
+      if (spec && typeof spec === 'object') out.push({ alias, spec, kind });
+    }
+  }
+  return out;
+}
+
+function loadCargoWorkspace(available, readSource) {
+  const manifests = [...available].filter(f => f === 'Cargo.toml' || f.endsWith('/Cargo.toml')).sort();
+  if (!manifests.length) return null;
+  const parsed = new Map();
+  for (const m of manifests) {
+    try { parsed.set(m, parseCargoToml(readSource(m))); } catch { /* ignore unreadable manifest */ }
+  }
+  const rootManifest = parsed.get('Cargo.toml');
+  const wsSection = rootManifest?.workspace;
+  const wsDeps = wsSection ? (rootManifest['workspace.dependencies'] ?? {}) : {};
+  const memberPatterns = Array.isArray(wsSection?.members) ? wsSection.members.map(String) : null;
+  const excludePatterns = Array.isArray(wsSection?.exclude) ? wsSection.exclude.map(String) : [];
+
+  const matchesCargoGlob = (pattern, dir) => {
+    const norm = pattern.replace(/^\.\//, '').replace(/\/$/, '');
+    const re = new RegExp('^' + norm.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*') + '$');
+    return re.test(dir);
+  };
+
+  const crates = new Map();
+  const crateByDirMap = new Map();
+  for (const [manifest, sections] of parsed) {
+    const pkg = sections.package;
+    if (!pkg || typeof pkg.name !== 'string') continue;
+    const dir = manifest === 'Cargo.toml' ? '.' : path.posix.dirname(manifest);
+    if (memberPatterns && dir !== '.') {
+      const included = memberPatterns.some(p => matchesCargoGlob(p, dir));
+      const excluded = excludePatterns.some(p => matchesCargoGlob(p, dir));
+      if (!included || excluded) continue;
+    }
+    const lib = sections.lib ?? {};
+    const libPath = typeof lib.path === 'string'
+      ? path.posix.normalize(dir === '.' ? lib.path : path.posix.join(dir, lib.path))
+      : path.posix.join(dir === '.' ? '' : dir, 'src/lib.rs');
+    const entry = available.has(libPath) ? libPath : null;
+    const srcDir = entry ? path.posix.dirname(entry) : path.posix.join(dir === '.' ? '' : dir, 'src');
+    const rustName = (typeof lib.name === 'string' ? lib.name : pkg.name).replaceAll('-', '_');
+    const info = { name: pkg.name, rustName, dir, manifest, entry, srcDir, depAliases: new Map(), rawDeps: collectManifestDeps(sections) };
+    crates.set(pkg.name, info);
+    crateByDirMap.set(dir, info);
+  }
+  if (!crates.size) return null;
+
+  const manifestEdges = [];
+  const edgeSeen = new Set();
+  for (const crate of crates.values()) {
+    for (const { alias, spec, kind } of crate.rawDeps) {
+      let effective = spec;
+      let baseDir = crate.dir;
+      if (spec?.workspace === true) {
+        const wsName = typeof spec.package === 'string' ? spec.package : alias;
+        const wsSpec = wsDeps[wsName];
+        if (wsSpec && typeof wsSpec === 'object') {
+          effective = { ...wsSpec, ...spec };
+          baseDir = '.';
+        }
+      }
+      let target = null;
+      if (typeof effective?.path === 'string') {
+        const resolvedDir = path.posix.normalize(baseDir === '.' ? effective.path : path.posix.join(baseDir, effective.path)) || '.';
+        target = crateByDirMap.get(resolvedDir) ?? null;
+      }
+      if (!target) {
+        const pkgName = typeof effective?.package === 'string' ? effective.package : alias;
+        target = crates.get(pkgName) ?? null;
+      }
+      if (!target || target === crate) continue;
+      crate.depAliases.set(alias.replaceAll('-', '_'), target);
+      const key = `${crate.manifest}\0${target.manifest}\0${kind}`;
+      if (!edgeSeen.has(key)) {
+        edgeSeen.add(key);
+        manifestEdges.push({ from: crate.manifest, to: target.manifest, fromCrate: crate.name, toCrate: target.name, kind });
+      }
+    }
+    delete crate.rawDeps;
+  }
+
+  const crateByDir = [...crateByDirMap.values()].sort((a, b) => (b.dir === '.' ? -1 : b.dir.length) - (a.dir === '.' ? -1 : a.dir.length));
+  const crateOfFile = (file) => crateByDir.find(c => c.dir === '.' || file === c.dir || file.startsWith(c.dir + '/')) ?? null;
+  return { crates, crateOfFile, manifestEdges };
+}
+
 function buildGraphFromReader({ available, selected, readSource, blobShaOf = null, blobCache = null }) {
   const nodes = new Map();
   const reverse = new Map();
   const importedAliases = [];
   const goModule = available.has('go.mod') && readSource('go.mod').match(/^module\s+(\S+)/m)?.[1];
+  const cargoWorkspace = loadCargoWorkspace(available, readSource);
   const useSelfLoopKernelLayers = isSelfLoopKernelTree(available);
   const jsAliases = loadJsAliases(available, readSource);
   const unresolvedSpecifiers = [];
@@ -431,7 +938,7 @@ function buildGraphFromReader({ available, selected, readSource, blobShaOf = nul
         for (const { name, local } of aliases) importedAliases.push({ file, hit, name, local });
       }
     } else {
-      foreign(parsed.tokens, file, ext, available, imports, goModule);
+      foreign(parsed.tokens, file, ext, available, imports, goModule, cargoWorkspace);
     }
     const kernelLayer = useSelfLoopKernelLayers ? (SELF_LOOP_MODULE_TO_LAYER.get(file) ?? -1) : -1;
     const inferred = file.match(/(?:^|\/)(?:layer[-_]?|l)(\d+)(?:[/_.-]|$)/i);
@@ -458,7 +965,7 @@ function buildGraphFromReader({ available, selected, readSource, blobShaOf = nul
     if (!original || !IDENTIFIER.test(original) || original === local || !sites.has(local)) continue;
     sites.set(original, [...(sites.get(original) ?? []), ...sites.get(local)]);
   }
-  return { nodes, reverse, unresolvedSpecifiers };
+  return { nodes, reverse, unresolvedSpecifiers, ...(cargoWorkspace ? { cargoWorkspace } : {}) };
 }
 
 export function scanModuleGraph(repoDir, files) {
@@ -520,6 +1027,9 @@ export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = 
     : [...available];
 
   const neededShas = new Set(JS_CONFIGS.filter(f => blobByFile.has(f)).map(f => blobByFile.get(f)));
+  for (const f of available) {
+    if (f === 'Cargo.toml' || f.endsWith('/Cargo.toml')) neededShas.add(blobByFile.get(f));
+  }
   for (const file of selected) {
     const ext = path.posix.extname(file);
     if (file !== 'go.mod' && !extensions.has(ext)) continue;
@@ -707,18 +1217,49 @@ export function dependencyCone(graph, seedFiles) {
   return { forward, reverse, all: sorted([...seedFiles, ...forward, ...reverse]) };
 }
 
-export function extractContractSurface(repoDir, files) {
-  const { nodes } = scanModuleGraph(repoDir, files);
-  const exports = Object.fromEntries([...nodes].map(([file, node]) => [file, node.exports]));
-  return { exports, hash: sha256(exports) };
-}
-
-export function extractCommitContractSurface(repoDir, commitSha, files = null) {
-  // scanCommitGraph visits files in order and sorts and deduplicates each node's exports.
-  const { nodes } = scanCommitGraph(repoDir, commitSha, { files });
+function collectSurface(nodes, includeSignatures = false) {
   const exports = Object.fromEntries([...nodes].map(([file, node]) => [file, node.exports]));
   const flatExports = sorted(Object.entries(exports).flatMap(([file, names]) => names.map(name => `${file}:${name}`)));
-  return { exports, flatExports, hash: sha256(exports) };
+  if (!includeSignatures) return { exports, flatExports, hash: sha256(exports) };
+  const signatures = {};
+  for (const [file, node] of nodes) {
+    const sigMap = {};
+    for (const name of node.exports) {
+      const decl = (node.declarations ?? []).find(d => d.exported && d.name === name);
+      if (decl?.signature) sigMap[name] = decl.signature;
+    }
+    if (Object.keys(sigMap).length) {
+      signatures[file] = Object.fromEntries(Object.keys(sigMap).sort().map(k => [k, sigMap[k]]));
+    }
+  }
+  return { exports, flatExports, signatures, hash: sha256({ exports, signatures }) };
+}
+
+export function diffSurfaceSignatures(beforeSigs, afterSigs) {
+  const changed = [];
+  const files = sorted([...Object.keys(beforeSigs ?? {}), ...Object.keys(afterSigs ?? {})]);
+  for (const file of files) {
+    const before = beforeSigs?.[file] ?? {};
+    const after = afterSigs?.[file] ?? {};
+    for (const name of sorted([...Object.keys(before), ...Object.keys(after)])) {
+      if (name in before && name in after && before[name] !== after[name]) {
+        changed.push({ symbol: `${file}:${name}`, before: before[name], after: after[name] });
+      }
+    }
+  }
+  return changed;
+}
+
+export function extractContractSurface(repoDir, files, { includeSignatures = false } = {}) {
+  const { nodes } = scanModuleGraph(repoDir, files);
+  const surf = collectSurface(nodes, includeSignatures);
+  return includeSignatures ? surf : { exports: surf.exports, hash: surf.hash };
+}
+
+export function extractCommitContractSurface(repoDir, commitSha, files = null, { includeSignatures = false } = {}) {
+  // scanCommitGraph visits files in order and sorts and deduplicates each node's exports.
+  const { nodes } = scanCommitGraph(repoDir, commitSha, { files });
+  return collectSurface(nodes, includeSignatures);
 }
 
 export function analyzeWorkGraphWidth(claims, contracts = []) {
@@ -833,6 +1374,20 @@ export function checkLayerViolations(graph, layerRules = {}) {
       }
     }
   }
+  for (const edge of graph.cargoWorkspace?.manifestEdges ?? []) {
+    if (edge.kind !== 'normal') continue;
+    totalEdges++;
+    const { layer: fromLayer, dir: fromDir } = classify(edge.from);
+    const { layer: toLayer, dir: toDir } = classify(edge.to);
+    if (fromLayer >= 0 && toLayer >= 0) coveredEdges++;
+    const upward = fromDir && toDir ? toLayer > fromLayer : toLayer > 0 && toLayer >= fromLayer;
+    if (fromLayer >= 0 && toLayer >= 0 && upward) {
+      violations.push({
+        from: edge.from, to: edge.to, fromLayer, toLayer, kind: 'manifest-layer-violation',
+        fixHint: `Remove workspace dependency ${edge.toCrate} from ${edge.from} and invert via a lower-layer trait/SPI crate.`,
+      });
+    }
+  }
   const vacuous = rules.length === 0 && ![...graph.nodes.values()].some(n => n.layer >= 0);
   return { ok: violations.length === 0, violations, coveredEdges, totalEdges, vacuous };
 }
@@ -861,20 +1416,35 @@ export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = n
   const g = graph ?? (commitSha ? scanCommitGraph(repoDir, commitSha) : scanModuleGraph(repoDir));
   const domains = Object.entries(doc?.domains ?? {}).filter(([, d]) => d && typeof d.home === 'string')
     .map(([name, d]) => ({ name, areas: [d.home, ...asList(d.owns)],
-      entries: asList(d.entry).flatMap(e => [e, path.posix.join(d.home, e)]) }));
+      entries: asList(d.entry).flatMap(e => [e, path.posix.join(d.home, e)]),
+      allowDeps: Array.isArray(d.allowDeps) ? new Set(d.allowDeps.map(String)) : null }));
+  const hasAllowDeps = domains.some(d => d.allowDeps !== null);
   const adapters = asList(doc?.adapters);
   const domainOf = file => domains.find(d => d.areas.some(area => scopeCovers(area, file))) ?? null;
   const deepImportEdges = [];
+  const forbiddenDepEdges = [];
   for (const [from, node] of g.nodes) {
     if (isTestFilePath(from)) continue;
     const own = domainOf(from);
     for (const to of node.imports) {
       const target = domainOf(to);
-      if (target && target !== own && !target.entries.some(e => scopeCovers(e, to))) {
-        deepImportEdges.push({ from, to, domain: target.name });
+      if (target && target !== own) {
+        if (!target.entries.some(e => scopeCovers(e, to))) deepImportEdges.push({ from, to, domain: target.name });
+        if (own?.allowDeps !== null && own && !own.allowDeps.has(target.name)) {
+          forbiddenDepEdges.push({ from, to, fromDomain: own.name, toDomain: target.name, kind: 'import' });
+        }
       }
     }
   }
+  const normalManifestEdges = (g.cargoWorkspace?.manifestEdges ?? []).filter(e => e.kind === 'normal');
+  for (const edge of normalManifestEdges) {
+    const own = domainOf(edge.from);
+    const target = domainOf(edge.to);
+    if (own && target && target !== own && own.allowDeps !== null && !own.allowDeps.has(target.name)) {
+      forbiddenDepEdges.push({ from: edge.from, to: edge.to, fromDomain: own.name, toDomain: target.name, kind: 'manifest' });
+    }
+  }
+  const manifestCycles = normalManifestEdges.length ? findManifestCycles(normalManifestEdges) : [];
   const srcFiles = [...g.nodes.keys()].filter(file => classifyPath(file) === 'src');
   const unownedFiles = doc ? srcFiles.filter(file => !domainOf(file) && !adapters.some(a => scopeCovers(a, file))).length : 0;
   const dirsByName = new Map();
@@ -891,7 +1461,22 @@ export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = n
     unownedFiles,
     homonyms: [...dirsByName.values()].filter(dirs => dirs.size > 1).length,
     unresolvedSpecifiers: (g.unresolvedSpecifiers ?? []).length,
+    ...(hasAllowDeps || forbiddenDepEdges.length ? { forbiddenDeps: forbiddenDepEdges.length, forbiddenDepEdges } : {}),
+    ...(manifestCycles.length ? { manifestCycles } : {}),
   };
+}
+
+function findManifestCycles(edges) {
+  const nodes = new Map();
+  const reverse = new Map();
+  for (const e of edges) {
+    if (!nodes.has(e.fromCrate)) nodes.set(e.fromCrate, { imports: [] });
+    if (!nodes.has(e.toCrate)) nodes.set(e.toCrate, { imports: [] });
+    nodes.get(e.fromCrate).imports.push(e.toCrate);
+    if (!reverse.has(e.toCrate)) reverse.set(e.toCrate, []);
+    reverse.get(e.toCrate).push(e.fromCrate);
+  }
+  return findStronglyConnectedComponents({ nodes, reverse }).cycleComponents;
 }
 
 // The file of a retire target `path`, `path#sym` or `path:sym`.

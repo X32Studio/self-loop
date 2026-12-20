@@ -318,6 +318,7 @@ export function normalizeContract(input) {
     frozen: input.frozen !== false,
     pinnedSha: input.pinnedSha ? String(input.pinnedSha).trim() : null,
     surfaceExports: input.surfaceExports && typeof input.surfaceExports === 'object' ? input.surfaceExports : null,
+    ...(input.surfaceSignatures && typeof input.surfaceSignatures === 'object' ? { surfaceSignatures: input.surfaceSignatures } : {}),
   };
 }
 

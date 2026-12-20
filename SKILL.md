@@ -1,11 +1,11 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.8. Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.9. Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3.8 · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v3.9 · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.8 runtime has 15,006 LOC (14,996 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
+Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.9 runtime has 15,627 LOC (15,617 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -231,7 +231,7 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop retire --id <R> [--claims <id|prefix*,..>] [--probes <id,..>] [--files <glob,..>] [--word <W>] [--text "<t>"]` — Retire claims and probes, and owe the deletion of files: no new claim registers until a claim executes it
 - `self-loop intent [sense|probe|charter|seal|audit|add|show|reconcile|resolve] [--route X|R2|Y|FAST] [--charter <C>] [--id <D>] [--word <W>] [--text "<t>"] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>] [--file <input.json>] [--choice A|B|reject]` — Route requests, lint probes, present and seal charters, audit witnesses and resolve Owner decisions in NORTH_STAR.md
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
-- `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
+- `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--signatures|--no-signatures] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
 - `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile
 - `self-loop dispatch --claim <id> [--role builder|prober] [--reset]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
 - `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)

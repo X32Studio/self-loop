@@ -106,9 +106,12 @@ export const CLI_COMMANDS = [
       'choice <c>': 'resolve: A | confirm (keep the assumed card), B | override (replace it), reject (not wanted at all); default confirm',
       'option-text "<t>"': 'resolve: text of the card that replaces the assumed one (default: the owner\'s words)' } },
   { cmd: 'matrix', usage: 'self-loop matrix [--base <sha>] [--json]', summary: 'Run Failure Matrix: moot fixed bugs & cluster root causes', flags: { 'base <sha>': 'Commit to observe (default: candidate head)', 'jobs <n>': 'Parallel probes' } },
-  { cmd: 'contract', usage: 'self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--unfrozen] [--json]', summary: 'Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel',
+  { cmd: 'contract', usage: 'self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--signatures|--no-signatures] [--unfrozen] [--json]', summary: 'Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel',
     flags: { 'id <C>': 'Contract id (verify: only this one)', 'owns <f,..>': 'Files/dirs whose exported symbols are the contract', 'depends <C,..>': 'Contracts this one builds on',
-      'commit <sha>': 'Commit the surface is read from (default: candidate head, else verified head, else HEAD)', 'unfrozen': 'Pin the surface for OCC without refusing a change to it' } },
+      'commit <sha>': 'Commit the surface is read from (default: candidate head, else verified head, else HEAD)',
+      'signatures': 'Hash normalized export signatures alongside names (auto-enabled for .rs files)',
+      'no-signatures': 'Hash export names only, even for .rs files',
+      'unfrozen': 'Pin the surface for OCC without refusing a change to it' } },
   { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile',
     flags: { ...CLEANUP_FLAGS, 'charter <C>': 'Sealed charter covering the wave', 'allow-overlap': 'Allow overlapping write cones in the same parallel wave level', 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
@@ -177,7 +180,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v3.8';
+const BANNER = 'Self-Loop v3.9';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -423,23 +426,30 @@ function claimContracts(store, flags) {
   if (unknown.length) throw new Error(`Unknown contract(s): ${unknown.join(', ')}. Freeze first: self-loop contract freeze --id <C> --owns <f,..>`);
   return ids;
 }
-function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [] }) {
+function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [], changedSignatures = [] }) {
   const changes = [];
   if (removedExports.length) changes.push(`removed ${removedExports.join(', ')}`);
   if (addedExports.length) changes.push(`added ${addedExports.join(', ')}`);
+  if (changedSignatures.length) changes.push(`changed signature ${changedSignatures.map((s) => s.symbol).join(', ')}`);
   return `Contract drift on ${contractId} (${owns.join(', ')}): ${changes.join(', ') || 'exported files changed'}`;
 }
 const flatSurface = (surface) => Object.entries(surface ?? {}).flatMap(([file, names]) => names.map((name) => `${file}:${name}`)).sort();
 function contractDrift(repoDir, contract, commitSha) {
-  const actual = graphMod.extractCommitContractSurface(repoDir, commitSha, contract.owns);
-  const pinned = contract.surfaceExports ?? (contract.pinnedSha ? graphMod.extractCommitContractSurface(repoDir, contract.pinnedSha, contract.owns).exports : null);
+  const withSigs = Boolean(contract.surfaceSignatures);
+  const actual = graphMod.extractCommitContractSurface(repoDir, commitSha, contract.owns, { includeSignatures: withSigs });
+  const pinnedSurf = contract.surfaceExports
+    ? { exports: contract.surfaceExports, ...(withSigs ? { signatures: contract.surfaceSignatures } : {}) }
+    : (contract.pinnedSha ? graphMod.extractCommitContractSurface(repoDir, contract.pinnedSha, contract.owns, { includeSignatures: withSigs }) : null);
+  const pinned = pinnedSurf?.exports ?? null;
   const before = flatSurface(pinned);
-  const expectedHash = pinned ? sha256(pinned) : null;
+  const expectedHash = pinned ? sha256(withSigs ? { exports: pinned, signatures: pinnedSurf.signatures ?? {} } : pinned) : null;
+  const changedSignatures = withSigs && pinnedSurf ? graphMod.diffSurfaceSignatures(pinnedSurf.signatures, actual.signatures) : [];
   return {
     contractId: contract.id, owns: contract.owns, frozen: contract.frozen !== false, pinnedSha: contract.pinnedSha, pinned: Boolean(pinned),
     expectedHash, actualHash: actual.hash, drifted: Boolean(pinned) && expectedHash !== actual.hash,
     removedExports: before.filter((name) => !actual.flatExports.includes(name)),
     addedExports: pinned ? actual.flatExports.filter((name) => !before.includes(name)) : [],
+    ...(changedSignatures.length ? { changedSignatures } : {}),
   };
 }
 function fourQuantities(store, repoDir) {
@@ -1543,6 +1553,14 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         from: e.from, to: e.to, kind: 'domain-deep-import-growth',
         fixHint: `Domain ${e.domain} deep imports grew (${baseDomains.deepImports} -> ${domains.deepImports}); import via domain entry.`,
       })) : []),
+      ...(domains.forbiddenDepEdges ?? []).map((e) => ({
+        from: e.from, to: e.to, kind: 'domain-dep-violation',
+        fixHint: `Domain ${e.fromDomain} may not depend on ${e.toDomain} (${e.kind} edge); update domains.json allowDeps or invert the dependency.`,
+      })),
+      ...(domains.manifestCycles ?? []).map((cycle) => ({
+        from: cycle[0], to: cycle[cycle.length - 1], kind: 'manifest-cycle',
+        fixHint: `Workspace crate cycle detected in Cargo.toml: ${cycle.join(' -> ')} -> ${cycle[0]}.`,
+      })),
       ...(strict && ratchet ? ratchet.grownCycleModules.map((g) => ({
         from: g.file, to: g.file, kind: 'cycle-growth',
         fixHint: `Cycle size for ${g.file} grew (${g.baseCycleSize} -> ${g.headCycleSize}); break the new cycle edge.`,
@@ -1648,7 +1666,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const snap = store.statusSnapshot();
       const out = { ok: true, repoDir, stateDir, models: written.models, frontier: snap.frontier,
         ...(suggestedSetup ? { suggestedSetup } : {}), ...(flags['auto-setup'] ? { setupApplied } : {}) };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v3.8 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v3.9 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
         ...(setupApplied ? [`  probe.setup: ${suggestedSetup.id} = ${suggestedSetup.command} (builds ${suggestedSetup.outputs.join(', ')} per commit)`]
           : flags['auto-setup'] ? [`  probe.setup unchanged: ${suggestedSetup ? `a declared setup already builds ${suggestedSetup.outputs.join(', ')}` : 'no pnpm-lock.yaml, yarn.lock or package-lock.json here'}`] : [])].join('\n'));
       return 0;
@@ -1711,9 +1729,13 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         const owns = flags.owns ? listFlag(flags.owns) : (prior?.owns ?? []);
         if (!flags.id || flags.id === true || !owns.length) throw new Error('contract freeze requires --id <C> --owns <f,..>');
         const commitSha = at();
-        const surf = graphMod.extractCommitContractSurface(repoDir, commitSha, owns);
+        const rawSurf = graphMod.extractCommitContractSurface(repoDir, commitSha, owns);
+        const hasRust = Object.keys(rawSurf.exports).some((f) => f.endsWith('.rs'));
+        const includeSignatures = flags['no-signatures'] ? false : Boolean(flags.signatures || hasRust);
+        const surf = includeSignatures ? graphMod.extractCommitContractSurface(repoDir, commitSha, owns, { includeSignatures: true }) : rawSurf;
         const c = store.putContract({
           ...prior, id: String(flags.id), owns, exports: surf.flatExports, surfaceExports: surf.exports, hash: surf.hash,
+          ...(includeSignatures ? { surfaceSignatures: surf.signatures } : {}),
           depends: flags.depends ? listFlag(flags.depends) : (prior?.depends ?? []), frozen: !flags.unfrozen, pinnedSha: commitSha,
         });
         const attention = surf.flatExports.length ? [] : [`no exported symbol under ${owns.join(', ')} at ${commitSha.slice(0, 10)}: the pinned surface is empty, so only a claim with --allow-contract-update can add to it`];

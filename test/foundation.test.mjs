@@ -206,3 +206,72 @@ test('hygiene · dead paths, legacy scripts, dangling links and imports, contrad
   const big = noCapRepo.commit('grow', { 'src/a.mjs': Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n' });
   assert.equal(evaluateEntropyGate(noCapRepo.repoDir, { baseSha: noCapRepo.baseSha, headSha: big }).ok, true);
 });
+
+test('graph · Cargo workspace manifest DAG, cross-crate & brace-group Rust use, allowDeps and manifest cycles', async t => {
+  const domains = {
+    domains: {
+      spi: { home: 'crates/spi/', entry: ['src/lib.rs'], allowDeps: [] },
+      kernel: { home: 'crates/kernel/', entry: ['src/lib.rs'], allowDeps: ['spi'] },
+      mail: { home: 'crates/mail/', entry: ['src/lib.rs'], allowDeps: ['spi'] },
+      router: { home: 'crates/router/', entry: ['src/lib.rs'], allowDeps: ['spi', 'kernel'] },
+    },
+  };
+  const { repoDir, baseSha, commit } = createTempGitRepoFixture(t, {
+    'Cargo.toml': '[workspace]\nmembers = [\n  "crates/*",\n]\n[workspace.dependencies]\norgflow-spi = { path = "crates/spi" }\n',
+    'domains.json': JSON.stringify(domains),
+    'crates/spi/Cargo.toml': '[package]\nname = "orgflow-spi"\nversion = "0.1.0"\n',
+    'crates/spi/src/lib.rs': 'pub mod alpha;\npub mod sub;\npub mod secret;\nuse crate::{alpha, sub::{self, beta}};\nmod inline { pub fn x() {} }\n',
+    'crates/spi/src/alpha.rs': 'pub struct A;\n',
+    'crates/spi/src/sub/mod.rs': 'pub mod beta;\n',
+    'crates/spi/src/sub/beta.rs': 'pub struct B;\n',
+    'crates/spi/src/secret.rs': 'pub fn hidden() {}\n',
+    'crates/kernel/Cargo.toml': '[package]\nname = "orgflow-kernel"\nversion = "0.1.0"\n[dependencies]\nspi = { package = "orgflow-spi", workspace = true }\n[dev-dependencies]\norgflow-mail = { path = "../mail" }\n',
+    'crates/kernel/src/lib.rs': 'use spi::alpha::A;\npub fn boot() {}\n',
+    'crates/mail/Cargo.toml': '[package]\nname = "orgflow-mail"\nversion = "0.1.0"\n[dependencies.orgflow-spi]\npath = "../spi"\n',
+    'crates/mail/src/lib.rs': 'use orgflow_spi::secret::hidden;\npub fn send() {}\n',
+    'crates/router/Cargo.toml': '[package]\nname = "orgflow-router"\nversion = "0.1.0"\n[dependencies]\norgflow-spi = { workspace = true }\norgflow-mail = { path = "../mail" }\n',
+    'crates/router/src/lib.rs': 'pub fn route() {}\n',
+  });
+
+  // Both working tree and commit graph resolve brace-group and renamed cross-crate Rust imports.
+  for (const graph of [scanModuleGraph(repoDir), scanCommitGraph(repoDir, baseSha)]) {
+    assert.deepEqual(
+      graph.nodes.get('crates/spi/src/lib.rs').imports,
+      ['crates/spi/src/alpha.rs', 'crates/spi/src/secret.rs', 'crates/spi/src/sub/beta.rs', 'crates/spi/src/sub/mod.rs'],
+    );
+    assert.deepEqual(
+      graph.nodes.get('crates/kernel/src/lib.rs').imports,
+      ['crates/spi/src/alpha.rs', 'crates/spi/src/lib.rs'],
+    );
+    // Layer rules catch manifest-only violation (router -> mail has no `use` statement!) while ignoring dev-dependencies.
+    const layers = checkLayerViolations(graph, {
+      'crates/spi': 0, 'crates/kernel': 1, 'crates/router': 1, 'crates/mail': 2,
+    });
+    assert.deepEqual(
+      layers.violations.filter(v => v.kind === 'manifest-layer-violation').map(v => [v.from, v.to]),
+      [['crates/router/Cargo.toml', 'crates/mail/Cargo.toml']],
+    );
+    const arch = analyzeDomainArchitecture(repoDir, { graph, domainsConfig: domains });
+    assert.deepEqual(arch.forbiddenDepEdges, [
+      { from: 'crates/router/Cargo.toml', to: 'crates/mail/Cargo.toml', fromDomain: 'router', toDomain: 'mail', kind: 'manifest' },
+    ]);
+    assert.ok(arch.deepImportEdges.some(e => e.from === 'crates/mail/src/lib.rs' && e.to === 'crates/spi/src/secret.rs'));
+  }
+
+  // Subset commit scan still loads Cargo.toml workspace metadata.
+  const subset = scanCommitGraph(repoDir, baseSha, { files: ['crates/mail/src/lib.rs'] });
+  assert.deepEqual(subset.nodes.get('crates/mail/src/lib.rs').imports, ['crates/spi/src/lib.rs', 'crates/spi/src/secret.rs']);
+
+  // Manifest cycle in Cargo.toml is flagged even via CLI `self-loop check`.
+  const cycleSha = commit('cycle', {
+    'crates/spi/Cargo.toml': '[package]\nname = "orgflow-spi"\nversion = "0.1.0"\n[dependencies]\norgflow-kernel = { path = "../kernel" }\n',
+  });
+  const { spawnSync } = await import('node:child_process');
+  const cliPath = path.resolve(import.meta.dirname, '../src/cli.mjs');
+  const res = spawnSync(process.execPath, [cliPath, 'check', '--repo', repoDir, '--commit', cycleSha, '--json'], { encoding: 'utf8' });
+  assert.equal(res.status, 1);
+  const payload = JSON.parse(res.stdout);
+  assert.ok(payload.findings.some(f => f.kind === 'domain-dep-violation' && f.from === 'crates/router/Cargo.toml' && f.to === 'crates/mail/Cargo.toml'));
+  assert.ok(payload.findings.some(f => f.kind === 'domain-dep-violation' && f.from === 'crates/spi/Cargo.toml' && f.to === 'crates/kernel/Cargo.toml'));
+  assert.ok(payload.findings.some(f => f.kind === 'manifest-cycle'));
+});

@@ -1648,3 +1648,103 @@ test('ledger audits verbatim owner inputs and dead probes separately from live s
   delete owner.sourceSha256;
   assert.equal(audit().violations.length, 2);
 });
+
+test('rust pub extraction & signature-level contract freeze catch trait/struct/enum/fn/impl/use drift and ignore bodies and comments', t => {
+  const spiLib = `
+/// Doc comment v1
+pub trait MailConnector {
+    fn send(&self, msg: Message) -> Result<(), String>;
+}
+pub struct Message {
+    pub to: String,
+    secret: bool,
+}
+impl Message {
+    pub fn new(to: String) -> Self { Self { to, secret: false } }
+    pub(crate) fn hidden(&self) -> bool { self.secret }
+}
+pub enum Status { Ok, Err(String) }
+pub type MailId = u64;
+pub const MAX_BYTES: usize = 1024;
+pub async fn ping(id: MailId) -> bool { id > 0 }
+pub use self::sub::{Alpha, Beta as SpiBeta};
+pub(crate) fn internal_only() {}
+#[cfg(test)]
+pub mod tests { pub fn test_helper() {} }
+`;
+  const { repoDir, store, baseSha, commitUpdates } = repoWithStore(t, {
+    'crates/spi/Cargo.toml': '[package]\nname = "orgflow-spi"\nversion = "0.1.0"\n',
+    'crates/spi/src/lib.rs': spiLib,
+    'crates/spi/src/sub.rs': 'pub struct Alpha;\npub struct Beta;\n',
+    'wire.js': 'export function send(a, b) { return a + b; }\n',
+  });
+  const base = extractCommitContractSurface(repoDir, baseSha, ['crates/spi/src/lib.rs'], { includeSignatures: true });
+  assert.deepEqual(base.exports['crates/spi/src/lib.rs'], [
+    'Alpha', 'MAX_BYTES', 'MailConnector', 'MailId', 'Message', 'Message::new', 'SpiBeta', 'Status', 'ping',
+  ]);
+  // Comments, formatting, and function body edits produce zero drift.
+  const benignSha = commitUpdates({
+    'crates/spi/src/lib.rs': spiLib
+      .replace('Doc comment v1', 'Doc comment v2 with extra words')
+      .replace('{ id > 0 }', '{\n    // refactored body\n    id != 0\n}')
+      .replace('pub(crate) fn internal_only() {}', 'pub(crate) fn internal_only() { let _ = 1; }'),
+  }, 'benign');
+  const benign = extractCommitContractSurface(repoDir, benignSha, ['crates/spi/src/lib.rs'], { includeSignatures: true });
+  assert.equal(benign.hash, base.hash);
+
+  store.putContract({
+    id: 'C-SPI', owns: ['crates/spi/src/lib.rs'], pinnedSha: baseSha,
+    exports: base.flatExports, surfaceExports: base.exports, surfaceSignatures: base.signatures, hash: base.hash,
+  });
+
+  // Changing a pub fn param type, trait method, struct field, enum variant or impl method triggers contract-drift.
+  const driftSha = commitUpdates({
+    'crates/spi/src/lib.rs': spiLib
+      .replace('fn send(&self, msg: Message) -> Result<(), String>;', 'fn send(&self, msg: Message, retry: u8) -> Result<(), String>;')
+      .replace('pub to: String,', 'pub to: Vec<String>,')
+      .replace('pub async fn ping(id: MailId) -> bool', 'pub async fn ping(id: i64) -> bool')
+      .replace('pub fn new(to: String) -> Self', 'pub fn new(to: String, cc: String) -> Self'),
+  }, 'drift');
+  const check = checkContractSurfaces({
+    store, repoDir, parentSha: baseSha, integratedSha: driftSha, writes: ['crates/spi/src/lib.rs'],
+  });
+  assert.equal(check.violations.length, 1);
+  assert.deepEqual(check.violations[0].removedExports, []);
+  assert.deepEqual(check.violations[0].addedExports, []);
+  assert.deepEqual(
+    check.violations[0].changedSignatures.map(s => s.symbol),
+    ['crates/spi/src/lib.rs:MailConnector', 'crates/spi/src/lib.rs:Message', 'crates/spi/src/lib.rs:Message::new', 'crates/spi/src/lib.rs:ping'],
+  );
+
+  // CLI contract freeze auto-enables signatures for .rs files, honors --no-signatures, and supports --signatures for JS.
+  const cliPath = path.resolve(import.meta.dirname, '../src/cli.mjs');
+  const stateDir = path.join(repoDir, '.warp');
+  const runCliSync = async (args) => {
+    const { spawnSync } = await import('node:child_process');
+    return spawnSync(process.execPath, [cliPath, ...args, '--repo', repoDir, '--state', stateDir, '--json'], { encoding: 'utf8' });
+  };
+  return Promise.all([
+    runCliSync(['contract', 'freeze', '--id', 'C-RS-AUTO', '--owns', 'crates/spi/src/lib.rs', '--commit', baseSha]),
+    runCliSync(['contract', 'freeze', '--id', 'C-RS-NAMES', '--owns', 'crates/spi/src/lib.rs', '--commit', baseSha, '--no-signatures']),
+    runCliSync(['contract', 'freeze', '--id', 'C-JS-SIG', '--owns', 'wire.js', '--commit', baseSha, '--signatures']),
+  ]).then(async ([rsAuto, rsNames, jsSig]) => {
+    assert.equal(rsAuto.status, 0, rsAuto.stderr);
+    assert.ok(JSON.parse(rsAuto.stdout).surfaceSignatures, 'auto-enabled for .rs');
+    assert.equal(rsNames.status, 0, rsNames.stderr);
+    assert.equal(JSON.parse(rsNames.stdout).surfaceSignatures, undefined, '--no-signatures opts out');
+    assert.equal(jsSig.status, 0, jsSig.stderr);
+    assert.ok(JSON.parse(jsSig.stdout).surfaceSignatures, '--signatures enables JS/TS signatures');
+
+    const verifyAuto = await runCliSync(['contract', 'verify', '--id', 'C-RS-AUTO', '--commit', driftSha]);
+    assert.equal(verifyAuto.status, 1);
+    assert.equal(JSON.parse(verifyAuto.stdout).contracts[0].changedSignatures.length, 4);
+
+    const verifyNames = await runCliSync(['contract', 'verify', '--id', 'C-RS-NAMES', '--commit', driftSha]);
+    assert.equal(verifyNames.status, 0, 'name-only opt-out ignores signature-only edits');
+
+    const jsDriftSha = commitUpdates({ 'wire.js': 'export function send(a, b, c) { return a + b + c; }\n' }, 'js-drift');
+    const verifyJs = await runCliSync(['contract', 'verify', '--id', 'C-JS-SIG', '--commit', jsDriftSha]);
+    assert.equal(verifyJs.status, 1);
+    assert.deepEqual(JSON.parse(verifyJs.stdout).contracts[0].changedSignatures.map(s => s.symbol), ['wire.js:send']);
+  });
+});
