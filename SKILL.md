@@ -5,7 +5,7 @@ description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self
 
 # Self-Loop v3.8 · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.8 runtime has 14,996 LOC (14,986 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
+Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.8 runtime has 15,006 LOC (14,996 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -39,7 +39,7 @@ Use the **intent-negotiator** skill in the foreground Host Session. Advisory own
 Do both passes in the task checkout, including on failure or cancellation. Repeat in a builder worktree before removing it.
 
 1. Run `self-loop sweep --repo . --json`. Linux work commands also sweep automatically. Add `--dry-run` to preview. If `supported` is false, inspect your own task records manually.
-2. Review `reportOnly` and unmarked background jobs you launched. Stop services only after confirming identity, exclusive ownership and task completion. Preserve and report active, shared or unclear services. Age, missing parents and deleted directories alone never justify stopping a process.
+2. Review `reportOnly` and unmarked background jobs you launched. The list can include active detached sessions and user systemd services. Stop services only after confirming identity, exclusive ownership and task completion. Preserve and report active, shared or unclear services. Age, missing parents and deleted directories alone never justify stopping a process.
 3. In the host, match your own Builder sessions by parent and task ID. Harvest the results, confirm completion, then archive only those finished sessions. Preserve running, unrelated and unharvested sessions.
 4. Recheck with `self-loop sweep --repo . --dry-run --json` and the host session list. Report what stopped, what was archived and any survivors or uncertain ownership. A signal alone does not prove exit.
 

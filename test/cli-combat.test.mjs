@@ -45,6 +45,16 @@ test('task sweep previews abandoned tasks, preserves foreign and unmarked servic
   write('save.cjs', "require('node:fs').writeFileSync('owner', process.env.SELF_LOOP_TASK); console.log('ready')");
   execFileSync(warpBin, ['watch', '--max-gap-ms', '5000', '--min-events', '1', '--', 'node', 'save.cjs'], { cwd: repoDir });
   const marker = fs.readFileSync(path.join(repoDir, 'owner'), 'utf8');
+  // The caller's shell can itself lead a detached session, even with an inherited stale marker.
+  for (const tag of [undefined, marker]) {
+    const caller = spawnSync('sh', ['-c', `sh -c '"$TEST_BIN" sweep --json; exit'; exit`], {
+      cwd: repoDir, detached: true, encoding: 'utf8', env: { ...process.env, TEST_BIN: warpBin, SELF_LOOP_TASK: tag },
+    });
+    assert.equal(caller.status, 0, caller.stderr);
+    const report = JSON.parse(caller.stdout);
+    assert.equal(report.supported, true);
+    assert.deepEqual([report.reportOnly, report.candidates, report.signaled], [[], [], []]);
+  }
   const launch = async (cwd, task, stubborn = false) => {
     const service = spawn(process.execPath, ['-e', (stubborn ? "process.on('SIGTERM', () => {});" : '') + "console.log('ready'); setTimeout(() => {}, 15000)"],
       { cwd, detached: true, env: { ...process.env, SELF_LOOP_TASK: task } });
@@ -56,11 +66,16 @@ test('task sweep previews abandoned tasks, preserves foreign and unmarked servic
   fs.mkdirSync(deleted);
   const unknown = await launch(deleted, undefined);
   fs.rmdirSync(deleted);
+  const detached = await launch(repoDir, undefined);
+  const observed = warp(repoDir, ['sweep']);
+  assert.ok(observed.reportOnly.some(r => r.pid === detached && r.reason === 'detached-session'));
+  assert.deepEqual(observed.signaled, []);
+  assert.deepEqual(warp(other, ['sweep']).reportOnly, []);
   const pid = await launch(repoDir, marker);
   const preview = warp(repoDir, ['sweep', '--dry-run']);
   assert.deepEqual(preview.candidates, [pid]);
   assert.deepEqual(preview.signaled, []);
-  assert.deepEqual(preview.reportOnly, [{ pid: unknown, reason: 'deleted-cwd' }]);
+  assert.ok(preview.reportOnly.some(r => r.pid === unknown && r.reason === 'deleted-cwd'));
   assert.deepEqual(warp(other, ['sweep']).candidates, []);
   assert.deepEqual(warp(repoDir, ['sweep', '--dry-run']).candidates, [pid]);
   const init = spawnSync(warpBin, ['init', '--json'], { cwd: repoDir, encoding: 'utf8' });
@@ -73,6 +88,7 @@ test('task sweep previews abandoned tasks, preserves foreign and unmarked servic
   assert.equal(result.status, 1);
   assert.deepEqual(JSON.parse(result.stdout).survivors, [survivor]);
   assert.ok(fs.existsSync(`/proc/${unknown}/exe`));
+  assert.ok(fs.existsSync(`/proc/${detached}/exe`));
 });
 
 test('Real-combat CLI workflow: init (.git/info/exclude), fix, matrix (MOOT + cluster), pack, subagent commit, challenge, admit (OCC + collateral sweep), and promote (--target dev)', () => {

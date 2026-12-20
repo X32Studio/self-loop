@@ -1,10 +1,12 @@
 # Self-Loop v3.8 · Architecture & Seam Contracts
 
-The six import layers (`L0` through `L5`) form a directed acyclic graph organized into four domains in `domains.json` (`foundation`, `context`, `oracle`, `execution`) plus the `src/cli.mjs` adapter. The runtime spans 14,996 LOC, with 14,986 LOC in 17 source modules and 10 in `bin/self-loop`.
+The six import layers (`L0` through `L5`) form a directed acyclic graph organized into four domains in `domains.json` (`foundation`, `context`, `oracle`, `execution`) plus the `src/cli.mjs` adapter. The runtime spans 15,006 LOC, with 14,996 LOC in 17 source modules and 10 in `bin/self-loop`.
 
 CI runs both test suites. `npm test` runs the fast unit and combat test suites including 400-round steady-state checks. `npm run test:soak` runs seven workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost, fixed-head receipt compaction and negotiator retention.
 
-The standalone Linux CLI sweeps before and after work commands. Children inherit `SELF_LOOP_TASK` with a digest of the real checkout path, UID and PID namespace, plus the owner's PID and start time. A sweep skips concurrent owners and rechecks target identity before SIGTERM. It reports processes still alive after 250 ms. A hard crash leaves cleanup to the next sweep. Explicit `sweep` also reports unmarked orphans and deleted working directories under the checkout. Imported `runCli` calls leave the host environment untouched.
+The standalone Linux CLI sweeps before and after work commands. Children inherit `SELF_LOOP_TASK` with a digest of the real checkout path, UID and PID namespace, plus the owner's PID and start time. A sweep skips concurrent owners and rechecks target identity before SIGTERM. It reports processes still alive after 250 ms. A hard crash leaves cleanup to the next sweep. Imported `runCli` calls leave the host environment untouched.
+
+Every sweep excludes its own process and the entire chain of callers. Explicit `sweep` reports unmarked processes under this checkout when the working directory was deleted, the parent is PID 1 or the user's systemd, or the process leads a session without a controlling terminal. These clues populate `reportOnly` and never authorize a signal.
 
 ## 1. Constitutional Law (Rigid-vs-Flexible Dichotomy · `W-f771d50ed6`)
 - **Hard Code Physics (100% invariant, 0% false refusal)**:

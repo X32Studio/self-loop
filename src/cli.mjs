@@ -1340,7 +1340,8 @@ function processInfo(pid) {
   const fields = line.slice(line.lastIndexOf(')') + 2).split(' ');
   const start = Number(fields[19]);
   if (!Number.isSafeInteger(start) || start < 0) throw Error('Unreadable process start time');
-  return { exited: fields[0] === 'Z' || fields[0] === 'X', parent: Number(fields[1]), start };
+  const detached = Number(fields[3]) === pid && fields[4] === '0';
+  return { exited: fields[0] === 'Z' || fields[0] === 'X', parent: Number(fields[1]), start, detached };
 }
 function taskScope(repoDir) {
   if (process.platform !== 'linux') return null;
@@ -1374,12 +1375,16 @@ async function sweepTasks(scope, { dryRun = false, finishing = false, inspect = 
   const candidates = [], signaled = [], reportOnly = [], pending = new Map();
   const out = { supported: false, dryRun, candidates, signaled, reportOnly, survivors: [] };
   if (!scope) return out;
+  const callers = new Set();
   let entries;
-  try { entries = fs.readdirSync('/proc'); } catch { return out; }
+  try {
+    for (let pid = process.pid; pid > 1 && !callers.has(pid); pid = processInfo(pid).parent) callers.add(pid);
+    entries = fs.readdirSync('/proc');
+  } catch { return out; }
   out.supported = true;
   for (const name of entries) {
     const pid = Number(name);
-    if (!(pid > 1) || pid === process.pid) continue;
+    if (!(pid > 1) || callers.has(pid)) continue;
     const dir = '/proc/' + name;
     try {
       if (fs.statSync(dir).uid !== scope.uid) continue;
@@ -1389,10 +1394,15 @@ async function sweepTasks(scope, { dryRun = false, finishing = false, inspect = 
       if (!marker) {
         if (!inspect) continue;
         const cwd = fs.readlinkSync(dir + '/cwd');
-        const deleted = cwd.endsWith(' (deleted)');
-        if ((info.parent === 1 || deleted) && (cwd === scope.root || cwd.startsWith(scope.root + '/'))) {
-          reportOnly.push({ pid, reason: deleted ? 'deleted-cwd' : 'unmarked-orphan' });
-        }
+        if (cwd !== scope.root && !cwd.startsWith(scope.root + '/')) continue;
+        // A subreaper such as the user's systemd may adopt children before PID 1 can.
+        const parent = '/proc/' + info.parent;
+        let reason;
+        if (cwd.endsWith(' (deleted)')) reason = 'deleted-cwd';
+        else if (info.parent === 1) reason = 'unmarked-orphan';
+        else if (info.detached) reason = 'detached-session';
+        else if (fs.statSync(parent).uid === scope.uid && fs.readFileSync(parent + '/comm', 'utf8').trim() === 'systemd') reason = 'systemd-child';
+        if (reason) reportOnly.push({ pid, reason });
         continue;
       }
       const [key, source, born] = marker.split(':');
