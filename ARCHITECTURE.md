@@ -1,8 +1,10 @@
 # Self-Loop v3.8 · Architecture & Seam Contracts
 
-The six import layers (`L0` through `L5`) form a directed acyclic graph organized into four domains in `domains.json` (`foundation`, `context`, `oracle`, `execution`) plus the `src/cli.mjs` adapter. The runtime spans 14,889 LOC, with 14,879 LOC in 17 source modules and 10 in `bin/self-loop`.
+The six import layers (`L0` through `L5`) form a directed acyclic graph organized into four domains in `domains.json` (`foundation`, `context`, `oracle`, `execution`) plus the `src/cli.mjs` adapter. The runtime spans 14,996 LOC, with 14,986 LOC in 17 source modules and 10 in `bin/self-loop`.
 
 CI runs both test suites. `npm test` runs the fast unit and combat test suites including 400-round steady-state checks. `npm run test:soak` runs seven workloads at 20,000 rounds each, checking dispatch retries, promotion and WAL retention, failed attempts, decision prefix stability, setup cache cost, fixed-head receipt compaction and negotiator retention.
+
+The standalone Linux CLI sweeps before and after work commands. Children inherit `SELF_LOOP_TASK` with a digest of the real checkout path, UID and PID namespace, plus the owner's PID and start time. A sweep skips concurrent owners and rechecks target identity before SIGTERM. It reports processes still alive after 250 ms. A hard crash leaves cleanup to the next sweep. Explicit `sweep` also reports unmarked orphans and deleted working directories under the checkout. Imported `runCli` calls leave the host environment untouched.
 
 ## 1. Constitutional Law (Rigid-vs-Flexible Dichotomy · `W-f771d50ed6`)
 - **Hard Code Physics (100% invariant, 0% false refusal)**:
@@ -130,6 +132,7 @@ For a test-only claim registered with `--consolidate`, `self-loop admit` rejects
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--context] [--json]` — Architecture layer DAG, domain boundaries, iterative SCC cycle ratchet, doc sync & context hygiene gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks
 - `self-loop gc [--json]` — Trigger bounded frontier & byte-ring .warp compaction
+- `self-loop sweep [--dry-run] [--json]` — Stop abandoned Linux task descendants and report ambiguous services in this checkout
 - `self-loop entropy [--base <sha>] [--commit <sha>] [--json]` — Measure token mass, clones and structural debt, or changes since a base
 - `self-loop audit [--since <ref>] [--commit <sha>] [--max-packs <n>] [--file <findings.json>] [--json]` — Compile read-only audit packs or register data-only cleanup findings
 - `self-loop debt [--json]` — Harvest deliberate shortcut: and lubricate: tags

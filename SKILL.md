@@ -5,7 +5,7 @@ description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self
 
 # Self-Loop v3.8 · Deterministic Oracle & Incremental Claim Engine
 
-Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.8 runtime has 14,889 LOC (14,879 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
+Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.8 runtime has 14,996 LOC (14,986 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -33,6 +33,15 @@ Use the **intent-negotiator** skill in the foreground Host Session. Advisory own
   - Follow the **Ponytail 6-Rung Minimalism Ladder**: `1. YAGNI -> 2. Reuse existing repo -> 3. Runtime stdlib -> 4. Native OS/platform -> 5. Existing manifest deps -> 6. Smallest safe diff (never skip security/data-loss checks)`. Tag deliberate pragmatic trade-offs inline with `// shortcut: <why>` or `// lubricate: <why>` (`self-loop debt`).
 
 ## 2. Standard Combat Workflow (`self-loop` CLI)
+
+### Before starting and before finishing every task
+
+Do both passes in the task checkout, including on failure or cancellation. Repeat in a builder worktree before removing it.
+
+1. Run `self-loop sweep --repo . --json`. Linux work commands also sweep automatically. Add `--dry-run` to preview. If `supported` is false, inspect your own task records manually.
+2. Review `reportOnly` and unmarked background jobs you launched. Stop services only after confirming identity, exclusive ownership and task completion. Preserve and report active, shared or unclear services. Age, missing parents and deleted directories alone never justify stopping a process.
+3. In the host, match your own Builder sessions by parent and task ID. Harvest the results, confirm completion, then archive only those finished sessions. Preserve running, unrelated and unharvested sessions.
+4. Recheck with `self-loop sweep --repo . --dry-run --json` and the host session list. Report what stopped, what was archived and any survivors or uncertain ownership. A signal alone does not prove exit.
 
 ### Step 1 · Initialize & Anchor Intent (`< 25ms`, keeps `git status` clean via `.git/info/exclude`)
 ```bash
@@ -239,6 +248,7 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--context] [--json]` — Architecture layer DAG, domain boundaries, iterative SCC cycle ratchet, doc sync & context hygiene gate
 - `self-loop docs [--check|--sync] [--json]` — Verify or synchronize deterministic generated documentation blocks
 - `self-loop gc [--json]` — Trigger bounded frontier & byte-ring .warp compaction
+- `self-loop sweep [--dry-run] [--json]` — Stop abandoned Linux task descendants and report ambiguous services in this checkout
 - `self-loop entropy [--base <sha>] [--commit <sha>] [--json]` — Measure token mass, clones and structural debt, or changes since a base
 - `self-loop audit [--since <ref>] [--commit <sha>] [--max-packs <n>] [--file <findings.json>] [--json]` — Compile read-only audit packs or register data-only cleanup findings
 - `self-loop debt [--json]` — Harvest deliberate shortcut: and lubricate: tags

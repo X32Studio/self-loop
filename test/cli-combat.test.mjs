@@ -3,7 +3,8 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { once } from 'node:events';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 import { openStore } from '../src/store.mjs';
 
@@ -12,6 +13,67 @@ const warpBin = path.resolve('bin/self-loop');
 function warp(cwd, args) {
   return JSON.parse(execFileSync(warpBin, [...args, '--json'], { cwd, encoding: 'utf8' }));
 }
+
+const noProc = process.platform !== 'linux' || !fs.existsSync('/proc/self/environ');
+
+test('task sweep stops detached services on both success and failure, excluding concurrent work', { skip: noProc }, t => {
+  const { repoDir, write } = createTempGitRepoFixture(t);
+  write('leak.cjs', `
+    const { spawn, execFileSync } = require('node:child_process');
+    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore', detached: true });
+    child.unref();
+    const peers = JSON.parse(execFileSync(process.env.TEST_BIN, ['sweep', '--json']));
+    require('node:fs').writeFileSync('child.json', JSON.stringify({ pid: child.pid, peers }));
+    console.log('ready');
+    process.exitCode = Number(process.argv[2]);
+  `);
+  for (const code of [0, 1]) {
+    const run = spawnSync(warpBin, ['watch', '--json', '--max-gap-ms', '5000', '--min-events', '1', '--', 'node', 'leak.cjs', String(code)],
+      { cwd: repoDir, encoding: 'utf8', env: { ...process.env, TEST_BIN: warpBin } });
+    assert.equal(run.status, code, run.stderr);
+    assert.equal(JSON.parse(run.stdout).exitCode, code);
+    const { pid, peers } = JSON.parse(fs.readFileSync(path.join(repoDir, 'child.json')));
+    assert.deepEqual(peers.candidates, [], 'a concurrent sweep preserves the live owner');
+    assert.ok(run.stderr.includes('[sweep after] signaled=' + pid), run.stderr);
+    assert.equal(fs.existsSync(`/proc/${pid}/exe`), false);
+  }
+});
+
+test('task sweep previews abandoned tasks, preserves foreign and unmarked services, and reports survivors', { skip: noProc }, async t => {
+  const { repoDir, write } = createTempGitRepoFixture(t);
+  const other = createTempGitRepoFixture(t).repoDir;
+  write('save.cjs', "require('node:fs').writeFileSync('owner', process.env.SELF_LOOP_TASK); console.log('ready')");
+  execFileSync(warpBin, ['watch', '--max-gap-ms', '5000', '--min-events', '1', '--', 'node', 'save.cjs'], { cwd: repoDir });
+  const marker = fs.readFileSync(path.join(repoDir, 'owner'), 'utf8');
+  const launch = async (cwd, task, stubborn = false) => {
+    const service = spawn(process.execPath, ['-e', (stubborn ? "process.on('SIGTERM', () => {});" : '') + "console.log('ready'); setTimeout(() => {}, 15000)"],
+      { cwd, detached: true, env: { ...process.env, SELF_LOOP_TASK: task } });
+    t.after(() => service.kill('SIGKILL'));
+    await once(service.stdout, 'data');
+    return service.pid;
+  };
+  const deleted = path.join(repoDir, 'old');
+  fs.mkdirSync(deleted);
+  const unknown = await launch(deleted, undefined);
+  fs.rmdirSync(deleted);
+  const pid = await launch(repoDir, marker);
+  const preview = warp(repoDir, ['sweep', '--dry-run']);
+  assert.deepEqual(preview.candidates, [pid]);
+  assert.deepEqual(preview.signaled, []);
+  assert.deepEqual(preview.reportOnly, [{ pid: unknown, reason: 'deleted-cwd' }]);
+  assert.deepEqual(warp(other, ['sweep']).candidates, []);
+  assert.deepEqual(warp(repoDir, ['sweep', '--dry-run']).candidates, [pid]);
+  const init = spawnSync(warpBin, ['init', '--json'], { cwd: repoDir, encoding: 'utf8' });
+  assert.equal(JSON.parse(init.stdout).ok, true);
+  assert.ok(init.stderr.includes('[sweep before] signaled=' + pid), init.stderr);
+  assert.deepEqual(warp(repoDir, ['sweep']).candidates, [], 'idempotent');
+  assert.equal(fs.existsSync(`/proc/${pid}/exe`), false);
+  const survivor = await launch(repoDir, marker, true);
+  const result = spawnSync(warpBin, ['sweep', '--json'], { cwd: repoDir, encoding: 'utf8' });
+  assert.equal(result.status, 1);
+  assert.deepEqual(JSON.parse(result.stdout).survivors, [survivor]);
+  assert.ok(fs.existsSync(`/proc/${unknown}/exe`));
+});
 
 test('Real-combat CLI workflow: init (.git/info/exclude), fix, matrix (MOOT + cluster), pack, subagent commit, challenge, admit (OCC + collateral sweep), and promote (--target dev)', () => {
   const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-combat-'));

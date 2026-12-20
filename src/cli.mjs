@@ -147,6 +147,8 @@ export const CLI_COMMANDS = [
       'context': 'Also audit prompt-injection context files for dead paths, dangling links, shadow briefs & conflicting rules' } },
   { cmd: 'docs', usage: 'self-loop docs [--check|--sync] [--json]', summary: 'Verify or synchronize deterministic generated documentation blocks', flags: { 'check': 'Exit 1 on drift', 'sync': 'Rewrite the generated blocks' } },
   { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
+  { cmd: 'sweep', usage: 'self-loop sweep [--dry-run] [--json]', summary: 'Stop abandoned Linux task descendants and report ambiguous services in this checkout',
+    flags: { 'dry-run': 'List candidates without sending signals' } },
   { cmd: 'entropy', usage: 'self-loop entropy [--base <sha>] [--commit <sha>] [--json]', summary: 'Measure token mass, clones and structural debt, or changes since a base',
     flags: { 'base <sha>': 'Measure a delta from this commit', 'commit <sha>': 'Measure this commit (default working tree)' } },
   { cmd: 'audit', usage: 'self-loop audit [--since <ref>] [--commit <sha>] [--max-packs <n>] [--file <findings.json>] [--json]', summary: 'Compile read-only audit packs or register data-only cleanup findings',
@@ -1331,6 +1333,91 @@ function pushVerified(repoDir, stateDir, flags, refs) {
   } finally { store.close(); }
 }
 
+// A detached service can escape its probe's process group. Only an inherited task marker
+// establishes ownership. PID 1, elapsed time and a deleted worktree never suffice.
+function processInfo(pid) {
+  const line = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const fields = line.slice(line.lastIndexOf(')') + 2).split(' ');
+  const start = Number(fields[19]);
+  if (!Number.isSafeInteger(start) || start < 0) throw Error('Unreadable process start time');
+  return { exited: fields[0] === 'Z' || fields[0] === 'X', parent: Number(fields[1]), start };
+}
+function taskScope(repoDir) {
+  if (process.platform !== 'linux') return null;
+  try {
+    if (Number(fs.readlinkSync('/proc/self')) !== process.pid) return null;
+    const root = fs.realpathSync(repoDir), uid = process.getuid();
+    const key = sha256([root, uid, fs.readlinkSync('/proc/self/ns/pid')]);
+    const marker = `${key}:${process.pid}:${processInfo(process.pid).start}`;
+    return { root, uid, key, marker };
+  } catch { return null; }
+}
+function taskMarker(dir) {
+  const env = fs.readFileSync(dir + '/environ');
+  const prefix = 'SELF_LOOP_TASK=';
+  const offset = env.indexOf(prefix);
+  if (offset < 0 || (offset && env[offset - 1])) return null;
+  const end = env.indexOf(0, offset);
+  if (end < 0 || env.indexOf(prefix, end) >= 0) return null;
+  return env.toString('utf8', offset + prefix.length, end);
+}
+function taskOwnerGone(pid, start) {
+  try {
+    const owner = processInfo(pid);
+    return owner.exited || owner.start !== start;
+  } catch (error) {
+    if (error.code !== 'ENOENT') return false;
+    try { process.kill(pid, 0); return false; } catch (e) { return e.code === 'ESRCH'; }
+  }
+}
+async function sweepTasks(scope, { dryRun = false, finishing = false, inspect = false } = {}) {
+  const candidates = [], signaled = [], reportOnly = [], pending = new Map();
+  const out = { supported: false, dryRun, candidates, signaled, reportOnly, survivors: [] };
+  if (!scope) return out;
+  let entries;
+  try { entries = fs.readdirSync('/proc'); } catch { return out; }
+  out.supported = true;
+  for (const name of entries) {
+    const pid = Number(name);
+    if (!(pid > 1) || pid === process.pid) continue;
+    const dir = '/proc/' + name;
+    try {
+      if (fs.statSync(dir).uid !== scope.uid) continue;
+      const info = processInfo(pid);
+      if (info.exited) continue;
+      const marker = taskMarker(dir);
+      if (!marker) {
+        if (!inspect) continue;
+        const cwd = fs.readlinkSync(dir + '/cwd');
+        const deleted = cwd.endsWith(' (deleted)');
+        if ((info.parent === 1 || deleted) && (cwd === scope.root || cwd.startsWith(scope.root + '/'))) {
+          reportOnly.push({ pid, reason: deleted ? 'deleted-cwd' : 'unmarked-orphan' });
+        }
+        continue;
+      }
+      const [key, source, born] = marker.split(':');
+      const owner = Number(source), start = Number(born);
+      if (key !== scope.key || marker !== `${key}:${owner}:${start}` || owner === pid) continue;
+      if (!Number.isSafeInteger(owner) || owner < 1 || owner > 4194304 || !Number.isSafeInteger(start) || start < 0 || start > info.start) continue;
+      if (!(finishing && marker === scope.marker) && !taskOwnerGone(owner, start)) continue;
+      candidates.push(pid);
+      if (dryRun) continue;
+      pending.set(pid, info.start);
+      if (fs.statSync(dir).uid !== scope.uid || taskMarker(dir) !== marker || processInfo(pid).start !== info.start) continue;
+      process.kill(pid, 'SIGTERM');
+      signaled.push(pid);
+    } catch { /* Exits and restricted /proc entries cannot authorize a signal. */ }
+  }
+  // Verify disappearance, including zombie transitions. Never escalate to SIGKILL.
+  for (let n = 0; pending.size && n <= 10; n++) {
+    if (n) await new Promise(resolve => setTimeout(resolve, 25));
+    for (const [pid, start] of pending) if (taskOwnerGone(pid, start)) pending.delete(pid);
+  }
+  out.survivors = [...pending.keys()];
+  return out;
+}
+const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
+const taskCommands = new Set(['init', 'wave', 'matrix', 'dispatch', 'run', 'admit', 'promote', 'selfcheck', 'verify', 'watch', 'strength', 'challenge', 'twin']);
 export async function runCli(argv = process.argv.slice(2)) {
   const { positional, flags } = parseArgs(argv);
   const cmd = positional[0] ?? 'status';
@@ -1366,6 +1453,26 @@ export async function runCli(argv = process.argv.slice(2)) {
   }
   const repoDir = path.resolve(flags.repo ?? process.cwd());
   const stateDir = path.resolve(flags.state ?? path.join(repoDir, '.warp'));
+  if (cmd === 'sweep') {
+    const result = await sweepTasks(taskScope(repoDir), { dryRun: Boolean(flags['dry-run']), inspect: true });
+    console.log(flags.json ? JSON.stringify(result, null, 2) : !result.supported ? 'SWEEP SKIPPED (requires readable Linux /proc and checkout)'
+      : `SWEEP${result.dryRun ? ' PREVIEW' : ''} candidates=${result.candidates} signaled=${result.signaled} survivors=${result.survivors} report-only=${result.reportOnly.map(r => r.pid)}`);
+    return result.survivors.length ? 1 : 0;
+  }
+  const execute = () => runCommand({ positional, cmd, sub, flags, repoDir, stateDir });
+  // Imported runCli calls share an embedding process and cannot own its environment.
+  const scope = isMain && taskCommands.has(cmd) && taskScope(repoDir);
+  if (!scope) return execute();
+  const sweep = async (finishing) => {
+    const result = await sweepTasks(scope, { finishing });
+    if (result.candidates.length) console.error(`[sweep ${finishing ? 'after' : 'before'}] signaled=${result.signaled} survivors=${result.survivors}`);
+  };
+  await sweep(false);
+  process.env.SELF_LOOP_TASK = scope.marker;
+  try { return await execute(); }
+  finally { delete process.env.SELF_LOOP_TASK; await sweep(true); }
+}
+async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
   if (cmd === 'push') return pushVerified(repoDir, stateDir, flags, positional.slice(1).concat(flags['--'] ?? []));
   if (cmd === 'hook') return preToolHook(sub, flags.harness ?? 'auto');
   if (cmd === 'intent' && ['sense', 'probe', 'charter', 'seal', 'audit'].includes(sub)) {
@@ -2249,7 +2356,7 @@ export async function runCli(argv = process.argv.slice(2)) {
     store.close();
   }
 }
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+if (isMain) {
   runCli().then(async (code) => {
     process.exitCode = code;
     await Promise.all([process.stdout, process.stderr].filter(stream => stream.writableLength)
