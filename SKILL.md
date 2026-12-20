@@ -169,6 +169,8 @@ For each cluster representative:
 
 When authorized to publish remotely, preview with `self-loop push --dry-run dev` and publish with `self-loop push dev`. Use `--remote` to override `origin`. If the CLI reports `unpromoted-commit`, check the ref against Verified Head and finish admission and promotion before retrying. Only the human owner may enable, migrate or disable the native Antigravity and Claude Code hooks.
 
+When the owner authorizes a version release, follow it through without separate prompts for each step. Update version metadata, certify the release commit, and push the verified branches and a new tag at that commit. Check CI through completion, resolve failures, then publish the GitHub Release. Install from the remote tag in a clean environment and verify the installed version and CLI before reporting completion.
+
 ### Step 4B · Mode 2 — Autonomous Single-Command Loop
 When `codex` or `claude` CLI is authenticated on the host, let the kernel manage worktrees, risk-tiered routing (`T0` 1-shot -> `T1` parallel blind prober -> `T2` K-way Arena), OCC train, and promotion automatically:
 ```bash

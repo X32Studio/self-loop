@@ -32,7 +32,6 @@ jobs:
           git config --global user.name "Self-Loop CI"
           git config --global user.email "ci@self-loop.local"
 
-      # v3.7.1 runtime totals 14,663 LOC (14,653 LOC across 17 source modules in src/*.mjs and 10 in bin/self-loop).
       - name: Verify zero runtime dependencies, strict architecture layer DAG, generated docs & shortcut ledger
         run: |
           node -e "const p=JSON.parse(require('fs').readFileSync('package.json','utf8')); if(p.dependencies||p.devDependencies) process.exit(1);"
@@ -40,8 +39,8 @@ jobs:
           ./bin/self-loop debt --repo .
           ./bin/self-loop metrics --repo .
 
-      - name: Run 438 fast tests across 13 suites, including intent gates, hooks, offline installation and the 25-ticket replay
+      - name: Run fast tests including task cleanup, intent gates, hooks, offline installation and batch replay
         run: npm test
 
-      - name: Run 7 steady-state soak tests at 20,000 rounds each including charter retention
+      - name: Run steady-state soak tests including charter retention
         run: npm run test:soak
