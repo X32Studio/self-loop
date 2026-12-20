@@ -25,11 +25,16 @@ function spawnCli(cwd, args, { env = baseEnv, expect, input = '' } = {}) {
   return res;
 }
 
-function fixture(t) {
+function fixture(t, inherited = {}) {
   const fx = createTempGitRepoFixture(t, { tracked: 'base' });
   const home = path.join(fx.root, 'home');
   fs.mkdirSync(home);
-  const env = cleanGitEnv({ HOME: home, WARP_HOME: path.join(home, 'install'), WARP_BIN_DIR: path.join(home, 'bin'), WARP_LOCAL_SRC: null });
+  // The outer install may target a release tag and real user paths. Only the fixture chooses these.
+  const env = cleanGitEnv({
+    ...inherited, HOME: home,
+    SELF_LOOP_BRANCH: null, SELF_LOOP_REPO_URL: null, SELF_LOOP_LOCAL_SRC: null, SELF_LOOP_HOME: null, SELF_LOOP_BIN_DIR: null,
+    WARP_BRANCH: null, WARP_REPO_URL: null, WARP_LOCAL_SRC: null, WARP_HOME: path.join(home, 'install'), WARP_BIN_DIR: path.join(home, 'bin'),
+  });
   const run = (args, status = 0, input = '') => spawnCli(fx.repoDir, args, { env, expect: status, input }).stdout;
   const cli = (...args) => JSON.parse(run([...args, '--json']));
   const refuse = (reason, ...args) => {
@@ -203,8 +208,8 @@ test('hook guards only non-ignored orchestrator edits while a builder ticket is 
   assert.equal(edit('tracked'), '');
 });
 
-function installer(t) {
-  const { repoDir, home, env, commit } = fixture(t);
+function installer(t, inherited) {
+  const { repoDir, home, env, commit } = fixture(t, inherited);
   for (const item of ['src', 'bin', 'install.sh', 'SKILL.md']) {
     fs.cpSync(path.join(checkout, item), path.join(repoDir, item), { recursive: true });
   }
@@ -223,7 +228,9 @@ function installer(t) {
 }
 
 test('installer leaves hooks untouched by default and migrates both legacy formats with backups', (t) => {
-  const { agFile, ccFile, install, read, save } = installer(t);
+  const { agFile, ccFile, install, read, save } = installer(t, {
+    SELF_LOOP_BRANCH: 'v-outer-release', WARP_BRANCH: 'legacy-outer-tag',
+  });
   const paseo = { type: 'command', command: 'paseo hooks claude' };
   const legacy = ['lead-guard', 'word-gate', 'owner-words'].map((name) => ({ command: 'node ~/self-loop-release/' + name + '.mjs' }));
   const agConfig = {

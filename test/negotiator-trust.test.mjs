@@ -770,7 +770,7 @@ test('`self-loop/intent/core` and `self-loop/intent` resolve through the package
   assert.deepEqual(Object.keys(core).filter((k) => intentMod[k] !== core[k]), [], 'every negotiator export is served by self-loop/intent');
   assert.equal(intentMod.isAuthenticOwnerInput, isAuthenticOwnerInput);
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'));
-  assert.deepEqual([pkg.name, pkg.version, pkg.engines.node, pkg.exports], ['self-loop', '3.8.1', '>=22.14.0',
+  assert.deepEqual([pkg.name, pkg.version, pkg.engines.node, pkg.exports], ['self-loop', '3.8.2', '>=22.14.0',
     { '.': './src/cli.mjs', './intent': './src/intent.mjs', './intent/core': './src/negotiator.mjs', './package.json': './package.json' }]);
   assert.match(fs.readFileSync(path.join(REPO, 'src', 'graph.mjs'), 'utf8'), /\['schema', 'store', 'negotiator'\]/);
 });
@@ -1070,7 +1070,10 @@ test('offline installer copies the negotiator as a regular 0644 file', (t) => {
   commit('local skill', { 'package.json': JSON.stringify({ scripts: { test: './bin/self-loop intent --help' } }) });
   execFileSync('bash', ['install.sh', '--local'], {
     cwd: repoDir, stdio: 'pipe',
-    env: { ...env, SELF_LOOP_LOCAL_SRC: repoDir, SELF_LOOP_HOME: '', WARP_HOME: '', SELF_LOOP_BIN_DIR: path.join(home, 'bin') },
+    env: {
+      ...env, SELF_LOOP_LOCAL_SRC: repoDir, SELF_LOOP_HOME: '', SELF_LOOP_BIN_DIR: path.join(home, 'bin'),
+      SELF_LOOP_BRANCH: '', SELF_LOOP_REPO_URL: '', WARP_BRANCH: '', WARP_REPO_URL: '', WARP_LOCAL_SRC: '', WARP_HOME: '', WARP_BIN_DIR: '',
+    },
   });
   const target = path.join(home, '.agents', skill);
   assert.ok(fs.lstatSync(target).isFile());
