@@ -9,7 +9,7 @@ import { openStore } from '../src/store.mjs';
 import { evaluateProbe, evaluateClaimProbes, adjudicateChallenge, FLAKY_REASON } from '../src/probe.mjs';
 import { recordTwinInteraction, createTwinReplayer, detectTwinDrift, TwinMissError, TwinTimeoutError } from '../src/twin.mjs';
 import { generateConeMutants, measureMutationStrength, evaluateSessionCorpus, maskNonCode } from '../src/strength.mjs';
-import { isAuthenticOwnerInput, ingestOwnerDirective, renderNorthStar, reconcileInterpretations, readReply, recordOwnerPromptHook, verifyOwnerWordInLedger } from '../src/intent.mjs';
+import { isAuthenticOwnerInput, ingestOwnerDirective, renderNorthStar, syncNorthStarFile, reconcileInterpretations, readReply, recordOwnerPromptHook, verifyOwnerWordInLedger } from '../src/intent.mjs';
 import { compileContextPack } from '../src/pack.mjs';
 
 // Every temp dir of this file (including the Kernel's clean checkouts) lives under one private
@@ -570,6 +570,33 @@ test('owner-origin filter: rejects real agent envelopes with zero false refusals
   const successor = ingestOwnerDirective(store, { wordId: 'W-new', rawText: '效率优先，但不能牺牲正确性', supersedes: 'D-efficiency' });
   assert.match(successor.id, /^D-[0-9a-f]{10}$/);
   assert.equal(store.getDecision('D-efficiency').status, 'superseded');
+});
+
+test('NORTH_STAR.md: syncNorthStarFile clears the dirty flag only for the revision it rendered', (t) => {
+  const store = makeStore(t);
+  const stateDir = fs.mkdtempSync(path.join(SANDBOX, 'north-star-'));
+  store.putDecision({ id: 'D-csv', text: 'Exports are CSV.' });
+  assert.deepEqual(store.getPolicyState(), { policyRevision: 1, northStarDirty: true });
+  const file = syncNorthStarFile(store, stateDir);
+  assert.match(fs.readFileSync(file, 'utf8'), /\*\*D-csv\*\*/);
+  assert.deepEqual(store.getPolicyState(), { policyRevision: 1, northStarDirty: false });
+
+  // A card written after the rendered revision keeps the file dirty against a stale revision.
+  store.putDecision({ id: 'D-utf8', text: 'Exports are UTF-8.' });
+  assert.equal(store.markNorthStarClean(1), false);
+  assert.deepEqual(store.getPolicyState(), { policyRevision: 2, northStarDirty: true });
+
+  // A card that lands while the file is being rendered is not in it, so the file stays dirty.
+  const racing = { ...store, listDecisions() {
+    const cards = store.listDecisions();
+    store.putDecision({ id: 'D-jsonl', text: 'Exports are JSON lines.' });
+    return cards;
+  } };
+  syncNorthStarFile(racing, stateDir);
+  assert.equal(fs.readFileSync(file, 'utf8').includes('D-jsonl'), false);
+  assert.deepEqual(store.getPolicyState(), { policyRevision: 3, northStarDirty: true });
+  syncNorthStarFile(store, stateDir);
+  assert.deepEqual(store.getPolicyState(), { policyRevision: 3, northStarDirty: false });
 });
 
 test('NORTH_STAR.md: deterministic render grouped by kind with source words and the unchecked intent ratio', () => {

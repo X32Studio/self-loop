@@ -274,13 +274,15 @@ export function syncNorthStarFile(store, stateDir) {
   if (!store || !stateDir) return null;
   fs.mkdirSync(stateDir, { recursive: true });
   const nsPath = path.join(stateDir, 'NORTH_STAR.md');
+  // Pin the revision before reading the cards: a decision put during the render keeps the file dirty.
+  const rev = typeof store.getPolicyState === 'function' ? store.getPolicyState().policyRevision : undefined;
   const content = renderNorthStar(store.listDecisions(), {
     probeLookup: typeof store.getProbe === 'function' ? (id) => store.getProbe(id) : null, trackedFiles: store.trackedFiles ?? null,
   });
   const tmpPath = `${nsPath}.tmp.${process.pid}.${Date.now()}`;
   fs.writeFileSync(tmpPath, content, 'utf8');
   fs.renameSync(tmpPath, nsPath);
-  if (typeof store.markNorthStarClean === 'function') store.markNorthStarClean();
+  if (typeof store.markNorthStarClean === 'function') store.markNorthStarClean(rev);
   return nsPath;
 }
 

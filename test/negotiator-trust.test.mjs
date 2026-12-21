@@ -770,7 +770,7 @@ test('`self-loop/intent/core` and `self-loop/intent` resolve through the package
   assert.deepEqual(Object.keys(core).filter((k) => intentMod[k] !== core[k]), [], 'every negotiator export is served by self-loop/intent');
   assert.equal(intentMod.isAuthenticOwnerInput, isAuthenticOwnerInput);
   const pkg = JSON.parse(fs.readFileSync(path.join(REPO, 'package.json'), 'utf8'));
-  assert.deepEqual([pkg.name, pkg.version, pkg.engines.node, pkg.exports], ['self-loop', '3.9.0', '>=22.14.0',
+  assert.deepEqual([pkg.name, pkg.version, pkg.engines.node, pkg.exports], ['self-loop', '3.9.1', '>=22.14.0',
     { '.': './src/cli.mjs', './intent': './src/intent.mjs', './intent/core': './src/negotiator.mjs', './package.json': './package.json' }]);
   assert.match(fs.readFileSync(path.join(REPO, 'src', 'graph.mjs'), 'utf8'), /\['schema', 'store', 'negotiator'\]/);
 });

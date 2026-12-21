@@ -105,6 +105,7 @@ export function compileAuditPack({ store = null, repoDir, commitSha = 'HEAD', si
     const blobs = (schemaMod.readBlobs ?? readCommitBlobs)(repoDir, ids);
     for (const [id, files] of batch) {
       const text = blobs.get(id);
+      if (typeof text !== 'string') continue; // readBlobs omits missing and binary blobs
       const lines = text.split('\n');
       if (files.length > 1) distribute('duplicateBlobs', {
         blob: id, files, copies: files.length, loc: lines.length - Number(lines.at(-1) === ''),

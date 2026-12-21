@@ -1165,6 +1165,20 @@ test('audit packs use pinned package history and tracked blobs, including non-co
   assert.match(pack.packDigest, /^[a-f0-9]{64}$/);
 });
 
+test('audit packs skip binary blobs such as a committed PNG instead of throwing', () => {
+  const png = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 0x0d, 0x49, 0x48, 0x44, 0x52,
+    0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0, 0x1f, 0x15, 0xc4, 0x89, 0, 0, 0, 0, 0x49, 0x45, 0x4e, 0x44,
+  ]);
+  const { dir, base, commit } = repo({ [product]: original });
+  const head = commit({ 'assets/logo.png': png, 'packages/ui/logo.png': png, 'packages/ui/src/a.mjs': kept });
+  const scan = compileAuditPack({ repoDir: dir, sinceSha: base, commitSha: head });
+  assert.equal(scan.head, head);
+  assert.ok(scan.packs.some(p => p.packageRoot === 'packages/ui'));
+  const listed = scan.packs.flatMap(p => [...p.duplicateBlobs.flatMap(d => d.files), ...p.salvage.map(s => s.file)]);
+  assert.equal(listed.some(file => file.endsWith('.png')), false);
+});
+
 test('finding compiler rejects stale, unsafe, ambiguous and executable plans atomically', t => {
   const { repoDir, base, store } = auditFixture(t);
   store.putProbe({ id: 'secret', command: 'true', holdout: true });
