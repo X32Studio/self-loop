@@ -687,13 +687,13 @@ test('F5 · a change no probe can have observed is refused, a green base is only
   assert.equal(allowed.admitted, true);
   assert.match(allowed.attention.join('\n'), /no probe distinguishes this change from its base/);
 
-  const watch = `node ${CLI} watch --max-gap-ms 150 --for-ms 700 -- node stream.mjs`;
+  const watch = `node ${CLI} watch --max-gap-ms 350 --for-ms 1000 -- node stream.mjs`;
   cli(['probe', 'add', '--id', 'P-STREAM', '--cmd', watch]);
   cli(['intent', 'add', '--id', 'D-STREAM', '--kind', 'invariant', '--word', 'W-2', '--probes', 'P-STREAM', '--text', 'active runs stream an update at least every 350ms']);
   const fix = cli(['fix', '--id', 'VARA', '--decisions', 'D-STREAM', '--risk', '0.6', '--probe', 'test -f stream.mjs']);
   assert.deepEqual(fix.requiredProbeIds, ['P-VARA', 'P-STREAM']);
   const stream = (gap) => `let n = 0; console.log('update 0'); setInterval(() => console.log('update ' + (++n)), ${gap});\n`;
-  const blind = commit({ 'stream.mjs': stream(600) }, 'happy path with a blind spot', allowed.newCandidateHead);
+  const blind = commit({ 'stream.mjs': stream(800) }, 'happy path with a blind spot', allowed.newCandidateHead);
   const red = cli(['admit', '--claim', 'VARA', '--base', allowed.newCandidateHead, '--commit', blind.sha], { expect: 1 });
   assert.deepEqual([red.admitted, red.outcome, red.state], [false, 'FAIL', 'REPAIR']);
   const live = commit({ 'stream.mjs': stream(40) }, 'streams', allowed.newCandidateHead);

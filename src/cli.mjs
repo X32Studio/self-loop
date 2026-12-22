@@ -586,6 +586,7 @@ async function watch(flags) {
   let last = started;
   let worst = 0;
   let events = 0;
+  child.once('spawn', () => { if (events === 0) last = performance.now(); });
   let pending = '';
   const recordLines = (lines, now) => {
     const nonEmpty = lines.filter((line) => line.trim());

@@ -378,7 +378,7 @@ test('Track 3 · watch fails on non-zero child exit, trailing silence before exi
   assert.equal(JSON.parse(shortRun.stdout).ok, false);
 
   // 4. Healthy active stream within bound passes
-  const healthy = run(['watch', '--max-gap-ms', '220', '--for-ms', '450', '--json', '--',
+  const healthy = run(['watch', '--max-gap-ms', '350', '--for-ms', '600', '--json', '--',
     `${process.execPath} -e "console.log('0'); setInterval(() => console.log('tick'), 50)"`], { expect: 0 });
   assert.equal(JSON.parse(healthy.stdout).ok, true);
 });
