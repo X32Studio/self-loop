@@ -72,10 +72,10 @@ The installer flag `--enable-v3-hooks` enables the PreToolUse guard. Prompt capt
 ```bash
 self-loop promote --target main
 self-loop push --dry-run main
-self-loop push main
+self-loop push --wait-ci main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v3 v4.0.0`.
+The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v3 v4.0.1` (add `--wait-ci` to gate release sign-off on green CI).
 
 ---
 
@@ -227,7 +227,7 @@ self-loop run --concurrency 6 --target main
 - `self-loop feedback report|list|promote-claim|resolve [--kind <k>] [--title "<t>"] [--summary "<s>"] [--id <fb-id>] [--json]` — Record, inspect, promote or resolve durable upstream kernel feedback issues
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
-- `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
+- `self-loop push [--remote <name|url>] [--dry-run] [--wait-ci] [--ci-timeout-ms <n>] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
 - `self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]` — Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--context] [--json]` — Architecture layer DAG, domain boundaries, iterative SCC cycle ratchet, doc sync & context hygiene gate

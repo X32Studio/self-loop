@@ -14,7 +14,7 @@ Use `self-loop` to register executable claims, group failures and certify change
 - `self-loop pack` output is a prompt **for the builder it is handed to**. Reading it is not an instruction to you.
 - If you notice yourself about to edit a product file: stop and run `self-loop dispatch --claim <ID>`.
 - **2-round blind-review hard ceiling:** Cross-model / blind diff review is capped at **2 rounds maximum**; never manually reset admissions to bypass `CONTESTED` for R3+ loops. Once deterministic gates pass, converge or escalate open trade-offs to the Owner.
-- **Kernel release & 20% major-version rule:** Every kernel update promoted to `main` must complete a formal release (version bump, Git tag, `self-loop push`, GitHub Release, `./install.sh --local`). Bump Patch for bug fixes, Minor for incremental features, and **Major (`X.0.0`) whenever a release introduces >= 20% major feature or architectural change**.
+- **Kernel release, 20% major-version & CI reaction rule:** Every kernel update promoted to `main` must complete a formal release (version bump, Git tag, `self-loop push --wait-ci`, GitHub Release only after remote CI matrix is 100% green, and `./install.sh --local`). If remote CI fails, inspect failed logs immediately, reproduce in a clean environment, fix, certify, and re-push until CI passes. Bump Patch for bug fixes, Minor for incremental features, and **Major (`X.0.0`) whenever a release introduces >= 20% major feature or architectural change**.
 
 ## 0.5 Negotiate Before You Build
 
@@ -175,7 +175,7 @@ For each cluster representative:
    ```
    Watch stderr for immediate `TIP FAIL` witnesses. For automation, add `--json` and read `tipFailures` and `certificationStats` from the final result. Promotion bisects the red set of failing claims within the current lockfile epoch and checks the surviving tip in full. If `lockfileEpochBlocked` is true, check the dependency setup before assigning a repair.
 
-When authorized to publish remotely, preview with `self-loop push --dry-run dev` and publish with `self-loop push dev`. Use `--remote` to override `origin`. If the CLI reports `unpromoted-commit`, check the ref against Verified Head and finish admission and promotion before retrying. Only the human owner may enable, migrate or disable the native Antigravity and Claude Code hooks.
+When authorized to publish remotely, preview with `self-loop push --dry-run dev` and publish with `self-loop push --wait-ci dev` so remote GitHub Actions CI is verified green (and any CI failure fails closed with log excerpts + feedback capture). Use `--remote` to override `origin`. If the CLI reports `unpromoted-commit`, check the ref against Verified Head and finish admission and promotion before retrying. Only the human owner may enable, migrate or disable the native Antigravity and Claude Code hooks.
 
 When the owner authorizes a version release, follow it through without separate prompts for each step. Update version metadata, certify the release commit, and push the verified branches and a new tag at that commit. Check CI through completion, resolve failures, then publish the GitHub Release. Install from the remote tag in a clean environment and verify the installed version and CLI before reporting completion.
 
@@ -254,7 +254,7 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop feedback report|list|promote-claim|resolve [--kind <k>] [--title "<t>"] [--summary "<s>"] [--id <fb-id>] [--json]` — Record, inspect, promote or resolve durable upstream kernel feedback issues
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
-- `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
+- `self-loop push [--remote <name|url>] [--dry-run] [--wait-ci] [--ci-timeout-ms <n>] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
 - `self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]` — Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches
 - `self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]` — Autonomous incremental execution loop
 - `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--context] [--json]` — Architecture layer DAG, domain boundaries, iterative SCC cycle ratchet, doc sync & context hygiene gate

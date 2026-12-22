@@ -2,10 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [main, v3]
+    branches: [main, v3, v4]
     tags: ['v*']
   pull_request:
-    branches: [main, v3]
+    branches: [main, v3, v4]
 
 permissions:
   contents: read

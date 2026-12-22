@@ -1737,6 +1737,7 @@ function pathWithin(parent, target) {
 }
 
 export function managedRuntimeBaseDir() {
+  if (process.env.SELF_LOOP_RUNTIME_DIR) return path.resolve(process.env.SELF_LOOP_RUNTIME_DIR);
   const uid = typeof process.getuid === 'function' ? process.getuid() : 'local';
   return path.join(os.tmpdir(), `self-loop-runtime-${uid}`);
 }
@@ -1788,6 +1789,7 @@ export function getManagedScratchRoot() {
       pid: process.pid,
       startTicks,
       bootId,
+      cwd: process.cwd(),
       createdAt: new Date().toISOString(),
     }) + '\n', { mode: 0o600 });
   }
@@ -1797,10 +1799,7 @@ export function getManagedScratchRoot() {
     process.once('exit', () => {
       if (!currentScratchRoot) return;
       try {
-        const entries = fs.readdirSync(currentScratchRoot);
-        if (entries.length === 0 || (entries.length === 1 && entries[0] === '.owner.json')) {
-          fs.rmSync(currentScratchRoot, { recursive: true, force: true });
-        }
+        fs.rmSync(currentScratchRoot, { recursive: true, force: true });
       } catch { /* best-effort */ }
     });
   }
@@ -1965,6 +1964,9 @@ export function reconcileWorkspaceResources(repoDir, stateDir = path.join(repoDi
     let owner = null;
     try { owner = JSON.parse(fs.readFileSync(path.join(allocDir, '.owner.json'), 'utf8')); } catch { owner = null; }
     if (!owner || typeof owner !== 'object' || !isLinuxOwnerDead(owner.pid, owner.startTicks ?? null, owner.bootId ?? null)) continue;
+    const ownerCwd = typeof owner.cwd === 'string' && owner.cwd.trim() ? path.resolve(owner.cwd) : null;
+    const belongsToRepo = !ownerCwd || ownerCwd === resolvedRepo || pathWithin(resolvedRepo, ownerCwd) || pathWithin(resolvedState, ownerCwd);
+    if (!reclaim && !belongsToRepo) continue;
     reclaimableScratchDirs.push(allocDir);
     if (reclaim) {
       const bytes = dirSizeBytes(allocDir);

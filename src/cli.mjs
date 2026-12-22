@@ -151,8 +151,9 @@ export const CLI_COMMANDS = [
     flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward',
       'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'budget-decision <id>': 'Live owner directive authorizing this growth budget', 'full-sweep': 'Also certify demoted and soak probes',
       'require-review': 'Refuse unless every pending change has a challenge from a vendor other than its builder (config review.requireCrossVendor)' } },
-  { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)',
-    flags: { 'remote <name|url>': 'Git remote name or URL (default: origin)', 'dry-run': 'Verify frontier & remote fast-forward eligibility without pushing' } },
+  { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--wait-ci] [--ci-timeout-ms <n>] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)',
+    flags: { 'remote <name|url>': 'Git remote name or URL (default: origin)', 'dry-run': 'Verify frontier & remote fast-forward eligibility without pushing',
+      'wait-ci': 'Wait for remote GitHub Actions CI on Verified Head and fail closed on red or timeout', 'ci-timeout-ms <n>': 'Max wait for --wait-ci in ms (default: 600000)' } },
   { cmd: 'hook', usage: 'self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]', summary: 'Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches',
     flags: { 'harness <h>': 'auto (default) | antigravity | claude' } },
   { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
@@ -1450,24 +1451,150 @@ function preToolHook(sub, harness) {
 }
 function refusePush(flags, reason, details = {}) {
   if (flags.json) console.log(JSON.stringify({ ok: false, reason, ...details }));
-  else console.error(`PUSH REFUSED (${reason}): ${details.stderr || details.hint || details.ref || ''}`.trim());
+  else {
+    console.error(`PUSH REFUSED (${reason}): ${details.stderr || details.hint || details.ref || ''}`.trim());
+    if (details.failedLogExcerpt) console.error(details.failedLogExcerpt);
+  }
   return 1;
 }
-function pushVerified(repoDir, stateDir, flags, refs) {
+function resolveGitHubRepoSlug(repoDir, remote) {
+  if (process.env.SELF_LOOP_GH_REPO && process.env.SELF_LOOP_GH_REPO.trim()) return process.env.SELF_LOOP_GH_REPO.trim();
+  let url = String(remote ?? '').trim();
+  if (!url.includes('://') && !url.includes('@') && !url.includes('/')) {
+    try { url = git(repoDir, ['remote', 'get-url', url]).trim(); } catch { return null; }
+  }
+  const idx = url.toLowerCase().indexOf('github.com');
+  if (idx < 0) return null;
+  let tail = url.slice(idx + 'github.com'.length);
+  if (tail.startsWith(':') || tail.startsWith('/')) tail = tail.slice(1);
+  else return null;
+  while (tail.endsWith('/')) tail = tail.slice(0, -1);
+  if (tail.endsWith('.git')) tail = tail.slice(0, -4);
+  const parts = tail.split('/').filter(Boolean);
+  return parts.length === 2 ? `${parts[0]}/${parts[1]}` : null;
+}
+async function waitRemoteCi(repoDir, stateDir, cfg, { remote, verifiedHead, timeoutMs }) {
+  const ghRepo = resolveGitHubRepoSlug(repoDir, remote);
+  if (!ghRepo) {
+    return {
+      ok: false,
+      reason: 'ci-unsupported-remote',
+      detail: { remote, verifiedHead, pushed: true, hint: 'remote is not a GitHub repository (or set SELF_LOOP_GH_REPO=owner/repo)' },
+    };
+  }
+  let hasWorkflows = false;
+  try {
+    const names = git(repoDir, ['ls-tree', '--name-only', `${verifiedHead}:.github/workflows`]).split('\n').map((s) => s.trim());
+    hasWorkflows = names.some((f) => f.endsWith('.yml') || f.endsWith('.yaml'));
+  } catch { hasWorkflows = false; }
+  const started = Date.now();
+  const deadline = started + timeoutMs;
+  const pollMs = Math.max(10, Number(process.env.SELF_LOOP_CI_POLL_MS) || 5000);
+  const appearMs = Math.min(timeoutMs, Math.max(pollMs, Number(process.env.SELF_LOOP_CI_APPEAR_MS) || 45_000));
+  const settleMs = process.env.SELF_LOOP_CI_SETTLE_MS !== undefined
+    ? Math.max(0, Number(process.env.SELF_LOOP_CI_SETTLE_MS))
+    : (process.env.SELF_LOOP_CI_POLL_MS ? 0 : 4000);
+  const passing = new Set(['success', 'neutral', 'skipped']);
+  while (true) {
+    const listRes = spawnSync('gh', [
+      'run', 'list', '-R', ghRepo, '--commit', verifiedHead, '--limit', '20',
+      '--json', 'databaseId,status,conclusion,name,url,workflowName,event',
+    ], { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', timeout: 30_000 });
+    if (listRes.error || listRes.status !== 0) {
+      const stderr = listRes.stderr?.trim() || listRes.error?.message || 'gh run list failed';
+      tryPassiveFeedback(() => recordFeedbackEvent({
+        repoDir, stateDir, cfg, kind: 'friction', operation: 'push', reason: 'ci-check-failed',
+        title: 'Failed to query remote GitHub Actions CI after self-loop push',
+        summary: `${verifiedHead.slice(0, 10)}: ${stderr}`,
+      }));
+      return { ok: false, reason: 'ci-check-failed', detail: { ghRepo, verifiedHead, pushed: true, stderr } };
+    }
+    let runs = [];
+    try { runs = JSON.parse(listRes.stdout || '[]'); } catch { runs = []; }
+    if (!Array.isArray(runs)) runs = [];
+    if (runs.length === 0) {
+      if (!hasWorkflows) return { ok: true, ci: { waited: true, ghRepo, status: 'no-workflows', runs: [] } };
+      if (Date.now() - started >= appearMs || Date.now() >= deadline) {
+        tryPassiveFeedback(() => recordFeedbackEvent({
+          repoDir, stateDir, cfg, kind: 'friction', operation: 'push', reason: 'ci-no-runs-detected',
+          title: 'No GitHub Actions runs appeared for pushed Verified Head',
+          summary: `${verifiedHead.slice(0, 10)} on ${ghRepo}`,
+        }));
+        return {
+          ok: false,
+          reason: 'ci-no-runs-detected',
+          detail: { ghRepo, verifiedHead, pushed: true, hint: 'No GitHub Actions runs appeared for Verified Head within timeout' },
+        };
+      }
+    } else {
+      const completed = runs.filter((r) => r.status === 'completed');
+      const failedRuns = completed.filter((r) => !passing.has(String(r.conclusion ?? '').toLowerCase()));
+      if (failedRuns.length > 0) {
+        let failedLogExcerpt = '';
+        if (failedRuns[0]?.databaseId != null) {
+          const logRes = spawnSync('gh', ['run', 'view', String(failedRuns[0].databaseId), '-R', ghRepo, '--log-failed'], {
+            cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', timeout: 30_000,
+          });
+          if (logRes.status === 0 && logRes.stdout) {
+            const lines = logRes.stdout.trimEnd().split('\n');
+            const focus = lines.filter((l) => l.includes('not ok ') || l.includes('Error:') || l.includes('AssertionError') || l.includes('##[error]'));
+            failedLogExcerpt = (focus.length ? focus : lines).slice(-25).join('\n');
+          }
+        }
+        const failedSummary = failedRuns.map((r) => `${r.workflowName || r.name || r.databaseId}:${r.conclusion}${r.url ? ' (' + r.url + ')' : ''}`).join(', ');
+        tryPassiveFeedback(() => recordFeedbackEvent({
+          repoDir, stateDir, cfg, kind: 'friction', operation: 'push', reason: 'remote-ci-failed',
+          title: 'Remote GitHub Actions CI failed after self-loop push',
+          summary: `${verifiedHead.slice(0, 10)}: ${failedSummary}`,
+        }));
+        return {
+          ok: false,
+          reason: 'remote-ci-failed',
+          detail: {
+            ghRepo, verifiedHead, pushed: true, failedRuns,
+            ...(failedLogExcerpt ? { failedLogExcerpt } : {}),
+            hint: `Remote CI failed (${failedSummary}). Fix root cause, certify via admit + promote, and re-run self-loop push --wait-ci.`,
+          },
+        };
+      }
+      if (Date.now() - started >= settleMs && completed.length === runs.length) {
+        return { ok: true, ci: { waited: true, ghRepo, status: 'passed', runs } };
+      }
+      if (Date.now() >= deadline) {
+        tryPassiveFeedback(() => recordFeedbackEvent({
+          repoDir, stateDir, cfg, kind: 'friction', operation: 'push', reason: 'remote-ci-timeout',
+          title: 'Timed out waiting for remote GitHub Actions CI after self-loop push',
+          summary: `${verifiedHead.slice(0, 10)} (${timeoutMs}ms)`,
+        }));
+        return {
+          ok: false,
+          reason: 'remote-ci-timeout',
+          detail: { ghRepo, verifiedHead, pushed: true, runs, hint: `Timed out after ${timeoutMs}ms waiting for remote CI` },
+        };
+      }
+    }
+    await new Promise((resolve) => setTimeout(resolve, Math.min(pollMs, Math.max(10, deadline - Date.now()))));
+  }
+}
+async function pushVerified(repoDir, stateDir, flags, refs) {
+  const ciTimeoutMs = msFlag(flags, 'ci-timeout-ms', 600_000);
+  const waitCi = Boolean(flags['wait-ci']);
   const unverified = () => refusePush(flags, 'unverified-frontier', { hint: "run 'self-loop promote' before pushing" });
   if (!fs.existsSync(path.join(stateDir, 'warp.sqlite'))) return unverified();
+  let verifiedHead, remote, resolvedRefs, dryRun, publication;
   const store = openStore(stateDir);
   try {
-    const { verifiedHead } = store.getFrontier();
+    ({ verifiedHead } = store.getFrontier());
     if (!verifiedHead) return unverified();
     if (git(repoDir, ['status', '--porcelain', '--untracked-files=no'])) return refusePush(flags, 'dirty-worktree');
     if (!refs.length) {
       try { refs.push(git(repoDir, ['symbolic-ref', '--short', '-q', 'HEAD']).trim()); }
       catch { return refusePush(flags, 'detached-head', { hint: 'pass an explicit ref such as HEAD:main' }); }
     }
-    const remote = typeof flags.remote === 'string' ? flags.remote : 'origin';
+    remote = typeof flags.remote === 'string' ? flags.remote : 'origin';
     const options = { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8' };
-    const resolvedRefs = [], refspecs = [];
+    resolvedRefs = [];
+    const refspecs = [];
     for (const ref of refs) {
       const [src, dest, extra] = ref.split(':');
       if (extra !== undefined || dest === '' || !ref) return refusePush(flags, 'invalid-ref', { ref });
@@ -1487,16 +1614,28 @@ function pushVerified(repoDir, stateDir, flags, refs) {
       refspecs.push(`${object}:${target}`);
       resolvedRefs.push({ ref, commitSha });
     }
-    const dryRun = Boolean(flags['dry-run']);
+    dryRun = Boolean(flags['dry-run']);
     const result = spawnSync('git', ['push', ...(dryRun ? ['--dry-run'] : []), '--', remote, ...refspecs], options);
     if (result.status !== 0) return refusePush(flags, 'git-push-failed', { stderr: result.stderr?.trim() || result.error?.message });
-    const publication = { remote, verifiedHead, refs };
+    publication = { remote, verifiedHead, refs };
     if (!dryRun) store.appendEvent('PUSH', publication);
-    const output = { ok: true, pushed: !dryRun, ...publication, ...(dryRun && { dryRun, refs: resolvedRefs }) };
-    console.log(flags.json ? JSON.stringify(output)
-      : `${dryRun ? 'DRY RUN' : 'PUSHED'} ${refs.join(', ')} -> ${remote} (Verified Head ${verifiedHead.slice(0, 10)})`);
-    return 0;
   } finally { store.close(); }
+  let ciField = {};
+  if (waitCi) {
+    if (dryRun) {
+      ciField = { ci: { waited: false, skipped: 'dry-run' } };
+    } else {
+      const cfg = loadConfig(stateDir);
+      const ciRes = await waitRemoteCi(repoDir, stateDir, cfg, { remote, verifiedHead, timeoutMs: ciTimeoutMs });
+      if (!ciRes.ok) return refusePush(flags, ciRes.reason, ciRes.detail);
+      ciField = { ci: ciRes.ci };
+    }
+  }
+  const output = { ok: true, pushed: !dryRun, ...publication, ...(dryRun && { dryRun, refs: resolvedRefs }), ...ciField };
+  const ciSuffix = ciField.ci?.waited ? ` | CI ${String(ciField.ci.status).toUpperCase()} (${ciField.ci.runs.length} run(s))` : '';
+  console.log(flags.json ? JSON.stringify(output)
+    : `${dryRun ? 'DRY RUN' : 'PUSHED'} ${refs.join(', ')} -> ${remote} (Verified Head ${verifiedHead.slice(0, 10)}${ciSuffix})`);
+  return 0;
 }
 
 // A detached service can escape its probe's process group. Only an inherited task marker

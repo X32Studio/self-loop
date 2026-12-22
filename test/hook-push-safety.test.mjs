@@ -122,6 +122,79 @@ test('push handles detached HEAD, missing remotes, default branch and explicit d
   assert.equal(git('--git-dir', remote, 'rev-parse', 'other'), baseSha);
 });
 
+test('push --wait-ci polls GitHub Actions until green, fails closed with log excerpt + feedback on red, and rejects non-GitHub remotes', (t) => {
+  const { root, repoDir, cli, initRemote, env, baseSha, commit, git } = fixture(t);
+  initRemote();
+  cli('init');
+
+  // Dry-run skips waiting on remote CI.
+  const dryWait = cli('push', '--dry-run', '--wait-ci', 'main');
+  assert.deepEqual(dryWait.ci, { waited: false, skipped: 'dry-run' });
+
+  // Local bare remote without GitHub URL or SELF_LOOP_GH_REPO fails closed with ci-unsupported-remote.
+  const unsupported = JSON.parse(spawnCli(repoDir, ['push', '--wait-ci', '--json', 'main'], { env, expect: 1 }).stdout);
+  assert.equal(unsupported.ok, false);
+  assert.equal(unsupported.reason, 'ci-unsupported-remote');
+  assert.equal(unsupported.pushed, true);
+
+  // Fake gh binary simulating multi-poll in_progress -> success, then failure with --log-failed output.
+  const fakeBin = path.join(root, 'fake-gh-bin');
+  const stateFile = path.join(root, 'gh-state.json');
+  fs.mkdirSync(fakeBin, { recursive: true });
+  fs.writeFileSync(path.join(fakeBin, 'gh'), [
+    '#!/usr/bin/env node',
+    "import fs from 'node:fs';",
+    `const statePath = ${JSON.stringify(stateFile)};`,
+    'const st = JSON.parse(fs.readFileSync(statePath, "utf8"));',
+    'const args = process.argv.slice(2);',
+    'if (args[0] === "run" && args[1] === "list") {',
+    '  st.polls = (st.polls || 0) + 1;',
+    '  fs.writeFileSync(statePath, JSON.stringify(st));',
+    '  if (st.mode === "pass") {',
+    '    const done = st.polls >= 2;',
+    '    console.log(JSON.stringify([{ databaseId: 901, status: done ? "completed" : "in_progress", conclusion: done ? "success" : null, name: "CI", workflowName: "CI", url: "https://example.invalid/runs/901" }]));',
+    '  } else {',
+    '    console.log(JSON.stringify([{ databaseId: 902, status: "completed", conclusion: "failure", name: "CI", workflowName: "CI", url: "https://example.invalid/runs/902" }]));',
+    '  }',
+    '  process.exit(0);',
+    '}',
+    'if (args[0] === "run" && args[1] === "view") {',
+    '  console.log("some preamble\\nnot ok 1 - simulated remote CI test failure\\nAssertionError: 0 !== 1");',
+    '  process.exit(0);',
+    '}',
+    'process.exit(1);',
+  ].join('\n'), { mode: 0o755 });
+
+  // Add a workflow file, promote, and push --wait-ci under passing CI.
+  const tip1 = commit('add workflow', { '.github/workflows/ci.yml': 'name: CI\n' });
+  const st1 = openStore(path.join(repoDir, '.warp'));
+  try { st1.setCandidateHead(tip1, baseSha); } finally { st1.close(); }
+  cli('promote', '--target', 'main');
+  fs.writeFileSync(stateFile, JSON.stringify({ mode: 'pass', polls: 0 }));
+  const ghEnv = { ...env, PATH: `${fakeBin}:${env.PATH}`, SELF_LOOP_GH_REPO: 'X32Studio/self-loop', SELF_LOOP_CI_POLL_MS: '15' };
+  const greenOut = JSON.parse(spawnCli(repoDir, ['push', '--wait-ci', '--json', 'main'], { env: ghEnv, expect: 0 }).stdout);
+  assert.equal(greenOut.ok, true);
+  assert.equal(greenOut.ci.status, 'passed');
+  assert.equal(greenOut.ci.runs.length, 1);
+  assert.ok(JSON.parse(fs.readFileSync(stateFile, 'utf8')).polls >= 2, 'waited across in_progress -> completed');
+
+  // Advance Verified Head and simulate remote CI failure -> fails closed, includes failedLogExcerpt, and files feedback.
+  git('checkout', 'main');
+  const tip2 = commit('second commit', { tracked: 'v2' });
+  const st2 = openStore(path.join(repoDir, '.warp'));
+  try { st2.setCandidateHead(tip2, tip1); } finally { st2.close(); }
+  cli('promote', '--target', 'main');
+  fs.writeFileSync(stateFile, JSON.stringify({ mode: 'fail', polls: 0 }));
+  const redRes = spawnCli(repoDir, ['push', '--wait-ci', '--json', 'main'], { env: ghEnv, expect: 1 });
+  const redOut = JSON.parse(redRes.stdout);
+  assert.equal(redOut.ok, false);
+  assert.equal(redOut.reason, 'remote-ci-failed');
+  assert.equal(redOut.pushed, true);
+  assert.match(redOut.failedLogExcerpt, /not ok 1 - simulated remote CI test failure/);
+  const fbList = JSON.parse(spawnCli(repoDir, ['feedback', 'list', '--json'], { env: ghEnv, expect: 0 }).stdout);
+  assert.ok(fbList.items.some((i) => i.reason === 'remote-ci-failed'), 'remote CI failure recorded in feedback store');
+});
+
 const ag = (name, args) => ({ toolCall: { name, args } });
 const claude = (tool_name, tool_input) => ({ tool_name, tool_input });
 function denied(output, pattern) {

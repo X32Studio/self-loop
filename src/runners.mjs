@@ -397,6 +397,9 @@ async function invokeLiveAdapter(spec, prompt, cwd, timeoutMs) {
 
 export function createAgentRunner(config = {}) {
   const modelPool = config.models ?? detectDefaultModelPool();
+  const proberPool = (!config.models && typeof config.scriptedProber === 'function')
+    ? [...modelPool, { tier: 'strong', vendor: 'scripted-prober', model: 'scripted-prober', adapter: 'scripted' }]
+    : modelPool;
   const agentTimeoutMs = Number.isFinite(config.agentTimeoutMs) && config.agentTimeoutMs > 0 ? config.agentTimeoutMs : DEFAULT_AGENT_TIMEOUT_MS;
 
   function selectBuilderSpec(modelTier, index = 0) {
@@ -470,7 +473,7 @@ export function createAgentRunner(config = {}) {
   }
 
   async function runBlindProber({ claim, primaryVendor, excludedVendors, baseSha, repoDir, contextPack }) {
-    const proberSpec = pickIndependentVendor(excludedVendors ?? primaryVendor, modelPool);
+    const proberSpec = pickIndependentVendor(excludedVendors ?? primaryVendor, proberPool);
     if (!proberSpec) {
       return { vendor: null, model: null, challenges: [], tokensUsed: null, cacheHitTokens: 0, durationMs: 0, skipped: true, reason: 'no-independent-vendor' };
     }

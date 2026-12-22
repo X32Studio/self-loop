@@ -858,11 +858,12 @@ test('C4 · promote streams the red tip, isolates the red set inside the lockfil
   const deferredRun = run(['promote'], { expect: 1 });
   const deferredLines = deferredRun.stdout.trimEnd().split('\n');
   assert.equal(deferredLines[0], 'PROMOTION DEFERRED (UNKNOWN / INFRA)');
-  assert.equal(deferredLines.length, 6, 'one line per standing probe that could not be observed');
+  assert.ok(deferredLines.length >= 2 && deferredLines.length <= 6, 'short-circuits after the first parallel wave of UNKNOWN standing probes');
   for (const line of deferredLines.slice(1)) assert.match(line, /^ {2}TIP FAIL \[\w+\/P-\w+\]: .*dependency drift: package-lock\.json/);
   assert.deepEqual(deferredRun.stderr.trimEnd().split('\n').sort(), deferredLines.slice(1).sort());
   const deferred = cli(['promote'], { expect: 1 });
-  assert.deepEqual([deferred.infraBlocked, deferred.conflicts[0].reason, deferred.tipFailures.length], [true, 'verification-unknown', 5]);
+  assert.deepEqual([deferred.infraBlocked, deferred.conflicts[0].reason], [true, 'verification-unknown']);
+  assert.ok(deferred.tipFailures.length >= 1 && deferred.tipFailures.length <= 5);
   assert.ok(deferred.tipFailures.every((f) => f.verdict === 'UNKNOWN'));
   assert.equal(cli(['status']).frontier.verifiedHead, verifiedHead, 'a deferred promotion moves nothing');
 });
