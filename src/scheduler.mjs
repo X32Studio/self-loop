@@ -588,19 +588,28 @@ export async function runKernelTick({
         }
         for (const chal of proberOut.challenges) {
           const challenge = { ...chal, claimId: claim.id, proberVendor: proberOut.vendor, proberModel: proberOut.model };
-          const priorRecorded = store.listChallenges(claim.id).find((c) => c.id === challenge.id);
-          if (priorRecorded?.disposition === 'BLOCK' || priorRecorded?.disposition === 'CONTESTED') continue;
+          if (!challenge.pillar) {
+            const priorRecorded = store.listChallenges(claim.id).find((c) => c.id === challenge.id);
+            if (priorRecorded?.disposition === 'BLOCK' || priorRecorded?.disposition === 'CONTESTED') continue;
+          }
           let witnessedProbeId = null;
           let adjudicated = false;
           for (const cand of candidates) {
-            const siblingCandidateShas = satisfying.filter((other) => other !== cand).map((other) => other.headCommit);
+            const candChallenge = challenge.pillar
+              ? { ...challenge, id: `${challenge.id}@${cand.headCommit.slice(0, 8)}` }
+              : challenge;
+            if (challenge.pillar) {
+              const priorCand = store.listChallenges(claim.id).find((c) => c.id === candChallenge.id);
+              if (priorCand?.disposition === 'BLOCK' || priorCand?.disposition === 'CONTESTED') continue;
+            }
+            const siblingCandidateShas = (challenge.pillar ? candidates : satisfying).filter((other) => other !== cand).map((other) => other.headCommit);
             const adj = await adjudicateChallengeFn({
               store,
               repoDir,
               candidateSha: cand.headCommit,
               baseSha,
               siblingCandidateShas,
-              challenge,
+              challenge: candChallenge,
               requireGreenWitness: true,
             });
             adjudicated = true;
@@ -624,12 +633,15 @@ export async function runKernelTick({
               store.putClaim({ ...cur, requiredProbeIds: [...cur.requiredProbeIds, witnessedProbeId] });
             }
           }
-          // One record per challenge: BLOCK only if it was witnessed on some candidate, else a NOTE.
+          // One record per executable probe challenge: BLOCK only if it was witnessed on some candidate, else a NOTE.
+          // Pillar challenges are already adjudicated and recorded with their authoritative BLOCK/CONTESTED/NOTE disposition.
           if (adjudicated) {
             try {
               const recorded = store.listChallenges(claim.id).find((c) => c.id === challenge.id);
-              const wanted = witnessedProbeId ? 'BLOCK' : (recorded?.disposition === 'DEDUP' ? 'DEDUP' : 'NOTE');
-              if (recorded && recorded.disposition !== wanted) store.putChallenge(recorded, wanted);
+              if (recorded && !recorded.pillar) {
+                const wanted = witnessedProbeId ? 'BLOCK' : (recorded.disposition === 'DEDUP' ? 'DEDUP' : 'NOTE');
+                if (recorded.disposition !== wanted) store.putChallenge(recorded, wanted);
+              }
             } catch {
               // an unparseable challenge was already recorded as a NOTE by the adjudicator
             }
@@ -639,10 +651,17 @@ export async function runKernelTick({
 
       // Kernel-only observation of all candidates (visible + holdout probes)
       const refreshedClaim = store.getClaim(claim.id);
+      if (refreshedClaim.state === 'CONTESTED') return { claim: refreshedClaim, kind: 'pillar-contested' };
+      const pillarBlockedShas = new Set(
+        store.listChallenges(claim.id)
+          .filter((x) => x.pillar && (x.disposition === 'BLOCK' || x.disposition === 'CONTESTED') && x.candidateSha)
+          .map((x) => x.candidateSha),
+      );
       const evalMap = new Map();
       for (const cand of candidates) {
         const ev = evaluateClaimProbesFn ? await observe(refreshedClaim, cand.headCommit) : { passed: true, receipts: [] };
-        evalMap.set(cand.id, { ...ev });
+        const blocked = pillarBlockedShas.has(cand.headCommit);
+        evalMap.set(cand.id, { ...ev, ...(blocked ? { passed: false, pillarBlocked: true } : {}) });
       }
 
       // T2 arena: when more than one candidate is green, the one whose code the probes pin down best wins.
@@ -679,6 +698,9 @@ export async function runKernelTick({
         for (const probeId of new Set(nowGreen.map((r) => r.probeId))) {
           store.advanceDispatchEpoch({ claimId: claim.id, milestone: `green:${probeId}`, reason: 'progress' });
         }
+      }
+      if (candidates.some((cand) => evalMap.get(cand.id)?.pillarBlocked)) {
+        return { claim: refreshedClaim, kind: 'pillar-blocked' };
       }
       if (evaluations.every(isUnknown)) return { claim: refreshedClaim, kind: 'infra', detail: 'probe outcome UNKNOWN' };
       // Repair against the candidate that came closest.
@@ -874,6 +896,12 @@ export async function runKernelTick({
         } else if (outcome.kind === 'satisfied') {
           store.transitionClaim(claim.id, 'PROVEN');
           summary.proven.push(claim.id);
+        } else if (outcome.kind === 'pillar-contested') {
+          summary.contested.push(claim.id);
+        } else if (outcome.kind === 'pillar-blocked') {
+          const cur = store.getClaim(claim.id);
+          if (cur?.lastFailureSummary) failureWitnessMap.set(claim.id, cur.lastFailureSummary);
+          summary.repairScheduled.push(claim.id);
         } else if (outcome.kind === 'infra') {
           freeRetry(claim, 'infra', summary.infraRetried);
         } else {

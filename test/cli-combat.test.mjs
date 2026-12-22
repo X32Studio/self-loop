@@ -850,8 +850,13 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.equal(cli(['verify', '--claim', 'LIVE-CHECK'], 1).passed, false);
   assert.equal(inStore(s => s.getProbe('P-LIVE-LLM').flaky), false, 'non-pure live probes must not be branded flaky');
 
-  // 2. Full-visibility reviewer pack exposes NORTH_STAR unchecked directives, visible probe commands & observed receipts, while keeping holdout hidden.
-  cli(['intent', 'add', '--id', 'D-LIVE-NO-MOCK', '--word', 'W-no-mock', '--kind', 'invariant', '--text', 'Zero mocks: connect to real model only']);
+  // 2. Full-visibility reviewer pack sorts UNCHECKED directives to the top (never dropped past 16 checked directives), exposes visible probe commands & observed receipts, while keeping holdout hidden.
+  cli(['probe', 'add', '--id', 'P-CHK-OK', '--shareable', '--cmd', 'test -f src/agent.mjs']);
+  for (let i = 1; i <= 18; i++) {
+    const num = String(i).padStart(2, '0');
+    cli(['intent', 'add', '--id', `D-AAA-CHECKED-${num}`, '--word', `W-c-${num}`, '--kind', 'goal', '--probes', 'P-CHK-OK', '--text', `Checked goal ${num}`]);
+  }
+  cli(['intent', 'add', '--id', 'D-ZZZ-LIVE-NO-MOCK', '--word', 'W-no-mock', '--kind', 'invariant', '--text', 'Zero mocks: connect to real model only']);
   cli(['fix', '--id', 'SHAM-CLAIM', '--title', 'Agent dialogue', '--scope', 'src/agent.mjs',
     '--probe', 'node -e "console.log(\\"MOCK_STUB_OK\\")"', '--holdout-probe', 'node -e "process.exit(0)"']);
   const disp1 = cli(['dispatch', '--claim', 'SHAM-CLAIM']);
@@ -861,7 +866,9 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.equal(adm1.admitted, true);
 
   const revPack = cli(['pack', '--claim', 'SHAM-CLAIM', '--role', 'reviewer', '--commit', adm1.newCandidateHead]);
-  assert.ok(revPack.dynamicTask.includes('D-LIVE-NO-MOCK') && revPack.dynamicTask.includes('UNCHECKED (0 probes, 0 fences)'));
+  assert.ok(revPack.dynamicTask.includes('D-ZZZ-LIVE-NO-MOCK') && revPack.dynamicTask.includes('UNCHECKED (0 probes, 0 fences)'));
+  assert.ok(revPack.dynamicTask.indexOf('D-ZZZ-LIVE-NO-MOCK') < revPack.dynamicTask.indexOf('D-AAA-CHECKED-01'), 'UNCHECKED directives appear first');
+  assert.ok(revPack.dynamicTask.includes('more checked directive(s); see NORTH_STAR.md'));
   assert.ok(revPack.dynamicTask.includes('P-SHAM-CLAIM') && revPack.dynamicTask.includes('MOCK_STUB_OK'));
   assert.equal(revPack.dynamicTask.includes('P-SHAM-CLAIM-holdout'), false, 'holdout probe stays hidden');
 
@@ -869,11 +876,14 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.equal(cli(['challenge', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'alpha', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM mock']).reason, 'same-vendor-self-review');
   assert.equal(cli(['challenge', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-NO-SUCH mock']).reason, 'evidence-outside-diff');
 
-  // Strike 1 (anchored to probe:<id>): severe reprimand #1, claim -> REPAIR, promote blocked even WITHOUT --require-review, existing code preserved on Candidate Head!
+  // Strike 1 (anchored to probe:<id>): severe reprimand #1, claim -> REPAIR, promote blocked even WITHOUT --require-review.
+  // A second auditor challenging the SAME unchanged commit stays at strike 1 without prematurely burning Strike 2!
   const strike1 = cli(['challenge', '--id', 'sham-1', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM probe echoes MOCK_STUB_OK without testing agent']);
   assert.equal(strike1.disposition, 'BLOCK');
   assert.equal(strike1.reason, 'sham-verification-reprimand');
   assert.equal(strike1.strike, 1);
+  const strike1Dup = cli(['challenge', '--id', 'sham-1b', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'gamma', '--pillar', 'sham-verification', '--evidence', 'decision:D-ZZZ-LIVE-NO-MOCK also unchecked on same commit']);
+  assert.equal(strike1Dup.strike, 1, 'duplicate challenge on unchanged commit must not consume a rectification strike');
   assert.equal(inStore(s => s.getClaim('SHAM-CLAIM').state), 'REPAIR');
   assert.equal(cli(['promote'], 1).reason, 'unresolved-challenge', 'sham-verification BLOCK cannot be bypassed by omitting --require-review');
 
@@ -883,24 +893,28 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.ok(fs.readFileSync(disp2.packFile, 'utf8').includes('SEVERE INTEGRITY REPRIMAND 1/2'));
   fs.writeFileSync(path.join(disp2.worktree, 'src/agent.mjs'), 'export const reply = (q) => q === "magic" ? "ok" : "enum-reject";\n');
 
-  // Strike 2 (anchored to decision:<id> on unharvested or re-admitted commit): FINAL reprimand 2/2, worktree preserved!
+  // Rectification #1 admitted (distinct commit #2) -> Strike 2: FINAL reprimand 2/2!
   const adm2 = cli(['admit', '--claim', 'SHAM-CLAIM', '--vendor', 'alpha']);
   assert.equal(adm2.admitted, true);
-  const strike2 = cli(['challenge', '--id', 'sham-2', '--claim', 'SHAM-CLAIM', '--commit', adm2.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'decision:D-LIVE-NO-MOCK directive left unchecked and agent hardcoded to magic keyword']);
+  const strike2 = cli(['challenge', '--id', 'sham-2', '--claim', 'SHAM-CLAIM', '--commit', adm2.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'decision:D-ZZZ-LIVE-NO-MOCK directive left unchecked and agent hardcoded to magic keyword']);
   assert.equal(strike2.disposition, 'BLOCK');
   assert.equal(strike2.strike, 2);
   assert.ok(strike2.reprimand.includes('FINAL rectification attempt 2 of 2'));
 
-  // Rectification #2 dispatched -> builder edits worktree -> 3rd catch (2 failed rectifications) halts subagent loop & escalates preserved worktree + dossier to Host Agent!
+  // Rectification #2 dispatched & admitted (distinct commit #3) -> 3rd catch (2 failed rectifications!) halts subagent loop & escalates to Host Agent!
   const disp3 = cli(['dispatch', '--claim', 'SHAM-CLAIM']);
   fs.writeFileSync(path.join(disp3.worktree, 'src/agent.mjs'), 'export const reply = (q) => "still-fake-stub";\n');
-  const hostEsc = cli(['challenge', '--id', 'sham-3', '--claim', 'SHAM-CLAIM', '--commit', adm2.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM still using fake stub after 2 rectifications']);
+  const adm3 = cli(['admit', '--claim', 'SHAM-CLAIM', '--vendor', 'alpha']);
+  assert.equal(adm3.admitted, true);
+  const disp4 = cli(['dispatch', '--claim', 'SHAM-CLAIM']);
+  fs.writeFileSync(path.join(disp4.worktree, 'src/agent.mjs'), 'export const reply = (q) => "host-takeover-wip";\n');
+  const hostEsc = cli(['challenge', '--id', 'sham-3', '--claim', 'SHAM-CLAIM', '--commit', adm3.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM still using fake stub after 2 rectifications']);
   assert.equal(hostEsc.disposition, 'CONTESTED');
   assert.equal(hostEsc.reason, 'sham-verification-host-escalation');
   assert.equal(hostEsc.escalatedToHost, true);
   assert.equal(inStore(s => s.getClaim('SHAM-CLAIM').state), 'CONTESTED');
   cli(['gc']);
-  assert.equal(fs.existsSync(disp3.worktree), true, 'dirty worktree and partial work are preserved across gc for Host Agent takeover');
+  assert.equal(fs.existsSync(disp4.worktree), true, 'dirty worktree and partial work are preserved across gc for Host Agent takeover');
   const blockedHost = cli(['promote'], 1);
   assert.equal(blockedHost.reason, 'contested-claim');
   assert.equal(blockedHost.contested[0].escalatedToHost, true);
@@ -914,7 +928,7 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   const promoted = cli(['promote']);
   assert.ok(promoted.advancedTo, 'retiring an unpromoted claim must evict it and promote healthy siblings instead of deadlocking');
   assert.ok(promoted.evictedIsolatedIds?.length >= 1);
-  assert.ok(promoted.attention.some(a => a.includes('D-LIVE-NO-MOCK') && a.includes('UNCHECKED')));
+  assert.ok(promoted.attention.some(a => a.includes('D-ZZZ-LIVE-NO-MOCK') && a.includes('UNCHECKED')));
   assert.equal(execFileSync('git', ['show', `${promoted.advancedTo}:src/agent.mjs`], { cwd: path.join(root, 'repo'), encoding: 'utf8' }), 'export const reply = () => "base";\n', 'evicted retired claim code is cleanly stripped from Verified Head');
   assert.equal(execFileSync('git', ['show', `${promoted.advancedTo}:src/sibling.mjs`], { cwd: path.join(root, 'repo'), encoding: 'utf8' }), 'export const ok = 2;\n');
 

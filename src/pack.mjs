@@ -638,15 +638,27 @@ export function compileContextPack({
       .slice(0, MAX_PINNED_CONTRACTS);
     const liveDirectives = active
       .filter((d) => d.status === 'live')
-      .sort((a, b) => byCodeUnit(String(a.id), String(b.id)));
-    const directiveLines = liveDirectives.slice(0, 16).map((d) => {
-      const boundProbes = (d.probeIds ?? []).filter((id) => Boolean(store.getProbe(id)));
-      const boundFences = d.denyWrites ?? [];
-      const coverage = boundProbes.length || boundFences.length
-        ? `probes=[${boundProbes.join(',')}] fences=[${boundFences.join(',')}]`
-        : 'UNCHECKED (0 probes, 0 fences)';
+      .map((d) => {
+        const boundProbes = (d.probeIds ?? []).filter((id) => Boolean(store.getProbe(id)));
+        const boundFences = d.denyWrites ?? [];
+        const unchecked = boundProbes.length === 0 && boundFences.length === 0;
+        const hard = d.kind === 'invariant' || d.kind === 'non-goal';
+        return { d, boundProbes, boundFences, unchecked, hard };
+      })
+      .sort((a, b) => Number(b.unchecked) - Number(a.unchecked)
+        || Number(b.hard) - Number(a.hard)
+        || byCodeUnit(String(a.d.id), String(b.d.id)));
+    const uncheckedCount = liveDirectives.filter((x) => x.unchecked).length;
+    const shownDirectives = liveDirectives.slice(0, Math.max(16, uncheckedCount));
+    const directiveLines = shownDirectives.map(({ d, boundProbes, boundFences, unchecked }) => {
+      const coverage = unchecked
+        ? 'UNCHECKED (0 probes, 0 fences)'
+        : `probes=[${boundProbes.join(',')}] fences=[${boundFences.join(',')}]`;
       return clip(`- [${d.id}] (${d.kind} · ${d.tier} · ${coverage}): ${oneLine(d.text)}`, 2 * MAX_LINE_CHARS);
     });
+    if (liveDirectives.length > shownDirectives.length) {
+      directiveLines.push(`- [+${liveDirectives.length - shownDirectives.length} more checked directive(s); see NORTH_STAR.md]`);
+    }
     const commitReceipts = commitSha && typeof store.listReceiptsForCommit === 'function'
       ? store.listReceiptsForCommit(commitSha)
       : [];

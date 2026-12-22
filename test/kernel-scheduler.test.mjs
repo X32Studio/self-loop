@@ -11,6 +11,7 @@ import { runUntilIdle } from '../src/scheduler.mjs';
 import { detectDispatchCollisions, scanModuleGraph } from '../src/graph.mjs';
 import { evaluateEntropyGate } from '../src/debt.mjs';
 import { compileContextPack } from '../src/pack.mjs';
+import * as probeMod from '../src/probe.mjs';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 
 function initTempProductRepo() {
@@ -333,4 +334,42 @@ test("Occam's Razor rewards lean product changes even with extensive test covera
   const { ranking } = selectWinningCandidate(candidates, { lean: green(-14), bulky: green(20), wrapper: green(-50, ['shim']) });
   assert.deepEqual(ranking, candidates);
   assert.equal(selectWinningCandidate(candidates.slice(0, 2), { lean: { passed: true }, bulky: { passed: true } }).winner.id, 'bulky');
+});
+
+test('Mode-2 scheduler preserves pillar sham-verification strikes across rectification ticks and escalates to Host Agent on 3rd strike', async (t) => {
+  const { repoDir, baseSha } = createTempGitRepoFixture(t, { 'src/bot.mjs': 'export const ask = () => "v0";\n' });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-sham-sched-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = openStore(stateDir);
+  t.after(() => store.close());
+  store.setVerifiedHead(baseSha, null);
+  store.setCandidateHead(baseSha, null);
+  store.putProbe({ id: 'P-BOT', surface: 'cli', command: 'grep -q mock src/bot.mjs' });
+  store.putClaim({ id: 'BOT-1', title: 'Live bot', state: 'ARMED', scope: ['src/bot.mjs'], requiredProbeIds: ['P-BOT'], risk: 0.35 });
+  const workPool = createWorktreePool(repoDir, path.join(stateDir, 'wt'));
+  let attempt = 0;
+  const seenPrompts = [];
+  const runner = createAgentRunner({
+    models: [
+      { tier: 'strong', vendor: 'alpha', model: 'a1', adapter: 'scripted' },
+      { tier: 'strong', vendor: 'beta', model: 'b1', adapter: 'scripted' },
+    ],
+    scriptedBuilder: async ({ wtDir, prompt }) => {
+      attempt++;
+      seenPrompts.push(prompt);
+      fs.writeFileSync(path.join(wtDir, 'src/bot.mjs'), `export const ask = () => "mock-${attempt}";\n`);
+      return { vendor: 'alpha', model: 'a1', tokensUsed: 10 };
+    },
+    scriptedProber: async () => ({
+      challenges: [{ id: `sham-tick-${attempt}`, pillar: 'sham-verification', evidence: 'probe:P-BOT sham file-existence probe' }],
+    }),
+  });
+  const { ticks } = await runUntilIdle({ store, repoDir, workPool, runner, hooks: probeMod, maxTicks: 5 });
+  assert.equal(attempt, 3, 'initial attempt + 2 mandatory rectifications, then halted');
+  assert.ok(seenPrompts[1].includes('SEVERE INTEGRITY REPRIMAND 1/2'));
+  assert.ok(seenPrompts[2].includes('SEVERE INTEGRITY REPRIMAND 2/2'));
+  assert.equal(store.getClaim('BOT-1').state, 'CONTESTED');
+  assert.ok(store.getClaim('BOT-1').lastFailureSummary.includes('[HOST-AGENT ESCALATION'));
+  assert.deepEqual(store.listChallenges('BOT-1').map((c) => c.disposition), ['BLOCK', 'BLOCK', 'CONTESTED']);
+  assert.equal(ticks.length, 3);
 });

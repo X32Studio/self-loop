@@ -796,7 +796,10 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     const contested = [...latestContested.values()].map((ch) => {
       const claim = store.getClaim(ch.claimId);
       const summary = claim?.lastFailureSummary ?? '';
-      return { changeId: ch.id, claimId: ch.claimId, state: claim?.state ?? 'UNKNOWN', escalatedToHost: summary.includes('[HOST-AGENT ESCALATION'), summary };
+      const escalatedToHost = store.listChallenges(ch.claimId).some(
+        (x) => x.disposition === 'CONTESTED' && x.pillar === 'sham-verification' && (!x.candidateSha || x.candidateSha === ch.headCommit),
+      );
+      return { changeId: ch.id, claimId: ch.claimId, state: claim?.state ?? 'UNKNOWN', escalatedToHost, summary };
     });
     return refused('contested-claim', { contestedClaimIds: [...contestedClaimIds], changeIds: contestedChanges.map((c) => c.id), contested },
       contested.map((c) => `${c.claimId} (${c.state}${c.summary ? `: ${c.summary}` : ''})`).join('; '));

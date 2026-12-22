@@ -1654,9 +1654,23 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
       const priorSham = store.listChallenges(norm.claimId).filter(
         (c) => c.pillar === 'sham-verification' && (c.disposition === 'BLOCK' || c.disposition === 'CONTESTED'),
       );
-      if (priorSham.length >= 2) {
-        const history = [...priorSham.map((c, idx) => `Strike ${idx + 1}: ${c.evidence}`), `Final failure: ${norm.evidence}`];
-        const summary = `[HOST-AGENT ESCALATION — 2 RECTIFICATIONS FAILED] Agent failed 2 mandatory sham-verification rectifications (${history.join(' | ')}). `
+      const priorByCommit = new Map();
+      for (const c of priorSham) {
+        const key = c.candidateSha ?? c.id;
+        if (!priorByCommit.has(key)) priorByCommit.set(key, c);
+      }
+      const changeOrder = new Map(
+        (typeof store.listChangesForClaim === 'function' ? store.listChangesForClaim(norm.claimId) : [])
+          .map((ch, idx) => [ch.headCommit, idx]),
+      );
+      const candOrder = changeOrder.get(candidateSha);
+      const siblingSet = new Set([candidateSha, ...(siblingCandidateShas ?? [])]);
+      const priorOtherCommits = [...priorByCommit.entries()]
+        .filter(([sha]) => !siblingSet.has(sha) && (candOrder === undefined || !changeOrder.has(sha) || changeOrder.get(sha) < candOrder))
+        .map(([, c]) => c);
+      if (priorOtherCommits.length >= 2) {
+        const history = [...priorOtherCommits.slice(0, 2).map((c, idx) => `Strike ${idx + 1} (${String(c.candidateSha ?? '').slice(0, 10)}): ${c.evidence}`), `Final failure (${candidateSha.slice(0, 10)}): ${norm.evidence}`];
+        const summary = `[HOST-AGENT ESCALATION — 2 RECTIFICATIONS FAILED] Agent failed 2 mandatory sham-verification rectifications across distinct commits (${history.join(' | ')}). `
           + 'Subagent loop halted; existing worktree & partial code preserved for Host Agent takeover, vendor swap, or Owner ruling.';
         store.putChallenge(norm, 'CONTESTED');
         if (claim && !SETTLED_CLAIM_STATES.has(claim.state)) {
@@ -1670,7 +1684,7 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
           escalatedToHost: true, strikes: 2, history, worktreePreserved: true, summary,
         };
       }
-      const strike = priorSham.length + 1;
+      const strike = priorOtherCommits.length + 1;
       const reprimand = `[SEVERE INTEGRITY REPRIMAND ${strike}/2 — MANDATORY RECTIFICATION] `
         + `Impartial cross-vendor auditor (${norm.proberVendor}/${norm.proberModel}) convicted sham/perfunctory verification or intent evasion: ${norm.evidence}. `
         + 'Your existing worktree code is preserved, NOT discarded. You are strictly ordered to rip out every mock/stub, canned passphrase, vacuous probe, or rigid shortcut and prove real end-to-end NORTH_STAR behavior now '
