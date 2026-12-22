@@ -27,7 +27,7 @@ const MAX_PINNED_CONTRACTS = 8; // CONTRACT lines in a task head
 const RANGE_OVERHEAD = 14; // one more range in a file's header, and its separator
 const ROLE_RULES = [
   '# SELF-LOOP CONTEXT',
-  'Clean-checkout Kernel receipts define green; decisions bind. Solve from first principles: modular, single truth, single control plane. Fail closed; `self-loop contest` for stale probes, `self-loop feedback` for kernel bugs.',
+  "Kernel receipts define green. First principles, modularity, single truth, single control plane. Occam's Razor — subtract and unify. Fail closed. Use self-loop contest for stale probes and self-loop feedback for bugs.",
   '',
 ].join('\n');
 const REVIEWER_PROTOCOL = [
@@ -543,7 +543,7 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
  * Writes the probes a builder may run itself into its worktree, so `self-loop selfcheck` works
  * there without the kernel store. Holdout and flaky probes are dropped here as well as by callers.
  */
-export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], stateDir = undefined, repoDir = undefined } = {}) {
+export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], filename = SELFCHECK_MANIFEST_FILENAME, stateDir = undefined, repoDir = undefined } = {}) {
   if (!claim || typeof claim.id !== 'string') throw new TypeError('writeSelfcheckManifest requires a claim');
   const probes = visibleProbes.filter((p) => p && p.holdout !== true && p.flaky !== true);
   const manifest = {
@@ -556,12 +556,13 @@ export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], state
       subtract: Boolean(claim.subtract), retire: [...(claim.retire ?? claim.retires ?? claim.retireTargets ?? [])].map(String),
       bad: claim.bad ?? null, minTokens: Number.isFinite(Number(claim.minTokens)) && Number(claim.minTokens) > 0 ? Math.floor(Number(claim.minTokens)) : 1,
       allowClone: Boolean(claim.allowClone),
+      ...(claim.consolidate ? { consolidate: true, mutate: claim.mutate } : {}),
     },
     visibleProbes: probes,
     stateDir,
     ...(repoDir ? { repoDir } : {}),
   };
-  const file = path.join(wtDir, SELFCHECK_MANIFEST_FILENAME);
+  const file = path.resolve(wtDir, filename);
   fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
   return file;
 }
@@ -591,7 +592,7 @@ export function compileContextPack({
   const contracts = allContracts
     .filter((c) => unscoped || claimScope.includes(c.id) || scopesIntersect(c.owns, claimScope))
     .sort((a, b) => byCodeUnit(a.id, b.id));
-  const policy = renderStablePrefix(decisions, contracts, Math.floor(budgetChars * POLICY_SHARE), page);
+  const policy = renderStablePrefix(decisions, contracts, Math.min(2400, Math.floor(budgetChars * POLICY_SHARE)), page);
   const stablePrefix = policy.text.slice(0, budgetChars);
   const prefixHash = sha256(stablePrefix);
 
@@ -684,7 +685,7 @@ export function compileContextPack({
   const head = [
     `# TASK ${claim.id}`,
     `Role: ${roleName} (for the agent this pack is handed to; the lead that registered the claim does not carry it out)`,
-    ...(roleName === 'builder' ? ['Builder worktree rule: follow this pack over Lead-only sections in repo AGENTS.md/CLAUDE.md.'] : []),
+    ...(roleName === 'builder' ? ['Builder worktree rule: follow this pack over Lead-only sections in repo AGENTS.md.'] : []),
     `Claim: ${clip(oneLine(claim.title ?? claim.id), MAX_LINE_CHARS)}`,
     `State: ${claim.state ?? 'OPEN'} · repair budget remaining: ${claim.repairBudgetRemaining ?? 1}`,
     `Scope: ${clip(claimScope.join(', '), MAX_LINE_CHARS) || '(unscoped)'}`,

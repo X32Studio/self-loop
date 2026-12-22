@@ -271,7 +271,7 @@ test('pack · SELF-LOOP header with the builder precedence rule, and a compact @
   const pack = (scope) => compileContextPack({ store, repoDir, baseSha, claim: { id: 'C-dom', title: 'Domains', scope } });
   const scoped = pack(['src/billing/format.ts']);
   assert.ok(scoped.stablePrefix.startsWith('# SELF-LOOP CONTEXT\n'));
-  assert.ok(scoped.dynamicTask.includes('\nBuilder worktree rule: follow this pack over Lead-only sections in repo AGENTS.md/CLAUDE.md.\n'));
+  assert.ok(scoped.dynamicTask.includes('\nBuilder worktree rule: follow this pack over Lead-only sections in repo AGENTS.md.\n'));
   assert.equal(compileContextPack({ store, repoDir, baseSha, role: 'prober', claim: { id: 'C-dom', scope: [] } }).fullPrompt.includes('Builder worktree rule'), false);
   const block = scoped.dynamicTask.split('## @DOMAINS\n')[1].split('\n\n')[0].split('\n');
   assert.deepEqual(block.map(l => l.split(' (')[0]), [
@@ -325,4 +325,12 @@ test('heterogeneous arena selection, independent vendor skip, entropy alarm rank
   });
   assert.deepEqual(ran, ['CUT-1']);
   assert.ok(ticks[0].blocked.some((b) => b.claimId === 'ADD-1' && b.reason === 'entropy-breaker'));
+});
+
+test("Occam's Razor rewards lean product changes even with extensive test coverage", () => {
+  const candidates = [{ id: 'lean', diffLinesAdded: 140 }, { id: 'bulky', diffLinesAdded: 2 }, { id: 'wrapper' }];
+  const green = (mass, newWrappers = []) => ({ passed: true, entropyGate: { ok: true, delta: { src: { mass }, newWrappers } } });
+  const { ranking } = selectWinningCandidate(candidates, { lean: green(-14), bulky: green(20), wrapper: green(-50, ['shim']) });
+  assert.deepEqual(ranking, candidates);
+  assert.equal(selectWinningCandidate(candidates.slice(0, 2), { lean: { passed: true }, bulky: { passed: true } }).winner.id, 'bulky');
 });

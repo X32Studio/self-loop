@@ -1,17 +1,18 @@
 #!/usr/bin/env node
+import hosts from '../bin/hosts.json' with { type: 'json' };
 import fs from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import os from 'node:os';
 import path from 'node:path';
 import { exec, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { DEFAULT_STATE_DIR_NAME, ISOLATED_CLAIM_STATES, PROBE_TIERS, SETTLED_CLAIM_STATES, scopeCovers, cleanGitEnv, isIndependentVendor, isLinuxOwnerDead, isTestFilePath, managedWorktreesDir, readLinuxProcessInfo, resolveReviewBase, sha256 } from './schema.mjs';
-import { measureMutationStrength, verifyConsolidationDominance } from './strength.mjs';
+import { collectCommitChangedLines, collectCommitChangedPaths, DEFAULT_STATE_DIR_NAME, PROBE_TIERS, SETTLED_CLAIM_STATES, scopeCovers, cleanGitEnv, isIndependentVendor, isLinuxOwnerDead, isTestFilePath, managedWorktreesDir, readLinuxProcessInfo, resolveReviewBase, sha256 } from './schema.mjs';
+import { measureMutationStrength } from './strength.mjs';
 import { createTwinReplayer, detectTwinDrift, recordTwinInteraction } from './twin.mjs';
 import { listFeedbackEvents, openStore, recordFeedbackEvent, updateFeedbackEvent } from './store.mjs';
-import { createWorktreePool, createAgentRunner, detectDefaultModelPool, inspectCommitDiff } from './runners.mjs';
-import { runUntilIdle } from './scheduler.mjs';
-import { compileAuditPack, evaluateEntropyBreaker, evaluateEntropyDue, registerAuditFindings } from './audit.mjs';
+import { snapshotWorktree, gitRaw as git, gitSha, updateGitRef, createWorktreePool, createAgentRunner, detectDefaultModelPool } from './runners.mjs';
+import { admitClaims, UNFINISHED, describeContractDrift, dispatchClaims, reapTickets, leadEdits, entropyDueFor, runUntilIdle } from './scheduler.mjs';
+import { compileAuditPack, evaluateEntropyBreaker, registerAuditFindings } from './audit.mjs';
 import { discoverTestFixtures, evaluateEntropyGate, harvestShortcuts, measureCleanliness, measureDelta, planConsolidation, scanContextHygiene, scanEntropyDebt, scanStructuralCleanliness, scanTree } from './debt.mjs';
 import * as probeMod from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
@@ -24,6 +25,8 @@ export { ENVELOPE_RULES, isAuthenticOwnerInput, sha256Hex, ownerFrame, normalize
   renderNorthStar, syncNorthStarFile, reconcileInterpretations, resolveIntentQuestion, classifyWitnesses, recordOwnerPromptHook,
   verifyOwnerLedgerSeal, detectTrustTier, draftStoreCharter, sealStoreCharter, gatePathY } from './intent.mjs';
 import * as graphMod from './graph.mjs';
+const hostHooks = hosts.hooks;
+const harnesses = Object.keys(hostHooks);
 const hooks = {
   ...probeMod,
   ...clusterMod,
@@ -31,7 +34,6 @@ const hooks = {
   ...packMod,
   ...intentMod,
   ...graphMod,
-  admitToCandidateTrain: admitTracked,
 };
 function parseArgs(argv) {
   const positional = [];
@@ -68,6 +70,7 @@ const CLEANUP_FLAGS = {
   'test-budget <n>': 'Most test lines the change may add', 'retire-tests': 'The change retires tests: it may add none',
 };
 const CLAIM_FLAGS = {
+  'allow-cross-domain': 'Permit one claim to span multiple domains or workspace packages',
   'charter <C>': 'Sealed charter covering this claim',
   'id <id>': 'Claim id', 'title "<t>"': 'One-line statement of the behavior', 'scope <f,..>': 'Files/dirs the work is expected in (context cone; not a fence)',
   'write-scope <f,..>': 'Strict allow-list: a change writing outside it is refused at admit',
@@ -113,9 +116,9 @@ export const CLI_COMMANDS = [
       'no-signatures': 'Hash export names only, even for .rs files',
       'unfrozen': 'Pin the surface for OCC without refusing a change to it' } },
   { cmd: 'wave', usage: 'self-loop wave --file <plan.json>', summary: 'Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile',
-    flags: { ...CLEANUP_FLAGS, 'charter <C>': 'Sealed charter covering the wave', 'allow-overlap': 'Allow overlapping write cones in the same parallel wave level', 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
-  { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
-    flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly',
+    flags: { ...CLEANUP_FLAGS, 'allow-cross-domain': CLAIM_FLAGS['allow-cross-domain'], 'charter <C>': 'Sealed charter covering the wave', 'allow-overlap': 'Allow overlapping write cones in the same parallel wave level', 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
+  { cmd: 'dispatch', usage: 'self-loop dispatch (--claim <id> | --claims <ids> | --ready) [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
+    flags: { 'claims <id,..>': 'Dispatch these claims together after preflight', 'ready': 'Dispatch a maximal ready wave', 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly',
       'budget-decision <id>': 'Live owner directive authorizing additive dispatch while the entropy hard breaker is active',
       'max-concurrency <n>': 'Max concurrent active builder worktrees (default: config maxConcurrency, else 4)', 'allow-overlap': 'Override active write-cone collision check' } },
   { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober|reviewer] [--commit <sha>] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack with its @SEAMS map or context-blind reviewer diff pack (hides holdouts)',
@@ -142,8 +145,8 @@ export const CLI_COMMANDS = [
       'gh-repo <owner/repo>': 'Target GitHub repository for --publish-gh', 'status <s>': 'list filter: open | promoted | resolved | all', 'id <fb-id>': 'Feedback entry id', 'dir <path>': 'Override feedback inbox directory',
       'claim-id <id>': 'promote-claim: explicit claim id', 'probes <P,..>': 'promote-claim: required probe ids', 'decisions <D,..>': 'promote-claim: decision ids',
       'scope <f,..>': 'promote-claim: file scope', 'note "<t>"': 'resolve: optional resolution note' } },
-  { cmd: 'admit', usage: 'self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]', summary: 'Atomic candidate admission via merge-first OCC + collateral sweep',
-    flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Builder commit (default: the HEAD of the worktree `dispatch` created)', 'base <sha>': 'Commit the builder started from', 'tokens <n>': 'Measured tokens',
+  { cmd: 'admit', usage: 'self-loop admit (--claim <id> | --claims <ids> | --ready) [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]', summary: 'Atomic candidate admission via merge-first OCC + collateral sweep',
+    flags: { 'claims <id,..>': 'Harvest and certify a batch together', 'ready': 'Harvest all builders with edits or commits', 'claim <id>': 'Claim', 'commit <sha>': 'Builder commit (default: the HEAD of the worktree `dispatch` created)', 'base <sha>': 'Commit the builder started from', 'tokens <n>': 'Measured tokens',
       'solo': 'The lead wrote this change itself in the orchestrator checkout (recorded as vendor=lead)', 'allow-green-base': 'Admit although every probe was already green on the base (behavior-preserving change)',
       'change-id <id>': 'Change id', 'strategy <s>': 'direct | repair | arena_*', 'reads <f,..>': 'OCC read set', 'vendor <v>': 'Builder vendor', 'model <m>': 'Builder model', 'cache-tokens <n>': 'Cache-hit tokens', 'sweep': 'Sweep every open claim, not only the cluster', 'jobs <n>': 'Parallel probes',
       'require-commit-shape': 'With --commit: refuse unless it is one commit with a structured message (config admit.requireCommitShape)' } },
@@ -154,8 +157,8 @@ export const CLI_COMMANDS = [
   { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--wait-ci] [--ci-timeout-ms <n>] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)',
     flags: { 'remote <name|url>': 'Git remote name or URL (default: origin)', 'dry-run': 'Verify frontier & remote fast-forward eligibility without pushing',
       'wait-ci': 'Wait for remote GitHub Actions CI on Verified Head and fail closed on red or timeout', 'ci-timeout-ms <n>': 'Max wait for --wait-ci in ms (default: 600000)' } },
-  { cmd: 'hook', usage: 'self-loop hook pre-tool|user-prompt [--harness auto|antigravity|claude]', summary: 'Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches',
-    flags: { 'harness <h>': 'auto (default) | antigravity | claude' } },
+  { cmd: 'hook', usage: 'self-loop hook pre-tool|user-prompt [--harness auto|' + harnesses.join('|') + ']', summary: 'Record Owner prompts or guard trust files, pending scope, push, hook settings and active dispatches',
+    flags: { 'harness <h>': 'auto (default) | ' + harnesses.join(' | ') } },
   { cmd: 'run', usage: 'self-loop run [--max-ticks <n>] [--concurrency <k>] [--target <br>]', summary: 'Autonomous incremental execution loop', flags: { 'max-ticks <n>': 'Tick budget', 'concurrency <k>': 'Parallel builders', 'target <br>': 'Branch to fast-forward' } },
   { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--context] [--json]', summary: 'Architecture layer DAG, domain boundaries, iterative SCC cycle ratchet, doc sync & context hygiene gate',
     flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs',
@@ -196,7 +199,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v4.0';
+const BANNER = 'Self-Loop v5.0';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -256,15 +259,6 @@ function ensureGitExclude(repoDir) {
     const cur = fs.existsSync(excludeFile) ? fs.readFileSync(excludeFile, 'utf8') : '';
     if (!cur.split('\n').some((l) => ['.warp', '.warp/'].includes(l.trim()))) fs.appendFileSync(excludeFile, (cur.endsWith('\n') || !cur ? '' : '\n') + '.warp/\n', 'utf8');
   } catch { /* not a git directory */ }
-}
-function gitSha(repoDir, ref = 'HEAD') {
-  return execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`], { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8' }).trim();
-}
-function updateGitRef(repoDir, refName, sha) {
-  if (sha) try { git(repoDir, ['update-ref', refName, sha]); } catch { /* a repository without refs */ }
-}
-function git(repoDir, args, extraEnv = {}) {
-  return execFileSync('git', args, { cwd: repoDir, env: cleanGitEnv(extraEnv), encoding: 'utf8', stdio: 'pipe', maxBuffer: 64 * 1024 * 1024 });
 }
 function branchTip(repoDir, branch) {
   const ref = 'refs/heads/' + branch;
@@ -373,7 +367,14 @@ function pendingRetirementFiles(store, repoDir) {
   return owed.size ? trackedFiles(repoDir, tipRef(store.getFrontier())).filter((f) => owed.has(f)).sort() : [];
 }
 let retirementCarried = false; // a wave whose own claims execute the owed retirement registers as one unit
-function registrationRefusal(claims, pendingFiles) {
+function registrationRefusal(claims, pendingFiles, repoDir) {
+  for (const c of claims) {
+    if (c.allowCrossDomain || c['allow-cross-domain'] || c.subtract || c.consolidate || c.retire?.length ||
+        (c.allowContractUpdate && listFlag(c.contracts).length)) continue;
+    const domains = graphMod.claimDomains(repoDir, c);
+    if (domains.length > 1) return refusal('cross-domain-monolith',
+      'Split ' + c.id + ' by ownership (' + domains.join(', ') + ') or pass --allow-cross-domain.', { domains, claimId: c.id });
+  }
   for (const { id, title } of claims) {
     const t = typeof title === 'string' ? title.trim() : '';
     if (t && (t.toLowerCase() === String(id ?? '').trim().toLowerCase() || /^(?:v\d+[-_.:]|wave\s*\d+|track\s*\d+|s\d+[-_]t\d+)\b/i.test(t))) {
@@ -441,32 +442,6 @@ function claimContracts(store, flags) {
   const unknown = ids.filter((id) => !store.getContract(id));
   if (unknown.length) throw new Error(`Unknown contract(s): ${unknown.join(', ')}. Freeze first: self-loop contract freeze --id <C> --owns <f,..>`);
   return ids;
-}
-function describeContractDrift({ contractId, owns = [], removedExports = [], addedExports = [], changedSignatures = [] }) {
-  const changes = [];
-  if (removedExports.length) changes.push(`removed ${removedExports.join(', ')}`);
-  if (addedExports.length) changes.push(`added ${addedExports.join(', ')}`);
-  if (changedSignatures.length) changes.push(`changed signature ${changedSignatures.map((s) => s.symbol).join(', ')}`);
-  return `Contract drift on ${contractId} (${owns.join(', ')}): ${changes.join(', ') || 'exported files changed'}`;
-}
-const flatSurface = (surface) => Object.entries(surface ?? {}).flatMap(([file, names]) => names.map((name) => `${file}:${name}`)).sort();
-function contractDrift(repoDir, contract, commitSha) {
-  const withSigs = Boolean(contract.surfaceSignatures);
-  const actual = graphMod.extractCommitContractSurface(repoDir, commitSha, contract.owns, { includeSignatures: withSigs });
-  const pinnedSurf = contract.surfaceExports
-    ? { exports: contract.surfaceExports, ...(withSigs ? { signatures: contract.surfaceSignatures } : {}) }
-    : (contract.pinnedSha ? graphMod.extractCommitContractSurface(repoDir, contract.pinnedSha, contract.owns, { includeSignatures: withSigs }) : null);
-  const pinned = pinnedSurf?.exports ?? null;
-  const before = flatSurface(pinned);
-  const expectedHash = pinned ? sha256(withSigs ? { exports: pinned, signatures: pinnedSurf.signatures ?? {} } : pinned) : null;
-  const changedSignatures = withSigs && pinnedSurf ? graphMod.diffSurfaceSignatures(pinnedSurf.signatures, actual.signatures) : [];
-  return {
-    contractId: contract.id, owns: contract.owns, frozen: contract.frozen !== false, pinnedSha: contract.pinnedSha, pinned: Boolean(pinned),
-    expectedHash, actualHash: actual.hash, drifted: Boolean(pinned) && expectedHash !== actual.hash,
-    removedExports: before.filter((name) => !actual.flatExports.includes(name)),
-    addedExports: pinned ? actual.flatExports.filter((name) => !before.includes(name)) : [],
-    ...(changedSignatures.length ? { changedSignatures } : {}),
-  };
 }
 function fourQuantities(store, repoDir) {
   const o = store.oracleMetrics();
@@ -598,81 +573,6 @@ function renderFourQuantities({ verificationThroughput: v, intentBitrate: i, con
     ...(w.blockedIds.length ? [`   BLOCKED: ${w.blockedIds.join(', ')}`] : []),
   ].join('\n');
 }
-async function admitTracked(options) {
-  const { store, change } = options;
-  const adm = await trainMod.admitToCandidateTrain(options);
-  if (!adm.admitted) return adm;
-  if (adm.zeroRetest) store.recordZeroRetest?.();
-  if (store.getClaim(change.claimId)?.allowContractUpdate) {
-    for (const c of store.listContracts()) {
-      const exports = flatSurface(c.surfaceExports);
-      if (c.pinnedSha === adm.newCandidateHead && exports.join() !== c.exports.join()) store.putContract({ ...c, exports });
-    }
-  }
-  return adm;
-}
-const UNFINISHED = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN'];
-const ticketStem = (claimId) => {
-  const raw = String(claimId);
-  return /^[A-Za-z0-9.-]+$/.test(raw) ? raw : `${raw.replace(/[^\w.-]/g, '_')}-${sha256(raw).slice(0, 8)}`;
-};
-const ticketFile = (stateDir, claimId) => path.join(stateDir, 'dispatch', `${ticketStem(claimId)}.json`);
-function removeTicketFiles(stateDir, claimId, ticket = null) {
-  const stem = ticketStem(claimId);
-  const dir = path.join(stateDir, 'dispatch');
-  if (ticket?.packFile) fs.rmSync(ticket.packFile, { force: true });
-  if (fs.existsSync(dir)) {
-    for (const name of fs.readdirSync(dir)) {
-      if (name === `${stem}.json` || name.startsWith(`${stem}.`)) fs.rmSync(path.join(dir, name), { force: true });
-    }
-  }
-}
-function readTicket(stateDir, claimId) {
-  try { return JSON.parse(fs.readFileSync(ticketFile(stateDir, claimId), 'utf8')); } catch { return null; }
-}
-function worktreeDirtyEntries(wtDir) {
-  try {
-    const entries = git(wtDir, ['status', '--porcelain']).split('\n').filter(Boolean).filter((line) => {
-      const entry = line.slice(3).trim();
-      return !(line.startsWith('?? ') && entry === manifestName);
-    });
-    return { ok: true, entries };
-  } catch {
-    return { ok: false, entries: null };
-  }
-}
-function isDispatchedWorktreeDirty(wtDir) {
-  const { ok, entries } = worktreeDirtyEntries(wtDir);
-  return !ok || entries.length > 0;
-}
-function reapTickets(store, repoDir, stateDir, { forcePrune = false } = {}) {
-  const dir = path.join(stateDir, 'dispatch');
-  for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json')) : []) {
-    let ticket = null;
-    try { ticket = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')); } catch { /* unreadable: remove */ }
-    const ids = ticket?.wave ?? [ticket?.claimId];
-    const claims = ids.map((id) => store.getClaim(id)).filter(Boolean);
-    if (claims.some((c) => !SETTLED_CLAIM_STATES.has(c.state))) continue;
-    const allHarvested = claims.length > 0 && claims.every((c) => c.state === 'LANDED' || c.state === 'MOOT');
-    if (ticket?.wtDir && !forcePrune && !allHarvested && fs.existsSync(ticket.wtDir) && isDispatchedWorktreeDirty(ticket.wtDir)) continue;
-    if (ticket?.wtDir) createWorktreePool(repoDir, managedWorktreesDir(stateDir)).release(ticket);
-    if (ticket?.claimId) removeTicketFiles(stateDir, ticket.claimId, ticket);
-    fs.rmSync(path.join(dir, name), { force: true });
-  }
-}
-function coordinated(store, repoDir, stateDir) {
-  reapTickets(store, repoDir, stateDir);
-  const dir = path.join(stateDir, 'dispatch');
-  return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => name.endsWith('.json'));
-}
-function leadEdits(store, repoDir) {
-  if (store.listClaims({ states: UNFINISHED }).length < 2) return [];
-  try {
-    return git(repoDir, ['status', '--porcelain', '--untracked-files=no']).split('\n').filter(Boolean).map((row) => row.slice(3));
-  } catch {
-    return [];
-  }
-}
 async function watch(flags) {
   const command = (flags['--'] ?? []).join(' ');
   const maxGap = msFlag(flags, 'max-gap-ms');
@@ -726,30 +626,6 @@ async function watch(flags) {
   console.log(flags.json ? JSON.stringify(out, null, 2)
     : `WATCH ${ok ? 'OK' : 'FAILED'}: ${events} event(s), longest silence ${out.longestSilenceMs}ms (bound ${maxGap}ms) over ${out.observedMs}ms${ended.kind === 'exit' && !exitOk ? ` [exit=${ended.code ?? ended.signal}]` : ''}`);
   return ok ? 0 : 1;
-}
-function writeManifest(file, claim, probes, stateDir, repoDir = undefined) {
-  const visibleProbes = probes.filter(p => !p.holdout && !p.flaky);
-  if (!claim.consolidate && path.basename(file) === manifestName) {
-    packMod.writeSelfcheckManifest(path.dirname(file), { claim, visibleProbes, stateDir, repoDir });
-    return;
-  }
-  const { id, subtract, consolidate, retire, bad, minTokens, mutate, allowClone } = claim;
-  const visibleClaim = { id, subtract, consolidate, retire, bad, minTokens, mutate, allowClone, requiredProbeIds: visibleProbes.map(p => p.id) };
-  fs.writeFileSync(file, JSON.stringify({ v: 1, kind: 'warp-selfcheck', claimId: id, claim: visibleClaim, visibleProbes, stateDir, ...(repoDir ? { repoDir } : {}) }, null, 2) + '\n');
-}
-function snapshotWorktree(repoDir, tmp, excluded) {
-  const indexEnv = { GIT_INDEX_FILE: path.join(tmp, 'index') };
-  const spawnEnv = cleanGitEnv(indexEnv);
-  const parent = gitSha(repoDir);
-  git(repoDir, ['read-tree', parent], indexEnv);
-  const excludes = [...new Set(excluded.map(file => path.relative(repoDir, file)))]
-    .filter(rel => rel && !rel.startsWith('..' + path.sep) && rel !== '..')
-    .filter(rel => spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: repoDir, env: spawnEnv }).status !== 0)
-    .map(rel => ':(exclude,literal)' + rel);
-  git(repoDir, ['add', '-A', '--', '.', ...excludes], indexEnv);
-  const tree = git(repoDir, ['write-tree'], indexEnv).trim();
-  return git(repoDir, ['-c', 'user.name=Warp Kernel', '-c', 'user.email=warp@local',
-    'commit-tree', tree, '-p', parent, '-m', 'Self-check snapshot'], indexEnv).trim();
 }
 const entropyLine = d => 'ENTROPY: ' + d.nonTest + ' non-test tokens | ' + d.test.mass + ' test | ' + d.total + ' total';
 const alarmLines = alarms => alarms.map(a => '  ATTENTION: ' + a.detail);
@@ -817,46 +693,21 @@ async function selfcheck(repoDir, stateDir, flags) {
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 }
-function extractChangedLinesMap(repoDir, baseSha, commitSha) {
-  if (!baseSha || !commitSha || baseSha === commitSha) return null;
-  try {
-    const diffOut = git(repoDir, ['diff', '-U0', '--no-renames', `${baseSha}..${commitSha}`]);
-    const byFile = new Map();
-    let curFile = null;
-    for (const line of diffOut.split('\n')) {
-      if (line.startsWith('+++ b/')) {
-        curFile = line.slice(6).trim();
-      } else if (curFile && line.startsWith('@@ ')) {
-        const m = /\+(\d+)(?:,(\d+))?/.exec(line);
-        if (!m) continue;
-        const start = Number(m[1]);
-        const count = m[2] === undefined ? 1 : Number(m[2]);
-        if (count <= 0) continue;
-        if (!byFile.has(curFile)) byFile.set(curFile, new Set());
-        const set = byFile.get(curFile);
-        for (let ln = start; ln < start + count; ln++) set.add(ln);
-      }
-    }
-    return byFile.size > 0 ? byFile : null;
-  } catch {
-    return null;
-  }
-}
 async function strength(store, repoDir, claim, flags) {
   const commitSha = gitSha(repoDir, flags.commit ?? 'HEAD');
   const baseSha = flags.base ? gitSha(repoDir, flags.base) : store.getFrontier().verifiedHead;
   const maxMutants = Number(flags['max-mutants'] ?? 12);
   if (!Number.isInteger(maxMutants) || maxMutants < 1) throw new Error('Invalid --max-mutants');
   const probes = claim.requiredProbeIds.map(id => store.getProbe(id));
-  const changedLinesByFile = extractChangedLinesMap(repoDir, baseSha, commitSha);
+
   const { root, treeDir } = await probeMod.materializeCommit(repoDir, commitSha);
   try {
     const scope = claim.scope.some(s => s === '*' || s === '.') ? [] : claim.scope;
     const targetFiles = git(treeDir, ['ls-files', '-z', '--', ...scope]).split('\0')
       .filter(file => /\.[cm]?[jt]sx?$/.test(file) && fs.lstatSync(path.join(treeDir, file)).isFile());
-    const changedLines = changedLinesByFile
-      ? Object.fromEntries([...changedLinesByFile.entries()].map(([f, set]) => [f, [...set]]))
-      : undefined;
+    const lines = baseSha && baseSha !== commitSha ? collectCommitChangedPaths(repoDir, baseSha, commitSha)
+      .map(file => [file, collectCommitChangedLines(repoDir, baseSha, commitSha, file)]).filter(([, ns]) => ns.length) : [];
+    const changedLines = lines.length ? Object.fromEntries(lines) : undefined;
     const measureOpts = {
       workDir: treeDir, targetFiles, probes, maxMutants,
       ...(changedLines ? { changedLines } : {}),
@@ -877,42 +728,6 @@ async function strength(store, repoDir, claim, flags) {
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }
-}
-function trunkSince(store, repoDir, base, tip) {
-  if (!tip || tip === base) return [];
-  if (typeof store.listAdmissions === 'function') {
-    const since = new Set(git(repoDir, ['rev-list', base + '..' + tip]).trim().split('\n'));
-    const changes = store.listAdmissions().filter(row => since.has(row.integratedSha))
-      .map(row => store.getChange(row.changeId));
-    if (changes.length && changes.every(Boolean)) return changes;
-  }
-  const writes = git(repoDir, ['diff', '--no-renames', '--name-only', '-z', base + '...' + tip]).split('\0').filter(Boolean);
-  return writes.length ? [{ writes }] : [];
-}
-async function admitChange(store, repoDir, change, verifyRebasedFn, onAdmitTx, entropyGateFn) {
-  const tip = store.getFrontier().candidateHead;
-  return admitTracked({
-    store, repoDir, change, verifyRebasedFn, entropyGateFn,
-    trunkChanges: trunkSince(store, repoDir, change.baseCommit, tip),
-    alwaysVerifyMerge: true, recordJournal: true,
-    onAdmitTx,
-  });
-}
-function isUnknownEvaluation(ev) {
-  return Boolean(ev && (ev.verdict === 'UNKNOWN' || ev.outcome === 'UNKNOWN'));
-}
-function rejectClaim(store, claim, reason, evaluation) {
-  if (reason === 'write-conflict' || reason === 'REBASE') {
-    return store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'rebase' });
-  }
-  if (isUnknownEvaluation(evaluation)) {
-    return store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'infra' });
-  }
-  const failed = evaluation?.receipts?.find(r => !r.passed && !store.getProbe(r.probeId)?.holdout);
-  return store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', {
-    lastWitnessPath: failed?.witnessPath,
-    lastFailureSummary: failed?.stderrPreview || failed?.stdoutPreview || (evaluation?.overfitDetected ? 'Holdout failed' : null),
-  });
 }
 function recordPromotionRent(store, tipEval, promotedEval) {
   const receiptsOf = (ev) => new Map(Object.values(ev?.receiptsByClaim ?? {}).flat().map((r) => [r.probeId, r]));
@@ -943,17 +758,6 @@ function recordPromotionEntropy(store, repoDir, { baseSha, headSha }, decisionId
     decisionId,
   });
   return delta;
-}
-function entropyDueFor(store, repoDir, stock) {
-  const history = store.getWaveEntropyHistory();
-  const latest = history.at(-1);
-  if (!stock && latest?.netTestTokens > 0 && latest.headSha === store.getFrontier().verifiedHead) {
-    stock = { test: 0, src: 0 };
-    for (const { cls, rec } of scanTree(repoDir, { commitSha: latest.headSha, stateDir: store.rootDir }).values()) {
-      if (cls === 'test' || cls === 'src') stock[cls] += rec.mass;
-    }
-  }
-  return evaluateEntropyDue({ store, history, testToSrcRatio: stock?.src ? stock.test / stock.src : 0 });
 }
 async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(repoDir, DEFAULT_STATE_DIR_NAME)) {
   const { candidateHead, verifiedHead } = store.getFrontier();
@@ -1233,7 +1037,7 @@ function loadConfig(stateDir) {
   }
   return {};
 }
-const hookLock = 'host supervisor hook configuration (~/.gemini/config/hooks.json, ~/.claude/settings.json) is human-only; agents may never modify or disarm their own hooks.';
+const hookLock = 'host supervisor hook configuration (~/' + Object.values(hostHooks).join(', ~/') + ') is human-only; agents may never modify or disarm their own hooks.';
 const pushLock = "direct 'git push' is blocked. Certify changes with 'self-loop promote' and publish via 'self-loop push'.";
 function canonicalPath(file) {
   let parent = file;
@@ -1249,7 +1053,7 @@ function toolPath(cwd, file, home = os.homedir()) {
 function hostHook(file) {
   const parent = canonicalPath(path.dirname(file));
   const target = path.join(parent, path.basename(file));
-  return ['.gemini/config/hooks.json', '.claude/settings.json'].some(name => {
+  return Object.values(hostHooks).some(name => {
     const hook = path.join(os.homedir(), name);
     const real = path.join(canonicalPath(path.dirname(hook)), path.basename(hook));
     return target.startsWith(real) || canonicalPath(file) === canonicalPath(hook);
@@ -1414,13 +1218,13 @@ function preToolHook(sub, harness) {
     } catch { /* Prompt capture must never interrupt the owner. */ }
     return 0;
   }
-  if (sub !== 'pre-tool' || !['auto', 'antigravity', 'claude'].includes(harness)) {
+  if (sub !== 'pre-tool' || !['auto', ...harnesses].includes(harness)) {
     console.error(renderCommandHelp('hook'));
     return 2;
   }
   const raw = fs.readFileSync(0, 'utf8').trim();
   if (!raw) return 0;
-  let ag = harness === 'antigravity', reason;
+  let ag = harness === hosts.nestedCalls, reason;
   try {
     const input = JSON.parse(raw);
     const call = input.toolCall;
@@ -2047,7 +1851,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       } : {}),
       ...(allowAmend && existing?.repairBudgetRemaining < 1 ? { repairBudgetRemaining: existing.repairBudgetRemaining } : {}),
     };
-    const refused = registrationRefusal([{ ...claim, title: claimInput.rawTitle }], pendingRetirementFiles(storeRef, repo));
+    const refused = registrationRefusal([{ ...claim, title: claimInput.rawTitle, allowCrossDomain: claimFlags['allow-cross-domain'] }], pendingRetirementFiles(storeRef, repo), repo);
     if (refused) throw refused;
     const probeId = claimFlags['probe-id'] ?? 'P-' + id;
     const requiredProbeIds = [...(claimInput.requiredProbeIds ?? (isFix ? [probeId] : listFlag(claimFlags.probes)))];
@@ -2112,7 +1916,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const snap = store.statusSnapshot();
       const out = { ok: true, repoDir, stateDir, models: written.models, frontier: snap.frontier,
         ...(suggestedSetup ? { suggestedSetup } : {}), ...(flags['auto-setup'] ? { setupApplied } : {}) };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v4.0 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v5.0 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
         ...(setupApplied ? [`  probe.setup: ${suggestedSetup.id} = ${suggestedSetup.command} (builds ${suggestedSetup.outputs.join(', ')} per commit)`]
           : flags['auto-setup'] ? [`  probe.setup unchanged: ${suggestedSetup ? `a declared setup already builds ${suggestedSetup.outputs.join(', ')}` : 'no pnpm-lock.yaml, yarn.lock or package-lock.json here'}`] : [])].join('\n'));
       return 0;
@@ -2193,7 +1997,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         const only = flags.id && flags.id !== true ? store.getContract(String(flags.id)) : null;
         if (flags.id && !only) throw new Error(`Unknown contract: ${flags.id}`);
         const commitSha = at();
-        const contracts = (only ? [only] : store.listContracts()).map((c) => contractDrift(repoDir, c, commitSha));
+        const contracts = (only ? [only] : store.listContracts()).map((c) => trainMod.contractDrift(repoDir, c, commitSha));
         const drifted = contracts.filter((c) => c.frozen && c.drifted);
         const out = { ok: drifted.length === 0, commitSha, checked: contracts.length, driftedIds: drifted.map((c) => c.contractId), contracts };
         console.log(flags.json ? JSON.stringify(out, null, 2) : out.ok
@@ -2313,7 +2117,9 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         store, repoDir, claim, role, tokenBudget: flags.budget ? Number(flags.budget) : defaultBudget, baseSha,
         options: role === 'reviewer' ? packOptions : { ...packOptions, seamLines: seamLinesFor(repoDir, claim, commitSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha, stateDir }) },
       });
-      if (flags.manifest && role !== 'reviewer') writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes, stateDir);
+      if (flags.manifest && role !== 'reviewer') packMod.writeSelfcheckManifest(repoDir, {
+        claim, visibleProbes: pack.visibleProbes, stateDir, filename: flags.manifest === true ? manifestName : flags.manifest,
+      });
       console.log(flags.json ? JSON.stringify(pack, null, 2) : `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
       return 0;
     }
@@ -2329,6 +2135,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const rawClaims = plan.claims ?? plan.steps ?? [];
       const claims = rawClaims.map((c) => {
         const copy = { ...c };
+        if (plan.allowCrossDomain || flags['allow-cross-domain']) copy.allowCrossDomain = true;
         if (String(c.title ?? '').trim() === String(c.id)) delete copy.title; // the default title, as if omitted
         for (const [key, value] of Object.entries(defaults)) {
           if (!Object.keys(c).some(k => kebab(k) === key)) copy[key] = value;
@@ -2350,7 +2157,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const wavePending = pendingRetirementFiles(store, repoDir);
       const norm = new Map(claims.map((c) => [c.id, { ...c, ...cleanupFields(repoDir, parseArgs(argv(c)).flags), scope: listFlag(c.scope),
         writeScope: listFlag(c.writeScope ?? c['write-scope']), allowContractUpdate: Boolean(c.allowContractUpdate ?? c['allow-contract-update']) }]));
-      const waveRefused = registrationRefusal([...norm.values()], wavePending);
+      const waveRefused = registrationRefusal([...norm.values()], wavePending, repoDir);
       if (waveRefused) throw waveRefused;
       const waveHead = () => { const f = store.getFrontier(); return f.candidateHead ?? f.verifiedHead ?? gitSha(repoDir, 'HEAD'); };
       let coneGraph = null;
@@ -2395,78 +2202,36 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         ...out.serialBottlenecks.map((b) => `  WIDEN: ${b.claimId} holds back ${b.dependentsCount} claim(s); freeze its surface under "contracts" to build them in parallel`)].join('\n'));
       return 0;
     }
-    if (cmd === 'dispatch') {
-      const claim = store.getClaim(flags.claim);
-      if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
-      requireIntent([claim]);
-      const role = flags.role ?? 'builder';
-      if (!['builder', 'prober'].includes(role)) throw new Error(`Invalid --role: ${role} (expected builder or prober)`);
-      reapTickets(store, repoDir, stateDir);
-      const refuse = (reason, hint, detail) => {
-        console.log(flags.json ? JSON.stringify({ dispatched: false, reason, ...detail, hint }, null, 2) : `DISPATCH REFUSED (${reason}): ${hint}`);
-        return 1;
-      };
-      const pending = (claim.after ?? []).filter((id) => !['PROVEN', 'LANDED', 'MOOT'].includes(store.getClaim(id)?.state));
-      if (pending.length) return refuse('prerequisite-pending', `${claim.id} builds on ${pending.join(', ')}, which ${pending.length > 1 ? 'are' : 'is'} not admitted yet. Dispatch ${pending.join(', ')} first.`, { pending });
-      const prior = readTicket(stateDir, claim.id);
-      if (prior && !flags.reset && prior.wtDir && fs.existsSync(prior.wtDir)) {
-        const wtDirty = isDispatchedWorktreeDirty(prior.wtDir);
-        if (wtDirty || gitSha(prior.wtDir, 'HEAD') !== prior.baseSha) {
-          return refuse('already-dispatched', `${claim.id} already has active unharvested edits in ${prior.wtDir}. Run 'self-loop admit --claim ${claim.id}' to harvest them, or pass '--reset' to discard and re-dispatch.`, { worktree: prior.wtDir });
-        }
+    if (cmd === 'dispatch' || cmd === 'admit') {
+      const claimIds = [...new Set(listFlag(flags.claims ?? flags.claim))];
+      const batch = flags.claims !== undefined || flags.ready === true || claimIds.length > 1;
+      if ([flags.claim, flags.claims, flags.ready].filter(v => v !== undefined).length !== 1 ||
+          (!flags.ready && !claimIds.length) || (!batch && claimIds.length !== 1) ||
+          (batch && (flags.commit || flags.base || flags['change-id']))) {
+        throw refusal('invalid-selection', 'Select --claim <id>, --claims <ids> or --ready. Explicit commits and change IDs require --claim.');
       }
-      const front = store.getFrontier(), baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
-      if (role === 'builder') {
-        const entropyDue = entropyDueFor(store, repoDir);
-        const breaker = evaluateEntropyBreaker({
-          store, entropyDue, budgetDecisionId: flags['budget-decision'], exempt: clusterMod.isCleanupClaim(claim),
-        });
-        if (breaker.blocked) {
-          return refuse('entropy-breaker', breaker.detail,
-            { growthSinceAnchor: entropyDue.growthSinceAnchor, hardLimit: entropyDue.hardLimit, triggers: entropyDue.triggers, authReason: breaker.reason });
-        }
+      const request = { store, repoDir, stateDir, flags, cfg, claimIds, batch, requireIntent };
+      if (cmd === 'dispatch') {
+        const maxInFlight = positiveInteger(flags['max-concurrency'] ?? cfg.maxConcurrency ?? 4, 'max-concurrency');
+        const out = dispatchClaims({ ...request, maxInFlight });
+        console.log(flags.json ? JSON.stringify(out, null, 2) : out.dispatched === false
+          ? 'DISPATCH REFUSED (' + out.reason + '): ' + out.hint
+          : batch ? out.handoff || 'No ready workers' : [`DISPATCHED ${out.claimId}`, `  worktree: ${out.worktree}`, `  pack    : ${out.packFile}`, out.handoff,
+            ...out.attention.map(line => '  ATTENTION: ' + line)].join('\n'));
+        return out.dispatched === false ? 1 : 0;
       }
-      if (role === 'builder') {
-        const dispatchDir = path.join(stateDir, 'dispatch');
-        const active = (fs.existsSync(dispatchDir) ? fs.readdirSync(dispatchDir).sort() : []).filter((n) => n.endsWith('.json') && n !== 'wave.json')
-          .map((n) => { try { return JSON.parse(fs.readFileSync(path.join(dispatchDir, n), 'utf8')); } catch { return null; } })
-          .filter((tk) => tk?.claimId && tk.claimId !== claim.id && !tk.harvested && (tk.role ?? 'builder') === 'builder' && tk.wtDir && fs.existsSync(path.resolve(repoDir, tk.wtDir)));
-        const activeClaimIds = active.map((tk) => tk.claimId);
-        const maxInFlight = flags['max-concurrency'] !== undefined ? positiveInteger(flags['max-concurrency'], 'max-concurrency') : Number(cfg.maxConcurrency ?? 4);
-        if (active.length >= maxInFlight) {
-          return refuse('concurrency-cap', `${active.length} builder(s) already in flight (${activeClaimIds.join(', ')}), cap ${maxInFlight}. Admit one first or raise --max-concurrency.`, { activeClaimIds, maxInFlight });
-        }
-        const activeClaims = activeClaimIds.map((id) => store.getClaim(id)).filter(Boolean);
-        const mine = flags['allow-overlap'] || !activeClaims.length ? [] : graphMod.detectDispatchCollisions([...activeClaims, claim], {
-          graph: graphMod.scanCommitGraph(repoDir, baseSha), ignoreDefaultWildcard: true,
-        }).collisions.filter((c) => c.claimA === claim.id || c.claimB === claim.id);
-        if (mine.length) {
-          return refuse('write-collision', `${claim.id} shares a write cone with builder(s) in flight: ${mine.map((c) => `${c.claimA === claim.id ? c.claimB : c.claimA} on ${c.sharedPaths.join(', ')}`).join('; ')}. `
-            + `Admit them first, or pass --allow-overlap.`, { collisions: mine });
-        }
-      }
-      const workPool = createWorktreePool(repoDir, managedWorktreesDir(stateDir));
-      if (prior) { workPool.release(prior); removeTicketFiles(stateDir, claim.id, prior); }
-      const green = role === 'builder' && !clusterMod.isCleanupClaim(claim) && (await probeMod.evaluateClaimProbes({ store, repoDir, commitSha: baseSha, claim, includeHoldout: false })).verdict === 'PASS';
-      const wt = workPool.acquire(claim.id, baseSha);
-      const pack = packMod.compileContextPack({
-        store, repoDir, claim, role, baseSha, tokenBudget: flags.budget ? Number(flags.budget) : 3000,
-        options: { seamLines: seamLinesFor(repoDir, claim, baseSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha: baseSha, stateDir }) },
-      });
-      const packFile = ticketFile(stateDir, claim.id).replace(/\.json$/, `.${role}.md`);
-      fs.mkdirSync(path.dirname(packFile), { recursive: true });
-      fs.writeFileSync(packFile, `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
-      writeManifest(path.join(wt.wtDir, manifestName), claim, pack.visibleProbes, stateDir, repoDir);
-      fs.writeFileSync(ticketFile(stateDir, claim.id), JSON.stringify({ claimId: claim.id, role, wtDir: wt.wtDir, baseSha, packFile }));
-      const out = {
-        claimId: claim.id, role, worktree: wt.wtDir, baseSha, packFile,
-        handoff: `Spawn ONE ${role} subagent with cwd=${wt.wtDir} and this whole prompt: "Read ${packFile} and do exactly what it says, inside this directory only." `
-          + `When it returns, run: self-loop admit --claim ${claim.id}   (do not open, edit or commit product files yourself)`,
-        attention: green ? [`every visible probe of ${claim.id} already passes on ${baseSha.slice(0, 10)}: the builder has no red target (self-loop matrix would mark it MOOT)`] : [],
-      };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`DISPATCHED ${claim.id}`, `  worktree: ${out.worktree}`, `  pack    : ${packFile} (${pack.totalEstimatedTokens} tokens)`, `  ${out.handoff}`,
-        ...out.attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
-      return 0;
+      const out = await admitClaims(request);
+      const lines = out.entropy ? [entropyLine(out.entropy), ...alarmLines(out.alarms)] : [];
+      const ok = batch ? out.ok : out.admitted;
+      if (flags.json) console.log(JSON.stringify(out, null, 2));
+      else if (batch) console.log(['ADMITTED ' + out.admittedClaimIds.join(', '), ...out.rejected.map(r => r.claimId + ' ' + r.reason),
+        ...out.deferredRebaseClaimIds.map(id => id + ' needs rebase'), out.reason, ...out.attention].filter(Boolean).join('\n'));
+      else if (!ok) console.error(['ADMIT REFUSED (' + out.reason + '): ' + (out.hint ?? out.state), ...lines].join('\n'));
+      else console.log(['ADMITTED ' + flags.claim + ' -> Candidate ' + out.newCandidateHead.slice(0, 10) +
+        ' (zeroRetest=' + out.zeroRetest + ', collateralSaved=' + out.collateralSaved.length + ')',
+        ...lines, ...out.clusterRefuted.map(id => '  NOT FIXED BY THIS CHANGE (left the cluster, dispatch it): ' + id),
+        ...out.attention.map(line => '  ATTENTION: ' + line)].join('\n'));
+      return ok ? 0 : 1;
     }
     if (cmd === 'verify') {
       const claim = store.getClaim(flags.claim);
@@ -2544,255 +2309,6 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       }, flags);
       const item = updateFeedbackEvent({ stateDir, cfg, dir, id, patch: { status: 'promoted', linkedClaimId: claim.id } });
       console.log(flags.json ? JSON.stringify({ ok: true, claim, item }, null, 2) : `PROMOTED ${item.id} -> CLAIM ${claim.id}`);
-      return 0;
-    }
-    if (cmd === 'admit') {
-      let claim = store.getClaim(flags.claim);
-      if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
-      requireIntent([claim]);
-      if (ISOLATED_CLAIM_STATES.has(claim.state)) {
-        const msg = `Cannot admit change for ${claim.id} in terminal state ${claim.state}`;
-        if (flags.json) console.log(JSON.stringify({ admitted: false, reason: 'terminal-claim-state', state: claim.state }, null, 2));
-        else console.error(msg);
-        return 1;
-      }
-      const front = store.getFrontier();
-      let gate;
-      const entropyFields = () => gate ? { entropy: gate.delta, alarms: gate.alarms } : {};
-      const entropyLines = () => gate ? [entropyLine(gate.delta), ...alarmLines(gate.alarms)] : [];
-      const refuse = (reason, detail, code = 1) => {
-        if (flags.json) console.log(JSON.stringify({ admitted: false, reason, ...detail, ...entropyFields() }, null, 2));
-        else console.error(['ADMIT REFUSED (' + reason + '): ' + detail.hint, ...entropyLines()].join('\n'));
-        return code;
-      };
-      const ticket = readTicket(stateDir, claim.id);
-      const workPool = ticket ? createWorktreePool(repoDir, managedWorktreesDir(stateDir)) : null;
-      if (!flags.commit && !ticket) return refuse('no-commit', { hint: 'pass --commit <sha>, or hand the claim to a builder first: self-loop dispatch --claim ' + claim.id });
-      if (ticket && ticket.role && ticket.role !== 'builder') {
-        return refuse('non-builder-ticket', { role: ticket.role, hint: `${claim.id} was dispatched with --role ${ticket.role}; only builder worktrees can be admitted as product changes.` });
-      }
-      if (ticket && flags.commit && !flags.solo) {
-        return refuse('active-dispatch-ticket', {
-          worktree: ticket.wtDir,
-          hint: `${claim.id} has an active dispatched builder worktree (${ticket.wtDir}). Omit --commit to admit that worktree, or pass --solo to override without destroying the builder worktree.`,
-        });
-      }
-      const headSha = flags.commit ? gitSha(repoDir, flags.commit)
-        : workPool.extractDiff({ wtDir: ticket.wtDir, baseSha: ticket.baseSha, claim }, { claim }).headCommit;
-      const baseSha = flags.base ? gitSha(repoDir, flags.base) : (!flags.commit && ticket ? ticket.baseSha : gitSha(repoDir, `${headSha}^1`));
-      if (!flags.commit && ticket && headSha === baseSha) {
-        return refuse('empty-dispatch-diff', { worktree: ticket.wtDir, hint: `dispatched builder made zero file changes in ${ticket.wtDir}` });
-      }
-      const shape = flags.commit && (flags['require-commit-shape'] || cfg.admit?.requireCommitShape) ? trainMod.validateCommitShape(repoDir, baseSha, headSha) : null;
-      if (shape && !shape.ok) return refuse('commit-shape', { commitCount: shape.commitCount, hint: `${headSha.slice(0, 10)}: ${shape.reason}` });
-      const onLeadHead = headSha !== baseSha
-        && spawnSync('git', ['merge-base', '--is-ancestor', headSha, 'HEAD'], { cwd: repoDir, env: cleanGitEnv() }).status === 0;
-      if (onLeadHead && !flags.solo && coordinated(store, repoDir, stateDir)) {
-        return refuse('lead-solo-commit', {
-          commit: headSha,
-          hint: `${headSha.slice(0, 10)} was committed in the orchestrator checkout while work is handed out to builders. `
-            + `Hand the claim to a builder (self-loop dispatch --claim ${claim.id}), or own it explicitly with --solo.`,
-        });
-      }
-      const diff = inspectCommitDiff(repoDir, baseSha, headSha);
-      if (flags.solo) requireIntent([{ ...claim, writeScope: [...claim.writeScope, ...diff.writes] }]);
-      if (!front.verifiedHead) store.setVerifiedHead(baseSha, null);
-      if (!front.candidateHead) store.setCandidateHead(baseSha, null);
-      if (claim.state === 'OPEN') claim = store.transitionClaim(claim.id, 'ARMED');
-      if (claim.state === 'ARMED') claim = store.transitionClaim(claim.id, 'RACING');
-      if (ticket && !flags.commit) fs.writeFileSync(ticketFile(stateDir, claim.id), JSON.stringify({ ...ticket, harvested: true }));
-      const verify = commitSha => probeMod.evaluateClaimProbes({
-        store, repoDir, commitSha, claim, requireComplete: true, jobs: flags.jobs,
-        allowOracleUpdate: Boolean(claim.allowOracleUpdate),
-      });
-      const fenced = intentMod.checkWriteFences(store, claim, diff.writes);
-      if (fenced.length) {
-        const summary = fenced.map(intentMod.describeFenceViolation).join('\n');
-        const updated = store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', { lastFailureSummary: summary, lastWitnessPath: null });
-        return refuse('fence-violation', { violations: fenced, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining, hint: summary });
-      }
-      const refuseDrift = ({ violations = [], mergeOnly = false }) => {
-        const summary = violations.map(describeContractDrift).join('\n') || 'Contract drift on the candidate head';
-        const patch = { lastFailureSummary: summary, lastWitnessPath: null };
-        const updated = mergeOnly ? store.transitionClaim(claim.id, 'ARMED', patch, { spendBudget: false, cause: 'rebase' })
-          : store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', patch);
-        return refuse('contract-drift', { violations, mergeOnly, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining,
-          hint: `${summary}\n${mergeOnly ? `Rebuild on the current candidate head: self-loop dispatch --claim ${claim.id} --reset`
-            : 'Keep the frozen exports, or register the provider claim with --allow-contract-update.'}` });
-      };
-      if ((front.candidateHead ?? baseSha) === baseSha) {
-        const { violations } = trainMod.checkContractSurfaces({ store, repoDir, claim, parentSha: baseSha, integratedSha: headSha, writes: diff.writes });
-        if (violations.length) return refuseDrift({ violations });
-      }
-      const refuseConsolidation = (dom) => {
-        const missed = (dom.witnessResults ?? []).filter((w) => w.status === 'missed').map((w) => w.id);
-        const summary = dom.modifiedSourceFiles?.length ? `Consolidation claim ${claim.id} is test-only, but the change edits ${dom.modifiedSourceFiles.join(', ')}`
-          : dom.lostKills?.length ? `Consolidation lost ${dom.lostKills.length} of ${dom.beforeKills.length} mutant kill(s) the standing probes had: ${dom.lostKills.slice(0, 5).join(', ')}`
-          : `Consolidated probes no longer catch ${missed.join(', ') || 'what the standing probes caught'}`;
-        const updated = store.transitionClaim(claim.id, claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE', { lastFailureSummary: summary, lastWitnessPath: null });
-        return refuse(dom.reason ?? 'consolidation-dominance-failed', {
-          modifiedSourceFiles: dom.modifiedSourceFiles ?? [], lostKills: dom.lostKills ?? [], missedWitnesses: missed,
-          state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining,
-          hint: `${summary}\nKeep the product files as they are and keep an assertion for every behavior the removed tests checked, or register the work without --consolidate.`,
-        });
-      };
-      if (claim.consolidate) {
-        const modifiedSourceFiles = nonTestWrites(diff.writes);
-        if (modifiedSourceFiles.length) return refuseConsolidation({ reason: 'source-modified-in-test-consolidation', modifiedSourceFiles });
-      }
-      const refuseEntropy = ({ reason, detail, violations = [] }) => {
-        const hint = detail || violations.map(v => v.detail).join('\n') || reason;
-        const free = reason === 'pending-retirement' || reason === 'subtraction-vacuous';
-        const state = free ? 'ARMED' : claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE';
-        const updated = store.transitionClaim(claim.id, state, { lastFailureSummary: hint, lastWitnessPath: null },
-          { spendBudget: !free, cause: reason });
-        return refuse(reason, { violations, hint, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining });
-      };
-      const observeGate = (repo, options) => (gate = evaluateEntropyGate(repo, options));
-      observeGate(repoDir, { baseSha, headSha, claim, stateDir });
-      if (!gate.ok) return refuseEntropy(gate);
-      const ev = await verify(headSha);
-      if (!ev.passed) {
-        const updated = rejectClaim(store, claim, 'probe-red', ev);
-        const out = { ...entropyFields(), admitted: false, outcome: ev.verdict ?? ev.outcome, state: updated.state, overfitDetected: ev.overfitDetected, repairBudgetRemaining: updated.repairBudgetRemaining };
-        console.log(flags.json ? JSON.stringify(out, null, 2) : `ADMIT REFUSED (${updated.state}): probes failed on ${headSha.slice(0, 10)}`);
-        return 1;
-      }
-      for (const probe of claim.requiredProbeIds.map((id) => store.getProbe(id)).filter((p) => p?.ratchet)) {
-        const at = (commitSha, ratchetBound) => probeMod.evaluateProbe({ store, repoDir, commitSha, probe, ratchetBound, allowOracleUpdate: Boolean(claim.allowOracleUpdate) }).then((r) => r.receipt);
-        const parent = await at(front.candidateHead ?? baseSha, null);
-        if (!Number.isFinite(parent.ratchetValue)) continue;
-        const cand = await at(headSha, parent.ratchetValue);
-        if (!cand.passed) return refuseEntropy({ reason: 'ratchet-regressed', detail: `${probe.id}: ${cand.ratchetValue ?? 'no value'} regressed past the parent's ${parent.ratchetValue} (${probe.ratchet.direction})` });
-      }
-      let greenBase = false;
-      if (!gate.subtraction.active && !flags['allow-green-base'] && headSha !== baseSha) {
-        const before = await verify(baseSha);
-        const keys = (res) => res.receipts.map((r) => r.evidenceKey).sort().join();
-        greenBase = before.verdict === 'PASS';
-        if (greenBase && keys(before) === keys(ev)) {
-          store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'vacuous' });
-          return refuse('vacuous-claim', {
-            base: baseSha,
-            hint: `no probe of ${claim.id} reads anything this change touches: its receipts are the receipts of the base ${baseSha.slice(0, 10)}. `
-              + 'Widen the probe reads, register a probe that observes the change, or pass --allow-green-base.',
-          });
-        }
-      }
-      let consolidation = null;
-      if (claim.consolidate) {
-        const live = (probe) => probe && !probe.flaky && (probe.tier ?? 'active') === 'active';
-        const standingIds = new Set([
-          ...store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] }).filter((c) => c.id !== claim.id).flatMap((c) => c.requiredProbeIds),
-          ...store.listDecisions({ statuses: ['live'] }).flatMap((d) => d.probeIds ?? []),
-        ]);
-        const beforeProbes = [...standingIds].map((id) => store.getProbe(id)).filter(live);
-        const afterProbes = [...beforeProbes, ...claim.requiredProbeIds.filter((id) => !standingIds.has(id)).map((id) => store.getProbe(id)).filter((probe) => probe && !probe.flaky)];
-        const dom = await verifyConsolidationDominance({ repoDir, baseSha, commitSha: headSha, beforeProbes, afterProbes, targetFiles: claim.mutate?.length ? claim.mutate : null, allowSourceEdits: false });
-        if (!dom.ok) return refuseConsolidation(dom);
-        consolidation = { dominated: true, totalMutants: dom.totalMutants, beforeKills: dom.beforeKills.length, afterKills: dom.afterKills.length, gainedKills: dom.gainedKills.length, zeroRentProbeIds: dom.zeroRentProbeIds };
-      }
-      let brokenSeam = null;
-      const seamChecked = [];
-      const verifySeams = async (commitSha) => {
-        for (const row of store.listAdmissions({ unpromotedOnly: true })) {
-          const sibling = store.getChange(row.changeId) ?? { claimId: row.claimId, baseCommit: row.baseSha, headCommit: row.integratedSha };
-          const other = store.getClaim(sibling.claimId);
-          if (sibling.claimId === claim.id || !other || !['MOOT', 'LANDED', 'PROVEN'].includes(other.state)) continue;
-          let seams = null; // stays null when the commits cannot be compared: a seam is then not ruled out
-          try {
-            const commonBase = sibling.baseCommit === baseSha ? baseSha : git(repoDir, ['merge-base', baseSha, sibling.baseCommit]).trim();
-            ({ seams } = graphMod.detectCrossChangeSeams(repoDir, commonBase, headSha, sibling.headCommit));
-          } catch { /* observe the sibling */ }
-          if (seams && !seams.length) continue;
-          seamChecked.push(other.id);
-          const observed = await probeMod.evaluateClaimProbes({ store, repoDir, commitSha, claim: other, requireComplete: true, jobs: flags.jobs });
-          if (!observed.passed) {
-            brokenSeam = { claimId: other.id, seams: seams ?? [], outcome: observed.verdict };
-            return false;
-          }
-        }
-        return true;
-      };
-      const refuseSeam = () => {
-        const { claimId, seams, outcome } = brokenSeam;
-        const summary = `Seam regression: ${claimId} is ${outcome === 'FAIL' ? 'red' : 'unknown'} on the tree this change integrates into (${seams.slice(0, 3).map((seam) => `${seam.providerFile}:${seam.symbol} used by ${seam.consumerFile}`).join('; ') || 'the two changes could not be compared'})`;
-        const updated = store.transitionClaim(claim.id, 'ARMED', { lastFailureSummary: summary, lastWitnessPath: null }, { spendBudget: false, cause: 'rebase' });
-        return refuse('seam-regression', { brokenSibling: claimId, seams, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining,
-          hint: `${summary}\nKeep the export compatible with its consumer, or rebuild on the current candidate head: self-loop dispatch --claim ${claim.id} --reset` });
-      };
-      if ((store.getFrontier().candidateHead ?? baseSha) === baseSha && !(await verifySeams(headSha))) return refuseSeam();
-      const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
-      const change = store.putChange({
-        ...diff, // both commits, the diff hash, its line and export counts and the write set
-        id: flags['change-id'] ?? `chg-${claim.id}-${Date.now()}`,
-        claimId: claim.id,
-        strategy: flags.strategy ?? 'direct',
-        reads: flags.reads ? String(flags.reads).split(',') : (claim.scope.length ? claim.scope : diff.writes),
-        vendor: flags.vendor ?? (flags.solo || onLeadHead ? 'lead' : 'subagent'),
-        model: flags.model ?? 'default',
-        tokensUsed: measuredTokens,
-      });
-      store.recordTokenUsage({ claimId: claim.id, role: 'builder', vendor: change.vendor, model: change.model,
-        tokens: measuredTokens, cacheHitTokens: flags['cache-tokens'] ? Number(flags['cache-tokens']) : 0 });
-      let rebased;
-      const adm = await admitChange(store, repoDir, change, async ({ commitSha }) => {
-        rebased = await verify(commitSha);
-        return rebased.passed && (commitSha === headSha || await verifySeams(commitSha));
-      }, () => {
-        store.transitionClaim(claim.id, 'PROVEN');
-      }, observeGate);
-      if (!adm.admitted) {
-        if (!gate.ok || ['pending-retirement', 'subtraction-vacuous', 'missed-witness', 'witness-drift'].includes(adm.reason)) return refuseEntropy(adm);
-        if (adm.reason === 'contract-drift') return refuseDrift(adm);
-        if (brokenSeam) return refuseSeam();
-        const updated = rejectClaim(store, claim, adm.reason, rebased);
-        console.log(flags.json ? JSON.stringify({ ...adm, ...entropyFields(), state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining }, null, 2) : `ADMIT CONFLICT (${adm.reason}) -> ${updated.state}`);
-        return 1;
-      }
-      if (store.getClaim(claim.id)?.state !== 'PROVEN') {
-        store.transitionClaim(claim.id, 'PROVEN');
-      }
-      updateGitRef(repoDir, 'refs/warp/candidate', adm.newCandidateHead);
-      const sweep = !flags.sweep && !claim.rootCauseCluster
-        ? { canceledCount: 0, satisfiedClaimIds: [] }
-        : await clusterMod.sweepCollateralFixes({
-          store, repoDir, sameClusterOnly: !flags.sweep, jobs: flags.jobs,
-          candidateSha: adm.newCandidateHead,
-          primaryClaimId: claim.id,
-          changeId: change.id,
-          evaluateProbeFn: probeMod.evaluateProbe,
-        });
-      const refutedIds = Array.isArray(sweep.refutedClaimIds)
-        ? sweep.refutedClaimIds
-        : (claim.rootCauseCluster
-          ? store.listClaims({ cluster: claim.rootCauseCluster }).filter((c) => c.id !== claim.id && ['OPEN', 'ARMED'].includes(c.state)).map((c) => c.id)
-          : []);
-      const clusterRefuted = refutedIds.map((id) => store.getClaim(id)).filter(Boolean);
-      for (const sibling of clusterRefuted) store.putClaim({ ...sibling, rootCauseCluster: null });
-      if (ticket && !flags.commit) {
-        workPool.release(ticket);
-        removeTicketFiles(stateDir, claim.id, ticket);
-      }
-      const attention = [];
-      const probes = claim.requiredProbeIds.map((id) => store.getProbe(id)).filter(Boolean);
-      if (claim.risk >= 0.5 && !probes.some((p) => p.holdout) && !store.listChallenges(claim.id).some((c) => c.disposition === 'BLOCK')) {
-        attention.push('no independent probe: every probe of this risk>=0.5 claim was visible to its builder (add --holdout-probe or run a prober + self-loop challenge)');
-      }
-      for (const d of claim.goalDecisionIds.map((id) => store.getDecision(id)).filter(Boolean)) {
-        if (['invariant', 'non-goal'].includes(d.kind) && !d.probeIds.length && !(d.denyWrites ?? []).length) attention.push(`decision ${d.id} (${d.kind}) is prose only: no probe and no fence checks it`);
-      }
-      if (flags['allow-green-base']) attention.push('--allow-green-base: no probe distinguishes this change from its base');
-      if (greenBase) attention.push('every probe already passed on the base: nothing was red before this change');
-      if (flags.solo) attention.push('solo: written by the lead in the orchestrator checkout');
-      else if (onLeadHead && store.listClaims({ states: UNFINISHED }).length >= 2) attention.push('written in the orchestrator checkout with other claims in flight (ledger: vendor=lead); hand work out with self-loop dispatch');
-      const dirty = leadEdits(store, repoDir);
-      if (dirty.length) attention.push(`orchestrator checkout has ${dirty.length} uncommitted tracked edit(s): ${dirty.slice(0, 5).join(', ')}`);
-      if (consolidation && consolidation.totalMutants === 0) attention.push('consolidation: no mutant could be made for the selected product files, so dominance over the standing probes is unmeasured');
-      const out = { ...entropyFields(), admitted: true, changeId: change.id, newCandidateHead: adm.newCandidateHead, zeroRetest: adm.zeroRetest, collateralSaved: sweep.satisfiedClaimIds,
-        clusterRefuted: clusterRefuted.map((c) => c.id), ...(consolidation ? { consolidation } : {}), ...(seamChecked.length ? { seamChecked } : {}), attention };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`ADMITTED ${claim.id} -> Candidate ${adm.newCandidateHead.slice(0, 10)} (zeroRetest=${adm.zeroRetest}, collateralSaved=${sweep.canceledCount})`,
-        ...entropyLines(), ...out.clusterRefuted.map((id) => `  NOT FIXED BY THIS CHANGE (left the cluster, dispatch it): ${id}`), ...attention.map((line) => `  ATTENTION: ${line}`)].join('\n'));
       return 0;
     }
     if (cmd === 'promote') return await promote(store, repoDir, flags, cfg, stateDir);

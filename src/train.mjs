@@ -116,6 +116,29 @@ function integrate(repoDir, base, changes) {
   return tip;
 }
 
+const flatSurface = (surface) => Object.entries(surface ?? {}).flatMap(([file, names]) => names.map((name) => `${file}:${name}`)).sort();
+export function contractDrift(repoDir, contract, commitSha, readSurface = extractCommitContractSurface, matched, parent, compare = true) {
+  const withSigs = Boolean(contract.surfaceSignatures);
+  const actual = readSurface(repoDir, commitSha, contract.owns, { includeSignatures: withSigs });
+  const ref = contract.pinnedSha ?? parent;
+  const pinnedSurf = !compare ? null : contract.surfaceExports
+    ? { exports: contract.surfaceExports, ...(withSigs ? { signatures: contract.surfaceSignatures } : {}) }
+    : (ref ? readSurface(repoDir, ref, contract.owns, { includeSignatures: withSigs }) : null);
+  const pinned = pinnedSurf?.exports ?? null;
+  const before = flatSurface(pinned);
+  const expectedHash = pinned ? sha256(withSigs ? { exports: pinned, signatures: pinnedSurf.signatures ?? {} } : pinned) : null;
+  const drifted = Boolean(pinned) && expectedHash !== actual.hash;
+  matched?.set(contract.id, { contract, after: actual, changed: drifted });
+  const changedSignatures = withSigs && pinnedSurf ? diffSurfaceSignatures(pinnedSurf.signatures, actual.signatures) : [];
+  return {
+    contractId: contract.id, owns: contract.owns,
+    ...(!parent ? { frozen: contract.frozen !== false, pinnedSha: contract.pinnedSha, pinned: Boolean(pinned) } : {}),
+    expectedHash, actualHash: actual.hash, drifted,
+    removedExports: before.filter((name) => !actual.flatExports.includes(name)),
+    addedExports: pinned ? actual.flatExports.filter((name) => !before.includes(name)) : [],
+    ...(changedSignatures.length ? { changedSignatures } : {}),
+  };
+}
 // Admission can reuse scans of immutable Git objects and retain the matching surfaces
 // for OCC and pin updates. Contract policy itself is always read live.
 export function checkContractSurfaces({ store, repoDir, claim, parentSha, integratedSha, writes },
@@ -127,31 +150,10 @@ export function checkContractSurfaces({ store, repoDir, claim, parentSha, integr
   for (const c of contracts) {
     const written = scopesIntersect(c.owns, writes);
     if (!written && !claim?.contracts?.includes(c.id)) continue;
-    const withSigs = Boolean(c.surfaceSignatures);
-    const after = readSurface(repoDir, integratedSha, c.owns, withSigs ? { includeSignatures: true } : undefined);
-    hashes.set(c.id, after.hash);
-    const pinnedSurf = written && (c.frozen !== false || claim?.allowContractUpdate)
-      ? (c.surfaceExports
-        ? { exports: c.surfaceExports, ...(withSigs ? { signatures: c.surfaceSignatures } : {}) }
-        : readSurface(repoDir, c.pinnedSha ?? parentSha, c.owns, withSigs ? { includeSignatures: true } : undefined))
-      : null;
-    const baseExports = pinnedSurf?.exports ?? null;
-    const expectedHash = pinnedSurf
-      ? sha256(withSigs ? { exports: baseExports, signatures: pinnedSurf.signatures ?? {} } : baseExports)
-      : null;
-    const changed = baseExports !== null && after.hash !== expectedHash;
-    matched?.set(c.id, { contract: c, after, changed });
-    if (!changed || claim?.allowContractUpdate) continue;
-
-    const before = new Set(Object.entries(baseExports).flatMap(([file, names]) => names.map(name => `${file}:${name}`)));
-    const actual = new Set(after.flatExports);
-    const changedSignatures = withSigs ? diffSurfaceSignatures(pinnedSurf.signatures, after.signatures) : [];
-    violations.push({
-      contractId: c.id, owns: c.owns, expectedHash, actualHash: after.hash,
-      removedExports: [...before].filter(name => !actual.has(name)).sort(),
-      addedExports: after.flatExports.filter(name => !before.has(name)),
-      ...(changedSignatures.length ? { changedSignatures } : {}),
-    });
+    const compare = written && (c.frozen !== false || !!claim?.allowContractUpdate);
+    const { drifted, ...diff } = contractDrift(repoDir, c, integratedSha, readSurface, matched, parentSha, compare);
+    hashes.set(c.id, diff.actualHash);
+    if (drifted && !claim?.allowContractUpdate) violations.push(diff);
   }
   return { violations, contractHashes: Object.fromEntries(hashes) };
 }
@@ -258,14 +260,18 @@ async function witnessFailure(store, repoDir, claim, parent, head) {
  * is `fence-violation` with the `violations`; `mergeOnly` says the change's own range crosses nothing
  * and only the merge onto a moved head does, which is a rebase and not the builder's fault.
  */
-export async function admitToCandidateTrain({
+export async function admitToCandidateTrain(options) {
+  const plan = await prepareAdmission(options);
+  return plan.publish ? options.store.tx(plan.publish) : plan;
+}
+
+async function prepareAdmission({
   store, repoDir, change, trunkChanges = [], verifyRebasedFn, alwaysVerifyMerge = false, onAdmitTx, recordJournal = Boolean(onAdmitTx),
-  policyCheck, entropyGateFn = defaultGate,
+  policyCheck, entropyGateFn = defaultGate, candidateHead = store.getFrontier().candidateHead, retired = [],
 }) {
   const reject = (reason, detail = {}) => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason, ...detail });
   const blocked = () => ISOLATED_CLAIM_STATES.has(store.getClaim(change.claimId)?.state);
   if (blocked()) return reject('claim-ineligible');
-  const { candidateHead } = store.getFrontier();
   const { baseSha, headSha } = resolveChange(repoDir, change);
   const parentSha = candidateHead ?? baseSha;
   const commitSha = applyRange(repoDir, parentSha, baseSha, headSha, change.id);
@@ -319,7 +325,6 @@ export async function admitToCandidateTrain({
 
   const subject = store.getClaim(change.claimId);
   const seal = cleanupSeal(store, subject);
-  const retired = [];
   for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
     const prior = store.getClaim(row.claimId);
     if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, prior)) return reject('witness-drift');
@@ -366,7 +371,7 @@ export async function admitToCandidateTrain({
   }
   const journal = (recordJournal || seal) && typeof store.recordAdmission === 'function';
   const treeSha = journal ? treesOf(repoDir, [commitSha])[0] : null;
-  return store.tx(() => {
+  return { commitSha, publish() {
     // Recheck eligibility under the write lock after any asynchronous merge verification.
     if (blocked()) return reject('claim-ineligible');
     // ... and the fences: one recorded while the merge was being verified binds this admission too.
@@ -397,7 +402,7 @@ export async function admitToCandidateTrain({
     const result = onAdmitTx?.({ integratedSha: commitSha, seq: admission?.seq ?? null });
     if (result?.then) throw new TypeError('onAdmitTx must be synchronous');
     return { admitted: true, newCandidateHead: commitSha, zeroRetest: !mustVerify };
-  });
+  } };
 }
 
 // Preserve input order. Support maps keyed by item or id, and id-keyed records.
@@ -939,4 +944,58 @@ export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs
     }
   });
   return { landedClaimIds, retainedMootClaimIds, evictedClaimIds, unknownClaimIds: deferredUnknown };
+}
+
+// Plan against immutable objects. No prefix is published until the combined tip is certified.
+// Cache subset results so delta debugging cannot verify a trial twice.
+export async function admitBatch({ store, repoDir, changes, verify }) {
+  const base = store.getFrontier().candidateHead;
+  const trials = new Map(), failures = [];
+  async function plan(subset) {
+    let tip = base;
+    const steps = [], retired = [];
+    for (const change of subset) {
+      const step = await prepareAdmission({ store, repoDir, change, candidateHead: tip, retired: [...retired],
+        recordJournal: true, onAdmitTx: () => store.transitionClaim(change.claimId, 'PROVEN') });
+      if (!step.publish) return { ...step, change };
+      steps.push(step);
+      retired.push(...targets(store.getClaim(change.claimId)));
+      tip = step.commitSha;
+    }
+    return await verify(subset, tip) ?? { steps, tip };
+  }
+  function trial(subset) {
+    const key = JSON.stringify(subset.map(c => c.id));
+    if (!trials.has(key)) trials.set(key, plan(subset));
+    return trials.get(key);
+  }
+  let pending = changes;
+  while (pending.length) {
+    const result = await trial(pending);
+    if (result.steps) {
+      try {
+        const admissions = store.tx(() => result.steps.map((step, i) => {
+          const adm = step.publish();
+          if (!adm.admitted) throw Object.assign(new Error(adm.reason), { refusal: adm, change: pending[i] });
+          const zeroRetest = adm.newCandidateHead === pending[i].headCommit;
+          if (zeroRetest) store.recordZeroRetest();
+          return { change: pending[i], zeroRetest };
+        }));
+        return { admissions, failures, newCandidateHead: result.tip };
+      } catch (e) {
+        if (!e.refusal) throw e;
+        failures.push({ ...e.refusal, change: e.change });
+        pending = pending.filter(c => c !== e.change);
+        trials.clear();
+        continue;
+      }
+    }
+    const minimal = await ddminFaults(pending, async subset => Boolean((await trial(subset)).steps));
+    const fault = await trial(minimal);
+    // For an interaction, retain the earlier compatible change and defer only its conflicting peer.
+    const change = fault.change ?? minimal.at(-1);
+    failures.push({ ...fault, change });
+    pending = pending.filter(c => c !== change);
+  }
+  return { admissions: [], failures, newCandidateHead: null };
 }

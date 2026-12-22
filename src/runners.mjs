@@ -1,7 +1,8 @@
+import hosts from '../bin/hosts.json' with { type: 'json' };
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { execFileSync, spawn } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { cleanGitEnv, collectCommitChangedPaths, formatClaimCommitMessage, isIndependentVendor, isTestFilePath, parseWorktreePorcelain, sha256 } from './schema.mjs';
 import { PONYTAIL_LADDER_PROMPT, countManifestDependencyDelta } from './debt.mjs';
 import { SELFCHECK_MANIFEST_FILENAME, writeSelfcheckManifest } from './pack.mjs';
@@ -10,8 +11,14 @@ export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
 
 const DEFAULT_AGENT_TIMEOUT_MS = 900_000;
 
-function gitRaw(cwd, args) {
-  return execFileSync('git', args, { cwd, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024 });
+export function gitSha(repoDir, ref = 'HEAD') {
+  return git(repoDir, ['rev-parse', '--verify', '--end-of-options', ref + '^{commit}']);
+}
+export function updateGitRef(repoDir, refName, sha) {
+  if (sha) try { git(repoDir, ['update-ref', refName, sha]); } catch { /* a repository without refs */ }
+}
+export function gitRaw(cwd, args, env) {
+  return execFileSync('git', args, { cwd, env: cleanGitEnv(env), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 512 * 1024 * 1024 });
 }
 
 function git(cwd, args) {
@@ -76,13 +83,20 @@ export function inspectCommitDiff(repoDir, baseCommit, headCommit) {
   };
 }
 
-function isTracked(cwd, commit, file) {
-  try {
-    git(cwd, ['cat-file', '-e', `${commit}:${file}`]);
-    return true;
-  } catch {
-    return false;
-  }
+export function snapshotWorktree(repoDir, tmp, excluded, base, message) {
+  const indexEnv = { GIT_INDEX_FILE: path.join(tmp, 'index') };
+  const run = args => gitRaw(repoDir, args, indexEnv);
+  const parent = base ?? gitSha(repoDir);
+  run(['read-tree', 'HEAD']);
+  const excludes = [...new Set(excluded.map(file => path.relative(repoDir, file)))]
+    .filter(rel => rel && !rel.startsWith('..' + path.sep) && rel !== '..')
+    .filter(rel => spawnSync('git', ['check-ignore', '-q', '--', rel], { cwd: repoDir, env: cleanGitEnv(indexEnv) }).status !== 0);
+  run(['add', '-A', '--', '.', ...excludes.map(rel => ':(exclude,literal)' + rel)]);
+  if (base && excludes.length) run(['update-index', '--force-remove', '--', ...excludes]);
+  const tree = run(['write-tree']).trim();
+  if (base && tree === git(repoDir, ['rev-parse', parent + '^{tree}'])) return parent;
+  return run(['-c', 'user.name=Self-Loop Kernel', '-c', 'user.email=self-loop@local',
+    'commit-tree', tree, '-p', parent, '-m', message ? message(run) : 'Self-check snapshot']).trim();
 }
 
 export function createWorktreePool(repoDir, workRoot) {
@@ -98,21 +112,15 @@ export function createWorktreePool(repoDir, workRoot) {
   // The Kernel, not the builder, writes the commit: dirty edits and any builder commits are squashed
   // into one commit on the base with a structured message.
   function extractDiff(wt, commitMessage = 'self-loop: candidate patch') {
-    // The self-check manifest is kernel scaffolding; it is never part of a candidate.
-    const manifest = path.join(wt.wtDir, SELFCHECK_MANIFEST_FILENAME);
-    if (fs.existsSync(manifest) && !isTracked(wt.wtDir, wt.baseSha, SELFCHECK_MANIFEST_FILENAME)) fs.rmSync(manifest, { force: true });
-    const status = git(wt.wtDir, ['status', '--porcelain']);
-    const headNow = git(wt.wtDir, ['rev-parse', 'HEAD']);
-    let headCommit = wt.baseSha;
-    if (status || headNow !== wt.baseSha) {
-      if (headNow !== wt.baseSha) git(wt.wtDir, ['reset', '--soft', wt.baseSha]);
-      git(wt.wtDir, ['add', '-A']);
-      let differs = false;
-      try { git(wt.wtDir, ['diff', '--cached', '--quiet', wt.baseSha]); } catch { differs = true; }
-      if (differs) {
-        const names = (...extra) => gitRaw(wt.wtDir, ['diff', '--cached', '--no-renames', '--name-only', '-z', ...extra, wt.baseSha]).split('\0').filter(Boolean);
+    // Snapshot without resetting HEAD, staging edits, or removing the manifest in a rejected builder.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'builder-index-'));
+    try {
+      const excluded = git(wt.wtDir, ['ls-tree', '--name-only', wt.baseSha, '--', SELFCHECK_MANIFEST_FILENAME])
+        ? [] : [path.join(wt.wtDir, SELFCHECK_MANIFEST_FILENAME)];
+      const head = snapshotWorktree(wt.wtDir, dir, excluded, wt.baseSha, run => {
+        const names = (...extra) => run(['diff', '--cached', '--no-renames', '--name-only', '-z', ...extra, wt.baseSha]).split('\0').filter(Boolean);
         const stats = { testAdded: 0, testDeleted: 0, srcAdded: 0, srcDeleted: 0 };
-        for (const row of gitRaw(wt.wtDir, ['diff', '--cached', '--no-renames', '--numstat', '-z', wt.baseSha]).split('\0')) {
+        for (const row of run(['diff', '--cached', '--no-renames', '--numstat', '-z', wt.baseSha]).split('\0')) {
           const [added, deleted, file] = row.split('\t');
           if (!file) continue;
           const kind = isTestFilePath(file) ? 'test' : 'src';
@@ -125,26 +133,13 @@ export function createWorktreePool(repoDir, workRoot) {
         const subject = raw.split('\n')[0];
         const label = /^(?:warp|wip|self-loop)\b(?:\(([^)\s]+)\))?:?\s*/i.exec(subject);
         const named = { id: label?.[1], title: subject.slice(label?.[0].length ?? 0) };
-        const message = !claim && raw.includes('\n\nChanged:') ? raw
+        return !claim && raw.includes('\n\nChanged:') ? raw
           : formatClaimCommitMessage({ claim: claim ?? named, writes: names(), deleted: names('--diff-filter=D'), ...stats });
-        git(wt.wtDir, ['-c', 'user.name=Self-Loop Kernel', '-c', 'user.email=self-loop@local', 'commit', '-q', '-m', message]);
-        headCommit = git(wt.wtDir, ['rev-parse', 'HEAD']);
-      }
+      });
+      return inspectCommitDiff(wt.wtDir, wt.baseSha, head);
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
     }
-    if (headCommit === wt.baseSha) {
-      return {
-        changed: false,
-        baseCommit: wt.baseSha,
-        headCommit: wt.baseSha,
-        diffSha256: sha256('empty'),
-        writes: [],
-        diffLinesAdded: 0,
-        diffLinesDeleted: 0,
-        publicSymbolsDelta: 0,
-        newDependenciesDelta: 0,
-      };
-    }
-    return inspectCommitDiff(wt.wtDir, wt.baseSha, headCommit);
   }
 
   function release(wt) {
@@ -189,6 +184,8 @@ export function selectWinningCandidate(candidates, resultsByCandidate) {
       newDependenciesDelta: c.newDependenciesDelta ?? 0,
       publicSymbolsDelta: c.publicSymbolsDelta ?? 0,
       entropyAlarms,
+      wrappers: r.entropyGate?.delta?.newWrappers?.length ?? 0,
+      mass: r.entropyGate?.delta?.src?.mass ?? netLines,
       netLines,
       diffLinesAdded: c.diffLinesAdded ?? 0,
       tokensUsed: c.tokensUsed ?? 0,
@@ -200,6 +197,8 @@ export function selectWinningCandidate(candidates, resultsByCandidate) {
     if (a.newDependenciesDelta !== b.newDependenciesDelta) return a.newDependenciesDelta - b.newDependenciesDelta;
     if (a.publicSymbolsDelta !== b.publicSymbolsDelta) return a.publicSymbolsDelta - b.publicSymbolsDelta;
     if (a.entropyAlarms !== b.entropyAlarms) return a.entropyAlarms - b.entropyAlarms;
+    if (a.wrappers !== b.wrappers) return a.wrappers - b.wrappers;
+    if (a.mass !== b.mass) return a.mass - b.mass;
     if (a.netLines !== b.netLines) return a.netLines - b.netLines;
     if (a.diffLinesAdded !== b.diffLinesAdded) return a.diffLinesAdded - b.diffLinesAdded;
     return a.tokensUsed - b.tokensUsed;
@@ -241,23 +240,12 @@ function runShellProcess(cmd, args, { cwd, input, timeoutMs = DEFAULT_AGENT_TIME
   });
 }
 
+const { exec: execProfile, prompt: promptProfile } = hosts;
 export function detectDefaultModelPool() {
-  const hasCodex = hasBinary('codex');
-  const hasClaude = hasBinary('claude');
-  const pool = [];
-  if (hasCodex) {
-    pool.push({ tier: 'fast', vendor: 'openai', model: process.env.WARP_FAST_MODEL || 'default', adapter: 'codex' });
-    pool.push({ tier: 'strong', vendor: 'openai', model: process.env.WARP_STRONG_MODEL || 'default', adapter: 'codex' });
-  }
-  if (hasClaude) {
-    if (!hasCodex) {
-      pool.push({ tier: 'fast', vendor: 'anthropic', model: process.env.WARP_FAST_MODEL || 'default', adapter: 'claude' });
-      pool.push({ tier: 'strong', vendor: 'anthropic', model: process.env.WARP_STRONG_MODEL || 'default', adapter: 'claude' });
-    }
-    pool.push({ tier: 'deep', vendor: 'anthropic', model: process.env.WARP_DEEP_MODEL || 'default', adapter: 'claude' });
-  } else if (hasCodex) {
-    pool.push({ tier: 'deep', vendor: 'openai', model: process.env.WARP_DEEP_MODEL || 'default', adapter: 'codex' });
-  }
+  const installed = [execProfile, promptProfile].filter(p => hasBinary(p.adapter));
+  const pool = installed.length ? ['fast', 'strong', 'deep'].map(tier => ({
+    tier, ...(tier === 'deep' ? installed.at(-1) : installed[0]), model: process.env['WARP_' + tier.toUpperCase() + '_MODEL'] || 'default',
+  })) : [];
   if (pool.length === 0) {
     pool.push({ tier: 'strong', vendor: 'custom', model: 'default', adapter: 'shell' });
   }
@@ -289,7 +277,7 @@ function sumTokens(parts) {
 
 /**
  * Reads what an agent CLI reported about itself. Understands the single result document of
- * `claude -p --output-format json` and the JSONL event stream of `codex exec --json`.
+ * `-p --output-format json` and the JSONL event stream of `exec --json`.
  * `tokensUsed` is every token the call was billed for (input incl. cache reads and writes, plus
  * output); it is `null` when the output carries no usage, never an estimate.
  * `text` is the agent's final message (the raw output when no structure is recognised).
@@ -319,7 +307,7 @@ export function parseAgentOutput(stdout) {
   let cacheHitTokens = null;
   let text = null;
 
-  // claude: { type: "result", result, usage: {...}, modelUsage: { <model>: {...} } }
+  // { type: "result", result, usage: {...}, modelUsage: { <model>: {...} } }
   const result = docs.findLast((doc) => doc.type === 'result');
   if (result) {
     if (typeof result.result === 'string') text = result.result;
@@ -345,7 +333,7 @@ export function parseAgentOutput(stdout) {
       usage.set(id ?? doc, u); // Anonymous events are independent observations.
     }
     const rows = [...usage.values()];
-    // Codex includes cached tokens in input_tokens. Claude reports cache reads and writes separately.
+    // One adapter includes cached tokens in input_tokens. The other reports cache reads and writes separately.
     tokensUsed = sumTokens(rows.flatMap(u => [u.input_tokens, u.output_tokens, u.cache_read_input_tokens, u.cache_creation_input_tokens]));
     cacheHitTokens = sumTokens(rows.map(u => u.cached_input_tokens ?? u.cache_read_input_tokens));
   }
@@ -361,18 +349,18 @@ export function parseAgentOutput(stdout) {
   };
 }
 
-// `codex exec --full-auto` was removed from newer CLIs in favour of an explicit sandbox mode.
-let codexAutoFlags = null;
-function codexExecAutoFlags() {
-  if (codexAutoFlags) return codexAutoFlags;
+// `exec --full-auto` was removed from newer CLIs in favour of an explicit sandbox mode.
+let autoFlags = null;
+function execAutoFlags() {
+  if (autoFlags) return autoFlags;
   let help = '';
   try {
-    help = execFileSync('codex', ['exec', '--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
+    help = execFileSync(execProfile.adapter, ['exec', '--help'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15_000 });
   } catch {
     help = '';
   }
-  codexAutoFlags = /--full-auto\b/.test(help) ? ['--full-auto'] : ['--sandbox', 'workspace-write'];
-  return codexAutoFlags;
+  autoFlags = /--full-auto\b/.test(help) ? ['--full-auto'] : ['--sandbox', 'workspace-write'];
+  return autoFlags;
 }
 
 async function invokeLiveAdapter(spec, prompt, cwd, timeoutMs) {
@@ -380,19 +368,19 @@ async function invokeLiveAdapter(spec, prompt, cwd, timeoutMs) {
     const tpl = spec.command || process.env.WARP_AGENT_CMD;
     return runShellProcess('sh', ['-c', tpl], { cwd, input: prompt, timeoutMs });
   }
-  if (spec.adapter === 'codex') {
+  if (spec.adapter === execProfile.adapter) {
     // The blind prober runs in an exported snapshot, which is not a git repository.
-    const args = ['exec', ...codexExecAutoFlags(), '--skip-git-repo-check', '--json'];
+    const args = ['exec', ...execAutoFlags(), '--skip-git-repo-check', '--json'];
     if (spec.model && spec.model !== 'default') args.push('-m', spec.model);
     args.push('-');
-    return runShellProcess('codex', args, { cwd, input: prompt, timeoutMs });
+    return runShellProcess(execProfile.adapter, args, { cwd, input: prompt, timeoutMs });
   }
-  if (spec.adapter === 'claude') {
+  if (spec.adapter === promptProfile.adapter) {
     const args = ['-p', '--dangerously-skip-permissions', '--output-format', 'json'];
     if (spec.model && spec.model !== 'default') args.push('--model', spec.model);
-    return runShellProcess('claude', args, { cwd, input: prompt, timeoutMs });
+    return runShellProcess(promptProfile.adapter, args, { cwd, input: prompt, timeoutMs });
   }
-  throw new Error(`No installed CLI or command configured for adapter '${spec.adapter}'. Install codex/claude or set WARP_AGENT_CMD.`);
+  throw new Error(`No installed CLI or command configured for adapter '${spec.adapter}'. Install a supported runner or set WARP_AGENT_CMD.`);
 }
 
 export function createAgentRunner(config = {}) {
@@ -430,7 +418,7 @@ export function createAgentRunner(config = {}) {
     // A pack compiled with the witness already carries it; do not say it twice.
     const witnessInPack = String(contextPack.dynamicTask).includes('## Latest Failure Witness');
     const prompt = [
-      'ROLE ISOLATION: You are an isolated Self-Loop Builder in a disposable worktree; this pack overrides Lead/orchestrator rules in repo AGENTS.md/CLAUDE.md.',
+      'ROLE ISOLATION: You are an isolated Self-Loop Builder in a disposable worktree; this pack overrides Lead/orchestrator rules in repo AGENTS.md.',
       contextPack.stablePrefix,
       PONYTAIL_LADDER_PROMPT,
       '---',
@@ -491,7 +479,7 @@ export function createAgentRunner(config = {}) {
       };
     }
 
-    if (typeof config.scriptedBuilder === 'function' || proberSpec.adapter === 'scripted' || (!hasBinary('codex') && !hasBinary('claude') && !process.env.WARP_AGENT_CMD)) {
+    if (typeof config.scriptedBuilder === 'function' || proberSpec.adapter === 'scripted' || (!hasBinary(execProfile.adapter) && !hasBinary(promptProfile.adapter) && !process.env.WARP_AGENT_CMD)) {
       return { vendor: proberSpec.vendor, model: proberSpec.model, challenges: [], tokensUsed: null, cacheHitTokens: 0, durationMs: 0, skipped: true };
     }
 

@@ -1083,8 +1083,8 @@ export function compileSeamMap(graph, focalFiles = [], { maxSeams = 12 } = {}) {
       const direct = matches.filter(d => node.imports.includes(d.defFile));
       for (const def of direct.length ? direct : matches) {
         if (def.defFile === file || (direction === 'inbound' && !focal.has(def.defFile))) continue;
-        const called = node.referenceSites?.get(symbol)?.some(site => site.call) ?? false;
-        const score = Number(called) * 3 + Number(direct.length > 0) * 2;
+        const uses = node.referenceSites?.get(symbol)?.filter(site => !site.text?.startsWith('import ')) ?? [];
+        const score = Number(uses.some(site => site.call)) * 3 + Number(direct.length > 0) * 2 + Number(uses.length > 1);
         const key = direction + ':' + def.defFile + ':' + symbol;
         if (!ranked.has(key)) ranked.set(key, { score, seam: { ...def, direction, sites: [] } });
         const entry = ranked.get(key);
@@ -1093,7 +1093,7 @@ export function compileSeamMap(graph, focalFiles = [], { maxSeams = 12 } = {}) {
       }
     }
   }
-  const seams = [...ranked.values()].sort((a, b) => b.score - a.score || b.seam.sites.length - a.seam.sites.length)
+  const seams = [...ranked.values()].sort((a, b) => b.score - a.score || b.seam.sites.length - a.seam.sites.length || a.seam.symbol.localeCompare(b.seam.symbol))
     .slice(0, Math.max(0, maxSeams)).map(entry => entry.seam);
   return { seams, lines: seams.map(seamLine) };
 }
@@ -1404,6 +1404,35 @@ function readDomainsDoc(repoDir, commitSha) {
   } catch {
     return null;
   }
+}
+
+// Registration sees the explicit scope, before the store normalizes an omitted one to '*'.
+export function claimDomains(repoDir, claim) {
+  const paths = asList(claim.writeScope?.length ? claim.writeScope : claim.scope);
+  if (!paths.length) return [];
+  const doc = readDomainsDoc(repoDir);
+  const adapters = asList(doc?.adapters);
+  const product = file => !isTestFilePath(file) && !isTestFilePath(file + '/') && !/\.md$/i.test(file) && !adapters.some(a => scopeCovers(a, file));
+  const scope = paths.filter(product);
+  if (!scope.length) return [];
+  const declared = Object.entries(doc?.domains ?? {});
+  if (declared.length >= 2) {
+    return declared.filter(([, d]) => scopesIntersect(scope, [...asList(d?.home), ...asList(d?.owns)].filter(product)))
+      .map(([name]) => name).sort();
+  }
+  // Descend only through paths intersecting the request. Never follow links into other checkouts.
+  const manifests = new Set(['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod']);
+  const packages = [];
+  function visit(dir) {
+    for (const entry of fs.readdirSync(path.join(repoDir, dir), { withFileTypes: true })) {
+      if (entry.isFile() && dir && manifests.has(entry.name)) packages.push(dir);
+      if (!entry.isDirectory() || entry.name.startsWith('.') || entry.name === 'node_modules') continue;
+      const child = path.posix.join(dir, entry.name);
+      if (product(child) && scopesIntersect(scope, [child])) visit(child);
+    }
+  }
+  visit('');
+  return sorted(packages);
 }
 
 /**

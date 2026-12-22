@@ -1049,12 +1049,12 @@ export async function evaluateProbe(options) {
   if (options.freshSetup && !options.setupTrial) {
     return withFreshSetups(setupTrial => observeProbe({ ...options, setupTrial }));
   }
-  return observeProbe(options);
+  return observeProbe(options, null, options.session);
 }
 
 async function observeProbe({
   store, repoDir, commitSha, probe, computeClosureHashFn, env = {}, forceRun = false,
-  allowOracleUpdate = false, writeGreenWitness = false, freshSetup = false, setupTrial = null, ratchetBound = undefined,
+  allowOracleUpdate = false, writeGreenWitness = false, freshSetup = false, setupTrial = null, ratchetBound = undefined, evidenceOnly = false,
 }, batch = null, session = null) {
   if (!store) throw new TypeError('evaluateProbe requires a store');
   const p = normalizeProbe(probe);
@@ -1122,6 +1122,7 @@ async function observeProbe({
       cwd: p.cwd, timeoutMs: p.timeoutMs, dependencyDigest: deps.digest,
       ratchet: p.ratchet && { ...p.ratchet, bound: Number.isFinite(bound) ? bound : null },
     });
+    if (evidenceOnly) return evidenceKey;
     // The store is the authority on quarantine: a stale probe object must not revive a flaky cache.
     const knownFlaky = p.flaky || store.getProbe(p.id)?.flaky === true;
     const cacheable = p.pure !== false && !knownFlaky;
@@ -1279,7 +1280,7 @@ async function observeProbe({
 export async function evaluateClaimProbes(options) {
   const { store, repoDir, commitSha, claim, computeClosureHashFn, env, forceRun, writeGreenWitness, freshSetup, setupTrial } = options;
   if (freshSetup && !setupTrial) return withFreshSetups(trial => evaluateClaimProbes({ ...options, setupTrial: trial }));
-  return withProbeBatch(claim?.requiredProbeIds?.length, batch => observeClaim(options, probe => observeProbe({
+  return withProbeBatch(claim?.requiredProbeIds?.length, batch => observeClaim(options, probe => (options.observe ?? observeProbe)({
     store, repoDir, commitSha, probe, computeClosureHashFn, env, forceRun, writeGreenWitness, freshSetup, setupTrial,
     allowOracleUpdate: claim?.allowOracleUpdate,
   }, batch)));

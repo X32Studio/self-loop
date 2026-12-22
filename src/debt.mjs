@@ -1,4 +1,5 @@
 // Layer 1 · Lifecycle debt: the entropy sensor and the cleanliness readout, in any language.
+import hosts from '../bin/hosts.json' with { type: 'json' };
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -10,6 +11,7 @@ import {
 
 export const PONYTAIL_LADDER_PROMPT = [
   'PONYTAIL 6-RUNG MINIMALISM LADDER (Lazy, Never Careless):',
+  "Occam's Razor — do not multiply entities, flags, wrappers, or branches beyond necessity. Prefer subtraction and unification.",
   '  1. YAGNI: Does this abstraction/branch need to exist at all? If not, delete or skip it.',
   '  2. Existing Repo: Reuse helpers/patterns already in the codebase before inventing new ones.',
   '  3. Standard Library: Prefer built-in runtime stdlib (e.g. node:sqlite, node:crypto, node:test).',
@@ -1880,7 +1882,7 @@ export function planConsolidation({ store = null, repoDir, graph = null, knownCo
   propose('shortcuts', 'low', 'Review recorded shortcuts', harvestShortcuts(repoDir));
   return { needed: proposals.length > 0, cleanliness, proposals };
 }
-const CONTEXT_FILES = ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md', '.cursorrules', 'SKILL.md', '.warp/NORTH_STAR.md', '.self-loop/NORTH_STAR.md'];
+const CONTEXT_FILES = ['AGENTS.md', ...hosts.context, 'SKILL.md', '.warp/NORTH_STAR.md', '.self-loop/NORTH_STAR.md'];
 const LEGACY_SCRIPT = /\bself-loop-release\b|\b(?:call|lead-guard|gated-push|owner-words)\.mjs\b|\.warp-loop\b|\.t3\/projects\b/g;
 const BRIEF_FILE = /brief[^/]*\.md$/i;
 const NO_CAP = /\b(?:no|zero)\s+`?<\s*500`?(?:\s*L|-line)?\b|\b(?:no|zero)\s+500[- ]line\b/i;

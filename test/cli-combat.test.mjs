@@ -766,3 +766,68 @@ test('authoritative worktree contest, dirty worktree preservation, repair claim 
   const rewindRefused = cliIn(repoDir, ['feedback', 'promote-claim', '--id', rep1.item.id, '--claim-id', 'WT-LAND', '--probes', 'P-WT-LAND', '--scope', 'src/other.mjs', '--json'], 1);
   assert.match(rewindRefused.stderr + rewindRefused.stdout, /Cannot rewind terminal claim WT-LAND/);
 });
+
+test('batch admission isolates fence, vacuous and merge failures while publishing compatible changes once', t => {
+  const { run, git, inStore } = gateRepo(t, { shared: 'base\n', stable: 'original\n' });
+  const cli = (args, code) => run([...args, '--json'], code).json;
+  for (const [id, file, probe, reads] of [
+    ['one', 'shared', 'grep first shared'], ['two', 'shared', 'grep second shared'],
+    ['fenced', 'allowed', 'test -s outside'], ['blind', 'unseen', 'test -f stable', 'stable'],
+    ['other', 'independent', 'test -s independent'],
+  ]) cli(['fix', '--id', id, '--write-scope', file, '--probe', probe, ...(reads ? ['--reads', reads] : [])]);
+  const names = 'one,two,fenced,blind,other';
+  assert.equal(cli(['dispatch', '--claims', names], 1).reason, 'write-collision');
+  const wave = cli(['dispatch', '--claim', names, '--allow-overlap', '--max-concurrency', '5']);
+  const dirs = Object.fromEntries(wave.workers.map(w => [w.claimId, w.worktree]));
+  for (const [id, file, value] of [['one', 'shared', 'first'], ['two', 'shared', 'second'],
+    ['fenced', 'outside', 'blocked'], ['blind', 'unseen', 'ignored'], ['other', 'independent', 'ok']]) {
+    fs.writeFileSync(path.join(dirs[id], file), value + '\n');
+  }
+  const out = cli(['admit', '--claim', names], 1);
+  assert.deepEqual([out.admitted, out.ok, out.admittedClaimIds, out.deferredRebaseClaimIds], [true, false, ['one', 'other'], ['two']]);
+  assert.deepEqual(out.rejected.map(r => [r.reason, r.state]), [['fence-violation', 'REPAIR'], ['vacuous-claim', 'ARMED']]);
+  assert.equal(git('show', out.newCandidateHead + ':shared'), 'first');
+  assert.equal(git('show', out.newCandidateHead + ':independent'), 'ok');
+  for (const id of ['blind', 'two']) assert.equal(inStore(s => s.getClaim(id).repairBudgetRemaining), 1);
+  for (const [id, dir] of Object.entries(dirs)) assert.equal(fs.existsSync(dir), !out.admittedClaimIds.includes(id));
+  assert.deepEqual(cli(['promote']).promotedIds, out.changeIds);
+});
+
+test('ready admission finds committed and dirty builders and checks a shared obligation on the combined tip', t => {
+  const { run, inStore, root } = gateRepo(t, {});
+  const cli = (args, code) => run([...args, '--json'], code).json;
+  const log = path.join(root, 'calls');
+  cli(['probe', 'add', '--id', 'both', '--cmd', 'echo call >> "' + log + '" && test -s A && test -s B']);
+  for (const id of ['A', 'B']) cli(['claim', 'add', '--id', id, '--probes', 'both', '--scope', id]);
+  const { workers } = cli(['dispatch', '--ready']);
+  assert.equal(workers.length, 2);
+  assert.deepEqual(cli(['dispatch', '--ready']).dispatchedClaimIds, [], 'in-flight clean worktrees are not re-dispatched');
+  assert.equal(inStore(s => s.oracleMetrics().totalReceipts), 0);
+  assert.equal(cli(['admit', '--ready'], 1).reason, 'no-ready-claims');
+  for (const { worktree, claimId } of workers) fs.writeFileSync(path.join(worktree, claimId), 'done');
+  const cwd = workers[0].worktree;
+  execFileSync('git', ['add', workers[0].claimId], { cwd });
+  execFileSync('git', ['commit', '-qm', 'builder work'], { cwd });
+  const out = cli(['admit', '--ready']);
+  assert.deepEqual(out.admittedClaimIds.sort(), ['A', 'B']);
+  assert.equal(out.probeRuns, 1);
+  assert.equal(fs.readFileSync(log, 'utf8'), 'call\n');
+});
+
+test('wave preflights the entire plan against declared ownership, including directory scopes', t => {
+  const { root, run, inStore } = gateRepo(t, {
+    'domains.json': JSON.stringify({ domains: { first: { home: 'src/a' }, second: { owns: ['src/b'] } }, adapters: ['src/b/link'] }),
+  });
+  const file = path.join(root, 'plan.json');
+  const claims = [{ id: 'local', scope: ['src/a', 'src/b/link'], probe: 'test -s local' },
+    { id: 'wide', after: ['local'], scope: ['src'], probe: 'test -s wide' }];
+  const register = code => {
+    fs.writeFileSync(file, JSON.stringify({ claims }));
+    return run(['wave', '--file', file, '--json'], code).json;
+  };
+  const r = register(1);
+  assert.deepEqual([r.error, r.claimId, r.domains], ['cross-domain-monolith', 'wide', ['first', 'second']]);
+  assert.equal(inStore(s => s.listClaims().length), 0);
+  claims[1].allowCrossDomain = true;
+  assert.deepEqual(register(0).levels, [['local'], ['wide']]);
+});

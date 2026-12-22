@@ -1,0 +1,20 @@
+{
+  "exec": {
+    "adapter": "codex",
+    "vendor": "openai"
+  },
+  "prompt": {
+    "adapter": "claude",
+    "vendor": "anthropic"
+  },
+  "hooks": {
+    "antigravity": ".gemini/config/hooks.json",
+    "claude": ".claude/settings.json"
+  },
+  "nestedCalls": "antigravity",
+  "context": [
+    "CLAUDE.md",
+    "GEMINI.md",
+    ".cursorrules"
+  ]
+}
