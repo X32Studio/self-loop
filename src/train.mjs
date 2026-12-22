@@ -11,7 +11,8 @@ export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
 export function isContestedChange(store, change) {
   if (!change) return false;
   const claim = store.getClaim?.(change.claimId);
-  if (claim && (claim.state === 'CONTESTED' || ISOLATED_CLAIM_STATES.has(claim.state))) return true;
+  if (claim && ISOLATED_CLAIM_STATES.has(claim.state)) return false;
+  if (claim && claim.state === 'CONTESTED') return true;
   const challenges = store.listChallenges?.(change.claimId) ?? [];
   return challenges.some((x) => x.disposition === 'CONTESTED' && x.candidateSha === change.headCommit);
 }
@@ -19,12 +20,21 @@ export function isContestedChange(store, change) {
 export function partitionContestedChanges(store, pendingChanges) {
   const latestByClaim = new Map();
   for (const ch of pendingChanges) latestByClaim.set(ch.claimId, ch);
-  const contestedClaimIds = new Set(
-    [...latestByClaim.values()].filter((ch) => isContestedChange(store, ch)).map((ch) => ch.claimId),
+  const isolatedClaimIds = new Set(
+    [...latestByClaim.values()]
+      .filter((ch) => ISOLATED_CLAIM_STATES.has(store.getClaim?.(ch.claimId)?.state))
+      .map((ch) => ch.claimId),
   );
-  const contestedChanges = pendingChanges.filter((ch) => contestedClaimIds.has(ch.claimId));
-  const eligibleChanges = pendingChanges.filter((ch) => !contestedClaimIds.has(ch.claimId));
-  return { eligibleChanges, contestedChanges, contestedClaimIds };
+  const activeChanges = pendingChanges.filter((ch) => !isolatedClaimIds.has(ch.claimId));
+  const contestedClaimIds = new Set(
+    [...latestByClaim.values()]
+      .filter((ch) => !isolatedClaimIds.has(ch.claimId) && isContestedChange(store, ch))
+      .map((ch) => ch.claimId),
+  );
+  const isolatedChanges = pendingChanges.filter((ch) => isolatedClaimIds.has(ch.claimId));
+  const contestedChanges = activeChanges.filter((ch) => contestedClaimIds.has(ch.claimId));
+  const eligibleChanges = activeChanges.filter((ch) => !contestedClaimIds.has(ch.claimId));
+  return { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, isolatedClaimIds };
 }
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
@@ -544,7 +554,7 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
     }
     for (const { change } of chain) {
       if (unsettled.has(change.claimId)) continue;
-      if (isContestedChange(store, change)) continue;
+      if (isContestedChange(store, change) || ISOLATED_CLAIM_STATES.has(store.getClaim?.(change.claimId)?.state)) continue;
       store.transitionClaim(change.claimId, 'LANDED', { provisionalAt: null });
     }
     if (advancedTo) {
@@ -877,7 +887,7 @@ export async function advanceVerifiedTrain({
     return verdict === 'PASS';
   }
   const withWitnesses = result => (tip.failures.length ? { ...result, tipFailures: tip.failures } : result);
-  const { contestedChanges } = partitionContestedChanges(store, pendingChanges);
+  const { eligibleChanges, contestedChanges, isolatedChanges } = partitionContestedChanges(store, pendingChanges);
   if (contestedChanges.length) {
     return withWitnesses({
       advancedTo: null,
@@ -887,16 +897,40 @@ export async function advanceVerifiedTrain({
       conflicts: [{ changeIds: contestedChanges.map((c) => c.id), reason: 'contested-claim' }],
     });
   }
+  if (isolatedChanges.length && !eligibleChanges.length) {
+    const frontier = store.getFrontier?.() ?? {};
+    const base = frontier.verifiedHead ?? (pendingChanges.length ? resolveChange(repoDir, pendingChanges[0]).baseSha : null);
+    if (syncCandidate && base && typeof store.replaceAdmissionsAfter === 'function') {
+      store.tx(() => {
+        store.replaceAdmissionsAfter({
+          verifiedHead: frontier.verifiedHead,
+          survivors: [],
+          newCandidateHead: base,
+          expectedCandidateHead: frontier.candidateHead,
+        });
+      });
+    }
+    return withWitnesses({
+      advancedTo: null,
+      promotedIds: [],
+      quarantinedIds: [],
+      evictedIsolatedIds: isolatedChanges.map((c) => c.id),
+      deferredRebaseIds: [],
+      conflicts: [],
+    });
+  }
   const finish = withWitnesses;
   try {
     // Refuse changed commands before even the first tip trial can run them.
     for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
+      if (ISOLATED_CLAIM_STATES.has(store.getClaim?.(row.claimId)?.state)) continue;
       if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, store.getClaim(row.claimId))) {
         throw new CleanupRefusal({ id: row.changeId }, 'witness-drift');
       }
     }
     const advance = bisect ? advanceByBisection : advanceByDdmin;
-    return finish(await advance({ store, repoDir, pendingChanges, batchVerifierFn: verify, syncCandidate, redTip: tip, epochFloor }));
+    const res = await advance({ store, repoDir, pendingChanges: eligibleChanges, batchVerifierFn: verify, syncCandidate, redTip: tip, epochFloor });
+    return finish(isolatedChanges.length ? { ...res, evictedIsolatedIds: isolatedChanges.map((c) => c.id) } : res);
   } catch (err) {
     if (err instanceof CleanupRefusal) return finish({
       advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],

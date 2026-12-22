@@ -584,7 +584,7 @@ export function normalizeReceipt(input, mintToken) {
   };
 }
 
-export const FOUR_PILLARS = new Set(['case-overfit', 'boundary-coupling', 'dual-truth', 'dual-control-plane']);
+export const FOUR_PILLARS = new Set(['case-overfit', 'boundary-coupling', 'dual-truth', 'dual-control-plane', 'sham-verification']);
 
 export function normalizeChallenge(input) {
   if (!input || typeof input !== 'object') throw new TypeError('Challenge must be an object');
@@ -662,7 +662,7 @@ function tmpdirRoots() {
   return [...roots];
 }
 
-export const FEEDBACK_KINDS = new Set(['bug', 'rigidity', 'missing-primitive', 'oracle-conflict', 'friction']);
+export const FEEDBACK_KINDS = new Set(['bug', 'rigidity', 'missing-primitive', 'oracle-conflict', 'friction', 'integrity-violation']);
 export const FEEDBACK_STATUSES = Object.freeze(['open', 'promoted', 'resolved']);
 
 export function scrubFeedbackText(text) {

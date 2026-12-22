@@ -199,7 +199,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v5.0';
+const BANNER = 'Self-Loop v5.1';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -766,9 +766,13 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   const expected = flags.target ? branchTip(repoDir, flags.target) : null;
   const standing = store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] });
   const unmet = [];
+  const uncheckedHardDirectives = [];
   for (const d of store.listDecisions({ statuses: ['live'] })) {
     const probes = (d.probeIds ?? []).map((id) => store.getProbe(id)).filter(Boolean);
-    if (!probes.length) continue;
+    if (!probes.length) {
+      if (['invariant', 'non-goal'].includes(d.kind) && !(d.denyWrites ?? []).length) uncheckedHardDirectives.push(d.id);
+      continue;
+    }
     const held = verifiedHead && (await Promise.all(probes.map((probe) => probeMod.evaluateProbe({ store, repoDir, commitSha: verifiedHead, probe }))))
       .every(({ receipt }) => receipt.passed === true);
     if (held) standing.push({ id: 'decision:' + d.id, state: 'LANDED', requiredProbeIds: probes.map((probe) => probe.id) });
@@ -784,30 +788,34 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     console.log(flags.json ? JSON.stringify({ advancedTo: null, refused: true, reason, ...detail }, null, 2) : `PROMOTION REFUSED (${reason}): ${line}`);
     return 1;
   };
-  const { contestedChanges, contestedClaimIds } = trainMod.partitionContestedChanges(store, pendingChanges);
-  const latestByClaim = new Map(pendingChanges.map((ch) => [ch.claimId, ch]));
-  const latestChanges = pendingChanges.filter((ch) => latestByClaim.get(ch.claimId)?.id === ch.id);
+  const { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges } = trainMod.partitionContestedChanges(store, pendingChanges);
+  const latestByClaim = new Map(eligibleChanges.map((ch) => [ch.claimId, ch]));
+  const latestChanges = eligibleChanges.filter((ch) => latestByClaim.get(ch.claimId)?.id === ch.id);
   if (contestedChanges.length > 0) {
-    const contested = latestChanges.filter((ch) => contestedClaimIds.has(ch.claimId)).map((ch) => {
+    const latestContested = new Map(contestedChanges.map((ch) => [ch.claimId, ch]));
+    const contested = [...latestContested.values()].map((ch) => {
       const claim = store.getClaim(ch.claimId);
-      return { changeId: ch.id, claimId: ch.claimId, state: claim?.state ?? 'UNKNOWN', summary: claim?.lastFailureSummary ?? '' };
+      const summary = claim?.lastFailureSummary ?? '';
+      return { changeId: ch.id, claimId: ch.claimId, state: claim?.state ?? 'UNKNOWN', escalatedToHost: summary.includes('[HOST-AGENT ESCALATION'), summary };
     });
     return refused('contested-claim', { contestedClaimIds: [...contestedClaimIds], changeIds: contestedChanges.map((c) => c.id), contested },
       contested.map((c) => `${c.claimId} (${c.state}${c.summary ? `: ${c.summary}` : ''})`).join('; '));
   }
-  if (flags['require-review'] || cfg.review?.requireCrossVendor) {
-    const unresolved = [];
-    for (const ch of latestChanges) {
-      for (const x of store.listChallenges(ch.claimId)) {
-        if (x.candidateSha === ch.headCommit && (x.disposition === 'BLOCK' || x.disposition === 'CONTESTED')) {
-          unresolved.push({ changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition, pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '' });
-        }
+  const requireReview = Boolean(flags['require-review'] || cfg.review?.requireCrossVendor);
+  const unresolved = [];
+  for (const ch of latestChanges) {
+    for (const x of store.listChallenges(ch.claimId)) {
+      if (x.candidateSha === ch.headCommit && (x.disposition === 'BLOCK' || x.disposition === 'CONTESTED')
+          && (requireReview || x.pillar === 'sham-verification')) {
+        unresolved.push({ changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition, pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '' });
       }
     }
-    if (unresolved.length) {
-      return refused('unresolved-challenge', { unresolved },
-        unresolved.map((u) => `${u.claimId} (${u.disposition}${u.pillar ? ` ${u.pillar}` : ''}${u.evidence ? `: ${u.evidence}` : u.notes ? `: ${u.notes}` : ''})`).join('; '));
-    }
+  }
+  if (unresolved.length) {
+    return refused('unresolved-challenge', { unresolved },
+      unresolved.map((u) => `${u.claimId} (${u.disposition}${u.pillar ? ` ${u.pillar}` : ''}${u.evidence ? `: ${u.evidence}` : u.notes ? `: ${u.notes}` : ''})`).join('; '));
+  }
+  if (requireReview) {
     const unreviewed = latestChanges.filter((ch) => {
       const builder = ch.builderVendor ?? ch.vendor ?? null;
       return !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
@@ -849,10 +857,10 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     if (!flags.json) process.stderr.write(tipFailLine(failure) + '\n');
   };
   const runCertify = (batch, commitSha, context = {}) => {
-    const isPrefix = batch.length < pendingChanges.length;
+    const isPrefix = batch.length < eligibleChanges.length;
     return probeMod.certifyStanding({
       session, store, repoDir, commitSha, claims: standing,
-      pendingChanges,
+      pendingChanges: eligibleChanges,
       includedChangeIds: isPrefix ? new Set(batch.map(ch => ch.id)) : null,
       verifyCmd: flags['verify-cmd'] || null,
       verifyTimeoutMs: msFlag(flags, 'verify-timeout-ms', cfg.probe?.timeoutMs),
@@ -865,7 +873,8 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
       onFailure: context.phase === 'tip' ? onTipFailure : null,
     });
   };
-  const tipEval = await runCertify(pendingChanges, tip, { phase: 'tip', failFast: false });
+  const preCertifySha = isolatedChanges.length === 0 ? tip : (eligibleChanges.length === 0 ? (verifiedHead ?? tip) : null);
+  const tipEval = preCertifySha ? await runCertify(eligibleChanges, preCertifySha, { phase: 'tip', failFast: false }) : null;
   if (tipEval?.verdict === 'UNKNOWN') {
     tryPassiveFeedback(() => recordFeedbackEvent({
       repoDir, stateDir, cfg, kind: 'friction', operation: 'promote', reason: 'verification-unknown',
@@ -903,6 +912,13 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
         return ev;
       },
     });
+    if (isolatedChanges.length > 0 && eligibleChanges.length === 0) {
+      if (tipEval?.passed) {
+        result.advancedTo = verifiedHead ?? tip;
+      } else if (tipEval) {
+        result.conflicts.push({ changeIds: [], reason: 'verification-failed' });
+      }
+    }
   } else {
     result = { advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [], conflicts: [] };
     if (tipEval.passed) {
@@ -935,7 +951,11 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   const scan = scanStructuralCleanliness(repoDir, { commitSha: result.advancedTo ?? tip, stateDir });
   Object.assign(result, { testToSrcRatio: scan.testToSrcRatio, totalTestLines: scan.totalTestLines, totalSrcLines: scan.totalSrcLines });
   result.regressedDecisions = (effectiveTipEval?.failedClaimIds ?? []).filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
-  result.attention = unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`);
+  if (uncheckedHardDirectives.length) result.uncheckedHardDirectives = uncheckedHardDirectives;
+  result.attention = [
+    ...unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`),
+    ...uncheckedHardDirectives.map((id) => `decision ${id}: UNCHECKED hard directive (0 probes and 0 write fences defend it)`),
+  ];
   if (delta && result.advancedTo !== verifiedHead) {
     const audit = entropyDueFor(store, repoDir, delta.stock.head);
     result.entropy = { delta, audit };
@@ -1916,7 +1936,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const snap = store.statusSnapshot();
       const out = { ok: true, repoDir, stateDir, models: written.models, frontier: snap.frontier,
         ...(suggestedSetup ? { suggestedSetup } : {}), ...(flags['auto-setup'] ? { setupApplied } : {}) };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v5.0 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v5.1 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
         ...(setupApplied ? [`  probe.setup: ${suggestedSetup.id} = ${suggestedSetup.command} (builds ${suggestedSetup.outputs.join(', ')} per commit)`]
           : flags['auto-setup'] ? [`  probe.setup unchanged: ${suggestedSetup ? `a declared setup already builds ${suggestedSetup.outputs.join(', ')}` : 'no pnpm-lock.yaml, yarn.lock or package-lock.json here'}`] : [])].join('\n'));
       return 0;
@@ -2264,7 +2284,18 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         siblingCandidateShas: flags.siblings ? flags.siblings.split(',').map(ref => gitSha(repoDir, ref)) : [],
         requireGreenWitness: Boolean(flags['require-green-witness']),
       });
-      console.log(flags.json ? JSON.stringify(adj, null, 2) : `CHALLENGE DISPOSITION: ${adj.disposition} (${adj.reason}${adj.pillar ? ` · ${adj.pillar}` : ''})`);
+      if (adj.reason === 'sham-verification-reprimand' || adj.reason === 'sham-verification-host-escalation') {
+        tryPassiveFeedback(() => recordFeedbackEvent({
+          repoDir, stateDir, cfg, kind: 'integrity-violation', operation: 'challenge', reason: adj.reason,
+          title: adj.escalatedToHost ? `Host-Agent escalation on ${flags.claim}` : `Sham-verification reprimand (${adj.strike}/2) on ${flags.claim}`,
+          summary: adj.summary ?? adj.reprimand ?? adj.evidence ?? '',
+        }));
+      }
+      console.log(flags.json ? JSON.stringify(adj, null, 2) : [
+        `CHALLENGE DISPOSITION: ${adj.disposition} (${adj.reason}${adj.pillar ? ` · ${adj.pillar}` : ''})`,
+        ...(adj.reprimand ? [adj.reprimand] : []),
+        ...(adj.summary ? [adj.summary] : []),
+      ].join('\n'));
       return 0;
     }
     if (cmd === 'contest') {

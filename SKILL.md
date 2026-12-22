@@ -12,6 +12,7 @@ This is the single governing meta-document. A claim connects one observable outc
 - **Four Pillars** — First Principles · Modularity · Single Source of Truth · Single Control Plane. Start with the behavior, assign ownership and use the kernel for every transition.
 - **Occam's Razor** — do not multiply entities, flags, wrappers or branches beyond necessity. Prefer subtraction & unification. k=1 is a batch of 1. No <500L file-size gates.
 - **4Q** — Verification Throughput · Intent Bitrate · Contract Graph Width · Cleanliness. Reuse evidence for identical inputs, ask only for decisions that change the outcome, parallelize independent ownership and keep product code lean. Use `self-loop metrics` to check the result.
+- **Anti-Sham Deterrence** — Impartial cross-vendor audit (`self-loop pack --role reviewer` + `self-loop challenge --pillar sham-verification`) inspects `NORTH_STAR` directives, probe commands, observed receipts and diff. Faking green with mocks/stubs, canned passphrases, vacuous probes, rigid shortcuts or unchecked directives preserves your worktree and issues up to **2 severe reprimand & mandatory rectification orders**; failing twice strips subagent authority and escalates the worktree + dossier to the Host Agent. If live verification or a stale probe blocks you, run `self-loop contest` (0 penalty).
 - Fail closed on missing or invalid evidence. Preserve raw data, owner words and unresolved work. Only the host records owner replies.
 
 ## Lead workflow
@@ -23,7 +24,7 @@ The Lead orchestrates. Keep the coordinator checkout clear of product edits duri
 3. **Triage.** Run `self-loop matrix`. Skip MOOT work and choose a representative per common failure. Resolve UNKNOWN infrastructure before blaming a builder.
 4. **Dispatch.** Run `self-loop dispatch --ready --json`. Give each worker its own directory and pack. Dispatch uses stored receipts for hints and runs no probes. Use `--claims A,B` or `--claim A,B` for an explicit set. A single `--claim A` keeps the legacy response.
 5. **Harvest.** After builders selfcheck, run `self-loop admit --ready --json`. The train checks each diff, then verifies shared obligations on the combined tip. A partial admission exits 1. Read `admittedClaimIds` before retrying. Repair rejected work in place and rebase deferred work on the current candidate. Preserve outstanding edits before any reset.
-6. **Certify.** Run `self-loop promote` to verify the standing obligations. For authorized publication use `self-loop push --wait-ci`. Finish with `self-loop gc` and `self-loop sweep`.
+6. **Certify.** Run independent cross-vendor audit (`self-loop pack --claim <id> --role reviewer`) and `self-loop promote` (`--require-review` when cross-vendor audit is required) to verify standing obligations. Retired/quarantined admissions are evicted cleanly. For authorized publication use `self-loop push --wait-ci`. Finish with `self-loop gc` and `self-loop sweep`.
 
 ## Builder worktree rule
 

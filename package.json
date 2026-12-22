@@ -1,12 +1,12 @@
 {
   "name": "self-loop",
-  "version": "5.0.0",
+  "version": "5.1.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/X32Studio/self-loop.git"
   },
-  "description": "Self-Loop v5.0: Deterministic Oracle, Four-Pillars Kernel, Closed-Loop Outcome Telemetry & Upstream Feedback Engine for Multi-Agent Software Engineering",
+  "description": "Self-Loop v5.1: Deterministic Oracle, Four-Pillars & Impartial Anti-Sham Audit Kernel, Closed-Loop Outcome Telemetry & Upstream Feedback Engine for Multi-Agent Software Engineering",
   "type": "module",
   "engines": {
     "node": ">=22.14.0"

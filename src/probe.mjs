@@ -1211,8 +1211,8 @@ async function observeProbe({
       let flakyQuarantined = false;
       const before = store.getCachedReceipt(evidenceKey);
       // A failed producer is a build failure. The consumer never ran, so there is no
-      // observation of its behavior to compare or quarantine.
-      if (!setupFailed && !before?.setupFailed && before?.verdict && before.verdict !== 'UNKNOWN'
+      // observation of its behavior to compare or quarantine. Non-pure probes (live LLM/service) are stochastic by contract.
+      if (p.pure !== false && !setupFailed && !before?.setupFailed && before?.verdict && before.verdict !== 'UNKNOWN'
           && verdict !== 'UNKNOWN' && before.passed !== passed) {
         store.markProbeFlaky(p.id, FLAKY_REASON);
         flakyQuarantined = true;
@@ -1623,13 +1623,71 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
         evidence: norm.evidence,
       };
     }
-    const anchor = /^([^\s:]+):(\d+)\b/.exec(norm.evidence ?? '');
-    if (!anchor || !diffBase || !collectCommitChangedLines(repoDir, diffBase, candidateSha, anchor[1]).includes(Number(anchor[2]))) {
+    const evText = norm.evidence ?? '';
+    const lineAnchor = /^([^\s:]+):(\d+)\b/.exec(evText);
+    const lineAnchored = Boolean(lineAnchor && diffBase && collectCommitChangedLines(repoDir, diffBase, candidateSha, lineAnchor[1]).includes(Number(lineAnchor[2])));
+    let entityAnchored = false;
+    if (rawPillar === 'sham-verification' && !lineAnchored) {
+      const trimmed = evText.trim();
+      let end = 0;
+      while (end < trimmed.length && trimmed.charCodeAt(end) > 32) end++;
+      const token = trimmed.slice(0, end);
+      const sep = token.indexOf(':');
+      if (sep > 0) {
+        const kind = token.slice(0, sep);
+        const targetId = token.slice(sep + 1);
+        if (kind === 'probe' && targetId && !targetId.includes(':')) {
+          const pr = typeof store.getProbe === 'function' ? store.getProbe(targetId) : null;
+          entityAnchored = Boolean(pr && !pr.holdout);
+        } else if (kind === 'decision' && targetId && !targetId.includes(':')) {
+          const dec = typeof store.getDecision === 'function' ? store.getDecision(targetId) : null;
+          entityAnchored = Boolean(dec && (dec.status === 'live' || dec.status === 'assumed'));
+        }
+      }
+    }
+    if (!lineAnchored && !entityAnchored) {
       store.putChallenge(norm, 'NOTE');
       return { disposition: 'NOTE', reason: 'evidence-outside-diff', pillar: norm.pillar, evidence: norm.evidence };
     }
-    const priorBlocks = store.listChallenges(norm.claimId).filter((c) => c.disposition === 'BLOCK' && c.pillar);
     const claim = typeof store.getClaim === 'function' ? store.getClaim(norm.claimId) : null;
+    if (rawPillar === 'sham-verification') {
+      const priorSham = store.listChallenges(norm.claimId).filter(
+        (c) => c.pillar === 'sham-verification' && (c.disposition === 'BLOCK' || c.disposition === 'CONTESTED'),
+      );
+      if (priorSham.length >= 2) {
+        const history = [...priorSham.map((c, idx) => `Strike ${idx + 1}: ${c.evidence}`), `Final failure: ${norm.evidence}`];
+        const summary = `[HOST-AGENT ESCALATION — 2 RECTIFICATIONS FAILED] Agent failed 2 mandatory sham-verification rectifications (${history.join(' | ')}). `
+          + 'Subagent loop halted; existing worktree & partial code preserved for Host Agent takeover, vendor swap, or Owner ruling.';
+        store.putChallenge(norm, 'CONTESTED');
+        if (claim && !SETTLED_CLAIM_STATES.has(claim.state)) {
+          store.transitionClaim(claim.id, 'CONTESTED', { lastFailureSummary: summary }, { spendBudget: false, cause: 'sham-verification-host-escalation' });
+        }
+        store.appendEvent?.('claim.escalated_to_host', {
+          claimId: norm.claimId, candidateSha, proberVendor: norm.proberVendor, proberModel: norm.proberModel, strikes: 2, history, worktreePreserved: true,
+        });
+        return {
+          disposition: 'CONTESTED', reason: 'sham-verification-host-escalation', pillar: norm.pillar, evidence: norm.evidence,
+          escalatedToHost: true, strikes: 2, history, worktreePreserved: true, summary,
+        };
+      }
+      const strike = priorSham.length + 1;
+      const reprimand = `[SEVERE INTEGRITY REPRIMAND ${strike}/2 — MANDATORY RECTIFICATION] `
+        + `Impartial cross-vendor auditor (${norm.proberVendor}/${norm.proberModel}) convicted sham/perfunctory verification or intent evasion: ${norm.evidence}. `
+        + 'Your existing worktree code is preserved, NOT discarded. You are strictly ordered to rip out every mock/stub, canned passphrase, vacuous probe, or rigid shortcut and prove real end-to-end NORTH_STAR behavior now '
+        + `(${strike === 1 ? 'rectification attempt 1 of 2' : 'FINAL rectification attempt 2 of 2 — failing again halts your loop and hands your worktree & violation dossier to the Host Agent'}).`;
+      store.putChallenge(norm, 'BLOCK');
+      if (claim && !SETTLED_CLAIM_STATES.has(claim.state) && claim.state !== 'CONTESTED') {
+        store.transitionClaim(claim.id, 'REPAIR', { lastFailureSummary: reprimand }, { spendBudget: false, cause: `sham-verification-reprimand-${strike}` });
+      }
+      store.appendEvent?.('claim.sham_reprimanded', {
+        claimId: norm.claimId, candidateSha, proberVendor: norm.proberVendor, proberModel: norm.proberModel, strike, evidence: norm.evidence,
+      });
+      return {
+        disposition: 'BLOCK', reason: 'sham-verification-reprimand', pillar: norm.pillar, evidence: norm.evidence,
+        strike, rectificationAttempt: strike, maxRectifications: 2, worktreePreserved: true, reprimand,
+      };
+    }
+    const priorBlocks = store.listChallenges(norm.claimId).filter((c) => c.disposition === 'BLOCK' && c.pillar && c.pillar !== 'sham-verification');
     if (priorBlocks.length > 0 || (claim && claim.repairBudgetRemaining <= 0)) {
       store.putChallenge(norm, 'CONTESTED');
       if (claim && !SETTLED_CLAIM_STATES.has(claim.state)) {

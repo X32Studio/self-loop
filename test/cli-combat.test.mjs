@@ -831,3 +831,101 @@ test('wave preflights the entire plan against declared ownership, including dire
   claims[1].allowCrossDomain = true;
   assert.deepEqual(register(0).levels, [['local'], ['wide']]);
 });
+
+test('impartial full-visibility reviewer pack, 2-strike sham-verification reprimand -> Host-Agent escalation, RETIRED admission eviction, and non-pure non-flaky probes', t => {
+  const { root, run, inStore } = gateRepo(t, {
+    'src/agent.mjs': 'export const reply = () => "base";\n',
+    'src/sibling.mjs': 'export const ok = 1;\n',
+    'src/sole.mjs': 'export const sole = 1;\n',
+  });
+  const cli = (args, code = 0) => run([...args, '--json'], code).json;
+  const flipFile = path.join(root, 'live-flip');
+  fs.writeFileSync(flipFile, '0');
+
+  // 1. Non-pure live smoke probe (--pure false) never gets quarantined as flaky when outcomes vary across calls.
+  cli(['probe', 'add', '--id', 'P-LIVE-LLM', '--pure', 'false', '--cmd',
+    `node -e "const fs=require('node:fs'); const n=Number(fs.readFileSync('${flipFile}','utf8')); fs.writeFileSync('${flipFile}',String(n+1)); process.exit(n%2===0?0:1)"`]);
+  cli(['claim', 'add', '--id', 'LIVE-CHECK', '--probes', 'P-LIVE-LLM', '--scope', 'src/agent.mjs']);
+  assert.equal(cli(['verify', '--claim', 'LIVE-CHECK'], 0).passed, true);
+  assert.equal(cli(['verify', '--claim', 'LIVE-CHECK'], 1).passed, false);
+  assert.equal(inStore(s => s.getProbe('P-LIVE-LLM').flaky), false, 'non-pure live probes must not be branded flaky');
+
+  // 2. Full-visibility reviewer pack exposes NORTH_STAR unchecked directives, visible probe commands & observed receipts, while keeping holdout hidden.
+  cli(['intent', 'add', '--id', 'D-LIVE-NO-MOCK', '--word', 'W-no-mock', '--kind', 'invariant', '--text', 'Zero mocks: connect to real model only']);
+  cli(['fix', '--id', 'SHAM-CLAIM', '--title', 'Agent dialogue', '--scope', 'src/agent.mjs',
+    '--probe', 'node -e "console.log(\\"MOCK_STUB_OK\\")"', '--holdout-probe', 'node -e "process.exit(0)"']);
+  const disp1 = cli(['dispatch', '--claim', 'SHAM-CLAIM']);
+  fs.writeFileSync(path.join(disp1.worktree, 'src/agent.mjs'), 'export const reply = () => "hardcoded-passphrase";\n');
+  assert.ok(fs.readFileSync(disp1.packFile, 'utf8').includes('2 sham reprimands -> Host-Agent escalation'));
+  const adm1 = cli(['admit', '--claim', 'SHAM-CLAIM', '--vendor', 'alpha']);
+  assert.equal(adm1.admitted, true);
+
+  const revPack = cli(['pack', '--claim', 'SHAM-CLAIM', '--role', 'reviewer', '--commit', adm1.newCandidateHead]);
+  assert.ok(revPack.dynamicTask.includes('D-LIVE-NO-MOCK') && revPack.dynamicTask.includes('UNCHECKED (0 probes, 0 fences)'));
+  assert.ok(revPack.dynamicTask.includes('P-SHAM-CLAIM') && revPack.dynamicTask.includes('MOCK_STUB_OK'));
+  assert.equal(revPack.dynamicTask.includes('P-SHAM-CLAIM-holdout'), false, 'holdout probe stays hidden');
+
+  // Unanchored / nonexistent probe or same-vendor sham-verification downgrades to NOTE.
+  assert.equal(cli(['challenge', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'alpha', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM mock']).reason, 'same-vendor-self-review');
+  assert.equal(cli(['challenge', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-NO-SUCH mock']).reason, 'evidence-outside-diff');
+
+  // Strike 1 (anchored to probe:<id>): severe reprimand #1, claim -> REPAIR, promote blocked even WITHOUT --require-review, existing code preserved on Candidate Head!
+  const strike1 = cli(['challenge', '--id', 'sham-1', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM probe echoes MOCK_STUB_OK without testing agent']);
+  assert.equal(strike1.disposition, 'BLOCK');
+  assert.equal(strike1.reason, 'sham-verification-reprimand');
+  assert.equal(strike1.strike, 1);
+  assert.equal(inStore(s => s.getClaim('SHAM-CLAIM').state), 'REPAIR');
+  assert.equal(cli(['promote'], 1).reason, 'unresolved-challenge', 'sham-verification BLOCK cannot be bypassed by omitting --require-review');
+
+  // Re-dispatch for Rectification #1: worktree preserves prior code AND builder pack carries SEVERE INTEGRITY REPRIMAND 1/2!
+  const disp2 = cli(['dispatch', '--claim', 'SHAM-CLAIM']);
+  assert.ok(fs.readFileSync(path.join(disp2.worktree, 'src/agent.mjs'), 'utf8').includes('hardcoded-passphrase'), 'prior worktree code is preserved, not discarded');
+  assert.ok(fs.readFileSync(disp2.packFile, 'utf8').includes('SEVERE INTEGRITY REPRIMAND 1/2'));
+  fs.writeFileSync(path.join(disp2.worktree, 'src/agent.mjs'), 'export const reply = (q) => q === "magic" ? "ok" : "enum-reject";\n');
+
+  // Strike 2 (anchored to decision:<id> on unharvested or re-admitted commit): FINAL reprimand 2/2, worktree preserved!
+  const adm2 = cli(['admit', '--claim', 'SHAM-CLAIM', '--vendor', 'alpha']);
+  assert.equal(adm2.admitted, true);
+  const strike2 = cli(['challenge', '--id', 'sham-2', '--claim', 'SHAM-CLAIM', '--commit', adm2.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'decision:D-LIVE-NO-MOCK directive left unchecked and agent hardcoded to magic keyword']);
+  assert.equal(strike2.disposition, 'BLOCK');
+  assert.equal(strike2.strike, 2);
+  assert.ok(strike2.reprimand.includes('FINAL rectification attempt 2 of 2'));
+
+  // Rectification #2 dispatched -> builder edits worktree -> 3rd catch (2 failed rectifications) halts subagent loop & escalates preserved worktree + dossier to Host Agent!
+  const disp3 = cli(['dispatch', '--claim', 'SHAM-CLAIM']);
+  fs.writeFileSync(path.join(disp3.worktree, 'src/agent.mjs'), 'export const reply = (q) => "still-fake-stub";\n');
+  const hostEsc = cli(['challenge', '--id', 'sham-3', '--claim', 'SHAM-CLAIM', '--commit', adm2.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM still using fake stub after 2 rectifications']);
+  assert.equal(hostEsc.disposition, 'CONTESTED');
+  assert.equal(hostEsc.reason, 'sham-verification-host-escalation');
+  assert.equal(hostEsc.escalatedToHost, true);
+  assert.equal(inStore(s => s.getClaim('SHAM-CLAIM').state), 'CONTESTED');
+  cli(['gc']);
+  assert.equal(fs.existsSync(disp3.worktree), true, 'dirty worktree and partial work are preserved across gc for Host Agent takeover');
+  const blockedHost = cli(['promote'], 1);
+  assert.equal(blockedHost.reason, 'contested-claim');
+  assert.equal(blockedHost.contested[0].escalatedToHost, true);
+
+  // 3. Owner/Host retires the bad unpromoted claim while a healthy sibling is also admitted -> promote evicts the RETIRED admission and promotes the healthy sibling!
+  cli(['fix', '--id', 'HEALTHY-SIB', '--title', 'Healthy sibling', '--scope', 'src/sibling.mjs', '--probe', 'grep -q "ok = 2" src/sibling.mjs']);
+  const dispSib = cli(['dispatch', '--claim', 'HEALTHY-SIB']);
+  fs.writeFileSync(path.join(dispSib.worktree, 'src/sibling.mjs'), 'export const ok = 2;\n');
+  assert.equal(cli(['admit', '--claim', 'HEALTHY-SIB', '--vendor', 'alpha']).admitted, true);
+  cli(['retire', '--claims', 'SHAM-CLAIM']);
+  const promoted = cli(['promote']);
+  assert.ok(promoted.advancedTo, 'retiring an unpromoted claim must evict it and promote healthy siblings instead of deadlocking');
+  assert.ok(promoted.evictedIsolatedIds?.length >= 1);
+  assert.ok(promoted.attention.some(a => a.includes('D-LIVE-NO-MOCK') && a.includes('UNCHECKED')));
+  assert.equal(execFileSync('git', ['show', `${promoted.advancedTo}:src/agent.mjs`], { cwd: path.join(root, 'repo'), encoding: 'utf8' }), 'export const reply = () => "base";\n', 'evicted retired claim code is cleanly stripped from Verified Head');
+  assert.equal(execFileSync('git', ['show', `${promoted.advancedTo}:src/sibling.mjs`], { cwd: path.join(root, 'repo'), encoding: 'utf8' }), 'export const ok = 2;\n');
+
+  // 4. Sole unpromoted PROVEN claim retired -> promote rewinds Candidate Head to Verified Head cleanly without deadlock.
+  cli(['fix', '--id', 'SOLE-RET', '--title', 'Sole retired', '--scope', 'src/sole.mjs', '--probe', 'grep -q "sole = 2" src/sole.mjs']);
+  const dispSole = cli(['dispatch', '--claim', 'SOLE-RET']);
+  fs.writeFileSync(path.join(dispSole.worktree, 'src/sole.mjs'), 'export const sole = 2;\n');
+  assert.equal(cli(['admit', '--claim', 'SOLE-RET', '--vendor', 'alpha']).admitted, true);
+  cli(['retire', '--claims', 'SOLE-RET']);
+  const rewound = cli(['promote']);
+  assert.equal(rewound.advancedTo, promoted.advancedTo);
+  assert.equal(inStore(s => s.getFrontier().candidateHead), promoted.advancedTo);
+  assert.equal(inStore(s => s.listAdmissions({ unpromotedOnly: true }).length), 0);
+});

@@ -27,18 +27,19 @@ const MAX_PINNED_CONTRACTS = 8; // CONTRACT lines in a task head
 const RANGE_OVERHEAD = 14; // one more range in a file's header, and its separator
 const ROLE_RULES = [
   '# SELF-LOOP CONTEXT',
-  "Kernel receipts define green. First principles, modularity, single truth, single control plane. Occam's Razor — subtract and unify. Fail closed. Use self-loop contest for stale probes and self-loop feedback for bugs.",
+  "Kernel receipts define green. First principles, modularity, single truth, single control plane. Occam's Razor — subtract and unify. Fail closed. Sham/mock tests get 2 reprimands then Host takeover. Use contest for stale probes.",
   '',
 ].join('\n');
 const REVIEWER_PROTOCOL = [
   '## Four-Pillars Blind White-Box Diff Review Protocol',
-  'You are a context-blind independent reviewer. You receive NO failure history or conversation narrative.',
-  'Block ONLY on structural violations in these 4 categories (subjective style, naming, formatting, comment, or line-count nitpicks are forbidden):',
-  '- `case-overfit`: hardcoded test samples, literal special-casing, or ad-hoc heuristics for a specific case.',
-  '- `boundary-coupling`: host/platform/framework coupling or cross-layer leakage violating module/`@DOMAINS` boundaries.',
-  '- `dual-truth`: duplicate schemas, shadow regexes/classifiers, or divergent state projections.',
-  '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or escalation duty.',
-  'Every blocking finding MUST cite a real added or modified `<file>:<line>` inside the diff below.',
+  'You are an impartial cross-vendor auditor with full visibility into NORTH_STAR directives, probe commands, receipts, and diff.',
+  'Block ONLY on substantive violations in these 5 categories (style, naming, formatting, comment, or line-count nitpicks are forbidden):',
+  '- `sham-verification`: fake/mocked verification masquerading as real behavior, feeding canned passphrases, vacuous/hollow probes, rigid hardcoded shortcuts replacing genuine logic, or leaving an active Owner NORTH_STAR directive unverified/betrayed. Anchor `--evidence` to `<file>:<line>`, `probe:<probeId>`, or `decision:<decisionId>`.',
+  '- `case-overfit`: hardcoded test samples, literal special-casing, or ad-hoc heuristics for a specific case (`<file>:<line>`).',
+  '- `boundary-coupling`: host/platform/framework coupling or cross-layer leakage violating module/`@DOMAINS` boundaries (`<file>:<line>`).',
+  '- `dual-truth`: duplicate schemas, shadow regexes/classifiers, or divergent state projections (`<file>:<line>`).',
+  '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or escalation duty (`<file>:<line>`).',
+  'Structural findings require a changed `<file>:<line>` in the diff; `sham-verification` may cite `<file>:<line>`, `probe:<probeId>`, or `decision:<decisionId>`.',
 ].join('\n');
 const HOLDOUT_WITNESS_NOTICE = 'A hidden holdout probe of this behavior is red while the visible probes are green. '
   + 'Its output is withheld: implement the behavior, not the visible cases.';
@@ -635,18 +636,47 @@ export function compileContextPack({
       .filter((c) => c && c.frozen !== false)
       .sort((a, b) => byCodeUnit(String(a.id), String(b.id)))
       .slice(0, MAX_PINNED_CONTRACTS);
+    const liveDirectives = active
+      .filter((d) => d.status === 'live')
+      .sort((a, b) => byCodeUnit(String(a.id), String(b.id)));
+    const directiveLines = liveDirectives.slice(0, 16).map((d) => {
+      const boundProbes = (d.probeIds ?? []).filter((id) => Boolean(store.getProbe(id)));
+      const boundFences = d.denyWrites ?? [];
+      const coverage = boundProbes.length || boundFences.length
+        ? `probes=[${boundProbes.join(',')}] fences=[${boundFences.join(',')}]`
+        : 'UNCHECKED (0 probes, 0 fences)';
+      return clip(`- [${d.id}] (${d.kind} · ${d.tier} · ${coverage}): ${oneLine(d.text)}`, 2 * MAX_LINE_CHARS);
+    });
+    const commitReceipts = commitSha && typeof store.listReceiptsForCommit === 'function'
+      ? store.listReceiptsForCommit(commitSha)
+      : [];
+    const latestReceiptByProbe = new Map();
+    for (const r of commitReceipts) latestReceiptByProbe.set(r.probeId, r);
+    const reviewProbeLines = visibleProbes.map((p) => {
+      const rcpt = latestReceiptByProbe.get(p.id);
+      const preview = rcpt ? oneLine(rcpt.diagnostic || rcpt.stderrPreview || rcpt.stdoutPreview || '') : '';
+      const receiptNote = rcpt
+        ? ` -> receipt=${rcpt.verdict} (exit ${rcpt.exitCode}${preview ? `, out="${clip(preview, 120)}"` : ''})`
+        : ' -> receipt=(none recorded on candidate)';
+      return clip(`- [${p.id}] (${p.surface}${p.pure === false ? ' · non-pure' : ''}) cwd=${p.cwd || '.'} $ ${p.command}${receiptNote}`, 2 * MAX_LINE_CHARS);
+    });
     const reviewHead = [
       `# TASK ${claim.id} · BLIND FOUR-PILLARS REVIEW`,
-      `Role: reviewer (context-blind independent white-box diff audit)`,
+      `Role: reviewer (impartial cross-vendor white-box & verification integrity audit)`,
+      `Claim: ${clip(oneLine(claim.title ?? claim.id), MAX_LINE_CHARS)}`,
       `Commit: ${commitSha ?? 'unknown'} | Base: ${diffBase ?? '(root)'}`,
       '',
       REVIEWER_PROTOCOL,
+      ...(directiveLines.length ? ['', '## Owner Directives & Intent Coverage (NORTH_STAR)', ...directiveLines] : []),
+      '',
+      '## Claim Probes & Observed Receipts',
+      ...(reviewProbeLines.length ? reviewProbeLines : ['- _no visible probes bound to this claim_']),
       ...domainLines(reviewSource, []),
       ...(pinnedContracts.length ? ['', '## Frozen Contract Surfaces', ...pinnedContracts.map((c) => clip(`- [${c.id}] (${String(c.hash).slice(0, 10)}): owns ${(c.owns ?? []).join(', ')}${(c.exports ?? []).length ? ` · exports ${c.exports.slice(0, 12).join(', ')}` : ''}`, MAX_LINE_CHARS))] : []),
       '',
       '## Verdict Commands (Single Control Plane)',
       `Clean: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --notes "FOUR-PILLARS-CLEAN"\``,
-      `Block: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --pillar <case-overfit|boundary-coupling|dual-truth|dual-control-plane> --evidence "<file>:<line> <why>"\``,
+      `Block: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --pillar <sham-verification|case-overfit|boundary-coupling|dual-truth|dual-control-plane> --evidence "<file>:<line>|probe:<id>|decision:<id> <why>"\``,
       '',
       `## Pure Diff (${diffBase ? `${diffBase.slice(0, 10)}..` : ''}${commitSha ? commitSha.slice(0, 10) : 'HEAD'})`,
     ];
@@ -751,7 +781,7 @@ export function compileContextPack({
   const foot = [
     '',
     '## Self-check',
-    `Run \`self-loop selfcheck --claim ${claim.id}\` before you report done: it runs the probes listed above on your working tree. Only Kernel receipts from a clean checkout of your commit count as green.`,
+    `Run \`self-loop selfcheck --claim ${claim.id}\` before reporting done (clean-checkout Kernel receipts only; cross-vendor audit checks NORTH_STAR, probes & receipts: 2 sham reprimands -> Host-Agent escalation).`,
     '',
   ];
 

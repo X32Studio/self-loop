@@ -22,6 +22,7 @@ export const PONYTAIL_LADDER_PROMPT = [
   'FOUR PILLARS (First Principles · Modularity · Single Source of Truth · Single Control Plane):',
   '  - Default fail-closed on missing or invalid state while preserving raw data.',
   '  - Do not add unauthorized dual-track compatibility branches or hardcoded test samples.',
+  '  - Cross-vendor audit checks NORTH_STAR, probes, receipts & diff: sham mocks, canned passphrases, or hollow probes draw 2 severe in-place rectification orders, then escalate to Host Agent.',
   '  - If a standing probe locks obsolete behavior, escalate via `self-loop contest` instead of patching around it.',
 ].join('\n');
 const IGNORED_DIRS = new Set(['.git', '.warp', 'node_modules', 'dist', 'build', '.next', 'coverage']);
