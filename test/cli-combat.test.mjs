@@ -5,6 +5,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
+import { DatabaseSync } from 'node:sqlite';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 import { openStore } from '../src/store.mjs';
 
@@ -450,6 +451,21 @@ test('contest CLI, context-blind reviewer pack, four-pillars challenge adjudicat
     store.close();
   }
   assert.equal(cliJson(['dispatch', '--claim', 'BRK-ADD'], 1).reason, 'entropy-breaker');
+  assert.equal(cliJson(['promote'], 1).reason, 'contested-claim');
+  // Test entropy-breaker directly by dropping the contested REV-1 challenge/admission in the fixture store.
+  const clearStore = openStore(path.join(repoDir, '.warp'));
+  try {
+    clearStore.transitionClaim('REV-1', 'QUARANTINE', {}, { spendBudget: false, cause: 'test-clear' });
+  } finally {
+    clearStore.close();
+  }
+  const rawDb = new DatabaseSync(path.join(repoDir, '.warp', 'warp.sqlite'));
+  try {
+    rawDb.prepare('DELETE FROM challenges WHERE claim_id = ?').run('REV-1');
+    rawDb.prepare('DELETE FROM admissions WHERE claim_id = ?').run('REV-1');
+  } finally {
+    rawDb.close();
+  }
   assert.equal(cliJson(['promote'], 1).reason, 'entropy-breaker');
   const forgedPromo = cliJson(['promote', '--budget-decision', 'D-FORGED'], 1);
   assert.deepEqual([forgedPromo.reason, forgedPromo.authReason], ['entropy-breaker', 'invalid-budget-decision']);
@@ -461,4 +477,292 @@ test('contest CLI, context-blind reviewer pack, four-pillars challenge adjudicat
   assert.equal(subDispatch.claimId, 'BRK-SUB');
   const authDispatch = cliJson(['dispatch', '--claim', 'BRK-ADD', '--budget-decision', 'D-BRK', '--allow-overlap']);
   assert.equal(authDispatch.claimId, 'BRK-ADD');
+});
+
+test('authoritative worktree contest, dirty worktree preservation, repair claim amendment, gc reconciliation, and closed-loop feedback inbox', t => {
+  const { repoDir, baseSha, commit } = createTempGitRepoFixture(t, {
+    'src/index.mjs': 'export const value = 1;\n',
+    'src/other.mjs': 'export const other = 1;\n',
+  });
+  const feedbackDir = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-fb-test-'));
+  const unmanagedWt = fs.mkdtempSync(path.join(path.dirname(repoDir), 'unmanaged-wt-test-'));
+  fs.rmSync(unmanagedWt, { recursive: true, force: true });
+  t.after(() => {
+    fs.rmSync(feedbackDir, { recursive: true, force: true });
+    try { execFileSync('git', ['-C', repoDir, 'worktree', 'remove', '--force', unmanagedWt], { stdio: 'ignore' }); } catch {}
+    fs.rmSync(unmanagedWt, { recursive: true, force: true });
+  });
+  const env = { ...process.env, SELF_LOOP_FEEDBACK_DIR: feedbackDir };
+  const cliIn = (cwd, args, expect = 0) => {
+    const res = spawnSync(warpBin, args, { cwd, env, encoding: 'utf8' });
+    assert.equal(res.status, expect, `${args.join(' ')}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    return res;
+  };
+  const cliJson = (args, expect = 0, cwd = repoDir) => JSON.parse(cliIn(cwd, [...args, '--json'], expect).stdout);
+
+  cliJson(['init']);
+  cliJson(['fix', '--id', 'WT-CONTEST', '--title', 'Change index', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(0)"']);
+  const disp = cliJson(['dispatch', '--claim', 'WT-CONTEST']);
+  const wtDir = disp.worktree;
+  // Make dirty unharvested edits in the worktree and run contest FROM <wtDir>/src without --repo!
+  fs.writeFileSync(path.join(wtDir, 'src/index.mjs'), 'export const value = 42;\n');
+  const contested = cliJson(['contest', '--claim', 'WT-CONTEST', '--probe', 'P-WT-CONTEST', '--reason', 'obsolete expectation'], 0, path.join(wtDir, 'src'));
+  assert.equal(contested.state, 'CONTESTED');
+  assert.equal(fs.existsSync(path.join(wtDir, '.warp', 'warp.sqlite')), false, 'no shadow warp.sqlite inside worktree');
+  // Even with a rogue <wtDir>/.warp/warp.sqlite present, running status --json from <wtDir>/src resolves to repoDir.
+  fs.mkdirSync(path.join(wtDir, '.warp'), { recursive: true });
+  fs.writeFileSync(path.join(wtDir, '.warp', 'warp.sqlite'), 'rogue');
+  const wtStatus = cliJson(['status'], 0, path.join(wtDir, 'src'));
+  assert.equal(wtStatus.frontier.verifiedHead, baseSha);
+  assert.ok(wtStatus.outcomes.shadowStateDirs.includes(path.join(wtDir, '.warp')), 'rogue worktree .warp/warp.sqlite must be detected in shadowStateDirs');
+  fs.rmSync(path.join(wtDir, '.warp'), { recursive: true, force: true });
+
+  // Worktree and dirty edits survive gc, and promote refuses contested-claim.
+  const gc1 = cliJson(['gc']);
+  assert.ok(fs.existsSync(wtDir), 'contested worktree preserved across gc');
+  assert.equal(fs.readFileSync(path.join(wtDir, 'src/index.mjs'), 'utf8'), 'export const value = 42;\n');
+
+  // claim add widening --write-scope on a REPAIR claim with repairBudgetRemaining: 0 succeeds without monotonic budget error.
+  cliJson(['fix', '--id', 'REP-1', '--title', 'Repair claim', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(0)"']);
+  const st = openStore(path.join(repoDir, '.warp'));
+  try {
+    st.transitionClaim('REP-1', 'REPAIR', { lastFailureSummary: 'red' }, { spendBudget: true, cause: 'test' });
+    assert.equal(st.getClaim('REP-1').repairBudgetRemaining, 0);
+  } finally {
+    st.close();
+  }
+  const amended = cliJson(['claim', 'add', '--id', 'REP-1', '--probes', 'P-REP-1', '--scope', 'src/index.mjs,src/other.mjs', '--write-scope', 'src/index.mjs,src/other.mjs']);
+  assert.equal(amended.state, 'REPAIR');
+  assert.equal(amended.repairBudgetRemaining, 0);
+  assert.deepEqual(amended.writeScope, ['src/index.mjs', 'src/other.mjs']);
+
+  // Supersede P-WT-CONTEST and verify old probe is marked supersededBy and never resurrected.
+  const sup = cliJson(['probe', 'add', '--id', 'P-WT-CONTEST-V2', '--supersedes', 'P-WT-CONTEST', '--cmd', 'node -e "process.exit(0)"']);
+  assert.equal(sup.supersedes, 'P-WT-CONTEST');
+  const st2 = openStore(path.join(repoDir, '.warp'));
+  try {
+    assert.equal(st2.getProbe('P-WT-CONTEST').supersededBy, 'P-WT-CONTEST-V2');
+    assert.deepEqual(st2.getClaim('WT-CONTEST').requiredProbeIds, ['P-WT-CONTEST-V2']);
+    st2.transitionClaim('WT-CONTEST', 'QUARANTINE', {}, { spendBudget: false, cause: 'test-settle' });
+  } finally {
+    st2.close();
+  }
+  // Dirty QUARANTINE worktree is still preserved by passive gc.
+  cliJson(['gc']);
+  assert.ok(fs.existsSync(wtDir), 'dirty QUARANTINE worktree preserved during passive gc');
+
+  // Dead-owner scratch dir is reclaimed by gc; live-owner scratch dir is preserved.
+  const childTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-child-tmp-'));
+  const childRuntimeBase = path.join(childTmp, `self-loop-runtime-${typeof process.getuid === 'function' ? process.getuid() : 'local'}`);
+  const deadScratchChild = path.join(childRuntimeBase, '99999999-1');
+  const liveScratchChild = path.join(childRuntimeBase, `${process.pid}-live-test`);
+  t.after(() => fs.rmSync(childTmp, { recursive: true, force: true }));
+  fs.mkdirSync(childRuntimeBase, { recursive: true, mode: 0o700 });
+  fs.chmodSync(childRuntimeBase, 0o700);
+  fs.mkdirSync(deadScratchChild, { recursive: true });
+  fs.writeFileSync(path.join(deadScratchChild, '.owner.json'), JSON.stringify({ pid: 99999999, startTicks: 1, bootId: 'stale-boot', createdAt: new Date().toISOString() }));
+  fs.writeFileSync(path.join(deadScratchChild, 'junk.txt'), 'hello');
+  fs.mkdirSync(liveScratchChild, { recursive: true });
+  fs.writeFileSync(path.join(liveScratchChild, '.owner.json'), JSON.stringify({ pid: process.pid, startTicks: null, bootId: null, createdAt: new Date().toISOString() }));
+  // Add a shadow warp.sqlite under .warp/shadow and a git worktree outside child's TMPDIR and outside .warp/worktrees.
+  fs.mkdirSync(path.join(repoDir, '.warp', 'shadow'), { recursive: true });
+  fs.writeFileSync(path.join(repoDir, '.warp', 'shadow', 'warp.sqlite'), 'shadow');
+  execFileSync('git', ['-C', repoDir, 'worktree', 'add', '--detach', unmanagedWt, baseSha], { stdio: 'ignore' });
+  // check is 100% read-only: must not record feedback items even when anomalies exist.
+  const fbFile = path.join(feedbackDir, 'feedback.sqlite');
+  const beforeCheck = fs.existsSync(fbFile) ? fs.readFileSync(fbFile, 'utf8') : null;
+  cliIn(repoDir, ['check']);
+  const afterCheck = fs.existsSync(fbFile) ? fs.readFileSync(fbFile, 'utf8') : null;
+  assert.equal(afterCheck, beforeCheck, 'check must be strictly read-only');
+  const gc2Run = spawnSync(warpBin, ['gc', '--json'], { cwd: repoDir, env: { ...env, TMPDIR: childTmp }, encoding: 'utf8' });
+  assert.equal(gc2Run.status, 0, gc2Run.stderr || gc2Run.stdout);
+  const gc2 = JSON.parse(gc2Run.stdout);
+  assert.equal(fs.lstatSync(childRuntimeBase).mode & 0o077, 0, 'gc keeps 0o700 managed runtime base dir');
+  assert.equal(gc2.resources.unsafeRuntimeBase, false);
+  assert.equal(fs.existsSync(deadScratchChild), false, 'dead-owner scratch reclaimed');
+  assert.equal(fs.existsSync(liveScratchChild), true, 'live-owner scratch preserved');
+  assert.ok(gc2.resources.reclaimedScratchDirs >= 1);
+  assert.equal(gc2.resources.shadowStateDirCount, 1);
+  assert.equal(gc2.resources.unmanagedWorktreeCount, 1);
+  assert.ok(fs.existsSync(unmanagedWt), 'unmanaged worktree is reported, never auto-deleted');
+  assert.ok(gc1.outcomes);
+
+  // Unsafe runtime base dir (mode 0o755) is NEVER chmodded, traversed, deleted, or thrown by status/metrics/consolidate/gc.
+  const unsafeTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-unsafe-tmp-'));
+  const unsafeRuntimeBase = path.join(unsafeTmp, `self-loop-runtime-${typeof process.getuid === 'function' ? process.getuid() : 'local'}`);
+  const unsafeDeadChild = path.join(unsafeRuntimeBase, '99999999-unsafe');
+  t.after(() => fs.rmSync(unsafeTmp, { recursive: true, force: true }));
+  fs.mkdirSync(unsafeDeadChild, { recursive: true });
+  fs.writeFileSync(path.join(unsafeDeadChild, '.owner.json'), JSON.stringify({ pid: 99999999, startTicks: 1, bootId: 'stale-boot', createdAt: new Date().toISOString() }));
+  fs.chmodSync(unsafeRuntimeBase, 0o755);
+  const unsafeEnv = { ...env, TMPDIR: unsafeTmp };
+  for (const args of [['status', '--json'], ['metrics', '--json'], ['consolidate', '--apply', '--json'], ['gc', '--json']]) {
+    const r = spawnSync(warpBin, args, { cwd: repoDir, env: unsafeEnv, encoding: 'utf8' });
+    assert.equal(r.status, 0, `${args.join(' ')} must not crash on unsafe runtime base: ${r.stderr || r.stdout}`);
+    assert.equal(fs.lstatSync(unsafeRuntimeBase).mode & 0o777, 0o755, `${args.join(' ')} must not chmod unsafe runtime base`);
+    assert.equal(fs.existsSync(unsafeDeadChild), true, `${args.join(' ')} must not traverse/delete inside unsafe runtime base`);
+    if (args[0] === 'gc') {
+      const parsed = JSON.parse(r.stdout);
+      assert.equal(parsed.resources.unsafeRuntimeBase, true);
+      assert.equal(parsed.resources.reclaimableScratchCount, 0);
+      assert.equal(parsed.resources.reclaimedScratchDirs, 0);
+    }
+  }
+
+  // Targeted managed-only worktree registration cleanup: gc prunes ONLY missing managed registrations, keeping missing unmanaged registrations intact.
+  const missingManagedWt = path.join(repoDir, '.warp', 'worktrees', 'missing-managed-wt');
+  const missingUnmanagedWt = fs.mkdtempSync(path.join(path.dirname(repoDir), 'missing-unmanaged-wt-'));
+  fs.rmSync(missingUnmanagedWt, { recursive: true, force: true });
+  t.after(() => {
+    try { execFileSync('git', ['-C', repoDir, 'worktree', 'prune'], { stdio: 'ignore' }); } catch {}
+    fs.rmSync(missingManagedWt, { recursive: true, force: true });
+    fs.rmSync(missingUnmanagedWt, { recursive: true, force: true });
+  });
+  execFileSync('git', ['-C', repoDir, 'worktree', 'add', '--detach', missingManagedWt, baseSha], { stdio: 'ignore' });
+  execFileSync('git', ['-C', repoDir, 'worktree', 'add', '--detach', missingUnmanagedWt, baseSha], { stdio: 'ignore' });
+  fs.rmSync(missingManagedWt, { recursive: true, force: true });
+  fs.rmSync(missingUnmanagedWt, { recursive: true, force: true });
+  const gcPrune = cliJson(['gc']);
+  assert.equal(gcPrune.resources.prunedManagedRegistrations, 1, 'gc must prune the single missing managed worktree registration');
+  const porcelainAfterGc = execFileSync('git', ['-C', repoDir, 'worktree', 'list', '--porcelain'], { encoding: 'utf8' });
+  assert.equal(porcelainAfterGc.includes(missingManagedWt), false, 'missing managed worktree registration must be pruned');
+  assert.equal(porcelainAfterGc.includes(missingUnmanagedWt), true, 'missing unmanaged worktree registration must stay intact');
+  // Custom --state treats repo/.warp/worktrees entries as unmanaged (single managedWorktreesDir definition).
+  const altStateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-alt-state-'));
+  t.after(() => fs.rmSync(altStateDir, { recursive: true, force: true }));
+  cliJson(['init', '--state', altStateDir]);
+  const altStatus = cliJson(['status', '--state', altStateDir]);
+  assert.ok(altStatus.outcomes.unmanagedWorktrees.includes(wtDir), 'worktree under .warp/worktrees must be unmanaged for custom --state');
+  // Clean up missing unmanaged registration now so later assertions see clean state.
+  execFileSync('git', ['-C', repoDir, 'worktree', 'prune'], { stdio: 'ignore' });
+
+  // Closed-loop feedback: UNKNOWN timeout captures feedback, normal product FAIL does NOT.
+  cliJson(['fix', '--id', 'FB-FAIL', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(1)"']);
+  const failHead = commit('product fail', { 'src/index.mjs': 'export const value = 99;\n' });
+  cliJson(['admit', '--claim', 'FB-FAIL', '--commit', failHead, '--base', baseSha], 1);
+  const beforeUnknown = cliJson(['feedback', 'list']);
+  assert.equal(beforeUnknown.items.some((i) => i.reason === 'verification-unknown'), false, 'ordinary product FAIL must not file feedback');
+
+  // Trigger UNKNOWN on promote via missing cwd probe.
+  cliJson(['fix', '--id', 'FB-UNK', '--scope', 'src/other.mjs', '--probe', 'true']);
+  const st3 = openStore(path.join(repoDir, '.warp'));
+  try {
+    st3.putProbe({ id: 'P-MISSING-CWD', command: 'true', cwd: 'no-such-dir' });
+    st3.putClaim({ ...st3.getClaim('FB-UNK'), state: 'PROVEN', requiredProbeIds: ['P-MISSING-CWD'] }, { allowAmend: true });
+  } finally {
+    st3.close();
+  }
+  const unkProm = cliJson(['promote'], 1);
+  assert.equal(unkProm.infraBlocked, true);
+  const afterUnknown = cliJson(['feedback', 'list']);
+  assert.ok(afterUnknown.items.some((i) => i.reason === 'verification-unknown'), 'promote UNKNOWN captures feedback');
+
+  // Active report + cross-repo dedup + status visibility + promote-claim + resolve + reopen on recurrence.
+  const rep1 = cliJson(['feedback', 'report', '--kind', 'rigidity', '--operation', 'promote', '--reason', 'demo-dup', '--title', 'Repeated rigidity issue', '--summary', 'seen in repo 1']);
+  const repo2 = createTempGitRepoFixture(t, { 'a.txt': '1\n' }).repoDir;
+  const rep2 = cliJson(['feedback', 'report', '--kind', 'rigidity', '--operation', 'promote', '--reason', 'demo-dup', '--title', 'Repeated rigidity issue', '--summary', 'seen in repo 2'], 0, repo2);
+  assert.equal(rep1.item.id, rep2.item.id);
+  assert.equal(rep2.item.occurrences, 2);
+  assert.equal(rep2.item.affectedRepos.length, 2);
+
+  const statusText = cliIn(repoDir, ['status']).stdout;
+  assert.match(statusText, /UPSTREAM ISSUES :/);
+
+  const prom = cliJson(['feedback', 'promote-claim', '--id', rep1.item.id, '--claim-id', 'UP-FIX-1', '--probes', 'P-WT-CONTEST-V2', '--scope', 'src/index.mjs']);
+  assert.equal(prom.item.status, 'promoted');
+  assert.equal(prom.item.linkedClaimId, 'UP-FIX-1');
+
+  const res = cliJson(['feedback', 'resolve', '--id', rep1.item.id, '--note', 'Fixed upstream']);
+  assert.equal(res.item.status, 'resolved');
+
+  const recur = cliJson(['feedback', 'report', '--kind', 'rigidity', '--operation', 'promote', '--reason', 'demo-dup', '--title', 'Repeated rigidity issue']);
+  assert.equal(recur.item.status, 'open');
+  assert.equal(recur.item.recurrencesAfterFix, 1);
+
+  // --publish-gh receives scrubbed title, summary, operation, and reason (no home dir or tmpdir leak).
+  const fakeBin = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-fake-gh-'));
+  const ghArgsFile = path.join(fakeBin, 'gh-args.json');
+  t.after(() => fs.rmSync(fakeBin, { recursive: true, force: true }));
+  fs.writeFileSync(path.join(fakeBin, 'gh'), `#!/usr/bin/env node\nimport fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(ghArgsFile)}, JSON.stringify(process.argv.slice(2)));\nconsole.log('https://example.invalid/issues/42');\n`, { mode: 0o755 });
+  const rawHome = os.homedir();
+  const rawTmpToken = path.join(os.tmpdir(), 'raw-token-123');
+  const ghRes = spawnSync(warpBin, [
+    'feedback', 'report', '--kind', 'bug',
+    '--operation', `op:${rawHome}/secret-op`,
+    '--reason', `why:${rawHome}/secret`,
+    '--title', `Leak ${rawHome}/secret`,
+    '--summary', `Path ${rawTmpToken} and ${rawHome}/x`,
+    '--publish-gh', '--gh-repo', 'org/repo', '--json',
+  ], {
+    cwd: repoDir,
+    env: { ...env, PATH: `${fakeBin}:${process.env.PATH}` },
+    encoding: 'utf8',
+  });
+  assert.equal(ghRes.status, 0, ghRes.stderr || ghRes.stdout);
+  const ghArgs = JSON.parse(fs.readFileSync(ghArgsFile, 'utf8')).join(' ');
+  const ghItem = JSON.parse(ghRes.stdout).item;
+  assert.equal(ghArgs.includes(rawHome), false, 'gh args must not contain raw homedir');
+  assert.equal(ghArgs.includes(rawTmpToken), false, 'gh args must not contain raw tmpdir path');
+  assert.equal(ghItem.operation.includes(rawHome), false, 'stored operation must be scrubbed');
+  assert.equal(ghItem.reason.includes(rawHome), false, 'stored reason must be scrubbed');
+  assert.equal(ghItem.upstreamIssueUrl, 'https://example.invalid/issues/42');
+
+  // Corrupt feedback.sqlite fails closed on both list and report without wiping or overwriting the file.
+  const corruptDir = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-fb-corrupt-'));
+  const corruptFile = path.join(corruptDir, 'feedback.sqlite');
+  t.after(() => fs.rmSync(corruptDir, { recursive: true, force: true }));
+  fs.writeFileSync(corruptFile, 'CORRUPT-NOT-SQLITE-PAYLOAD');
+  const corruptList = spawnSync(warpBin, ['feedback', 'list', '--dir', corruptDir, '--json'], { cwd: repoDir, env, encoding: 'utf8' });
+  assert.notEqual(corruptList.status, 0, 'corrupt feedback.sqlite must fail closed on list');
+  assert.equal(fs.readFileSync(corruptFile, 'utf8'), 'CORRUPT-NOT-SQLITE-PAYLOAD', 'corrupt file must remain untouched after list');
+  const corruptReport = spawnSync(warpBin, ['feedback', 'report', '--dir', corruptDir, '--kind', 'bug', '--title', 'Should fail', '--json'], { cwd: repoDir, env, encoding: 'utf8' });
+  assert.notEqual(corruptReport.status, 0, 'corrupt feedback.sqlite must fail closed on report');
+  assert.equal(fs.readFileSync(corruptFile, 'utf8'), 'CORRUPT-NOT-SQLITE-PAYLOAD', 'corrupt file must remain untouched after report');
+
+  // Passive feedback side-channel must NOT crash primary control commands when SELF_LOOP_FEEDBACK_DIR is corrupt.
+  const corruptEnv = { ...process.env, SELF_LOOP_FEEDBACK_DIR: corruptDir };
+  const passiveStatus = spawnSync(warpBin, ['status', '--json'], { cwd: repoDir, env: corruptEnv, encoding: 'utf8' });
+  assert.equal(passiveStatus.status, 0, `status must succeed with corrupt feedback dir: ${passiveStatus.stderr || passiveStatus.stdout}`);
+  assert.equal(JSON.parse(passiveStatus.stdout).outcomes.openFeedbackCount, null);
+  const passiveContest = spawnSync(warpBin, ['contest', '--claim', 'FB-UNK', '--probe', 'P-FB-UNK', '--reason', 'still works with corrupt feedback', '--json'], { cwd: repoDir, env: corruptEnv, encoding: 'utf8' });
+  assert.equal(passiveContest.status, 0, `contest must succeed with corrupt feedback dir: ${passiveContest.stderr || passiveContest.stdout}`);
+  assert.equal(JSON.parse(passiveContest.stdout).state, 'CONTESTED');
+  const directListWithCorruptEnv = spawnSync(warpBin, ['feedback', 'list', '--json'], { cwd: repoDir, env: corruptEnv, encoding: 'utf8' });
+  assert.equal(directListWithCorruptEnv.status, 1, 'direct feedback list must still fail closed');
+  assert.equal(fs.readFileSync(corruptFile, 'utf8'), 'CORRUPT-NOT-SQLITE-PAYLOAD', 'corrupt file must remain untouched');
+
+  // Dispatched claim admitted and promoted (LANDED) has its worktree deleted even with .warp-selfcheck.json present.
+  // Clear pending FB-UNK first so promote succeeds cleanly.
+  const stClean = openStore(path.join(repoDir, '.warp'));
+  try { stClean.transitionClaim('FB-UNK', 'QUARANTINE', {}, { spendBudget: false, cause: 'clear-unk' }); } finally { stClean.close(); }
+  cliJson(['fix', '--id', 'WT-LAND', '--title', 'Update other to 2', '--scope', 'src/other.mjs', '--probe', 'node -e "import(\'./src/other.mjs\').then(m => process.exit(m.other === 2 ? 0 : 1))"']);
+  const landDisp = cliJson(['dispatch', '--claim', 'WT-LAND']);
+  const landWt = landDisp.worktree;
+  assert.ok(fs.existsSync(path.join(landWt, '.warp-selfcheck.json')));
+  fs.writeFileSync(path.join(landWt, 'src/other.mjs'), 'export const other = 2;\n');
+  execFileSync('git', ['-C', landWt, 'add', 'src/other.mjs'], { stdio: 'ignore' });
+  execFileSync('git', ['-C', landWt, '-c', 'user.name=t', '-c', 'user.email=t@t', 'commit', '-m', 'set other=2'], { stdio: 'ignore' });
+  cliJson(['admit', '--claim', 'WT-LAND']);
+  const landProm = cliJson(['promote']);
+  assert.ok(landProm.advancedTo, 'WT-LAND promoted');
+  assert.equal(fs.existsSync(landWt), false, 'LANDED worktree must be deleted even with .warp-selfcheck.json');
+  const gcLanded = cliJson(['gc']);
+  assert.deepEqual(gcLanded.resources.managedWorktrees, [wtDir], 'only the intentionally dirty WT-CONTEST worktree remains');
+  // Once WT-CONTEST's dirty file is reverted (leaving only .warp-selfcheck.json), gc reaps it too.
+  execFileSync('git', ['-C', wtDir, 'checkout', '--', 'src/index.mjs'], { stdio: 'ignore' });
+  const gcClean = cliJson(['gc']);
+  assert.equal(fs.existsSync(wtDir), false, 'worktree with only .warp-selfcheck.json must be reaped');
+  assert.equal(gcClean.resources.managedWorktrees.length, 0, 'gc reports 0 managed worktrees after reaping');
+
+  // Invalid --kind / --status fail closed with exit code 1 and JSON error.
+  const badKind = cliJson(['feedback', 'report', '--kind', 'bogus', '--title', 'Bad kind'], 1);
+  assert.equal(badKind.ok, false);
+  assert.match(badKind.error, /Invalid feedback kind/);
+  const badStatus = cliJson(['feedback', 'list', '--status', 'bogus'], 1);
+  assert.equal(badStatus.ok, false);
+  assert.match(badStatus.error, /Invalid feedback status/);
+
+  // feedback promote-claim refuses rewinding a LANDED claim without --allow-amend.
+  const rewindRefused = cliIn(repoDir, ['feedback', 'promote-claim', '--id', rep1.item.id, '--claim-id', 'WT-LAND', '--probes', 'P-WT-LAND', '--scope', 'src/other.mjs', '--json'], 1);
+  assert.match(rewindRefused.stderr + rewindRefused.stdout, /Cannot rewind terminal claim WT-LAND/);
 });

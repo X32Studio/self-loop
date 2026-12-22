@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
-import { FOUR_PILLARS, SETTLED_CLAIM_STATES, TERMINAL_OR_ISOLATED_STATES, cleanGitEnv, collectCommitChangedLines, computeEvidenceKey, diagnosticRank, isIndependentVendor, mapLimit, normalizeChallenge, normalizeProbe, normalizeSetup, normalizeVendor, resolveReviewBase, sha256 } from './schema.mjs';
+import { DEFAULT_STATE_DIR_NAME, FOUR_PILLARS, SETTLED_CLAIM_STATES, TERMINAL_OR_ISOLATED_STATES, cleanGitEnv, collectCommitChangedLines, computeEvidenceKey, diagnosticRank, isIndependentVendor, isLinuxOwnerDead, managedWorktreesDir, mapLimit, normalizeChallenge, normalizeProbe, normalizeSetup, normalizeVendor, parseWorktreePorcelain, readLinuxBootId, readLinuxProcessInfo, resolveReviewBase, sha256 } from './schema.mjs';
 
 export const FLAKY_REASON = 'Non-deterministic outcome on identical input closure';
 const TIMEOUT_EXIT_CODE = 124;
@@ -478,7 +478,7 @@ export async function materializeCommit(repo, sha, deps = null, oracle = null, r
   const links = deps.links ?? deps.roots.map(([rel]) => [rel, repo]);
   const leak = venvLeak(links);
   if (leak) throw Object.assign(new Error(leak), { dependencyLeak: true });
-  const root = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'warp-probe-'));
+  const root = await createManagedTempDir('warp-probe-');
   const treeDir = path.join(root, 'tree');
   try {
     const common = await gitCommonDir(repo);
@@ -801,9 +801,9 @@ async function buildSetup(ctx, index) {
       command: setup.command, cwd: resolveInside(treeDir, setup.cwd), timeoutMs: setup.timeoutMs, env: { GIT_CEILING_DIRECTORIES: root },
     });
     if (run.timedOut || run.exitCode !== 0) return { failed: setupFailure(setup, run, run.timedOut ? 'timed out' : `failed (exit ${run.exitCode})`) };
-    const dir = ctx.trial ? os.tmpdir() : ctx.profile.cacheDir;
-    fs.mkdirSync(dir, { recursive: true });
-    stage = fs.mkdtempSync(path.join(dir, `${setup.key}.tmp-${process.pid}-`));
+    stage = ctx.trial
+      ? createManagedTempDirSync(`${setup.key}.tmp-${process.pid}-`)
+      : (() => { fs.mkdirSync(ctx.profile.cacheDir, { recursive: true }); return fs.mkdtempSync(path.join(ctx.profile.cacheDir, `${setup.key}.tmp-${process.pid}-`)); })();
     const out = path.join(stage, 'out');
     for (const rel of setup.outputs) {
       const from = outputPath(treeDir, rel);
@@ -1125,26 +1125,38 @@ async function observeProbe({
     // The store is the authority on quarantine: a stale probe object must not revive a flaky cache.
     const knownFlaky = p.flaky || store.getProbe(p.id)?.flaky === true;
     const cacheable = p.pure !== false && !knownFlaky;
-    // Only evidence observed cold in this promotion can satisfy another prefix. Do
-    // this after computing all inputs, including setup keys, refs and the oracle pin.
+    // Only evidence observed in this session (or imported PASS when !forceRun) can satisfy another prefix.
+    // Do this after computing all inputs, including setup keys, refs and the oracle pin.
     const reuse = session && cacheable && !leak && !deps.drift.length;
     if (reuse) {
       const verified = session.verifiedEvidence.get(evidenceKey);
-      if (verified) return { ...verified, cacheHit: true, flakyQuarantined: false };
-      if (p.shareable && session.inflightEvidence.has(evidenceKey)) {
-        return { ...await session.inflightEvidence.get(evidenceKey), cacheHit: true };
+      if (verified && (!forceRun || !verified.imported)) {
+        return { receipt: verified.receipt, cacheHit: true, flakyQuarantined: false, consumerExecuted: false };
       }
-      forceRun = true;
-    }
-    const prior = forceRun ? null : store.getCachedReceipt(evidenceKey);
-    if (writeGreenWitness === true && !prior?.witnessPath) forceRun = true;
-    if (cacheable && prior?.verdict && prior.verdict !== 'UNKNOWN' && forceRun !== true) {
-      return { receipt: prior, cacheHit: true, flakyQuarantined: false };
+      if (p.shareable && session.inflightEvidence.has(evidenceKey)) {
+        return { ...await session.inflightEvidence.get(evidenceKey), cacheHit: true, consumerExecuted: false };
+      }
+      if (!forceRun) {
+        const prior = store.getCachedReceipt(evidenceKey);
+        if (writeGreenWitness === true && !prior?.witnessPath) forceRun = true;
+        else if (prior?.verdict === 'PASS') {
+          session.verifiedEvidence.set(evidenceKey, { receipt: prior, imported: true });
+          return { receipt: prior, cacheHit: true, flakyQuarantined: false, consumerExecuted: false };
+        } else if (prior) {
+          forceRun = true;
+        }
+      }
+    } else {
+      const prior = forceRun ? null : store.getCachedReceipt(evidenceKey);
+      if (writeGreenWitness === true && !prior?.witnessPath) forceRun = true;
+      if (cacheable && prior?.verdict && prior.verdict !== 'UNKNOWN' && forceRun !== true) {
+        return { receipt: prior, cacheHit: true, flakyQuarantined: false, consumerExecuted: false };
+      }
     }
 
     const flightKey = `${store.dbPath ?? ''}\0${evidenceKey}`;
     if (cacheable && forceRun !== true && inflight.has(flightKey)) {
-      return { ...(await inflight.get(flightKey)), cacheHit: true };
+      return { ...(await inflight.get(flightKey)), cacheHit: true, consumerExecuted: false };
     }
 
     const execution = (async () => {
@@ -1238,7 +1250,8 @@ async function observeProbe({
         inputClosureHash,
         envHash,
       });
-      return { receipt, cacheHit: false, flakyQuarantined, setupsBuilt: built };
+      const consumerExecuted = !drifted && !setupFailed;
+      return { receipt, cacheHit: false, flakyQuarantined, setupsBuilt: built, consumerExecuted };
     })();
 
     if (cacheable && !forceRun) inflight.set(flightKey, execution);
@@ -1246,7 +1259,7 @@ async function observeProbe({
     try {
       const result = await execution;
       if (reuse && !result.flakyQuarantined && result.receipt.verdict !== 'UNKNOWN') {
-        session.verifiedEvidence.set(evidenceKey, { receipt: result.receipt });
+        session.verifiedEvidence.set(evidenceKey, { receipt: result.receipt, imported: false });
       }
       return result;
     } finally {
@@ -1272,7 +1285,7 @@ export async function evaluateClaimProbes(options) {
   }, batch)));
 }
 
-async function observeClaim({ store, claim, includeHoldout = true, requireComplete = false, jobs = 1, owed = null }, observe) {
+async function observeClaim({ store, claim, includeHoldout = true, requireComplete = false, jobs = 1, owed = null, shouldStop = null }, observe) {
   const missingProbeIds = [];
   const skippedFlakyIds = [];
   const visible = [];
@@ -1291,7 +1304,11 @@ async function observeClaim({ store, claim, includeHoldout = true, requireComple
   }
 
   const probes = [...visible, ...holdout];
-  const results = await mapLimit(probes, jobs, observe);
+  let skippedByStop = false;
+  const results = await mapLimit(probes, jobs, async (probe) => {
+    if (shouldStop?.()) { skippedByStop = true; return null; }
+    return observe(probe);
+  });
   const receipts = [];
   const failedProbeIds = [];
   let cacheHits = 0;
@@ -1300,7 +1317,9 @@ async function observeClaim({ store, claim, includeHoldout = true, requireComple
   let visibleUnknown = false;
   let holdoutUnknown = false;
   let holdoutRed = false;
-  for (const [i, { receipt, cacheHit, flakyQuarantined }] of results.entries()) {
+  for (const [i, res] of results.entries()) {
+    if (!res) continue;
+    const { receipt, cacheHit, flakyQuarantined } = res;
     const probe = probes[i];
     if (flakyQuarantined) {
       skippedFlakyIds.push(probe.id);
@@ -1318,18 +1337,21 @@ async function observeClaim({ store, claim, includeHoldout = true, requireComple
       else visibleRed = true;
     }
   }
-  const unknown = visibleUnknown || holdoutUnknown || missingProbeIds.length || !receipts.length
-    || (hasHoldouts && !holdoutCount);
-  const complete = !unknown && !skippedFlakyIds.length;
-  const verdict = failedProbeIds.length ? 'FAIL' : complete ? 'PASS' : 'UNKNOWN';
+  const hasUnknown = visibleUnknown || holdoutUnknown || missingProbeIds.length > 0 || skippedFlakyIds.length > 0 || (hasHoldouts && !holdoutCount);
+  const aborted = Boolean(skippedByStop && !failedProbeIds.length && !hasUnknown);
+  const verdict = failedProbeIds.length ? 'FAIL' : (!hasUnknown && receipts.length > 0) ? 'PASS' : 'UNKNOWN';
+  const complete = !hasUnknown && !aborted && receipts.length > 0;
   // v3.1 permits partial visible evidence for non-strict callers. Certification always uses verdict.
-  const partial = !requireComplete && !unknown && !failedProbeIds.length && (!claim.state || claim.state === 'OPEN');
+  const partial = !requireComplete && !aborted && !visibleUnknown && !holdoutUnknown && !missingProbeIds.length
+    && !failedProbeIds.length && receipts.length > 0 && !(hasHoldouts && !holdoutCount)
+    && (!claim.state || claim.state === 'OPEN');
   const outcome = partial ? 'PASS' : verdict;
   const visiblePassed = !visibleRed && !visibleUnknown && !missingProbeIds.length && receipts.length > 0;
   return {
     passed: outcome === 'PASS',
     verdict,
     complete,
+    aborted,
     outcome,
     visiblePassed,
     holdoutPassed: includeHoldout && !holdoutUnknown && !holdoutRed && (!hasHoldouts || holdoutCount > 0),
@@ -1360,16 +1382,17 @@ function trialClaims(store, claims, pendingChanges, includedChangeIds) {
 }
 
 const GLOBAL_VERIFY_CLAIM = 'global:verify-cmd';
-const offDuty = probe => probe?.tier === 'demoted' || probe?.tier === 'soak';
+const offDuty = p => p?.tier === 'demoted' || p?.tier === 'soak' || Boolean(p?.supersededBy);
 
 /**
  * Certify the standing obligations at one commit.
  *
  * `onlyClaimIds` (array or set) narrows the trial to those claims: the red set a bisection is
  * searching for. The global `verifyCmd` then runs only if `'global:verify-cmd'` is among them.
- * A `demoted` or `soak` probe is owed only with `includeDemoted`. A claim left with no probe owed
- * is not part of a routine certification; asked for by name it is observed on the probes it has,
- * so a named claim is never passed for want of evidence.
+ * A `demoted` or `soak` probe is owed only with `includeDemoted`; superseded probes are permanently
+ * retired and excluded even under `includeDemoted`. A claim left with no probe owed is not part of
+ * a routine certification; asked for by name it is observed on the non-retired probes it has, so a
+ * named claim is never passed for want of evidence.
  * `onFailure({ claimId, probeId, verdict, diagnostic, summary, witnessPath, durationMs })` is called
  * the moment an observation ends anything but PASS; the same records are returned as `failures`.
  */
@@ -1379,17 +1402,33 @@ export async function certifyStanding(options) {
     session = null, store, claims = null, pendingChanges = [], includedChangeIds = null, verifyCmd,
     onlyClaimIds = null, includeDemoted = false,
   } = options;
+  const isPrefix = includedChangeIds !== null;
   const active = session ? initCertificationSession(session) : createCertificationSession();
   const only = onlyClaimIds == null ? null : new Set(onlyClaimIds);
-  const dormant = new Set(); // named claims whose every probe is demoted or soak
+  const isFullTrial = !isPrefix && only === null;
+  const forceRun = options.forceRun !== undefined ? Boolean(options.forceRun) : (session ? Boolean(includeDemoted) : true);
+  const failFast = options.failFast !== undefined ? Boolean(options.failFast) : isPrefix;
+  const dormant = new Set(); // named claims whose every probe is off-duty or superseded
   const trial = trialClaims(store, claims, pendingChanges, includedChangeIds).filter(claim => {
     if (only && !only.has(claim.id)) return false;
-    if (includeDemoted || !claim.requiredProbeIds?.length || !claim.requiredProbeIds.every(id => offDuty(store.getProbe(id)))) return true;
+    const allSuperseded = claim.requiredProbeIds?.length > 0 && claim.requiredProbeIds.every(id => Boolean(store.getProbe(id)?.supersededBy));
+    const allOffDuty = claim.requiredProbeIds?.length > 0 && claim.requiredProbeIds.every(id => offDuty(store.getProbe(id)));
+    if (allSuperseded) {
+      if (only) { dormant.add(claim.id); return true; }
+      return false;
+    }
+    if (includeDemoted || !allOffDuty) return true;
     if (only) dormant.add(claim.id);
     return Boolean(only);
   });
-  const owed = includeDemoted ? null : claim => (dormant.has(claim.id) ? null : probe => !offDuty(probe));
-  const scoped = { ...options, verifyCmd: only && !only.has(GLOBAL_VERIFY_CLAIM) ? null : verifyCmd };
+  const owed = claim => probe => (dormant.has(claim.id) ? true : (includeDemoted ? !probe?.supersededBy : !offDuty(probe)));
+  const scoped = {
+    ...options,
+    forceRun,
+    failFast,
+    isFullTrial,
+    verifyCmd: only && !only.has(GLOBAL_VERIFY_CLAIM) ? null : verifyCmd,
+  };
   const count = trial.reduce((n, claim) => n + (claim.requiredProbeIds?.length ?? 0), scoped.verifyCmd ? 1 : 0);
   const run = () => withProbeBatch(count, batch => certifyTrial(scoped, active.setupTrial, trial, batch, owed));
   try {
@@ -1423,20 +1462,22 @@ function failureRecord(claimId, probe, receipt, flakyQuarantined = false) {
 async function certifyTrial({
   store, repoDir, commitSha, pendingChanges = [], includedChangeIds = null, session = null,
   verifyCmd = null, verifyTimeoutMs = undefined, jobs = 4, forceRun = true, preferClaimIds = null, failFast = false,
-  onFailure = null,
+  isFullTrial = includedChangeIds === null, onFailure = null,
 }, setupTrial, trial, batch, owed = null) {
   const stageProvisionals = store.beginCertification?.(commitSha);
   const preferred = new Set(preferClaimIds);
   if (preferred.size) trial.sort((a, b) => Number(preferred.has(b.id)) - Number(preferred.has(a.id)));
   const failures = [];
-  const report = (claimId, probe, { receipt, flakyQuarantined }) => {
-    if (receipt.verdict === 'PASS' && !flakyQuarantined) return;
-    const failure = failureRecord(claimId, probe, receipt, flakyQuarantined);
+  const observedVerdict = ({ receipt, flakyQuarantined }) => (flakyQuarantined ? 'UNKNOWN' : receipt.verdict);
+  const report = (claimId, probe, result) => {
+    if (observedVerdict(result) === 'PASS') return;
+    const failure = failureRecord(claimId, probe, result.receipt, result.flakyQuarantined);
     failures.push(failure);
     onFailure?.(failure);
   };
 
   const observations = new Map();
+  const executedReceiptIds = [];
   let probeRuns = 0;
   let sessionCacheHits = 0;
   function observe(probe, allowOracleUpdate) {
@@ -1445,40 +1486,46 @@ async function certifyTrial({
     if (prior && probe.shareable) {
       if (!session || probe.pure === false) return prior;
       sessionCacheHits++;
-      return prior.then(result => ({ ...result, cacheHit: true }));
+      return prior.then(result => ({ ...result, cacheHit: true, consumerExecuted: false }));
     }
     // A second private subscriber must bypass both the receipt cache and in-flight deduplication.
     const observation = observeProbe({
       store, repoDir, commitSha, probe, allowOracleUpdate, forceRun: forceRun || Boolean(prior), freshSetup: true, setupTrial,
     }, batch, prior ? null : session).then(result => {
-      if (!result.cacheHit) probeRuns++;
-      else if (session) sessionCacheHits++;
+      if (!result.cacheHit) {
+        probeRuns++;
+        if (result.consumerExecuted !== false && result.receipt?.id) executedReceiptIds.push(result.receipt.id);
+      } else if (session) sessionCacheHits++;
       return result;
     });
     observations.set(key, observation);
     return observation;
   }
 
-  // Prefix trials admit one claim at a time. Parallelize its probes within the same jobs budget.
-  const width = failFast ? 1 : Math.max(1, Math.min(trial.length, jobs));
+  // When prioritizing red claims under failFast, run sequentially so the preferred claim stops first.
+  const width = (failFast && preferred.size > 0) ? 1 : Math.max(1, Math.min(trial.length, jobs));
   let stopped = false;
   const results = await mapLimit(trial, width, async claim => {
     if (stopped) return;
     const probes = [];
-    const { verdict, receipts } = await observeClaim(
-      { store, claim, requireComplete: true, jobs: jobs / width, owed: owed?.(claim) },
+    const { verdict, receipts, aborted } = await observeClaim(
+      { store, claim, requireComplete: true, jobs: jobs / width, owed: owed?.(claim), shouldStop: () => stopped },
       async probe => {
         probes.push(probe);
         const result = await observe(probe, Boolean(claim.allowOracleUpdate));
         report(claim.id, probe, result);
+        const v = observedVerdict(result);
+        if (v === 'UNKNOWN' || (failFast && v !== 'PASS')) stopped = true;
         return result;
       },
     );
-    if (failFast && verdict === 'FAIL') stopped = true;
+    if (aborted) return;
+    if (verdict === 'UNKNOWN' || (failFast && verdict !== 'PASS')) stopped = true;
     return { id: claim.id, verdict, receipts, claim, probes };
   });
   const evaluated = results.filter(Boolean);
   const ids = verdict => evaluated.filter(r => r.verdict === verdict).map(r => r.id);
+  const passedClaimIds = ids('PASS');
   const failedClaimIds = ids('FAIL');
   const unknownClaimIds = ids('UNKNOWN');
   let globalReceipt = null;
@@ -1490,13 +1537,14 @@ async function certifyTrial({
   }
   const verdict = failedClaimIds.length || globalReceipt?.verdict === 'FAIL' ? 'FAIL'
     : unknownClaimIds.length || globalReceipt?.verdict === 'UNKNOWN' ? 'UNKNOWN' : 'PASS';
-  if (verdict === 'PASS' && forceRun && pendingChanges.length && includedChangeIds === null) {
+  if (verdict === 'PASS' && isFullTrial && pendingChanges.length) {
     const admitted = new Set(pendingChanges.map(ch => ch.claimId));
     stageProvisionals?.(evaluated.filter(({ claim }) =>
       claim.provisionalAt && ['PROVEN', 'MOOT'].includes(claim.state) && !admitted.has(claim.id)));
   }
   return {
-    passed: verdict === 'PASS', verdict, failedClaimIds, unknownClaimIds, failures, probeRuns, sessionCacheHits, globalReceipt,
+    passed: verdict === 'PASS', verdict, passedClaimIds, failedClaimIds, unknownClaimIds, failures, probeRuns, sessionCacheHits, globalReceipt,
+    executedReceiptIds,
     evaluatedClaimIds: evaluated.map(r => r.id),
     receiptsByClaim: Object.fromEntries(evaluated.map(r => [r.id, r.receipts])),
   };
@@ -1679,4 +1727,268 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
   const claim = typeof store.getClaim === 'function' ? store.getClaim(norm.claimId) : null;
   if (claim && !claim.requiredProbeIds.includes(probe.id)) store.putClaim({ ...claim, requiredProbeIds: [...claim.requiredProbeIds, probe.id] });
   return verdict;
+}
+
+// ---- Managed PID-stamped scratch root & physical resource reconciliation ----
+
+function pathWithin(parent, target) {
+  const rel = path.relative(parent, target);
+  return Boolean(rel) && rel !== '..' && !rel.startsWith('..' + path.sep) && !path.isAbsolute(rel);
+}
+
+export function managedRuntimeBaseDir() {
+  const uid = typeof process.getuid === 'function' ? process.getuid() : 'local';
+  return path.join(os.tmpdir(), `self-loop-runtime-${uid}`);
+}
+
+function assertOwnedRuntimeBase(base) {
+  const st = fs.lstatSync(base);
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  if (st.isSymbolicLink() || !st.isDirectory() || (myUid !== null && st.uid !== myUid)) {
+    throw new Error('Unsafe shared runtime directory ownership: ' + base);
+  }
+  return st;
+}
+
+export function ensureSafeRuntimeBaseDir(base = managedRuntimeBaseDir()) {
+  let exists = false;
+  try {
+    fs.lstatSync(base);
+    exists = true;
+  } catch (err) {
+    if (err.code !== 'ENOENT') throw err;
+  }
+  if (!exists) {
+    fs.mkdirSync(base, { recursive: true, mode: 0o700 });
+  }
+  let st = assertOwnedRuntimeBase(base);
+  if ((st.mode & 0o077) !== 0) {
+    fs.chmodSync(base, 0o700);
+    st = assertOwnedRuntimeBase(base);
+    if ((st.mode & 0o077) !== 0) {
+      throw new Error('Unsafe shared runtime directory permissions: ' + base);
+    }
+  }
+  return base;
+}
+
+let currentScratchRoot = null;
+let scratchExitHookRegistered = false;
+
+export function getManagedScratchRoot() {
+  if (currentScratchRoot && fs.existsSync(currentScratchRoot)) return currentScratchRoot;
+  let startTicks = null;
+  try { startTicks = readLinuxProcessInfo(process.pid)?.start ?? null; } catch { startTicks = null; }
+  const bootId = readLinuxBootId();
+  const dir = path.join(ensureSafeRuntimeBaseDir(), `${process.pid}-${startTicks ?? 'na'}`);
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const ownerFile = path.join(dir, '.owner.json');
+  if (!fs.existsSync(ownerFile)) {
+    fs.writeFileSync(ownerFile, JSON.stringify({
+      pid: process.pid,
+      startTicks,
+      bootId,
+      createdAt: new Date().toISOString(),
+    }) + '\n', { mode: 0o600 });
+  }
+  currentScratchRoot = dir;
+  if (!scratchExitHookRegistered) {
+    scratchExitHookRegistered = true;
+    process.once('exit', () => {
+      if (!currentScratchRoot) return;
+      try {
+        const entries = fs.readdirSync(currentScratchRoot);
+        if (entries.length === 0 || (entries.length === 1 && entries[0] === '.owner.json')) {
+          fs.rmSync(currentScratchRoot, { recursive: true, force: true });
+        }
+      } catch { /* best-effort */ }
+    });
+  }
+  return dir;
+}
+
+export async function createManagedTempDir(prefix = 'warp-probe-') {
+  return fs.promises.mkdtemp(path.join(getManagedScratchRoot(), prefix));
+}
+
+export function createManagedTempDirSync(prefix = 'warp-probe-') {
+  return fs.mkdtempSync(path.join(getManagedScratchRoot(), prefix));
+}
+
+function dirSizeBytes(dir) {
+  let total = 0;
+  let entries;
+  try { entries = fs.readdirSync(dir, { withFileTypes: true }); } catch { return 0; }
+  for (const ent of entries) {
+    const full = path.join(dir, ent.name);
+    try {
+      if (ent.isSymbolicLink()) continue;
+      if (ent.isDirectory()) total += dirSizeBytes(full);
+      else total += fs.statSync(full).size;
+    } catch { /* ignore disappearing files */ }
+  }
+  return total;
+}
+
+function pruneMissingManagedWorktrees(repoDir, managedRoot) {
+  let pruned = 0;
+  let commonGitDir;
+  try {
+    const rawCommon = execFileSync('git', ['-C', repoDir, 'rev-parse', '--git-common-dir'], {
+      env: cleanGitEnv(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    if (!rawCommon) return 0;
+    commonGitDir = path.resolve(repoDir, rawCommon);
+  } catch {
+    return 0;
+  }
+  const wtAdminDir = path.join(commonGitDir, 'worktrees');
+  let entries;
+  try { entries = fs.readdirSync(wtAdminDir, { withFileTypes: true }); } catch { return 0; }
+  for (const ent of entries) {
+    if (!ent.isDirectory()) continue;
+    const entryDir = path.join(wtAdminDir, ent.name);
+    let locked = false;
+    try {
+      fs.lstatSync(path.join(entryDir, 'locked'));
+      locked = true;
+    } catch (err) {
+      if (err?.code !== 'ENOENT') locked = true;
+    }
+    if (locked) continue;
+    let wtGitFile;
+    try { wtGitFile = fs.readFileSync(path.join(entryDir, 'gitdir'), 'utf8').trim(); } catch { continue; }
+    if (!wtGitFile) continue;
+    const wtRoot = path.dirname(path.resolve(entryDir, wtGitFile));
+    if (!pathWithin(managedRoot, wtRoot)) continue;
+    if (fs.existsSync(wtRoot)) continue;
+    try {
+      fs.rmSync(entryDir, { recursive: true, force: true });
+      pruned++;
+    } catch { /* best-effort */ }
+  }
+  return pruned;
+}
+
+export function reconcileWorkspaceResources(repoDir, stateDir = path.join(repoDir, DEFAULT_STATE_DIR_NAME), { reclaim = false } = {}) {
+  const resolvedRepo = path.resolve(repoDir);
+  const resolvedState = path.resolve(stateDir);
+  const managedRoot = managedWorktreesDir(resolvedState);
+  const managedWorktrees = [];
+  const unmanagedWorktrees = [];
+  const prunableWorktrees = [];
+  let prunableManagedCount = 0;
+
+  try {
+    const raw = execFileSync('git', ['-C', resolvedRepo, 'worktree', 'list', '--porcelain'], {
+      env: cleanGitEnv(),
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const entries = parseWorktreePorcelain(raw);
+    const mainPath = entries.length ? path.resolve(entries[0].path) : resolvedRepo;
+    for (const entry of entries) {
+      const wtPath = path.resolve(entry.path);
+      if (wtPath === mainPath) continue;
+      const isManaged = pathWithin(managedRoot, wtPath);
+      if (entry.prunable) {
+        prunableWorktrees.push(wtPath);
+        if (isManaged) prunableManagedCount++;
+        continue;
+      }
+      if (isManaged) managedWorktrees.push(wtPath);
+      else unmanagedWorktrees.push(wtPath);
+    }
+  } catch { /* not a git repo or git unavailable */ }
+
+  const prunedManagedRegistrations = reclaim ? pruneMissingManagedWorktrees(resolvedRepo, managedRoot) : 0;
+
+  const shadowStateDirs = [];
+  const activeSqlite = path.resolve(resolvedState, 'warp.sqlite');
+  const dotWarp = path.resolve(resolvedRepo, DEFAULT_STATE_DIR_NAME);
+  const scanShadow = (dir, depth) => {
+    if (depth > 2) return;
+    let ents;
+    try { ents = fs.readdirSync(dir, { withFileTypes: true }); } catch { return; }
+    for (const ent of ents) {
+      if (!ent.isDirectory() && !ent.isFile()) continue;
+      const full = path.join(dir, ent.name);
+      if (ent.isFile() && ent.name === 'warp.sqlite') {
+        if (path.resolve(full) !== activeSqlite) shadowStateDirs.push(path.resolve(dir));
+      } else if (ent.isDirectory() && ent.name !== 'worktrees') {
+        scanShadow(full, depth + 1);
+      }
+    }
+  };
+  scanShadow(dotWarp, 0);
+  let wtEnts = [];
+  try { wtEnts = fs.readdirSync(managedRoot, { withFileTypes: true }); } catch { wtEnts = []; }
+  for (const wt of wtEnts) {
+    if (!wt.isDirectory()) continue;
+    const wtWarp = path.join(managedRoot, wt.name, DEFAULT_STATE_DIR_NAME);
+    const wtSqlite = path.join(wtWarp, 'warp.sqlite');
+    try {
+      if (fs.lstatSync(wtSqlite).isFile() && path.resolve(wtSqlite) !== activeSqlite) {
+        shadowStateDirs.push(path.resolve(wtWarp));
+      }
+    } catch { /* absent */ }
+  }
+
+  const reclaimableScratchDirs = [];
+  let reclaimedScratchDirs = 0;
+  let reclaimedBytes = 0;
+  let unsafeRuntimeBase = false;
+  const runtimeBase = managedRuntimeBaseDir();
+  const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  let safeRuntimeBase = null;
+  try {
+    const st = fs.lstatSync(runtimeBase);
+    if (st.isSymbolicLink() || !st.isDirectory() || (myUid !== null && st.uid !== myUid) || (st.mode & 0o077) !== 0) {
+      unsafeRuntimeBase = true;
+    } else {
+      safeRuntimeBase = runtimeBase;
+    }
+  } catch (err) {
+    if (err?.code !== 'ENOENT') unsafeRuntimeBase = true;
+  }
+  let allocEnts = [];
+  if (safeRuntimeBase) {
+    try { allocEnts = fs.readdirSync(safeRuntimeBase, { withFileTypes: true }); } catch { allocEnts = []; }
+  }
+  for (const ent of allocEnts) {
+    const allocDir = path.join(safeRuntimeBase, ent.name);
+    let childSt;
+    try { childSt = fs.lstatSync(allocDir); } catch { continue; }
+    if (childSt.isSymbolicLink() || !childSt.isDirectory() || (myUid !== null && childSt.uid !== myUid)) continue;
+    let owner = null;
+    try { owner = JSON.parse(fs.readFileSync(path.join(allocDir, '.owner.json'), 'utf8')); } catch { owner = null; }
+    if (!owner || typeof owner !== 'object' || !isLinuxOwnerDead(owner.pid, owner.startTicks ?? null, owner.bootId ?? null)) continue;
+    reclaimableScratchDirs.push(allocDir);
+    if (reclaim) {
+      const bytes = dirSizeBytes(allocDir);
+      try {
+        fs.rmSync(allocDir, { recursive: true, force: true });
+        reclaimedScratchDirs++;
+        reclaimedBytes += bytes;
+      } catch { /* best-effort */ }
+    }
+  }
+
+  return {
+    managedWorktrees,
+    unmanagedWorktrees,
+    unmanagedWorktreeCount: unmanagedWorktrees.length,
+    prunableWorktrees,
+    prunableManagedCount,
+    prunedManagedRegistrations,
+    shadowStateDirs: [...new Set(shadowStateDirs)],
+    shadowStateDirCount: new Set(shadowStateDirs).size,
+    reclaimableScratchDirs,
+    reclaimableScratchCount: reclaimableScratchDirs.length,
+    reclaimedScratchDirs,
+    reclaimedBytes,
+    unsafeRuntimeBase,
+  };
 }

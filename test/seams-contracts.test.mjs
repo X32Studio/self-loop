@@ -8,10 +8,10 @@ import {
   PROBE_TIERS, collectCommitChangedPaths, computeEvidenceKey, normalizeClaim, normalizeContract, normalizeProbe, sha256,
 } from '../src/schema.mjs';
 import {
-  certifyStanding, createCertificationSession, defaultLockfileSetup, detectLockfileEpochFloor, evaluateClaimProbes,
+  certifyStanding, createCertificationSession, defaultLockfileSetup, detectLockfileEpochFloor, ensureSafeRuntimeBaseDir, evaluateClaimProbes,
 } from '../src/probe.mjs';
 import {
-  admitToCandidateTrain, advanceVerifiedTrain, checkContractSurfaces, settleProvisionalClaims,
+  admitToCandidateTrain, advanceVerifiedTrain, checkContractSurfaces, isContestedChange, settleProvisionalClaims,
 } from '../src/train.mjs';
 import {
   ingestOwnerDirective, measureIntentBitrate, reconcileInterpretations, renderNorthStar, resolveIntentQuestion,
@@ -153,14 +153,170 @@ test('shareable flights coalesce across concurrent trials and a new session igno
   store.putProbe({ id: 'shared', shareable: true, command: `echo x >> "${root}/runs"; sleep 0.1` });
   const claims = [{ id: 'claim', requiredProbeIds: ['shared'] }];
   const session = createCertificationSession();
-  const run = session => certify({ session, claims, forceRun: false });
+  const run = (session, forceRun = false) => certify({ session, claims, forceRun });
   const [a, b] = await Promise.all([run(session), run(session)]);
   assert.equal(a.receiptsByClaim.claim[0].id, b.receiptsByClaim.claim[0].id);
   assert.equal(session.stats.probeRuns, 1);
   assert.equal(session.stats.sessionCacheHits, 1);
   assert.equal(session.inflightEvidence.size, 0);
-  assert.equal((await run(createCertificationSession())).probeRuns, 1);
+  const reused = await run(createCertificationSession(), false);
+  assert.deepEqual([reused.probeRuns, reused.sessionCacheHits], [0, 1]);
+  assert.equal(reused.receiptsByClaim.claim[0].id, a.receiptsByClaim.claim[0].id);
+  const forced = await run(createCertificationSession(), true);
+  assert.deepEqual([forced.probeRuns, forced.sessionCacheHits], [1, 0]);
   assert.equal(fs.readFileSync(path.join(root, 'runs'), 'utf8'), 'x\nx\n');
+});
+
+test('UNKNOWN short-circuits, prefix failFast short-circuits on FAIL, tip collects all FAILs, forceRun ignores session-imported receipts, supersedeProbe never resurrects, and settleProvisionalClaims requires positive pass', async t => {
+  const { store, repoDir, commitSha, certify, root } = q1Fixture(t);
+  const ran = id => fs.existsSync(path.join(root, 'ran-' + id));
+  store.putProbe({ id: 'queued-green', command: `touch "${root}/ran-queued-green"; exit 0` });
+  store.putProbe({ id: 'missing-cwd', cwd: 'does-not-exist', command: `touch "${root}/ran-missing-cwd"` });
+  const unknownRes = await certify({
+    claims: [
+      { id: 'U1', requiredProbeIds: ['missing-cwd', 'queued-green'] },
+      { id: 'U2', requiredProbeIds: ['queued-green'] },
+    ],
+    jobs: 1,
+    failFast: false,
+    verifyCmd: `touch "${root}/ran-verify"`,
+  });
+  assert.deepEqual([unknownRes.verdict, unknownRes.unknownClaimIds, unknownRes.globalReceipt], ['UNKNOWN', ['U1'], null]);
+  assert.deepEqual([ran('queued-green'), ran('verify')], [false, false]);
+
+  // Prefix trials (includedChangeIds != null) default to failFast: true and skip queued claim and verifyCmd on FAIL.
+  store.putProbe({ id: 'fast-red', command: `touch "${root}/ran-fast-red"; exit 1` });
+  const prefixFail = await certify({
+    session: createCertificationSession(),
+    phase: 'prefix',
+    pendingChanges: [{ id: 'ch-1', claimId: 'F1' }, { id: 'ch-2', claimId: 'F2' }],
+    includedChangeIds: new Set(['ch-1']),
+    claims: [
+      { id: 'F1', requiredProbeIds: ['fast-red', 'queued-green'] },
+      { id: 'F2', requiredProbeIds: ['queued-green'] },
+    ],
+    jobs: 1,
+    verifyCmd: `touch "${root}/ran-verify"`,
+  });
+  assert.deepEqual([prefixFail.verdict, prefixFail.failedClaimIds, prefixFail.globalReceipt], ['FAIL', ['F1'], null]);
+  assert.deepEqual([ran('queued-green'), ran('verify')], [false, false]);
+
+  // Session-imported PASS receipts are ignored when forceRun: true (--full-sweep) runs in the same session.
+  store.putProbe({ id: 'imp-probe', command: `echo x >> "${root}/imp-runs"; exit 0` });
+  const seed = await certify({ claims: [{ id: 'IMP', requiredProbeIds: ['imp-probe'] }] });
+  assert.equal(seed.verdict, 'PASS');
+  const sharedSession = createCertificationSession();
+  const impHit = await certify({ session: sharedSession, claims: [{ id: 'IMP', requiredProbeIds: ['imp-probe'] }], forceRun: false });
+  assert.deepEqual([impHit.probeRuns, impHit.sessionCacheHits, impHit.executedReceiptIds.length], [0, 1, 0]);
+  const impForce = await certify({ session: sharedSession, claims: [{ id: 'IMP', requiredProbeIds: ['imp-probe'] }], forceRun: true });
+  assert.deepEqual([impForce.probeRuns, impForce.sessionCacheHits, impForce.executedReceiptIds.length], [1, 0, 1]);
+  assert.equal(fs.readFileSync(path.join(root, 'imp-runs'), 'utf8'), 'x\nx\n');
+
+  // supersedeProbe updates PROVEN, MOOT (with provisionalAt), and CONTESTED claims, marks oldProbe supersededBy, and never resurrects.
+  store.putProbe({ id: 'ok', command: 'true' });
+  store.putProbe({ id: 'ok-red-old', command: 'exit 1' });
+  store.putClaim({ id: 'PROV', state: 'PROVEN', requiredProbeIds: ['ok'], provisionalAt: commitSha });
+  store.putClaim({ id: 'MOOT-PROV', state: 'MOOT', requiredProbeIds: ['ok'], provisionalAt: commitSha });
+  store.putClaim({ id: 'CONT', state: 'CONTESTED', requiredProbeIds: ['ok'] });
+  store.putClaim({ id: 'LAND', state: 'LANDED', requiredProbeIds: ['ok'] });
+  const superseded = store.supersedeProbe({ oldId: 'ok', newProbe: { id: 'ok-v2', command: 'true' } });
+  assert.equal(superseded.newProbe.id, 'ok-v2');
+  assert.deepEqual(store.getClaim('PROV').requiredProbeIds, ['ok-v2']);
+  assert.deepEqual(store.getClaim('MOOT-PROV').requiredProbeIds, ['ok-v2']);
+  assert.deepEqual(store.getClaim('CONT').requiredProbeIds, ['ok-v2']);
+  assert.deepEqual(store.getClaim('LAND').requiredProbeIds, ['ok']);
+  assert.equal(store.getProbe('ok').tier, 'demoted');
+  assert.equal(store.getProbe('ok').supersededBy, 'ok-v2');
+  // Re-registering the old probe with the same oracle must preserve supersededBy and demoted tier.
+  const rePut = store.putProbe({ id: 'ok', command: 'true', tier: 'active' });
+  assert.equal(rePut.supersededBy, 'ok-v2');
+  assert.equal(rePut.tier, 'demoted');
+  // Recording a catch on a superseded probe must never reactivate it.
+  store.recordProbeRent({ probeId: 'ok', caught: true });
+  assert.equal(store.getProbe('ok').tier, 'demoted');
+  // Full sweep excludes LAND whose only probe is superseded.
+  const fullSweep = await certify({ claims: [store.getClaim('LAND'), store.getClaim('PROV')], includeDemoted: true });
+  assert.equal(fullSweep.verdict, 'PASS');
+  assert.deepEqual(fullSweep.evaluatedClaimIds, ['PROV']);
+  // Asking for LAND explicitly by name (onlyClaimIds) still observes the probe it has (dormant).
+  const namedSuperseded = await certify({ claims: [store.getClaim('LAND')], onlyClaimIds: ['LAND'] });
+  assert.equal(namedSuperseded.verdict, 'PASS');
+  assert.deepEqual(namedSuperseded.evaluatedClaimIds, ['LAND']);
+
+  // Single-change tip defaults to failFast: false (collects all FAILs for regressedDecisions & baseline excuses); explicit failFast: true stops early.
+  const allRed = await certify({
+    session: createCertificationSession(),
+    phase: 'tip',
+    pendingChanges: [{ id: 'ch-one', claimId: 'B2' }],
+    claims: [
+      { id: 'B1', requiredProbeIds: ['fast-red'] },
+      { id: 'B2', requiredProbeIds: ['ok-red-old'] },
+    ],
+    jobs: 1,
+  });
+  assert.deepEqual(allRed.failedClaimIds.sort(), ['B1', 'B2']);
+  const explicitFailFast = await certify({
+    session: createCertificationSession(),
+    phase: 'tip',
+    failFast: true,
+    pendingChanges: [{ id: 'ch-one', claimId: 'B2' }],
+    claims: [
+      { id: 'B1', requiredProbeIds: ['fast-red'] },
+      { id: 'B2', requiredProbeIds: ['ok-red-old'] },
+    ],
+    jobs: 1,
+  });
+  assert.deepEqual(explicitFailFast.evaluatedClaimIds, ['B1']);
+
+  // isContestedChange scopes CONTESTED challenges to candidateSha === headCommit.
+  store.putClaim({ id: 'CHG-C', state: 'ARMED', requiredProbeIds: ['ok-v2'] });
+  store.putChallenge({ id: 'CHAL-OLD', claimId: 'CHG-C', candidateSha: 'old-sha', baseSha: 'base-sha', proberVendor: 'other', testCommand: 'true' }, 'CONTESTED');
+  assert.equal(isContestedChange(store, { claimId: 'CHG-C', headCommit: 'old-sha' }), true);
+  assert.equal(isContestedChange(store, { claimId: 'CHG-C', headCommit: 'new-sha' }), false);
+
+  // settleProvisionalClaims lands only positively passed claims and never lands a claim skipped by UNKNOWN.
+  store.putProbe({ id: 'prov-u', cwd: 'does-not-exist', command: 'true' });
+  store.putProbe({ id: 'prov-g', command: 'true' });
+  store.putClaim({ id: 'PU', state: 'PROVEN', requiredProbeIds: ['prov-u'], provisionalAt: commitSha });
+  store.putClaim({ id: 'PG', state: 'PROVEN', requiredProbeIds: ['prov-g'], provisionalAt: commitSha });
+  const settled = await settleProvisionalClaims({ store, repoDir, advancedTo: commitSha, jobs: 1 });
+  assert.deepEqual(settled.landedClaimIds, ['PROV']);
+  assert.deepEqual(settled.retainedMootClaimIds, ['MOOT-PROV']);
+  assert.ok(settled.unknownClaimIds.includes('PU'));
+  assert.ok(settled.unknownClaimIds.includes('PG'));
+  assert.equal(store.getClaim('PG').state, 'PROVEN');
+
+  // Mixed contested + eligible train holds promotion barrier and preserves BOTH admissions in the journal.
+  const mixDir = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-mix-'));
+  t.after(() => fs.rmSync(mixDir, { recursive: true, force: true }));
+  const baseSafe = path.join(mixDir, 'rt-base');
+  fs.mkdirSync(baseSafe, { mode: 0o755 });
+  ensureSafeRuntimeBaseDir(baseSafe);
+  assert.equal(fs.lstatSync(baseSafe).mode & 0o077, 0, 'ensureSafeRuntimeBaseDir enforces 0o700');
+  const linkBase = path.join(mixDir, 'rt-link');
+  fs.symlinkSync(baseSafe, linkBase);
+  assert.throws(() => ensureSafeRuntimeBaseDir(linkBase), /Unsafe shared runtime directory ownership/);
+
+  const mixOkChange = { id: 'ch-mix-ok', claimId: 'MIX-OK', headCommit: commitSha, baseCommit: commitSha, writes: ['a.js'], reads: [], contractHashes: {} };
+  const mixConChange = { id: 'ch-mix-con', claimId: 'MIX-CON', headCommit: commitSha, baseCommit: commitSha, writes: ['b.js'], reads: [], contractHashes: {} };
+  store.putClaim({ id: 'MIX-OK', state: 'PROVEN', requiredProbeIds: ['ok-v2'] });
+  store.putClaim({ id: 'MIX-CON', state: 'CONTESTED', requiredProbeIds: ['ok-v2'] });
+  store.putChange(mixOkChange);
+  store.putChange(mixConChange);
+  store.recordAdmission({ changeId: mixOkChange.id, claimId: 'MIX-OK', baseSha: commitSha, parentSha: commitSha, integratedSha: commitSha, treeSha: 'tree-mix-ok' });
+  store.recordAdmission({ changeId: mixConChange.id, claimId: 'MIX-CON', baseSha: commitSha, parentSha: commitSha, integratedSha: commitSha, treeSha: 'tree-mix-con' });
+  const beforeMix = store.listAdmissions({ unpromotedOnly: true }).map(r => r.changeId);
+  const mixRes = await advanceVerifiedTrain({
+    store,
+    repoDir,
+    pendingChanges: [mixOkChange, mixConChange],
+    batchVerifierFn: async () => { throw new Error('must not verify when contested change is in train'); },
+  });
+  assert.equal(mixRes.advancedTo, null);
+  assert.deepEqual(mixRes.promotedIds, []);
+  assert.deepEqual(mixRes.conflicts, [{ changeIds: ['ch-mix-con'], reason: 'contested-claim' }]);
+  const afterMix = store.listAdmissions({ unpromotedOnly: true }).map(r => r.changeId);
+  assert.deepEqual(afterMix, beforeMix, 'contested barrier must preserve all admissions in the journal');
 });
 
 test('a batch isolates writes to tracked files and Git refs and refreshes tags on the next call', async t => {

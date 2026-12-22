@@ -1,4 +1,6 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 
@@ -425,6 +427,7 @@ export function normalizeProbe(input) {
     pinnedPaths: cleanArray(input.pinnedPaths),
     ratchet: normalizeRatchet(input.ratchet),
     supersedes: input.supersedes ? String(input.supersedes).trim() : null,
+    supersededBy: input.supersededBy ? String(input.supersededBy).trim() : null,
   };
 }
 
@@ -610,4 +613,98 @@ export function normalizeChallenge(input) {
     notes: typeof input.notes === 'string' ? input.notes.trim().slice(0, 2000) : '',
     createdAt: input.createdAt ?? new Date().toISOString(),
   };
+}
+
+// ---- Pure Linux /proc/<pid>/stat liveness & feedback text helpers ----
+
+export function readLinuxBootId() {
+  if (process.platform !== 'linux') return null;
+  try {
+    return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
+  } catch {
+    return null;
+  }
+}
+
+export function readLinuxProcessInfo(pid) {
+  if (process.platform !== 'linux') return null;
+  const line = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+  const fields = line.slice(line.lastIndexOf(')') + 2).split(' ');
+  const state = fields[0] ?? '';
+  const start = Number(fields[19]);
+  if (!Number.isSafeInteger(start) || start < 0) throw new Error('Unreadable process start time');
+  const parent = Number(fields[1]);
+  const pgrp = Number(fields[2]);
+  const session = Number(fields[3]);
+  const detached = session === pid && fields[4] === '0';
+  return { state, exited: state === 'Z' || state === 'X', parent, pgrp, session, start, detached };
+}
+
+export function isLinuxOwnerDead(pid, startTicks = null, bootId = null) {
+  if (process.platform !== 'linux') return false;
+  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  const bootNow = readLinuxBootId();
+  if (bootId && bootNow && bootId !== bootNow) return true;
+  try {
+    const info = readLinuxProcessInfo(pid);
+    if (info.exited) return true;
+    if (startTicks != null && info.start !== startTicks) return true;
+    return false;
+  } catch (err) {
+    if (err?.code !== 'ENOENT') return false;
+    try { process.kill(pid, 0); return false; } catch (kerr) { return kerr.code === 'ESRCH'; }
+  }
+}
+
+function tmpdirRoots() {
+  const roots = new Set([path.resolve(os.tmpdir())]);
+  try { roots.add(fs.realpathSync(os.tmpdir())); } catch { /* ignore */ }
+  return [...roots];
+}
+
+export const FEEDBACK_KINDS = new Set(['bug', 'rigidity', 'missing-primitive', 'oracle-conflict', 'friction']);
+export const FEEDBACK_STATUSES = Object.freeze(['open', 'promoted', 'resolved']);
+
+export function scrubFeedbackText(text) {
+  let out = String(text ?? '');
+  const home = os.homedir();
+  if (home) out = out.replaceAll(home, '~');
+  for (const tmp of tmpdirRoots()) {
+    if (!tmp) continue;
+    const prefix = tmp.endsWith(path.sep) ? tmp : tmp + path.sep;
+    let idx = out.indexOf(prefix);
+    while (idx !== -1) {
+      let end = idx + prefix.length;
+      while (end < out.length && !/[\s'"`()[\]{},;:<>]/.test(out[end])) end++;
+      out = out.slice(0, idx) + '<tmp>' + out.slice(end);
+      idx = out.indexOf(prefix, idx + 5);
+    }
+    out = out.replaceAll(tmp, '<tmp>');
+  }
+  return out.trim().slice(0, 2000);
+}
+
+export const DEFAULT_STATE_DIR_NAME = '.warp';
+
+export function managedWorktreesDir(stateDir) {
+  return path.join(path.resolve(stateDir), 'worktrees');
+}
+
+export function parseWorktreePorcelain(raw) {
+  const entries = [];
+  let cur = null;
+  for (const line of String(raw ?? '').split('\n')) {
+    if (!line.trim()) {
+      if (cur) { entries.push(cur); cur = null; }
+      continue;
+    }
+    if (line.startsWith('worktree ')) {
+      if (cur) entries.push(cur);
+      cur = { path: line.slice('worktree '.length).trim(), prunable: false };
+    } else if (cur && line.startsWith('prunable')) {
+      cur.prunable = true;
+    }
+  }
+  if (cur) entries.push(cur);
+  return entries;
 }

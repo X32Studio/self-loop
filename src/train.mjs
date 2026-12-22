@@ -8,6 +8,25 @@ import { checkWriteFences } from './intent.mjs';
 import { evaluateProbe, certifyStanding, detectLockfileEpochFloor, probeProfile } from './probe.mjs';
 export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
 
+export function isContestedChange(store, change) {
+  if (!change) return false;
+  const claim = store.getClaim?.(change.claimId);
+  if (claim && (claim.state === 'CONTESTED' || ISOLATED_CLAIM_STATES.has(claim.state))) return true;
+  const challenges = store.listChallenges?.(change.claimId) ?? [];
+  return challenges.some((x) => x.disposition === 'CONTESTED' && x.candidateSha === change.headCommit);
+}
+
+export function partitionContestedChanges(store, pendingChanges) {
+  const latestByClaim = new Map();
+  for (const ch of pendingChanges) latestByClaim.set(ch.claimId, ch);
+  const contestedClaimIds = new Set(
+    [...latestByClaim.values()].filter((ch) => isContestedChange(store, ch)).map((ch) => ch.claimId),
+  );
+  const contestedChanges = pendingChanges.filter((ch) => contestedClaimIds.has(ch.claimId));
+  const eligibleChanges = pendingChanges.filter((ch) => !contestedClaimIds.has(ch.claimId));
+  return { eligibleChanges, contestedChanges, contestedClaimIds };
+}
+
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
   const writes = trunkChanges.flatMap(change => change.writes ?? []);
   const contracts = new Map(trunkChanges.flatMap(change => Object.entries(change.contractHashes ?? {})));
@@ -519,7 +538,9 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
       store.transitionClaim(claim.id, 'ARMED', {}, { spendBudget: false, cause: 'rebase' });
     }
     for (const { change } of chain) {
-      if (!unsettled.has(change.claimId)) store.transitionClaim(change.claimId, 'LANDED', { provisionalAt: null });
+      if (unsettled.has(change.claimId)) continue;
+      if (isContestedChange(store, change)) continue;
+      store.transitionClaim(change.claimId, 'LANDED', { provisionalAt: null });
     }
     if (advancedTo) {
       const landed = new Set(chain.map(entry => entry.change.claimId));
@@ -851,6 +872,17 @@ export async function advanceVerifiedTrain({
     return verdict === 'PASS';
   }
   const withWitnesses = result => (tip.failures.length ? { ...result, tipFailures: tip.failures } : result);
+  const { contestedChanges } = partitionContestedChanges(store, pendingChanges);
+  if (contestedChanges.length) {
+    return withWitnesses({
+      advancedTo: null,
+      promotedIds: [],
+      quarantinedIds: [],
+      deferredRebaseIds: [],
+      conflicts: [{ changeIds: contestedChanges.map((c) => c.id), reason: 'contested-claim' }],
+    });
+  }
+  const finish = withWitnesses;
   try {
     // Refuse changed commands before even the first tip trial can run them.
     for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
@@ -859,14 +891,14 @@ export async function advanceVerifiedTrain({
       }
     }
     const advance = bisect ? advanceByBisection : advanceByDdmin;
-    return withWitnesses(await advance({ store, repoDir, pendingChanges, batchVerifierFn: verify, syncCandidate, redTip: tip, epochFloor }));
+    return finish(await advance({ store, repoDir, pendingChanges, batchVerifierFn: verify, syncCandidate, redTip: tip, epochFloor }));
   } catch (err) {
-    if (err instanceof CleanupRefusal) return withWitnesses({
+    if (err instanceof CleanupRefusal) return finish({
       advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
       conflicts: [{ changeIds: [err.changeId], reason: err.message }],
     });
     if (err !== VERIFICATION_UNKNOWN) throw err;
-    return withWitnesses({
+    return finish({
       advancedTo: null, infraBlocked: true, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [],
       conflicts: [{ changeIds: [], reason: 'verification-unknown' }],
     });
@@ -880,15 +912,23 @@ export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs
   const claims = advancedTo ? store.listClaims().filter(c =>
     !isCleanupClaim(c) && ((c.state === 'PROVEN' && !pending.has(c.id)) || (c.state === 'MOOT' && c.provisionalAt))) : [];
   // Landing a claim takes all of its proof, whatever tier its probes are re-certified at afterwards.
-  const { failedClaimIds, unknownClaimIds } = await certifyStanding({ store, repoDir, commitSha: advancedTo, claims, jobs, includeDemoted: true });
+  const { passedClaimIds = [], failedClaimIds, unknownClaimIds } = await certifyStanding({ store, repoDir, commitSha: advancedTo, claims, jobs, includeDemoted: true });
+  const passedSet = new Set(passedClaimIds);
+  const failedSet = new Set(failedClaimIds);
+  const deferredUnknown = [...unknownClaimIds];
+  for (const claim of claims) {
+    if (!failedSet.has(claim.id) && !passedSet.has(claim.id) && !deferredUnknown.includes(claim.id)) {
+      deferredUnknown.push(claim.id);
+    }
+  }
   const landedClaimIds = [], retainedMootClaimIds = [], evictedClaimIds = [];
   store.tx(() => {
     // A claim can be edited or admitted while its probes run. Leave changed obligations for the next pass.
     const skip = pendingIds();
-    for (const id of unknownClaimIds) skip.add(id);
+    for (const id of deferredUnknown) skip.add(id);
     for (const claim of claims) {
       if (skip.has(claim.id) || sha256(store.getClaim(claim.id)) !== sha256(claim)) continue;
-      if (failedClaimIds.includes(claim.id)) {
+      if (failedSet.has(claim.id)) {
         store.transitionClaim(claim.id, 'ARMED', { provisionalAt: null }, { spendBudget: false, cause: 'provisional-evicted' });
         evictedClaimIds.push(claim.id);
       } else {
@@ -898,5 +938,5 @@ export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs
       }
     }
   });
-  return { landedClaimIds, retainedMootClaimIds, evictedClaimIds, unknownClaimIds };
+  return { landedClaimIds, retainedMootClaimIds, evictedClaimIds, unknownClaimIds: deferredUnknown };
 }

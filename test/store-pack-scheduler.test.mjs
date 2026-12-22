@@ -761,6 +761,56 @@ test('scheduler: promotion asks probe.certifyStanding when the kernel exports it
     [store.getFrontier().verifiedHead, [change.id], [change.id]]);
 });
 
+test('scheduler: tip certification runs with failFast=false, excuses multiple baseline-red claims, and catches a broken third claim in one call', async (t) => {
+  const fx = kernelFixture(t, { 'a.mjs': 'export const a = 0;\n', 'b.mjs': 'export const b = 0;\n', 'c.mjs': 'export const c = 1;\n', 'd.mjs': 'export const d = 0;\n' });
+  const { store } = fx;
+  // A and B are pre-existing baseline-red LANDED claims; C is green on base and broken by candidate D.
+  store.putProbe({ id: 'p-a', surface: 'lib', command: libProbe('a.mjs', 'm.a === 1') });
+  store.putProbe({ id: 'p-b', surface: 'lib', command: libProbe('b.mjs', 'm.b === 1') });
+  store.putProbe({ id: 'p-c', surface: 'lib', command: libProbe('c.mjs', 'm.c === 1') });
+  store.putProbe({ id: 'p-d', surface: 'lib', command: libProbe('d.mjs', 'm.d === 1') });
+  store.putClaim({ id: 'CL-A', state: 'LANDED', requiredProbeIds: ['p-a'], scope: ['a.mjs'] });
+  store.putClaim({ id: 'CL-B', state: 'LANDED', requiredProbeIds: ['p-b'], scope: ['b.mjs'] });
+  store.putClaim({ id: 'CL-C', state: 'LANDED', requiredProbeIds: ['p-c'], scope: ['c.mjs'] });
+  store.putClaim({ id: 'CL-D', state: 'ARMED', requiredProbeIds: ['p-d'], scope: ['d.mjs'], risk: 0.1 });
+  store.setVerifiedHead(fx.baseSha);
+
+  const runner = createAgentRunner({
+    scriptedBuilder: async ({ wtDir }) => {
+      fs.writeFileSync(path.join(wtDir, 'd.mjs'), 'export const d = 1;\n');
+      fs.writeFileSync(path.join(wtDir, 'c.mjs'), 'export const c = 0;\n');
+      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
+    },
+  });
+  const calls = [];
+  const hooks = {
+    ...KERNEL_HOOKS,
+    certifyStanding: async ({ claims, failFast }) => {
+      const ids = claims.map((c) => c.id);
+      calls.push({ ids, failFast });
+      const failed = ['CL-A', 'CL-B', 'CL-C'].filter((id) => ids.includes(id));
+      if (!failed.length) return { verdict: 'PASS', passed: true, passedClaimIds: ids, failedClaimIds: [], unknownClaimIds: [], evaluatedClaimIds: ids, receiptsByClaim: {} };
+      return {
+        verdict: 'FAIL',
+        passed: false,
+        passedClaimIds: ids.filter((id) => !failed.includes(id)),
+        failedClaimIds: failed,
+        unknownClaimIds: [],
+        evaluatedClaimIds: ids,
+        receiptsByClaim: Object.fromEntries(failed.map((id) => [id, [{ probeId: `p-${id.slice(-1).toLowerCase()}`, passed: false, diagnostic: 'ASSERTION_FAIL' }]])),
+      };
+    },
+  };
+  const tick = await runKernelTick(fx.run(runner, {}, hooks));
+  assert.equal(calls.length, 1, 'tip certifies all claims once without an extra re-certification loop');
+  assert.equal(calls[0].failFast, false, 'single-change tip passes failFast: false');
+  assert.deepEqual(calls[0].ids, ['CL-A', 'CL-B', 'CL-C', 'CL-D']);
+  assert.equal(store.getFrontier().verifiedHead, fx.baseSha, 'candidate breaking C must NOT be promoted');
+  assert.deepEqual(tick.promotedToVerified, []);
+  assert.equal(store.getClaim('CL-D').state, 'REPAIR');
+  assert.match(store.getClaim('CL-D').lastFailureSummary, /CL-C/);
+});
+
 test('scheduler: the candidate head and PROVEN move together or not at all, and an isolated claim admits nothing', async (t) => {
   const zero = 'export const value = () => 0;\n';
   const fx = kernelFixture(t, { 'a.mjs': zero, 'q.mjs': zero, 'r.mjs': zero });

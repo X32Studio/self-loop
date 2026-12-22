@@ -648,7 +648,7 @@ test('Q4 · intent reconcile raises one A/B question; intent resolve --choice B 
 test('Q4 · metrics --json measures the three quantities from what the kernel did beside a clean fourth, and status keeps every line', (t) => {
   const { run, cli, build, metrics, stateDir } = makeRepo(t, { 'api.mjs': 'export const api = 1;\n', 'a.txt': '0\n', 'b.txt': '0\n', 'c.txt': '0\n' });
   const empty = metrics();
-  assert.deepEqual(Object.keys(empty), ['verificationThroughput', 'intentBitrate', 'contractGraphWidth', 'cleanliness']);
+  assert.deepEqual(Object.keys(empty), ['verificationThroughput', 'intentBitrate', 'contractGraphWidth', 'cleanliness', 'outcomes']);
   assert.deepEqual(empty.verificationThroughput, {
     totalReceipts: 0, passReceipts: 0, failReceipts: 0, unknownReceipts: 0, flakyProbes: 0, medianProbeMs: 0, totalProbeMs: 0,
     probesPerSec: 0, totalAdmissions: 0, occZeroRetestAdmissions: 0, occZeroRetestRate: 0,
@@ -699,11 +699,13 @@ test('Q4 · metrics --json measures the three quantities from what the kernel di
   store.close();
   const promoted = cli(['promote'], { expect: 0 });
   assert.equal(promoted.promotedIds.length, 3);
-  cli(['gc'], { expect: 0 });
+  const gcTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-gc-iso-'));
+  t.after(() => fs.rmSync(gcTmp, { recursive: true, force: true }));
+  cli(['gc'], { expect: 0, env: { ...env, TMPDIR: gcTmp } });
   const after = metrics().verificationThroughput;
-  // The decision ratchet first observes P-API on the verified head; the session then runs the
-  // three claims and the standing decision once each on the candidate.
-  assert.equal(promoted.certificationStats.probeRuns, 4);
+  // The decision ratchet observes P-API on the verified head; the routine promotion reuses the
+  // stored PASS receipts for all three claims and the standing decision.
+  assert.equal(promoted.certificationStats.probeRuns, 0);
   assert.equal(after.totalReceipts, v.totalReceipts + 1 + promoted.certificationStats.probeRuns);
   assert.deepEqual([after.failReceipts, after.totalAdmissions, after.occZeroRetestAdmissions], [3, 3, 1]);
   store = openStore(stateDir);
@@ -742,7 +744,7 @@ test('Q4 · promote shares one certification session: bisection around a change 
   cli(['admit', '--claim', 'STANDING'], { expect: 0 });
   const first = cli(['promote'], { expect: 0 });
   assert.ok(first.advancedTo);
-  assert.deepEqual([first.certificationStats.trials, first.certificationStats.probeRuns, first.certificationStats.sessionCacheHits], [1, 1, 0]);
+  assert.deepEqual([first.certificationStats.trials, first.certificationStats.probeRuns, first.certificationStats.sessionCacheHits], [1, 0, 1]);
   assert.ok(first.certificationStats.totalDurationMs > 0);
 
   // Three changes, each green on its own probe. The second one also breaks the standing claim.
@@ -760,9 +762,9 @@ test('Q4 · promote shares one certification session: bisection around a change 
   assert.ok(stats.trials > 1, `bisection ran ${stats.trials} trial(s)`);
   assert.ok(stats.sessionCacheHits > 0, JSON.stringify(stats));
   assert.deepEqual(Object.keys(stats), ['trials', 'probeRuns', 'sessionCacheHits', 'setupsBuilt', 'totalDurationMs']);
-  // The tip trial runs all four probes cold. Every later observation of unchanged content is a
-  // session hit that mints nothing: the oracle's own receipt counter moved by the runs alone.
-  assert.ok(stats.probeRuns >= 4 && stats.totalDurationMs > 0, JSON.stringify(stats));
+  // STANDING runs cold on the red tip; unchanged admitted PASS receipts are reused from the store
+  // and session cache hits answer subsequent trials.
+  assert.ok(stats.probeRuns >= 1 && stats.totalDurationMs > 0, JSON.stringify(stats));
 
   const status = cli(['status'], { expect: 0 });
   assert.deepEqual(status.byState, { LANDED: 3, REPAIR: 1 });
@@ -792,7 +794,7 @@ test('C4 · promote streams the red tip, isolates the red set inside the lockfil
   land('GUARD', { 'base.txt': 'stable\n' });
   const first = cli(['promote'], { expect: 0 });
   assert.deepEqual([first.tipFailures, first.certificationStats.trials], [[], 1], 'a green promotion reports no tip failure');
-  assert.deepEqual(rent('P-GUARD'), { runs: 1, catches: 0, greens: 1, red: false });
+  assert.deepEqual(rent('P-GUARD'), { runs: undefined, catches: undefined, greens: undefined, red: false }, 'reused admit PASS receipt records zero fake rent');
 
   // Two changes in the old lockfile epoch ...
   fix('ONE', 'test -f one.txt', 'one.txt');
@@ -834,10 +836,10 @@ test('C4 · promote streams the red tip, isolates the red set inside the lockfil
     // The evicted change left the journal; the floor was the bump, with two changes of this batch below it.
     assert.deepEqual(store.listAdmissions().map((row) => row.changeId).slice(1), [changes.ONE, changes.TWO, changes.BUMP, changes.TAIL]);
   });
-  // Rent: the tip is the observation (a FAIL is a catch); green on the promoted tree extends the streak.
-  assert.deepEqual(rent('P-GUARD'), { runs: 2, catches: 1, greens: 0, red: true });
-  assert.deepEqual(rent('P-ONE'), { runs: 1, catches: 0, greens: 1, red: false });
-  assert.deepEqual(rent('P-BREAK'), { runs: 1, catches: 0, greens: 0, red: false }, 'green at the tip, but not part of what was promoted');
+  // Rent: only cold executions count (reused admit PASS receipts record no fake runs/greens).
+  assert.deepEqual(rent('P-GUARD'), { runs: 1, catches: 1, greens: 0, red: true });
+  assert.deepEqual(rent('P-ONE'), { runs: undefined, catches: undefined, greens: undefined, red: false });
+  assert.deepEqual(rent('P-BREAK'), { runs: undefined, catches: undefined, greens: undefined, red: false }, 'reused green receipt records no fake rent');
 
   // The same regression alone: nothing survives, and the JSON result still carries the witness.
   fix('AGAIN', 'test -f six.txt', 'six.txt');
@@ -848,8 +850,8 @@ test('C4 · promote streams the red tip, isolates the red set inside the lockfil
   assert.deepEqual([refused.advancedTo, refused.promotedIds, refused.conflicts], [null, [], [{ changeIds: [changes.AGAIN], reason: 'verification-failed' }]]);
   assert.deepEqual(refused.tipFailures.map((f) => [f.claimId, f.probeId, f.verdict, f.diagnostic]), [['GUARD', 'P-GUARD', 'FAIL', 'Error: poison.txt present']]);
   assert.ok(fs.existsSync(refused.tipFailures[0].witnessPath));
-  assert.deepEqual(rent('P-GUARD'), { runs: 3, catches: 2, greens: 0, red: true });
-  assert.equal(rent('P-ONE').greens, 1, 'no promotion, no streak');
+  assert.deepEqual(rent('P-GUARD'), { runs: 2, catches: 2, greens: 0, red: true });
+  assert.equal(rent('P-ONE').greens, undefined, 'no promotion, no streak');
 
   // The host install drifts from the tip: nothing can be observed, so the promotion is deferred, with why.
   write('package-lock.json', lock('0.24.0'));
@@ -885,11 +887,10 @@ test('C4 · the red set and the epoch floor keep the search to four trials, and 
   assert.deepEqual([promoted.promotedIds, promoted.conflicts], [ids, [{ changeIds: [culprit], reason: 'verification-failed' }]]);
   assert.deepEqual([promoted.infraBlocked, promoted.lockfileEpochBlocked], [undefined, undefined], 'no trial entered the old epoch');
   assert.deepEqual(promoted.tipFailures.map((f) => [f.claimId, f.probeId]), [['GUARD', 'P-GUARD']]);
-  // tip (6 probes cold) -> the floor prefix (GUARD) -> the prefix with the regression (GUARD) -> the
-  // survivor tip (GUARD cold, the four survivors from the session). Halving from the base instead
-  // would have asked a prefix of the old epoch first, which no install can answer.
+  // tip (GUARD cold, 5 survivors reused from admit) -> floor prefix (GUARD) -> prefix with regression
+  // (GUARD) -> survivor tip (GUARD cold, survivors hit session cache).
   const { trials, probeRuns, sessionCacheHits } = promoted.certificationStats;
-  assert.deepEqual({ trials, probeRuns, sessionCacheHits }, { trials: 4, probeRuns: 9, sessionCacheHits: 4 });
+  assert.deepEqual({ trials, probeRuns, sessionCacheHits }, { trials: 4, probeRuns: 4, sessionCacheHits: 9 });
 });
 
 const PACK_SRC = 'export function compileContextPack({ store, claim, role = "builder" }) {\n  return { store, claim, role };\n}\nexport const renamedLater = 1;\n';
@@ -1082,7 +1083,7 @@ test('C4 · consolidate plans from probe rent, --apply demotes zero-rent probes,
     // `where` and `consolidate` are commands the docs may name; `frobnicate` is not.
     ['dead-doc-commands', 'medium', [{ file: 'README.md', command: 'frobnicate' }]],
   ]);
-  for (let i = 0; i < 2; i++) assert.equal(cli(['promote'], { expect: 0 }).tipFailures.length, 0);
+  for (let i = 0; i < 2; i++) assert.equal(cli(['promote', '--full-sweep'], { expect: 0 }).tipFailures.length, 0);
 
   // Two green promotions, no catch: zero rent at a threshold of 2, not at the default 5. A probe a live decision binds is never a candidate.
   assert.equal(cli(['consolidate']).cleanliness.zeroRentCandidateCount, 0);
@@ -1114,7 +1115,7 @@ test('C4 · consolidate plans from probe rent, --apply demotes zero-rent probes,
 
   // The demoted probe is red now. A routine promotion does not owe it; a full sweep does, says so, and the catch re-activates it.
   const routine = cli(['promote'], { expect: 0 });
-  assert.deepEqual([routine.tipFailures, routine.certificationStats.probeRuns], [[], 2], 'only the decision-bound probe was owed: by its claim and by the decision');
+  assert.deepEqual([routine.tipFailures, routine.certificationStats.probeRuns], [[], 1], 'only the newly active P-NIGHTLY runs cold; P-BOUND reuses its stored PASS receipt');
   const sweep = cli(['promote', '--full-sweep'], { expect: 1 });
   assert.deepEqual(sweep.tipFailures.map((f) => [f.claimId, f.probeId, f.verdict]), [['IDLE', 'P-IDLE', 'FAIL']]);
   assert.equal(sweep.certificationStats.probeRuns, 4, 'the two demoted probes as well');
@@ -1134,7 +1135,7 @@ test('C4 · metrics [--json] and status report all four quantities, and the four
     'src/b.mjs': ["import { used } from './a.mjs';", ...DUP, 'const local = used;'].join('\n') + '\n',
   });
   const clean = cli(['metrics'], { expect: 0 });
-  assert.deepEqual(Object.keys(clean), ['verificationThroughput', 'intentBitrate', 'contractGraphWidth', 'cleanliness']);
+  assert.deepEqual(Object.keys(clean), ['verificationThroughput', 'intentBitrate', 'contractGraphWidth', 'cleanliness', 'outcomes']);
   // No claim, no decision, no probe: only the structure counts, and it has one duplicate block and one dead export.
   assert.deepEqual(clean.cleanliness, {
     anchoredClaims: 0, unanchoredClaims: 0, anchoredObligationRatio: 1, activeStandingProbes: 0, demotedProbes: 0, soakProbes: 0, zeroRentCandidateCount: 0,

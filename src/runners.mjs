@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { cleanGitEnv, collectCommitChangedPaths, formatClaimCommitMessage, isIndependentVendor, isTestFilePath, sha256 } from './schema.mjs';
+import { cleanGitEnv, collectCommitChangedPaths, formatClaimCommitMessage, isIndependentVendor, isTestFilePath, parseWorktreePorcelain, sha256 } from './schema.mjs';
 import { PONYTAIL_LADDER_PROMPT, countManifestDependencyDelta } from './debt.mjs';
 import { SELFCHECK_MANIFEST_FILENAME, writeSelfcheckManifest } from './pack.mjs';
 
@@ -149,10 +149,22 @@ export function createWorktreePool(repoDir, workRoot) {
 
   function release(wt) {
     if (!wt || !wt.wtDir) return;
+    const poolDir = path.resolve(workRoot);
+    const resolvedWt = path.resolve(wt.wtDir);
+    if (!resolvedWt.startsWith(poolDir + path.sep)) return;
     try {
-      git(repoDir, ['worktree', 'remove', '--force', wt.wtDir]);
+      git(repoDir, ['worktree', 'remove', '--force', resolvedWt]);
     } catch {
-      fs.rmSync(wt.wtDir, { recursive: true, force: true });
+      let registered = false;
+      try {
+        const list = git(repoDir, ['worktree', 'list', '--porcelain']);
+        registered = parseWorktreePorcelain(list)
+          .some((entry) => path.resolve(entry.path) === resolvedWt);
+      } catch {
+        // If we cannot confirm registration status, avoid blindly deleting a potentially active worktree.
+        return;
+      }
+      if (!registered) fs.rmSync(resolvedWt, { recursive: true, force: true });
     }
   }
 

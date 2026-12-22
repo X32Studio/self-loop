@@ -3,6 +3,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import {
+  FEEDBACK_KINDS,
+  FEEDBACK_STATUSES,
   KERNEL_MINT,
   SETTLED_CLAIM_STATES,
   TERMINAL_OR_ISOLATED_STATES,
@@ -11,6 +13,7 @@ import {
   normalizeContract,
   normalizeProbe,
   normalizeClaim as schemaClaim,
+  scrubFeedbackText,
   sha256,
   normalizeChange,
   normalizeReceipt,
@@ -60,6 +63,20 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+// SQLite waits `busy_timeout` on an ordinary lock, but answers BUSY at once while another
+// process is switching the journal mode or recovering the WAL. Retry those inside the same window.
+function retryBusyWithTimeout(fn, busyMs) {
+  const deadline = Date.now() + busyMs;
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return fn();
+    } catch (err) {
+      if (!isBusyError(err) || Date.now() >= deadline) throw err;
+      sleepSync(Math.min(40, 2 + attempt * 2));
+    }
+  }
+}
+
 function requireText(value, name) {
   if (typeof value !== 'string' || value.trim() === '') throw new TypeError(`Invalid admission.${name}: expected non-empty string`);
   return value.trim();
@@ -83,19 +100,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   const busyMs = Math.max(0, Math.floor(Number(busyTimeoutMs) || 0));
   const db = new DatabaseSync(dbPath);
 
-  // SQLite waits `busy_timeout` on an ordinary lock, but answers BUSY at once while another
-  // process is switching the journal mode or recovering the WAL. Retry those inside the same window.
-  function retryBusy(fn) {
-    const deadline = Date.now() + busyMs;
-    for (let attempt = 0; ; attempt++) {
-      try {
-        return fn();
-      } catch (err) {
-        if (!isBusyError(err) || Date.now() >= deadline) throw err;
-        sleepSync(Math.min(40, 2 + attempt * 2));
-      }
-    }
-  }
+  const retryBusy = (fn) => retryBusyWithTimeout(fn, busyMs);
 
   // The timeout must be in force before the first statement that can take a lock (the WAL switch).
   db.exec(`PRAGMA busy_timeout = ${busyMs};`);
@@ -717,12 +722,18 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       if (existing && !allowSupersede && oracleOf(existing) !== oracleOf(p) && isProbeBound(p.id).bound) {
         throw new Error('probe-immutable: probe ' + p.id + ' is bound and cannot be rewritten in place; use --supersedes');
       }
-      // Registration without an explicit tier must not undo a concurrent demotion or late red.
+      // Registration without an explicit tier must not undo a concurrent demotion or late red,
+      // and re-registering a superseded probe must never clear supersededBy or reactivate it.
       const row = db.prepare(`
         INSERT INTO probes (id, surface, holdout, flaky, json) VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET surface=excluded.surface, holdout=excluded.holdout, flaky=excluded.flaky,
-          json=CASE WHEN ? = 0 AND json_extract(probes.json, '$.tier') IS NOT NULL
-            THEN json_set(excluded.json, '$.tier', json_extract(probes.json, '$.tier')) ELSE excluded.json END
+          json=CASE
+            WHEN json_extract(probes.json, '$.supersededBy') IS NOT NULL AND json_extract(excluded.json, '$.supersededBy') IS NULL
+              THEN json_set(excluded.json, '$.supersededBy', json_extract(probes.json, '$.supersededBy'), '$.tier', 'demoted')
+            WHEN ? = 0 AND json_extract(probes.json, '$.tier') IS NOT NULL
+              THEN json_set(excluded.json, '$.tier', json_extract(probes.json, '$.tier'))
+            ELSE excluded.json
+          END
         RETURNING json
       `).get(p.id, p.surface, p.holdout ? 1 : 0, p.flaky ? 1 : 0, JSON.stringify(p), hasExplicitTier ? 1 : 0);
       noteWrite();
@@ -758,10 +769,10 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       const stored = putProbe(next, { allowSupersede: true });
       const swap = (id) => (id === oldId ? [stored.id] : [id]);
       const updatedDecisionIds = rewriteDecisionProbes(swap, `probe-superseded:${oldId}`);
-      for (const c of listClaims({ states: ['OPEN', 'ARMED', 'RACING', 'REPAIR'] })) {
+      for (const c of listClaims().filter((cl) => !SETTLED_CLAIM_STATES.has(cl.state) || Boolean(cl.provisionalAt))) {
         if (c.requiredProbeIds.includes(oldId)) putClaim({ ...c, requiredProbeIds: [...new Set(c.requiredProbeIds.flatMap(swap))] });
       }
-      setProbeTier.run('demoted', oldId);
+      putProbe({ ...oldProbe, tier: 'demoted', supersededBy: stored.id }, { allowSupersede: true });
       appendEvent('probe.superseded', { oldId, newId: stored.id, wordId, decisionIds: updatedDecisionIds });
       return { oldProbe, newProbe: stored, updatedDecisionIds };
     });
@@ -834,7 +845,8 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       // A promotion credits a streak without counting the underlying observation twice.
       upsertRent.run(probeId, Number(durationMs >= 0 && !promotedGreen), Math.max(0, Math.round(durationMs)),
         Number(caught), kills, Number(promotedGreen && !caught), caught ? now : null, now, kills);
-      if (caught && getProbe(probeId)?.tier === 'demoted') setProbeTier.run('active', probeId);
+      const probeRow = getProbe(probeId);
+      if (caught && probeRow?.tier === 'demoted' && !probeRow.supersededBy) setProbeTier.run('active', probeId);
       return getProbeRent(probeId);
     });
   }
@@ -1668,4 +1680,166 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     compact,
     close,
   };
+}
+
+// ---- ACID SQLite durable cross-repo upstream feedback inbox (fail-closed) ----
+
+export function resolveFeedbackStorePath(stateDir, cfg = null, dir = null) {
+  const explicitDir = dir || process.env.SELF_LOOP_FEEDBACK_DIR || cfg?.feedback?.dir;
+  const resolvedDir = explicitDir || path.join(stateDir, 'feedback');
+  return path.join(path.resolve(resolvedDir), 'feedback.sqlite');
+}
+
+function openFeedbackDb(file, { write = false, busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } = {}) {
+  const busyMs = Math.max(0, Math.floor(Number(busyTimeoutMs) || 0));
+  if (write) fs.mkdirSync(path.dirname(file), { recursive: true });
+  const db = new DatabaseSync(file);
+  try {
+    db.exec(`PRAGMA busy_timeout = ${busyMs};`);
+    if (write) {
+      retryBusyWithTimeout(() => db.exec(`
+        PRAGMA journal_mode = WAL;
+        PRAGMA synchronous = NORMAL;
+        CREATE TABLE IF NOT EXISTS feedback_events (
+          id TEXT PRIMARY KEY,
+          fingerprint TEXT UNIQUE NOT NULL,
+          kind TEXT NOT NULL,
+          status TEXT NOT NULL,
+          json TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_feedback_status ON feedback_events (status);
+      `), busyMs);
+    }
+    return { db, busyMs };
+  } catch (err) {
+    try { db.close(); } catch { /* ignore close failure while surfacing original error */ }
+    throw err;
+  }
+}
+
+function withFeedbackWriteTx(db, busyMs, fn) {
+  return retryBusyWithTimeout(() => {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* preserve original error */ }
+      throw err;
+    }
+  }, busyMs);
+}
+
+export function recordFeedbackEvent({
+  repoDir, stateDir, cfg = null, dir = null, kind, operation = '', reason = '', title, summary = '',
+  kernelVersion = null, upstreamIssueUrl = null,
+}) {
+  if (!FEEDBACK_KINDS.has(kind)) {
+    throw new RangeError(`Invalid feedback kind: ${String(kind)} (expected one of ${[...FEEDBACK_KINDS].join(', ')})`);
+  }
+  const safeKind = kind;
+  const safeOp = scrubFeedbackText(operation);
+  const safeReason = scrubFeedbackText(reason);
+  const rawTitle = String(title ?? '').trim();
+  if (!rawTitle) throw new TypeError('feedback.title must be a non-empty string');
+  const cleanTitle = scrubFeedbackText(rawTitle);
+  const cleanSummary = scrubFeedbackText(summary);
+  const titleNormalized = cleanTitle.toLowerCase().replace(/\s+/g, ' ');
+  const fingerprint = sha256([safeKind, safeOp, safeReason, titleNormalized]);
+  const file = resolveFeedbackStorePath(stateDir, cfg, dir);
+  const now = new Date().toISOString();
+  const repoLabel = repoDir ? `${path.basename(path.resolve(repoDir))}-${sha256(path.resolve(repoDir)).slice(0, 6)}` : 'unknown';
+  const { db, busyMs } = openFeedbackDb(file, { write: true });
+  try {
+    return withFeedbackWriteTx(db, busyMs, () => {
+      const row = db.prepare('SELECT json FROM feedback_events WHERE fingerprint = ?').get(fingerprint);
+      if (row) {
+        const existing = JSON.parse(row.json);
+        existing.occurrences = (existing.occurrences ?? 1) + 1;
+        existing.lastSeenAt = now;
+        if (cleanSummary && !existing.summary) existing.summary = cleanSummary;
+        if (kernelVersion) existing.kernelVersion = kernelVersion;
+        if (upstreamIssueUrl) existing.upstreamIssueUrl = upstreamIssueUrl;
+        if (!Array.isArray(existing.affectedRepos)) existing.affectedRepos = [];
+        if (!existing.affectedRepos.includes(repoLabel)) existing.affectedRepos.push(repoLabel);
+        if (existing.status === 'resolved') {
+          existing.status = 'open';
+          existing.recurrencesAfterFix = (existing.recurrencesAfterFix ?? 0) + 1;
+        }
+        db.prepare('UPDATE feedback_events SET status = ?, json = ? WHERE id = ?')
+          .run(existing.status, JSON.stringify(existing), existing.id);
+        return existing;
+      }
+      const entry = {
+        id: `FB-${fingerprint.slice(0, 10)}`,
+        fingerprint,
+        kind: safeKind,
+        operation: safeOp,
+        reason: safeReason,
+        title: cleanTitle,
+        summary: cleanSummary,
+        kernelVersion: kernelVersion ?? null,
+        status: 'open',
+        occurrences: 1,
+        recurrencesAfterFix: 0,
+        affectedRepos: [repoLabel],
+        linkedClaimId: null,
+        upstreamIssueUrl: upstreamIssueUrl ?? null,
+        firstSeenAt: now,
+        lastSeenAt: now,
+      };
+      db.prepare('INSERT INTO feedback_events (id, fingerprint, kind, status, json) VALUES (?, ?, ?, ?, ?)')
+        .run(entry.id, entry.fingerprint, entry.kind, entry.status, JSON.stringify(entry));
+      return entry;
+    });
+  } finally {
+    db.close();
+  }
+}
+
+export function listFeedbackEvents({ stateDir, cfg = null, dir = null, status = 'all' } = {}) {
+  const filterStatus = status === undefined || status === null || status === 'all' ? null : status;
+  if (filterStatus !== null && !FEEDBACK_STATUSES.includes(filterStatus)) {
+    throw new RangeError(`Invalid feedback status: ${String(status)} (expected one of ${FEEDBACK_STATUSES.join(', ')}, all)`);
+  }
+  const file = resolveFeedbackStorePath(stateDir, cfg, dir);
+  if (!fs.existsSync(file)) return [];
+  const { db, busyMs } = openFeedbackDb(file, { write: false });
+  try {
+    return retryBusyWithTimeout(() => {
+      const rows = filterStatus !== null
+        ? db.prepare('SELECT json FROM feedback_events WHERE status = ? ORDER BY rowid ASC').all(filterStatus)
+        : db.prepare('SELECT json FROM feedback_events ORDER BY rowid ASC').all();
+      return rows.map((row) => JSON.parse(row.json));
+    }, busyMs);
+  } finally {
+    db.close();
+  }
+}
+
+export function updateFeedbackEvent({ stateDir, cfg = null, dir = null, id, patch = {} }) {
+  if (patch.status !== undefined && !FEEDBACK_STATUSES.includes(patch.status)) {
+    throw new RangeError(`Invalid feedback status: ${String(patch.status)} (expected one of ${FEEDBACK_STATUSES.join(', ')})`);
+  }
+  const file = resolveFeedbackStorePath(stateDir, cfg, dir);
+  if (!fs.existsSync(file)) return null;
+  const { db, busyMs } = openFeedbackDb(file, { write: true });
+  try {
+    return withFeedbackWriteTx(db, busyMs, () => {
+      const row = db.prepare('SELECT json FROM feedback_events WHERE id = ?').get(id);
+      if (!row) return null;
+      const entry = JSON.parse(row.json);
+      if (patch.status !== undefined) entry.status = patch.status;
+      if (patch.linkedClaimId !== undefined) entry.linkedClaimId = patch.linkedClaimId;
+      if (patch.upstreamIssueUrl !== undefined) entry.upstreamIssueUrl = patch.upstreamIssueUrl;
+      if (patch.note !== undefined) entry.resolutionNote = scrubFeedbackText(patch.note);
+      entry.lastSeenAt = new Date().toISOString();
+      db.prepare('UPDATE feedback_events SET status = ?, json = ? WHERE id = ?')
+        .run(entry.status, JSON.stringify(entry), entry.id);
+      return entry;
+    });
+  } finally {
+    db.close();
+  }
 }

@@ -27,7 +27,7 @@ const MAX_PINNED_CONTRACTS = 8; // CONTRACT lines in a task head
 const RANGE_OVERHEAD = 14; // one more range in a file's header, and its separator
 const ROLE_RULES = [
   '# SELF-LOOP CONTEXT',
-  'Clean-checkout Kernel receipts define green; decisions bind. Solve from first principles: modular, single truth, single control plane. Fail closed on invalid state, keep raw data, no unauthorized shims; use `self-loop contest` for stale probes.',
+  'Clean-checkout Kernel receipts define green; decisions bind. Solve from first principles: modular, single truth, single control plane. Fail closed; `self-loop contest` for stale probes, `self-loop feedback` for kernel bugs.',
   '',
 ].join('\n');
 const REVIEWER_PROTOCOL = [
@@ -543,7 +543,7 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
  * Writes the probes a builder may run itself into its worktree, so `self-loop selfcheck` works
  * there without the kernel store. Holdout and flaky probes are dropped here as well as by callers.
  */
-export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], stateDir = undefined } = {}) {
+export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], stateDir = undefined, repoDir = undefined } = {}) {
   if (!claim || typeof claim.id !== 'string') throw new TypeError('writeSelfcheckManifest requires a claim');
   const probes = visibleProbes.filter((p) => p && p.holdout !== true && p.flaky !== true);
   const manifest = {
@@ -559,6 +559,7 @@ export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], state
     },
     visibleProbes: probes,
     stateDir,
+    ...(repoDir ? { repoDir } : {}),
   };
   const file = path.join(wtDir, SELFCHECK_MANIFEST_FILENAME);
   fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');

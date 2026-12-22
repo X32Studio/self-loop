@@ -1826,7 +1826,7 @@ export function scanStructuralCleanliness(repoDir, { graph = null, knownCommands
   });
   return result;
 }
-function cleanlinessSnapshot({ store, repoDir, graph, knownCommands, minGreenPromotes = 5 }) {
+function cleanlinessSnapshot({ store, repoDir, graph, knownCommands, minGreenPromotes = 5, unmanagedWorktreeCount = 0, shadowStateDirCount = 0 }) {
   const scan = scanStructuralCleanliness(repoDir, { graph, knownCommands, protectedExports: protectedExportsOf(store), stateDir: store?.rootDir ?? null });
   const claims = (store?.listClaims?.() ?? []).filter(c => c.state !== 'RETIRED');
   const unanchored = claims.filter(c => !c.goalDecisionIds?.length && !c.contracts?.length);
@@ -1840,6 +1840,9 @@ function cleanlinessSnapshot({ store, repoDir, graph, knownCommands, minGreenPro
   const duplicateBlockCount = scan.duplicateBlocks.length + scan.testFixtureClones.length;
   const deadExportCount = scan.deadExports.length;
   const deadDocCommandCount = scan.deadDocCommands.length;
+  const baseScore = (anchoredObligationRatio + scopedDecisionRatio +
+    Math.max(0, 1 - duplicateBlockCount * 0.1 - deadExportCount * 0.1) + (deadDocCommandCount === 0 ? 1 : 0)) / 4;
+  const resourcePenalty = Math.min(0.5, 0.25 * Math.max(0, unmanagedWorktreeCount) + 0.25 * Math.max(0, shadowStateDirCount));
   const cleanliness = {
     anchoredClaims, unanchoredClaims: unanchored.length, anchoredObligationRatio,
     activeStandingProbes: probes.filter(p => (p.tier ?? 'active') === 'active').length,
@@ -1848,19 +1851,18 @@ function cleanlinessSnapshot({ store, repoDir, graph, knownCommands, minGreenPro
     zeroRentCandidateCount: candidates.length,
     duplicateBlockCount, deadExportCount, waveNamedTestFileCount: scan.waveNamedTestFiles.length,
     top3MonolithShare: scan.top3MonolithShare, deadDocCommandCount, scopedDecisionRatio,
-    cleanlinessScore: Number(((anchoredObligationRatio + scopedDecisionRatio +
-      Math.max(0, 1 - duplicateBlockCount * 0.1 - deadExportCount * 0.1) + (deadDocCommandCount === 0 ? 1 : 0)) / 4).toFixed(4)),
+    cleanlinessScore: Number(Math.max(0, baseScore - resourcePenalty).toFixed(4)),
   };
   return { cleanliness, scan, unanchored, unscoped, candidates };
 }
 
-export function measureCleanliness({ store = null, repoDir, graph = null, knownCommands = null } = {}) {
-  return cleanlinessSnapshot({ store, repoDir, graph, knownCommands }).cleanliness;
+export function measureCleanliness({ store = null, repoDir, graph = null, knownCommands = null, unmanagedWorktreeCount = 0, shadowStateDirCount = 0 } = {}) {
+  return cleanlinessSnapshot({ store, repoDir, graph, knownCommands, unmanagedWorktreeCount, shadowStateDirCount }).cleanliness;
 }
 
-export function planConsolidation({ store = null, repoDir, graph = null, knownCommands = null, minGreenPromotes = 5 } = {}) {
+export function planConsolidation({ store = null, repoDir, graph = null, knownCommands = null, minGreenPromotes = 5, unmanagedWorktreeCount = 0, shadowStateDirCount = 0 } = {}) {
   const { cleanliness, scan, unanchored, unscoped, candidates } =
-    cleanlinessSnapshot({ store, repoDir, graph, knownCommands, minGreenPromotes });
+    cleanlinessSnapshot({ store, repoDir, graph, knownCommands, minGreenPromotes, unmanagedWorktreeCount, shadowStateDirCount });
   const proposals = [];
   const propose = (kind, severity, summary, targets) => {
     if (!targets.length) return;
