@@ -818,17 +818,19 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     return refused('unresolved-challenge', { unresolved },
       unresolved.map((u) => `${u.claimId} (${u.disposition}${u.pillar ? ` ${u.pillar}` : ''}${u.evidence ? `: ${u.evidence}` : u.notes ? `: ${u.notes}` : ''})`).join('; '));
   }
-  if (requireReview) {
-    const unreviewed = latestChanges.filter((ch) => {
-      const builder = ch.builderVendor ?? ch.vendor ?? null;
-      return !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
-        && x.disposition === 'NOTE'
-        && !x.pillar
-        && !x.evidence
-        && isIndependentVendor(x.proberVendor, builder));
-    }).map((ch) => ({ changeId: ch.id, claimId: ch.claimId }));
-    if (unreviewed.length) return refused('missing-independent-review', { unreviewed }, unreviewed.map((u) => u.claimId).join(', ') + ' lack a challenge from a vendor other than the builder');
-  }
+  const needsIndependentReview = (ch) => requireReview || store.listChallenges(ch.claimId).some(
+    (x) => x.pillar === 'sham-verification' && (x.disposition === 'BLOCK' || x.disposition === 'CONTESTED'),
+  );
+  const unreviewed = latestChanges.filter((ch) => {
+    if (!needsIndependentReview(ch)) return false;
+    const builder = ch.builderVendor ?? ch.vendor ?? null;
+    return !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
+      && x.disposition === 'NOTE'
+      && !x.pillar
+      && !x.evidence
+      && isIndependentVendor(x.proberVendor, builder));
+  }).map((ch) => ({ changeId: ch.id, claimId: ch.claimId }));
+  if (unreviewed.length) return refused('missing-independent-review', { unreviewed }, unreviewed.map((u) => u.claimId).join(', ') + ' lack a challenge from a vendor other than the builder');
   const entropyDue = entropyDueFor(store, repoDir);
   if (entropyDue.breaker && verifiedHead && verifiedHead !== tip) {
     const pendingDelta = measureDelta(repoDir, { baseSha: verifiedHead, headSha: tip, stateDir });

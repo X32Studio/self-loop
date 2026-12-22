@@ -1623,6 +1623,7 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
         evidence: norm.evidence,
       };
     }
+    const claim = typeof store.getClaim === 'function' ? store.getClaim(norm.claimId) : null;
     const evText = norm.evidence ?? '';
     const lineAnchor = /^([^\s:]+):(\d+)\b/.exec(evText);
     const lineAnchored = Boolean(lineAnchor && diffBase && collectCommitChangedLines(repoDir, diffBase, candidateSha, lineAnchor[1]).includes(Number(lineAnchor[2])));
@@ -1638,7 +1639,9 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
         const targetId = token.slice(sep + 1);
         if (kind === 'probe' && targetId && !targetId.includes(':')) {
           const pr = typeof store.getProbe === 'function' ? store.getProbe(targetId) : null;
-          entityAnchored = Boolean(pr && !pr.holdout);
+          const bound = !claim || (claim.requiredProbeIds ?? []).includes(targetId)
+            || (claim.goalDecisionIds ?? []).some((did) => (store.getDecision?.(did)?.probeIds ?? []).includes(targetId));
+          entityAnchored = Boolean(pr && !pr.holdout && bound);
         } else if (kind === 'decision' && targetId && !targetId.includes(':')) {
           const dec = typeof store.getDecision === 'function' ? store.getDecision(targetId) : null;
           entityAnchored = Boolean(dec && (dec.status === 'live' || dec.status === 'assumed'));
@@ -1649,7 +1652,6 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
       store.putChallenge(norm, 'NOTE');
       return { disposition: 'NOTE', reason: 'evidence-outside-diff', pillar: norm.pillar, evidence: norm.evidence };
     }
-    const claim = typeof store.getClaim === 'function' ? store.getClaim(norm.claimId) : null;
     if (rawPillar === 'sham-verification') {
       const priorSham = store.listChallenges(norm.claimId).filter(
         (c) => c.pillar === 'sham-verification' && (c.disposition === 'BLOCK' || c.disposition === 'CONTESTED'),

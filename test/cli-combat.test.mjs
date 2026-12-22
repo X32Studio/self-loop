@@ -875,6 +875,7 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   // Unanchored / nonexistent probe or same-vendor sham-verification downgrades to NOTE.
   assert.equal(cli(['challenge', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'alpha', '--pillar', 'sham-verification', '--evidence', 'probe:P-SHAM-CLAIM mock']).reason, 'same-vendor-self-review');
   assert.equal(cli(['challenge', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-NO-SUCH mock']).reason, 'evidence-outside-diff');
+  assert.equal(cli(['challenge', '--claim', 'SHAM-CLAIM', '--commit', adm1.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'probe:P-CHK-OK unrelated probe']).reason, 'evidence-outside-diff');
 
   // Strike 1 (anchored to probe:<id>): severe reprimand #1, claim -> REPAIR, promote blocked even WITHOUT --require-review.
   // A second auditor challenging the SAME unchanged commit stays at strike 1 without prematurely burning Strike 2!
@@ -893,9 +894,10 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.ok(fs.readFileSync(disp2.packFile, 'utf8').includes('SEVERE INTEGRITY REPRIMAND 1/2'));
   fs.writeFileSync(path.join(disp2.worktree, 'src/agent.mjs'), 'export const reply = (q) => q === "magic" ? "ok" : "enum-reject";\n');
 
-  // Rectification #1 admitted (distinct commit #2) -> Strike 2: FINAL reprimand 2/2!
+  // Rectification #1 admitted (distinct commit #2): cannot bypass re-audit by running default promote without --require-review!
   const adm2 = cli(['admit', '--claim', 'SHAM-CLAIM', '--vendor', 'alpha']);
   assert.equal(adm2.admitted, true);
+  assert.equal(cli(['promote'], 1).reason, 'missing-independent-review', 'prior sham conviction forces independent re-audit on any new commit');
   const strike2 = cli(['challenge', '--id', 'sham-2', '--claim', 'SHAM-CLAIM', '--commit', adm2.newCandidateHead, '--vendor', 'beta', '--pillar', 'sham-verification', '--evidence', 'decision:D-ZZZ-LIVE-NO-MOCK directive left unchecked and agent hardcoded to magic keyword']);
   assert.equal(strike2.disposition, 'BLOCK');
   assert.equal(strike2.strike, 2);
