@@ -1,11 +1,8 @@
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import * as schemaMod from './schema.mjs';
-import { lex, readCommitBlobs } from './graph.mjs';
+import { cleanGitEnv, inferPackageRoot as pkg, isCodeFilePath as code, readBlobs, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
+import { lex } from './graph.mjs';
 
-const { cleanGitEnv, scopesIntersect, sha256 } = schemaMod;
-const code = schemaMod.isCodeFilePath ?? (file => /\.(?:[cm]?[jt]sx?|py|go|rs|swift|java|kt|rb|php|cs|cpp|c|h)$/i.test(file));
-const pkg = schemaMod.inferPackageRoot ?? (file => file.match(/^(?:packages|apps|libs|services|crates)\/[^/]+(?=\/)/)?.[0] ?? '.');
 const git = (cwd, ...args) => execFileSync('git', args, {
   cwd, env: cleanGitEnv(), encoding: 'utf8', stdio: 'pipe', maxBuffer: 128 << 20,
 });
@@ -36,7 +33,42 @@ export function evaluateEntropyDue({
   if ((testToSrcRatio ?? currentTotals?.testToSrcRatio) >= (thresholds.maxTestToSrcRatio ?? 1.35)
       && latest?.netTestTokens > 0) triggers.push('test-growth');
   if (store?.listAuditFindings?.().some(f => f.status !== 'VERIFIED')) triggers.push('unsettled-findings');
-  return { due: triggers.length > 0, triggers, growthSinceAnchor, budgetTokens, bandaidHotspots };
+  const hardLimit = budgetTokens * (bandaidHotspots.length ? 2 : 4);
+  const breaker = growthSinceAnchor >= hardLimit;
+  return { due: triggers.length > 0, breaker, hardLimit, triggers, growthSinceAnchor, budgetTokens, bandaidHotspots };
+}
+
+/**
+ * Single control-plane gate for the entropy hard breaker across `cli dispatch`, `cli promote`
+ * and `scheduler`. Delegates growth-decision validation to `store.authorizeGrowth()` so the
+ * `live owner_directive` rule lives in one place.
+ */
+export function evaluateEntropyBreaker({ store, entropyDue, budgetDecisionId = null, exempt = false } = {}) {
+  const breaker = entropyDue?.breaker === true;
+  const id = typeof budgetDecisionId === 'string' ? budgetDecisionId.trim() || null
+    : budgetDecisionId ? String(budgetDecisionId).trim() || null : null;
+  let authorized = false;
+  let authError = null;
+  if (id) {
+    try {
+      store.authorizeGrowth(id);
+      authorized = true;
+    } catch (err) {
+      authError = err.message;
+    }
+  }
+  const blocked = breaker && !exempt && !authorized;
+  return {
+    blocked,
+    breaker,
+    authorized,
+    budgetDecisionId: id,
+    reason: !blocked ? null : id ? 'invalid-budget-decision' : 'missing-budget-decision',
+    detail: blocked
+      ? `Growth ${entropyDue.growthSinceAnchor} >= hardLimit ${entropyDue.hardLimit}; `
+        + (id ? `decision '${id}' rejected (${authError})` : 'only cleanup claims or a live owner_directive --budget-decision may proceed')
+      : null,
+  };
 }
 
 const mandate = [
@@ -102,7 +134,7 @@ export function compileAuditPack({ store = null, repoDir, commitSha = 'HEAD', si
   for (let start = 0; start < groups.length; start += 128) {
     const batch = groups.slice(start, start + 128);
     const ids = new Set(batch.map(([id]) => id));
-    const blobs = (schemaMod.readBlobs ?? readCommitBlobs)(repoDir, ids);
+    const blobs = readBlobs(repoDir, ids);
     for (const [id, files] of batch) {
       const text = blobs.get(id);
       if (typeof text !== 'string') continue; // readBlobs omits missing and binary blobs
@@ -183,7 +215,7 @@ export function registerAuditFindings(store, repoDir, plan) {
         'retire', 'bad', 'mutate', 'subtract', 'consolidate', 'minTokens', 'after']);
       const scope = strings(item.scope ?? item.writeScope, literal, 'scope path');
       const writeScope = strings(item.writeScope ?? scope, literal, 'writeScope path');
-      if (!writeScope.every(file => scope.some(s => schemaMod.scopeCovers(s, file)))) throw new Error('Write outside scope');
+      if (!writeScope.every(file => scope.some(s => scopeCovers(s, file)))) throw new Error('Write outside scope');
       const probeKeys = ['probeIds', 'probes', 'requiredProbeIds'].filter(k => k in item);
       if (probeKeys.length !== 1) throw new TypeError('Expected existing probe IDs');
       const requiredProbeIds = strings(item[probeKeys[0]], identifier, 'probe IDs');
@@ -204,7 +236,7 @@ export function registerAuditFindings(store, repoDir, plan) {
         const [file, symbol, extra] = target.split('#');
         if (symbol === undefined && /^[a-zA-Z_]\w*$/.test(file)) return true;
         return extra === undefined && literal(file) && (symbol === undefined || /^[a-zA-Z_]\w*$/.test(symbol))
-          && writeScope.some(s => schemaMod.scopeCovers(s, file));
+          && writeScope.some(s => scopeCovers(s, file));
       }, 'retirement path');
       const mutate = item.mutate === undefined ? [] : strings(item.mutate, literal, 'mutation path');
       const id = 'CUT-' + sha256([head, retire.length ? retire : writeScope]).slice(0, 12);

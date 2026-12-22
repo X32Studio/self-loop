@@ -383,3 +383,82 @@ test('check --context flags dead script paths, conflicting <500 lines rules and 
   assert.equal(deep.domains.deepImports, 1);
   assert.ok(deep.findings.some((f) => f.kind === 'domain-deep-import-growth'));
 });
+
+test('contest CLI, context-blind reviewer pack, four-pillars challenge adjudication, promote --require-review, and entropy breaker CLI', t => {
+  const { repoDir, baseSha, commit } = createTempGitRepoFixture(t, {
+    'domains.json': JSON.stringify({ domains: { core: { home: 'src/', entry: ['index.mjs'] } } }),
+    'src/index.mjs': 'export const value = 1;\n',
+  });
+  const cli = (args, expect = 0) => {
+    const res = spawnSync(warpBin, [...args, '--repo', repoDir], { encoding: 'utf8' });
+    assert.equal(res.status, expect, `${args.join(' ')}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    return res;
+  };
+  const cliJson = (args, expect = 0) => JSON.parse(cli([...args, '--json'], expect).stdout);
+
+  cliJson(['init']);
+  cliJson(['fix', '--id', 'CONTEST-1', '--title', 'Update value', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(0)"']);
+  const contested = cliJson(['contest', '--claim', 'CONTEST-1', '--probe', 'P-CONTEST-1', '--reason', 'stale standing expectation']);
+  assert.equal(contested.state, 'CONTESTED');
+  assert.equal(contested.repairBudgetRemaining, 1);
+  assert.equal(contested.lastFailureSummary, 'CONTESTED P-CONTEST-1: stale standing expectation');
+
+  cliJson(['fix', '--id', 'REV-1', '--title', 'Increment value', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(0)"', '--holdout-probe', 'node -e "process.exit(0)"']);
+  const head = commit('rev change', { 'src/index.mjs': 'export const value = 2;\nexport const shadow = 3;\n' });
+  const adm = cliJson(['admit', '--claim', 'REV-1', '--commit', head, '--base', baseSha, '--vendor', 'alpha', '--allow-green-base']);
+  assert.equal(adm.admitted, true);
+
+  const pack = cliJson(['pack', '--claim', 'REV-1', '--role', 'reviewer', '--commit', head, '--base', baseSha]);
+  assert.equal(pack.role, 'reviewer');
+  assert.equal(pack.failureWitness, '');
+  assert.ok(pack.dynamicTask.includes('Four-Pillars Blind White-Box Diff Review Protocol'));
+  assert.ok(pack.dynamicTask.includes('@DOMAINS'));
+  assert.ok(pack.dynamicTask.includes(`--base ${baseSha}`));
+  assert.ok(pack.dynamicTask.includes('+export const shadow = 3;'));
+  assert.equal(pack.dynamicTask.includes('P-REV-1-holdout'), false);
+
+  // Same-vendor, bad category, and unanchored evidence downgrade to NOTE.
+  assert.equal(cliJson(['challenge', '--claim', 'REV-1', '--commit', head, '--vendor', 'alpha', '--pillar', 'dual-truth', '--evidence', 'src/index.mjs:2 dup']).reason, 'same-vendor-self-review');
+  assert.equal(cliJson(['challenge', '--claim', 'REV-1', '--commit', head, '--vendor', 'beta', '--pillar', 'style', '--evidence', 'src/index.mjs:2 dup']).reason, 'invalid-four-pillars-category');
+  assert.equal(cliJson(['challenge', '--claim', 'REV-1', '--commit', head, '--vendor', 'beta', '--pillar', 'dual-truth', '--evidence', 'src/index.mjs:99 dup']).reason, 'evidence-outside-diff');
+
+  // Downgraded four-pillars BLOCK attempts (NOTE with pillar/evidence) never satisfy promote --require-review.
+  const downgradedPromo = cliJson(['promote', '--require-review'], 1);
+  assert.equal(downgradedPromo.reason, 'missing-independent-review');
+  assert.deepEqual(downgradedPromo.unreviewed.map((u) => u.claimId), ['REV-1']);
+
+  // Valid cross-vendor violation: round 1 BLOCK -> REPAIR, round 2 CONTESTED (no budget spend).
+  const first = cliJson(['challenge', '--id', 'fp-1', '--claim', 'REV-1', '--commit', head, '--vendor', 'beta', '--pillar', 'dual-truth', '--evidence', 'src/index.mjs:2 duplicate constant']);
+  assert.equal(first.disposition, 'BLOCK');
+  const blockedPromo = cliJson(['promote', '--require-review'], 1);
+  assert.equal(blockedPromo.reason, 'unresolved-challenge');
+  assert.equal(blockedPromo.unresolved[0].pillar, 'dual-truth');
+
+  const second = cliJson(['challenge', '--id', 'fp-2', '--claim', 'REV-1', '--commit', head, '--vendor', 'beta', '--pillar', 'dual-truth', '--evidence', 'src/index.mjs:2 still duplicate']);
+  assert.equal(second.disposition, 'CONTESTED');
+  const store = openStore(path.join(repoDir, '.warp'));
+  try {
+    assert.equal(store.getClaim('REV-1').state, 'CONTESTED');
+    assert.equal(store.listChallenges('REV-1').find((c) => c.id === 'fp-1')?.baseSha, baseSha);
+    store.recordWaveEntropy({ baseSha, headSha: baseSha, netSrcTokens: 20000 });
+    store.putClaim({ id: 'BRK-ADD', title: 'New feature', state: 'ARMED', scope: ['src/index.mjs'], requiredProbeIds: ['P-REV-1'] });
+    store.putClaim({ id: 'BRK-SUB', title: 'Trim dead code', state: 'ARMED', scope: ['src/index.mjs'], subtract: true, requiredProbeIds: ['P-REV-1'] });
+    store.putDecision({ id: 'D-BRK', kind: 'goal', tier: 'owner_directive', status: 'live', sourceWordId: 'W-brk', text: 'Allow temporary growth' }, { caller: 'owner' });
+    store.putDecision({ id: 'D-POLICY', kind: 'goal', tier: 'derived_policy', status: 'live', text: 'Not an owner directive' }, { caller: 'owner' });
+    store.putDecision({ id: 'D-STALE', kind: 'goal', tier: 'owner_directive', status: 'superseded', sourceWordId: 'W-stale', text: 'Superseded directive' }, { caller: 'owner' });
+  } finally {
+    store.close();
+  }
+  assert.equal(cliJson(['dispatch', '--claim', 'BRK-ADD'], 1).reason, 'entropy-breaker');
+  assert.equal(cliJson(['promote'], 1).reason, 'entropy-breaker');
+  const forgedPromo = cliJson(['promote', '--budget-decision', 'D-FORGED'], 1);
+  assert.deepEqual([forgedPromo.reason, forgedPromo.authReason], ['entropy-breaker', 'invalid-budget-decision']);
+  const policyPromo = cliJson(['promote', '--budget-decision', 'D-POLICY'], 1);
+  assert.deepEqual([policyPromo.reason, policyPromo.authReason], ['entropy-breaker', 'invalid-budget-decision']);
+  const stalePromo = cliJson(['promote', '--budget-decision', 'D-STALE'], 1);
+  assert.deepEqual([stalePromo.reason, stalePromo.authReason], ['entropy-breaker', 'invalid-budget-decision']);
+  const subDispatch = cliJson(['dispatch', '--claim', 'BRK-SUB']);
+  assert.equal(subDispatch.claimId, 'BRK-SUB');
+  const authDispatch = cliJson(['dispatch', '--claim', 'BRK-ADD', '--budget-decision', 'D-BRK', '--allow-overlap']);
+  assert.equal(authDispatch.claimId, 'BRK-ADD');
+});

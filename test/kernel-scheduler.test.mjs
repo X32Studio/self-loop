@@ -283,3 +283,46 @@ test('pack · SELF-LOOP header with the builder precedence rule, and a compact @
   assert.equal(pack(['docs/']).dynamicTask.includes('@DOMAINS'), false, 'a scope outside every domain gets no block');
   assert.equal(pack([]).dynamicTask.split('\n').filter(l => l.startsWith('- users:') || l.startsWith('- billing:')).length, 2);
 });
+
+test('heterogeneous arena selection, independent vendor skip, entropy alarm ranking, and scheduler entropy breaker', async t => {
+  const pool = [
+    { tier: 'strong', vendor: 'alpha', model: 'a1', adapter: 'shell' },
+    { tier: 'strong', vendor: 'alpha', model: 'a2', adapter: 'shell' },
+    { tier: 'deep', vendor: 'beta', model: 'b1', adapter: 'shell' },
+  ];
+  const runner = createAgentRunner({ models: pool });
+  assert.equal(runner.selectBuilderSpec('strong', 0).vendor, 'alpha');
+  assert.equal(runner.selectBuilderSpec('strong', 1).vendor, 'beta');
+  const skipped = await runner.runBlindProber({ claim: { id: 'C' }, excludedVendors: ['alpha', 'beta'], baseSha: 'HEAD', repoDir: '.', contextPack: { stablePrefix: '', dynamicTask: '' } });
+  assert.equal(skipped.skipped, true);
+  assert.equal(skipped.reason, 'no-independent-vendor');
+
+  const refused = { id: 'c-bad', diffLinesAdded: 1, diffLinesDeleted: 10 };
+  const noisy = { id: 'c-noisy', diffLinesAdded: 2, diffLinesDeleted: 5 };
+  const clean = { id: 'c-clean', diffLinesAdded: 10, diffLinesDeleted: 2 };
+  const { winner } = selectWinningCandidate([refused, noisy, clean], {
+    'c-bad': { passed: true, mutationKillRate: 1, entropyGate: { ok: false, alarms: [] } },
+    'c-noisy': { passed: true, mutationKillRate: 1, entropyGate: { ok: true, alarms: [{ rule: 'clone-run' }] } },
+    'c-clean': { passed: true, mutationKillRate: 1, entropyGate: { ok: true, alarms: [] } },
+  });
+  assert.equal(winner.id, 'c-clean');
+
+  const { repoDir, baseSha } = createTempGitRepoFixture(t, { 'src/a.mjs': 'export const a = 1;\n' });
+  const stateDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-brk-'));
+  t.after(() => fs.rmSync(stateDir, { recursive: true, force: true }));
+  const store = openStore(stateDir);
+  t.after(() => store.close());
+  store.setVerifiedHead(baseSha, null);
+  store.setCandidateHead(baseSha, null);
+  store.recordWaveEntropy({ baseSha, headSha: baseSha, netSrcTokens: 20000 });
+  store.putClaim({ id: 'ADD-1', title: 'Add feature', state: 'ARMED', scope: ['src/a.mjs'] });
+  store.putClaim({ id: 'CUT-1', title: 'Remove dead code', state: 'ARMED', scope: ['src/a.mjs'], subtract: true });
+  const workPool = createWorktreePool(repoDir, path.join(stateDir, 'wt'));
+  const ran = [];
+  const { ticks } = await runUntilIdle({
+    store, repoDir, workPool, maxTicks: 1,
+    runner: createAgentRunner({ scriptedBuilder: async ({ claim }) => { ran.push(claim.id); return { vendor: 'alpha', model: 'm', tokensUsed: 10 }; } }),
+  });
+  assert.deepEqual(ran, ['CUT-1']);
+  assert.ok(ticks[0].blocked.some((b) => b.claimId === 'ADD-1' && b.reason === 'entropy-breaker'));
+});

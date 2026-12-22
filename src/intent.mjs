@@ -4,7 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { CLAIM_STATES, DECISION_KINDS, canonicalJson, scopeCovers, sha256 } from './schema.mjs';
+import { CLAIM_STATES, DECISION_KINDS, SETTLED_CLAIM_STATES, canonicalJson, scopeCovers, sha256 } from './schema.mjs';
 import { charterDecision, charterDigest, gateDispatch, isAuthenticOwnerInput, isVacuousCommand, lintCharter, overlap, ownerFrame, readReply, renderCharter } from './negotiator.mjs';
 // The owner-origin filter and the in-memory negotiator live in Layer 0 (`self-loop/intent/core`, zero imports);
 // `self-loop/intent` serves both: the negotiator for a host without Git, the ledger below for a repo.
@@ -661,7 +661,6 @@ export function sealStoreCharter(store, { charterId, wordId = null, word = null,
   });
 }
 
-const SETTLED = new Set(['LANDED', 'RETIRED', 'MOOT', 'QUARANTINE']);
 /**
  * The Y gate against the store. Unenrolled: reports, never blocks. Enforced: the plan and every claim opened
  * since the last trusted owner word (a seal, or a MAC'd word) and not serving a sealed charter are ONE batch,
@@ -674,7 +673,7 @@ export function gatePathY(store, plan = {}, { trust = { tier: 'unenrolled' }, ch
   const covered = new Set(sealed.map((c) => c.decisionId));
   const listed = Array.isArray(plan.claims) ? plan.claims : Array.from({ length: Number(plan.claims) || 0 }, (_, i) => ({ id: `planned:${i + 1}` }));
   const ids = new Set(listed.map((c) => String(c?.id ?? c)));
-  const batch = store.listClaims({ states: [...CLAIM_STATES].filter((st) => !SETTLED.has(st)) })
+  const batch = store.listClaims({ states: [...CLAIM_STATES].filter((st) => !SETTLED_CLAIM_STATES.has(st)) })
     .filter((c) => !ids.has(c.id) && Date.parse(c.createdAt) > since && !(c.goalDecisionIds ?? []).some((id) => covered.has(id)));
   const ch = charterId ? store.getIntentCharter(charterId) : sealed.at(-1) ?? null;
   const usable = ch && !sealed.some((c) => c.id === ch.id) && ['sealed', 'assumed'].includes(ch.status) ? { ...ch, status: ch.trustTier === 'unenrolled' ? 'unenrolled' : 'revoked' } : ch;

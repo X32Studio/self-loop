@@ -87,6 +87,7 @@ const DARK_ZONES = [
   ['deixis', 'logic', 0.8, /(?:那个|这个)(?!\s*[A-Za-z0-9_`"「“#-])|这个东西|那块|这块|那啥|那玩意|这玩意|搞一下|弄一下|整一下|处理一下|看看|折腾|\bthat thing\b|\bthe thing\b|\bstuff\b|\bsomething\b|\bsort (?:it|this|that) out\b|\blook into\b/i],
   ['feature', 'logic', 0.7, /功能|特性|系统|模块|页面|面板|仪表盘|流程|引擎|平台|前台|后台|\bfeature\b|\bdashboard\b|\bmodule\b|\bsystem\b|\bpage\b|\bworkflow\b|\bengine\b|\bplatform\b|\bflow\b/i],
   ['smart', 'logic', 0.7, /智能|聪明|更自动|自适应|\bsmart(?:er)?\b|\bintelligent\b/i],
+  ['compat', 'logic', 0.6, /(?:schema|持久化|存储格式|数据格式|迁移|演进|历史(?:数据|记录|格式|版本)|旧(?:数据|记录|格式|版本)|向后兼容|backward[- ]?compat|legacy\s+(?:data|format|record|schema|state)|migrat(?:e|ion))/i],
   ['symptom', 'logic', 0.8, /怎么又|又挂|又崩|又坏|又红|老是|总是|烦死|不对劲|有问题|不太对|不爽|崩了|坏了|挂了|离谱|\bbroken\b|\bweird\b|\bwtf\b|\bkeeps? (?:failing|breaking|crashing)\b|\bdoesn'?t work\b|\bmessed up\b/i],
 ];
 // Blast radius: irreversible, outward-facing, contract-breaking or fan-out work. `push` alone is X.
@@ -126,22 +127,25 @@ const GENERIC_ZONES = new Set(['deixis', 'feature', 'target']);
 const PROHIBITED_CLAUSE = /^\s*(?:(?:never|don'?t|do not|must not|no|not|without)\b|不要|不能|不得|不许|不准|别|禁止|永不|绝不|千万别|死也不|严禁)/i;
 // A comparative with no measure ("高级一点", "聪明点", "人话一点儿"): a direction, not a target.
 const COMPARATIVE = /\p{Script=Han}{1,4}?(?<![这那几有重观节断端锚要特缺优起终一])一?点儿?(?=$|[\s，,。.!！?？])/u;
-const VAGUE_AT = 0.35;
+const VAGUE_AT = 0.35, LOCATOR_ANCHORS = new Set(['version', 'sha']);
+const COMPAT_POLICY = /拒绝兼容|不兼容|fail[- ]?closed|保留原(?:始)?数据|preserve\s+raw|error\s+out|直接报错|报错并保留|不迁移|自动迁移|auto[- ]?migrate|双轨兼容|保留兼容|只支持新格式|仅支持新格式|drop\s+legacy|丢弃旧|忽略旧/i;
 function detectDarkZones(text) {
-  const found = new Map();
-  for (const clause of String(text ?? '').normalize('NFKC').split(/[，,。.;；!！?？\n]+/)) {
+  const norm = String(text ?? '').normalize('NFKC'), found = new Map();
+  for (const clause of norm.split(/[，,。.;；!！?？\n]+/)) {
     const forbids = PROHIBITED_CLAUSE.test(clause);
     if (!forbids && COMPARATIVE.test(clause) && !/\d\s*点/.test(clause)) found.set('quality', { zone: 'quality', kind: 'logic', weight: 0.5 });
     for (const [zone, kind, weight, re] of DARK_ZONES) {
+      if (zone === 'compat' && COMPAT_POLICY.test(norm)) continue;
       if (re.test(clause) && (!forbids || zone === 'deixis')) found.set(zone, { zone, kind, weight });
     }
   }
   return [...found.values()].sort((a, b) => GENERIC_ZONES.has(a.zone) - GENERIC_ZONES.has(b.zone) || b.weight - a.weight);
 }
-/** How much the words leave open once their own anchors pin what they can: Σ zone weight − anchor strength / 2. */
+/** How much the words leave open once semantic anchors pin what they can; version/sha only locate snapshots. */
 function assessAmbiguity(text, pinnedZones = []) {
   const [anchors, zones] = [extractAnchors(text), detectDarkZones(text).filter((z) => !pinnedZones.includes(z.zone))];
-  const unpinned = Math.max(0, Number((zones.reduce((sum, z) => sum + z.weight, 0) - 0.5 * anchors.strength).toFixed(4)));
+  const semanticStrength = anchors.strong.filter((a) => !LOCATOR_ANCHORS.has(a.kind)).length + 0.5 * Math.min(anchors.weak.length, 2);
+  const unpinned = Math.max(0, Number((zones.reduce((sum, z) => sum + z.weight, 0) - 0.5 * semanticStrength).toFixed(4)));
   return { anchors, zones, unpinned, vague: unpinned >= VAGUE_AT };
 }
 // Fillers, stutters, run-ons and gaps: an ASR-garbled utterance needs more anchoring before it is clear.
@@ -378,13 +382,14 @@ function plannedOf(plan = {}) {
     claims: list.length || Number(plan?.claims) || 0, claimIds: list.map((c) => String(c?.id ?? c)), risk: Math.max(0, ...items.map((c) => Number(c.risk) || 0)),
     contractBreak: any('contractBreak', 'allowContractUpdate', 'allow-contract-update'), deletesPublicApi: any('deletesPublicApi'),
     retires: any('retires', 'retire', 'retireTargets'), crossPackage: any('crossPackage') || roots.size > 1, irreversible: any('irreversible'),
+    migration: items.some((c) => ['scope', 'writeScope'].some((k) => [].concat(c[k] ?? []).some((p) => /(?:^|\/)migrations(?:\/|$)/i.test(String(p).replaceAll('\\', '/'))))),
   };
 }
-/** Whether a dispatch plan needs a 定音单: >= 2 claims, risk >= 0.5, a contract break, a public deletion or retirement, cross-package or irreversible work. */
+/** Whether a dispatch plan needs a 定音单: >= 2 claims, risk >= 0.5, a contract break, a public deletion or retirement, cross-package, migration or irreversible work. */
 export function dispatchNeedsCharter(plan) {
   const p = plannedOf(plan);
   const why = [p.claims >= 2 && `wave of ${p.claims} claims`, p.risk >= 0.5 && `risk ${p.risk}`, p.contractBreak && 'contract break', p.deletesPublicApi && 'public API deletion',
-    p.retires && 'retires a public surface', p.crossPackage && 'cross-package', p.irreversible && 'irreversible'].filter(Boolean);
+    p.retires && 'retires a public surface', p.crossPackage && 'cross-package', p.migration && 'migration write', p.irreversible && 'irreversible'].filter(Boolean);
   return { required: why.length > 0, why, planned: p };
 }
 /** The Y gate, pure: a plan that needs a charter passes only on a sealed or assumed one whose bytes still hash to the sealed digest and whose claims (if listed) cover the plan's. */

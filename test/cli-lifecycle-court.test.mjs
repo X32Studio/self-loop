@@ -955,7 +955,7 @@ test('C4 · where locates a symbol, a claim and a probe in under 150 tokens and 
   assert.deepEqual([cli(['where', 'renamedNow', '--base', baseSha], { expect: 1 }).found, cli(['where', 'renamedLater', '--base', 'HEAD'], { expect: 0 }).found], [false, true]);
   assert.equal(run(['where', 'noSuchSymbolAnywhere'], { expect: 1 }).stdout, 'WHERE noSuchSymbolAnywhere: not found (no symbol, claim or probe matches)\n');
   assert.match(run(['where'], { expect: 1 }).stderr, /where requires a <query>/);
-  assert.match(run(['where', 'x', '--role', 'owner'], { expect: 1 }).stderr, /Invalid --role: owner \(expected builder, prober or lead\)/);
+  assert.match(run(['where', 'x', '--role', 'owner'], { expect: 1 }).stderr, /Invalid --role: owner \(expected builder, prober, reviewer or lead\)/);
   assert.match(run(['where', 'x', '--frobnicate'], { expect: 2 }).stderr, /Unknown flag for 'where': --frobnicate/);
 
   // However many callers and claims there are, the answer stays under 150 tokens and says what it cut.

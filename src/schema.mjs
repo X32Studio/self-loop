@@ -10,6 +10,17 @@ const PROBE_VERDICTS = new Set(['PASS', 'FAIL', 'UNKNOWN']);
 // How often a probe is owed: `active` at every certification, `demoted` and `soak` only when asked for.
 export const PROBE_TIERS = Object.freeze(['active', 'demoted', 'soak']);
 export const CLAIM_STATES = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'LANDED', 'QUARANTINE', 'MOOT', 'CONTESTED', 'RETIRED']);
+export const ISOLATED_CLAIM_STATES = new Set(['QUARANTINE', 'RETIRED']);
+export const SETTLED_CLAIM_STATES = new Set(['LANDED', 'MOOT', 'QUARANTINE', 'RETIRED']);
+export const TERMINAL_OR_ISOLATED_STATES = new Set(['LANDED', 'MOOT', 'QUARANTINE', 'RETIRED', 'CONTESTED']);
+// Fail-closed: holdout probes are disclosed only to roles that never write the implementation.
+export const HOLDOUT_CLEARED_ROLES = new Set(['prober', 'blind-prober', 'blind_prober', 'kernel', 'verifier', 'judge']);
+
+/** True iff `role` may view holdout probes. Fail-closed; `allowLead` opts in `lead` (e.g. `where`). */
+export function isHoldoutClearedRole(role, { allowLead = false } = {}) {
+  const name = String(role ?? '').trim().toLowerCase();
+  return HOLDOUT_CLEARED_ROLES.has(name) || (allowLead && name === 'lead');
+}
 const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
 export const KERNEL_MINT = Symbol.for('self-loop-v3.kernel-mint');
 
@@ -41,7 +52,7 @@ export const CODE_FILE_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts|py|go|rs|swift|j
 export const JS_TS_FILE_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts)$/i;
 // A test directory anywhere, a `*.test.*` / `*.spec.*` / `*.probe.*` name, Go and Python test names,
 // a `probes/` directory or a `probe-*` script; `probe/` and `probe.<ext>` only at the root or in scripts/ (as in v3.5).
-export const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|acceptance|spec|e2e|Tests|probes)\/|\.(?:test|spec|probe)\.[^/]+$|_test\.go$|(?:^|\/)test_[^/]*\.py$|_test\.py$|(?:^|\/)probe-[^/]*$|^(?:scripts\/)?probe(?:\/|\.[^/]+$)/;
+export const TEST_FILE_RE = /(?:^|\/)(?:test|tests|__tests__|acceptance|spec|e2e|Tests|probes)\/|\.(?:test|spec|probe)\.[^/]+$|_test\.go$|(?:^|\/)tests\.rs$|_tests?\.rs$|(?:^|\/)test_[^/]*\.py$|_test\.py$|(?:^|\/)probe-[^/]*$|^(?:scripts\/)?probe(?:\/|\.[^/]+$)/;
 const GENERATED_RE = /(?:^|\/)(?:dist|build|vendor|generated|\.next|coverage|target)\//;
 const MIGRATION_RE = /(?:^|\/)(?:migrations|snapshots|__snapshots__|fixtures\/golden)\//;
 const PACKAGE_DIRS = new Set(['packages', 'apps', 'crates', 'services']);
@@ -136,6 +147,70 @@ export function collectCommitChangedPaths(repoDir, fromSha, toSha) {
   const trees = parent ? [`${parent}^{commit}`, `${to}^{commit}`] : ['--root', `${to}^{commit}`];
   const out = git(['diff-tree', '-r', '--no-commit-id', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', ...trees]);
   return [...new Set(out.split('\0').filter(Boolean))].sort();
+}
+
+/**
+ * 1-indexed line numbers added or modified in `file` between `baseSha` and `headSha`
+ * (`git diff -U0 --no-renames`). Returns `[]` when the diff cannot be computed.
+ */
+export function collectCommitChangedLines(repoDir, baseSha, headSha, file) {
+  let diff;
+  try {
+    diff = execFileSync('git', ['diff', '-U0', '--no-renames', baseSha, headSha, '--', file], {
+      cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    });
+  } catch {
+    return [];
+  }
+  const lines = [];
+  for (const hunk of diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const start = Number(hunk[1]);
+    const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
+    for (let line = start; line < start + count; line++) lines.push(line);
+  }
+  return lines;
+}
+
+/**
+ * Resolve the single diff base commit for a review or challenge against `candidateSha`.
+ * Explicit `explicitBase` wins when supplied; otherwise picks the first valid commit among
+ * `changeBase`, `${candidateSha}^1`, and `verifiedHead` (excluding `candidateSha` itself).
+ */
+export function resolveReviewBase(repoDir, candidateSha, { explicitBase = null, changeBase = null, verifiedHead = null } = {}) {
+  const resolve = (ref) => {
+    const s = ref == null ? '' : String(ref).trim();
+    if (!repoDir || !s || s.startsWith('-')) return null;
+    try {
+      return execFileSync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `${s}^{commit}`], {
+        cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim() || null;
+    } catch {
+      return null;
+    }
+  };
+  if (explicitBase != null && String(explicitBase).trim() !== '') return resolve(explicitBase);
+  const cand = resolve(candidateSha);
+  for (const ref of [changeBase, cand ? `${cand}^1` : null, verifiedHead]) {
+    const sha = resolve(ref);
+    if (sha && sha !== cand) return sha;
+  }
+  return null;
+}
+
+/** Canonical vendor identifier (trimmed, lowercase); null/undefined becomes `''`. */
+export function normalizeVendor(vendor) {
+  return vendor == null ? '' : String(vendor).trim().toLowerCase();
+}
+
+/** True iff `proberVendor` is identified (non-empty, not `'unknown'`) and absent from `excludedVendors`. */
+export function isIndependentVendor(proberVendor, excludedVendors) {
+  const prober = normalizeVendor(proberVendor);
+  if (!prober || prober === 'unknown') return false;
+  const list = excludedVendors instanceof Set || Array.isArray(excludedVendors)
+    ? [...excludedVendors]
+    : [excludedVendors];
+  const excluded = new Set(list.map(normalizeVendor).filter((v) => v && v !== 'unknown'));
+  return !excluded.has(prober);
 }
 
 /** The one commit a candidate lands as: what the claim is, then what it changed, deleted and retired. */
@@ -506,6 +581,8 @@ export function normalizeReceipt(input, mintToken) {
   };
 }
 
+export const FOUR_PILLARS = new Set(['case-overfit', 'boundary-coupling', 'dual-truth', 'dual-control-plane']);
+
 export function normalizeChallenge(input) {
   if (!input || typeof input !== 'object') throw new TypeError('Challenge must be an object');
   // Constitutional Law: Nitpicking is unrepresentable. Any free-text blocker/verdict fields supplied by an LLM are stripped.
@@ -517,13 +594,19 @@ export function normalizeChallenge(input) {
   if (input.probe && typeof input.probe === 'object') {
     probe = normalizeProbe(input.probe);
   }
+  const pillar = typeof input.pillar === 'string' && FOUR_PILLARS.has(input.pillar.trim()) ? input.pillar.trim() : null;
+  const evidence = typeof input.evidence === 'string' && input.evidence.trim() ? input.evidence.trim().slice(0, 2000) : null;
+  const baseSha = typeof input.baseSha === 'string' && input.baseSha.trim() ? input.baseSha.trim() : null;
   return {
     id,
     claimId,
     proberVendor,
     proberModel,
     candidateSha: input.candidateSha ?? null,
+    ...(baseSha ? { baseSha } : {}),
     probe,
+    ...(pillar ? { pillar } : {}),
+    ...(evidence ? { evidence } : {}),
     notes: typeof input.notes === 'string' ? input.notes.trim().slice(0, 2000) : '',
     createdAt: input.createdAt ?? new Date().toISOString(),
   };

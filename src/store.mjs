@@ -4,6 +4,8 @@ import zlib from 'node:zlib';
 import { DatabaseSync } from 'node:sqlite';
 import {
   KERNEL_MINT,
+  SETTLED_CLAIM_STATES,
+  TERMINAL_OR_ISOLATED_STATES,
   canonicalJson,
   normalizeDecision,
   normalizeContract,
@@ -16,7 +18,7 @@ import {
 } from './schema.mjs';
 
 const PROTECTED_TIERS = new Set(['owner_directive', 'approved_principle']);
-const TERMINAL_OR_ISOLATED = new Set(['QUARANTINE', 'LANDED', 'MOOT', 'CONTESTED', 'RETIRED']);
+const TERMINAL_OR_ISOLATED = TERMINAL_OR_ISOLATED_STATES;
 // `putClaim` may not take a claim out of the first set into the second: that is a rewind, and a
 // rewind is either a kernel transition or an explicit amendment, never a side effect of a put.
 const REWIND_GUARDED = new Set(['LANDED', 'QUARANTINE', 'RETIRED']);
@@ -412,10 +414,12 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   }
 
   function authorizeGrowth(decisionId) {
-    const decision = decisionId && getDecision(decisionId);
+    const id = typeof decisionId === 'string' ? decisionId.trim() : decisionId;
+    const decision = id && getDecision(id);
     if (decision?.status !== 'live' || decision.tier !== 'owner_directive') {
       throw new Error('Growth requires a live owner_directive decision');
     }
+    return decision;
   }
 
   function setEntropyAnchor(sha, { decisionId = null, nonTestTokens = null, growthSinceAnchor = 0 } = {}) {
@@ -1541,13 +1545,12 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   let intentMemo = ['', null];
   const intentView = () => { const raw = getMeta('intent_state', null); if (raw !== intentMemo[0]) intentMemo = [raw, raw ? JSON.parse(raw) : intentState()]; return intentMemo[1]; };
   const isSealed = (c) => c.status === 'sealed' || c.status === 'assumed';
-  const settledStates = new Set(['LANDED', 'RETIRED', 'MOOT', 'QUARANTINE']);
   function retireSettled(s) {
     const retired = (c, why) => s.history.push({ id: c.id, status: why, digest: c.sealedDigest ?? c.presentedDigest ?? null, decisionId: c.decisionId ?? null, sealWordId: c.sealWordId ?? null });
     s.active = s.active.filter((c) => {
       const card = isSealed(c) && c.decisionId ? getDecision(c.decisionId) : null;
       const claims = isSealed(c) ? (c.claims ?? []).map(getClaim) : [];
-      const why = card?.status === 'superseded' ? 'revoked' : claims.length && claims.every((cl) => cl && settledStates.has(cl.state)) ? 'settled' : null;
+      const why = card?.status === 'superseded' ? 'revoked' : claims.length && claims.every((cl) => cl && SETTLED_CLAIM_STATES.has(cl.state)) ? 'settled' : null;
       if (why) retired(c, why);
       return !why;
     });
@@ -1599,6 +1602,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     getConfirmedDecisionTextSha: (decisionId) => getMeta(`confirmed_text:${decisionId}`, null),
     getWaveEntropyHistory,
     recordWaveEntropy,
+    authorizeGrowth,
     getEntropyAnchor,
     setEntropyAnchor,
     upsertAuditFinding,

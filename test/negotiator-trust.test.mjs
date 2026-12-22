@@ -1084,3 +1084,19 @@ test('offline installer copies the negotiator as a regular 0644 file', (t) => {
     assert.ok(!fs.existsSync(path.join(home, retired)), retired);
   }
 });
+
+test('version/sha locators do not discount ambiguity, compat dark zone and migrations/ floor trigger when policy is open', () => {
+  const verVague = senseIntent('把 v2.1.0 整体重构');
+  assert.ok(verVague.ambiguity >= 0.35, String(verVague.ambiguity));
+  const shaVague = senseIntent('abc1234 这里不太对');
+  assert.equal(shaVague.path, 'R2');
+  assert.equal(senseIntent('升级到 v2.1.0').path, 'X');
+
+  assert.equal(senseIntent('升级存储 schema 并处理历史数据').path, 'R2');
+  assert.ok(senseIntent('升级存储 schema 并处理历史数据').darkZones.includes('compat'));
+  assert.equal(senseIntent('修改 src/db.mjs 的旧数据读取为报错并保留原数据').path, 'X');
+  assert.equal(senseIntent('添加 --verbose default false 参数').path, 'X');
+
+  assert.equal(dispatchNeedsCharter({ scope: ['migrations/001.sql'] }).required, true);
+  assert.ok(dispatchNeedsCharter({ writeScope: ['db/migrations/002.sql'] }).why.includes('migration write'));
+});

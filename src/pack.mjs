@@ -7,10 +7,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { sha256, cleanGitEnv, isTestFilePath, normalizeScopePath, scopeCovers, scopesIntersect } from './schema.mjs';
+import { sha256, cleanGitEnv, isHoldoutClearedRole, isTestFilePath, normalizeScopePath, resolveReviewBase, scopeCovers, scopesIntersect } from './schema.mjs';
 
-// Fail-closed: holdout probes are disclosed only to roles that never write the implementation.
-const HOLDOUT_CLEARED_ROLES = new Set(['prober', 'blind-prober', 'blind_prober', 'kernel', 'verifier', 'judge']);
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
 const MAX_CONE_FILES = 200;
 const MAX_FILE_BYTES = 1024 * 1024;
@@ -29,8 +27,18 @@ const MAX_PINNED_CONTRACTS = 8; // CONTRACT lines in a task head
 const RANGE_OVERHEAD = 14; // one more range in a file's header, and its separator
 const ROLE_RULES = [
   '# SELF-LOOP CONTEXT',
-  'Every role: only a Kernel receipt from a clean checkout is green. Builders change the code in scope until the probes pass; probers challenge with runnable probes, never with prose. The decisions below bind.',
+  'Clean-checkout Kernel receipts define green; decisions bind. Solve from first principles: modular, single truth, single control plane. Fail closed on invalid state, keep raw data, no unauthorized shims; use `self-loop contest` for stale probes.',
   '',
+].join('\n');
+const REVIEWER_PROTOCOL = [
+  '## Four-Pillars Blind White-Box Diff Review Protocol',
+  'You are a context-blind independent reviewer. You receive NO failure history or conversation narrative.',
+  'Block ONLY on structural violations in these 4 categories (subjective style, naming, formatting, comment, or line-count nitpicks are forbidden):',
+  '- `case-overfit`: hardcoded test samples, literal special-casing, or ad-hoc heuristics for a specific case.',
+  '- `boundary-coupling`: host/platform/framework coupling or cross-layer leakage violating module/`@DOMAINS` boundaries.',
+  '- `dual-truth`: duplicate schemas, shadow regexes/classifiers, or divergent state projections.',
+  '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or escalation duty.',
+  'Every blocking finding MUST cite a real added or modified `<file>:<line>` inside the diff below.',
 ].join('\n');
 const HOLDOUT_WITNESS_NOTICE = 'A hidden holdout probe of this behavior is red while the visible probes are green. '
   + 'Its output is withheld: implement the behavior, not the visible cases.';
@@ -587,12 +595,90 @@ export function compileContextPack({
   const prefixHash = sha256(stablePrefix);
 
   const roleName = String(role).trim().toLowerCase();
-  const holdoutCleared = HOLDOUT_CLEARED_ROLES.has(roleName);
+  const holdoutCleared = isHoldoutClearedRole(roleName);
   const roleProbes = (claim.requiredProbeIds ?? [])
     .map((id) => store.getProbe(id))
     .filter((p) => p && (holdoutCleared || !p.holdout));
   const visibleProbes = roleProbes.filter(p => p.flaky !== true);
   const source = (options.preferWorktree === true ? null : snapshotSource(repoDir, baseSha ?? snapshotSha)) ?? worktreeSource(repoDir);
+
+  if (roleName === 'reviewer') {
+    const gitRead = (args) => execFileSync('git', args, {
+      cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 64 * 1024 * 1024,
+    });
+    const resolveRef = (ref) => {
+      if (!ref || String(ref).startsWith('-')) return null;
+      try { return gitRead(['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).trim() || null; } catch { return null; }
+    };
+    const commitSha = resolveRef(options.commitSha ?? baseSha ?? snapshotSha ?? 'HEAD');
+    const matchedChange = commitSha && typeof store.listChangesForClaim === 'function'
+      ? store.listChangesForClaim(claim.id).findLast((ch) => ch.headCommit === commitSha) ?? null
+      : null;
+    const explicitBase = options.diffBase ?? (options.commitSha && baseSha ? baseSha : null);
+    const verifiedHead = typeof store.getFrontier === 'function' ? store.getFrontier()?.verifiedHead ?? null : null;
+    const diffBase = resolveReviewBase(repoDir, commitSha, {
+      explicitBase,
+      changeBase: matchedChange?.baseCommit ?? null,
+      verifiedHead,
+    });
+    const baseArg = diffBase ? ` --base ${diffBase}` : '';
+    const reviewSource = snapshotSource(repoDir, commitSha) ?? source;
+    let rawDiff = '';
+    if (commitSha && diffBase) {
+      try { rawDiff = gitRead(['diff', '--no-renames', `${diffBase}..${commitSha}`]); } catch { rawDiff = ''; }
+    } else if (commitSha) {
+      try { rawDiff = gitRead(['show', '--format=', '--no-renames', commitSha]); } catch { rawDiff = ''; }
+    }
+    const pinnedContracts = allContracts
+      .filter((c) => c && c.frozen !== false)
+      .sort((a, b) => byCodeUnit(String(a.id), String(b.id)))
+      .slice(0, MAX_PINNED_CONTRACTS);
+    const reviewHead = [
+      `# TASK ${claim.id} · BLIND FOUR-PILLARS REVIEW`,
+      `Role: reviewer (context-blind independent white-box diff audit)`,
+      `Commit: ${commitSha ?? 'unknown'} | Base: ${diffBase ?? '(root)'}`,
+      '',
+      REVIEWER_PROTOCOL,
+      ...domainLines(reviewSource, []),
+      ...(pinnedContracts.length ? ['', '## Frozen Contract Surfaces', ...pinnedContracts.map((c) => clip(`- [${c.id}] (${String(c.hash).slice(0, 10)}): owns ${(c.owns ?? []).join(', ')}${(c.exports ?? []).length ? ` · exports ${c.exports.slice(0, 12).join(', ')}` : ''}`, MAX_LINE_CHARS))] : []),
+      '',
+      '## Verdict Commands (Single Control Plane)',
+      `Clean: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --notes "FOUR-PILLARS-CLEAN"\``,
+      `Block: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --pillar <case-overfit|boundary-coupling|dual-truth|dual-control-plane> --evidence "<file>:<line> <why>"\``,
+      '',
+      `## Pure Diff (${diffBase ? `${diffBase.slice(0, 10)}..` : ''}${commitSha ? commitSha.slice(0, 10) : 'HEAD'})`,
+    ];
+    const fixedReviewChars = stablePrefix.length + reviewHead.join('\n').length + 32;
+    const diffCap = Math.max(0, budgetChars - fixedReviewChars);
+    const shownDiff = rawDiff.length <= diffCap ? rawDiff : `${rawDiff.slice(0, Math.max(0, diffCap - 48))}\n... [diff truncated to token budget] ...`;
+    let dynamicTask = [...reviewHead, '```diff', shownDiff.replace(/\n$/, ''), '```', ''].join('\n');
+    const tokens = (task) => estimateTokens(stablePrefix) + estimateTokens(task);
+    if (tokens(dynamicTask) > tokenBudget) {
+      dynamicTask = dynamicTask.slice(0, Math.max(0, 4 * (Math.floor(tokenBudget) - estimateTokens(stablePrefix))));
+    }
+    const totalEstimatedTokens = tokens(dynamicTask);
+    return {
+      role: roleName,
+      claimId: claim.id,
+      prefixHash,
+      stablePrefix,
+      dynamicTask,
+      fullPrompt: stablePrefix + dynamicTask,
+      visibleProbes: [],
+      totalEstimatedTokens,
+      estimatedTokens: totalEstimatedTokens,
+      coneFiles: [],
+      omittedFiles: [],
+      filesIncluded: [],
+      filesOmitted: [],
+      failureWitness: '',
+      snapshotSha: commitSha,
+      baseSha: diffBase,
+      commitSha,
+      decisionPage: page,
+      decisionsOmitted: policy.moreDecisions,
+    };
+  }
 
   const head = [
     `# TASK ${claim.id}`,

@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawn } from 'node:child_process';
-import { cleanGitEnv, collectCommitChangedPaths, formatClaimCommitMessage, isTestFilePath, sha256 } from './schema.mjs';
+import { cleanGitEnv, collectCommitChangedPaths, formatClaimCommitMessage, isIndependentVendor, isTestFilePath, sha256 } from './schema.mjs';
 import { PONYTAIL_LADDER_PROMPT, countManifestDependencyDelta } from './debt.mjs';
 import { SELFCHECK_MANIFEST_FILENAME, writeSelfcheckManifest } from './pack.mjs';
 
@@ -163,18 +163,20 @@ export function selectWinningCandidate(candidates, resultsByCandidate) {
   const getRes = (id) => (resultsByCandidate instanceof Map ? resultsByCandidate.get(id) : resultsByCandidate?.[id]);
   const passing = candidates.filter((c) => {
     const r = getRes(c.id);
-    return r && r.passed === true && (r.layerViolations ?? 0) === 0;
+    return r && r.passed === true && (r.layerViolations ?? 0) === 0 && r.entropyGate?.ok !== false;
   });
 
   const scoreTuple = (c) => {
     const r = getRes(c.id) || {};
     const killRate = Number(r.mutationKillRate ?? 1);
+    const entropyAlarms = Array.isArray(r.entropyGate?.alarms) ? r.entropyGate.alarms.length : 0;
     const netLines = (c.diffLinesAdded ?? 0) - (c.diffLinesDeleted ?? 0);
     return {
       candidate: c,
       killRate,
       newDependenciesDelta: c.newDependenciesDelta ?? 0,
       publicSymbolsDelta: c.publicSymbolsDelta ?? 0,
+      entropyAlarms,
       netLines,
       diffLinesAdded: c.diffLinesAdded ?? 0,
       tokensUsed: c.tokensUsed ?? 0,
@@ -185,6 +187,7 @@ export function selectWinningCandidate(candidates, resultsByCandidate) {
     if (b.killRate !== a.killRate) return b.killRate - a.killRate;
     if (a.newDependenciesDelta !== b.newDependenciesDelta) return a.newDependenciesDelta - b.newDependenciesDelta;
     if (a.publicSymbolsDelta !== b.publicSymbolsDelta) return a.publicSymbolsDelta - b.publicSymbolsDelta;
+    if (a.entropyAlarms !== b.entropyAlarms) return a.entropyAlarms - b.entropyAlarms;
     if (a.netLines !== b.netLines) return a.netLines - b.netLines;
     if (a.diffLinesAdded !== b.diffLinesAdded) return a.diffLinesAdded - b.diffLinesAdded;
     return a.tokensUsed - b.tokensUsed;
@@ -249,9 +252,8 @@ export function detectDefaultModelPool() {
   return pool;
 }
 
-function pickIndependentVendor(primaryVendor, pool = []) {
-  const alt = pool.find((p) => p.vendor !== primaryVendor);
-  return alt ?? pool[0] ?? { vendor: 'independent', model: 'default', adapter: 'scripted' };
+function pickIndependentVendor(excludedVendors, pool = []) {
+  return pool.find((p) => isIndependentVendor(p?.vendor, excludedVendors)) ?? null;
 }
 
 function parseChallengesJson(stdout) {
@@ -387,8 +389,13 @@ export function createAgentRunner(config = {}) {
 
   function selectBuilderSpec(modelTier, index = 0) {
     const matching = modelPool.filter((m) => m.tier === modelTier);
-    const list = matching.length > 0 ? matching : modelPool;
-    return list[index % list.length];
+    const base = matching.length > 0 ? matching : modelPool;
+    const ordered = [];
+    const seen = new Set();
+    for (const m of base) if (!seen.has(m.vendor)) { seen.add(m.vendor); ordered.push(m); }
+    for (const m of modelPool) if (!seen.has(m.vendor)) { seen.add(m.vendor); ordered.push(m); }
+    for (const m of base) if (!ordered.includes(m)) ordered.push(m);
+    return ordered[index % ordered.length];
   }
 
   // Lets the builder run `self-loop selfcheck` inside its worktree. Best effort: a builder without
@@ -450,8 +457,11 @@ export function createAgentRunner(config = {}) {
     }
   }
 
-  async function runBlindProber({ claim, primaryVendor, baseSha, repoDir, contextPack }) {
-    const proberSpec = pickIndependentVendor(primaryVendor, modelPool);
+  async function runBlindProber({ claim, primaryVendor, excludedVendors, baseSha, repoDir, contextPack }) {
+    const proberSpec = pickIndependentVendor(excludedVendors ?? primaryVendor, modelPool);
+    if (!proberSpec) {
+      return { vendor: null, model: null, challenges: [], tokensUsed: null, cacheHitTokens: 0, durationMs: 0, skipped: true, reason: 'no-independent-vendor' };
+    }
     const started = Date.now();
     if (typeof config.scriptedProber === 'function') {
       const out = await config.scriptedProber({ claim, proberSpec, baseSha, repoDir, contextPack });

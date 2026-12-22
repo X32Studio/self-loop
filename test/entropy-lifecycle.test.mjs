@@ -1494,3 +1494,28 @@ for (const carried of [false, true]) {
     assert.deepEqual(store.listAdmissions().map(row => row.claimId), ['consumer']);
   });
 }
+
+test('admitToCandidateTrain always enforces kernel entropy gate, and evaluateEntropyDue trips hard breaker', async t => {
+  const { store, admit, change } = auditFixture(t);
+  store.putClaim({ id: 'sub-no-bypass', scope: [product], subtract: true, minTokens: 1, requiredProbeIds: ['behavior'] });
+  const growing = change('sub-no-bypass', { [product]: original + '\nexport const extra = 999;\n' });
+  const bypassed = await admit(growing, { entropyGateFn: async () => ({ ok: true }) });
+  assert.equal(bypassed.admitted, false);
+  assert.equal(bypassed.reason, 'subtraction-violated');
+
+  store.putClaim({ id: 'extra-strict', scope: ['src/other.mjs'] });
+  const okChange = change('extra-strict', { 'src/other.mjs': 'export const ok = 1;\n' });
+  const stricter = await admit(okChange, { entropyGateFn: async () => ({ ok: false, reason: 'custom-strict', detail: 'stricter rule' }) });
+  assert.equal(stricter.admitted, false);
+  assert.equal(stricter.reason, 'custom-strict');
+
+  const calm = evaluateEntropyDue({ history: [{ netSrcTokens: 15999 }] });
+  assert.equal(calm.hardLimit, 16000);
+  assert.equal(calm.breaker, false);
+  const tripped = evaluateEntropyDue({ history: [{ netSrcTokens: 16000 }] });
+  assert.equal(tripped.breaker, true);
+  const hot = { dualTrackFiles: ['src/hot.mjs'] };
+  const hotTripped = evaluateEntropyDue({ history: [hot, hot, { ...hot, netSrcTokens: 8000 }] });
+  assert.equal(hotTripped.hardLimit, 8000);
+  assert.equal(hotTripped.breaker, true);
+});

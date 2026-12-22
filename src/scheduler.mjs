@@ -2,8 +2,9 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { sha256, cleanGitEnv, mapLimit } from './schema.mjs';
+import { ISOLATED_CLAIM_STATES, sha256, cleanGitEnv, collectCommitChangedLines, isTestFilePath, mapLimit } from './schema.mjs';
 import * as debtMod from './debt.mjs';
+import { evaluateEntropyBreaker, evaluateEntropyDue } from './audit.mjs';
 import { isCleanupClaim } from './cluster.mjs';
 import { compileContextPack } from './pack.mjs';
 import * as graphMod from './graph.mjs';
@@ -17,11 +18,9 @@ import { selectWinningCandidate } from './runners.mjs';
 const DEFAULT_LEASE_TTL_MS = 45 * 60_000;
 const DEFAULT_FREE_RETRIES = 3;
 const MUTABLE_SOURCE = /\.(?:[cm]?js|jsx|[cm]?ts|tsx)$/;
-const TEST_SOURCE = /(?:^|\/)(?:tests?|__tests__|spec)\/|\.(?:test|spec)\.[cm]?[jt]sx?$/;
 const WORKER_ID = /^warp:(.+):(\d+):[0-9a-z]+$/;
 const OVERFIT_WITNESS = 'OVERFIT_DETECTED: a hidden holdout probe is red while every visible probe is green';
 const STANDING_STATES = ['MOOT', 'LANDED', 'PROVEN']; // what a promotion has to keep green
-const ISOLATED_STATES = new Set(['QUARANTINE', 'RETIRED']); // a late result never moves these
 const ADMITTED_STATES = new Set(['PROVEN', 'LANDED', 'MOOT']); // a prerequisite in one of these is in the candidate head
 const BLOCK_RANK = { 'prerequisite-pending': 1, 'prerequisite-unsatisfiable': 2, 'prerequisite-cycle': 3 };
 
@@ -81,17 +80,6 @@ function describeFailure(store, ev) {
   };
 }
 
-function changedLinesOf(repoDir, baseSha, headSha, file) {
-  const diff = execFileSync('git', ['diff', '-U0', '--no-renames', baseSha, headSha, '--', file], { cwd: repoDir, encoding: 'utf8', env: cleanGitEnv() });
-  const lines = [];
-  for (const hunk of diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
-    const start = Number(hunk[1]);
-    const count = hunk[2] === undefined ? 1 : Number(hunk[2]);
-    for (let line = start; line < start + count; line++) lines.push(line);
-  }
-  return lines;
-}
-
 /**
  * Arena tie-break: how much of the code a candidate wrote do the claim's probes actually pin down?
  * Each passing candidate is exported to a scratch directory and single-site mutants of the lines
@@ -121,9 +109,9 @@ async function measureArenaKillRates({ repoDir, store, claim, candidates, maxMut
         if (fs.existsSync(src) && !fs.existsSync(dst)) fs.symlinkSync(src, dst, 'dir');
       }
       const targetFiles = (cand.writes ?? [])
-        .filter((file) => MUTABLE_SOURCE.test(file) && !TEST_SOURCE.test(file) && fs.existsSync(path.join(workDir, file)));
+        .filter((file) => MUTABLE_SOURCE.test(file) && !isTestFilePath(file) && fs.existsSync(path.join(workDir, file)));
       if (targetFiles.length === 0) return new Map();
-      const changedLines = Object.fromEntries(targetFiles.map((file) => [file, changedLinesOf(repoDir, cand.baseCommit, cand.headCommit, file)]));
+      const changedLines = Object.fromEntries(targetFiles.map((file) => [file, collectCommitChangedLines(repoDir, cand.baseCommit, cand.headCommit, file)]));
       const run = (lines) => measureMutationStrength({ workDir, targetFiles, probes, runProbeCmdFn, maxMutants, changedLines: lines, computeZeroRent: false });
       let strength = await run(changedLines);
       // Nothing mutable on the changed lines (a deletion, a constant): price the whole files instead.
@@ -162,7 +150,7 @@ function prerequisiteBlocks(store, claims) {
   const stack = [];
   const enter = (id) => {
     const claim = get(id);
-    if (!claim || ISOLATED_STATES.has(claim.state)) return fate.set(id, 'prerequisite-unsatisfiable');
+    if (!claim || ISOLATED_CLAIM_STATES.has(claim.state)) return fate.set(id, 'prerequisite-unsatisfiable');
     onPath.add(id);
     return stack.push({ id, todo: pendingOf(claim), result: 'prerequisite-pending' });
   };
@@ -210,7 +198,7 @@ function intentBlocks(store, repoDir, config, run) {
   if (run.window !== since) Object.assign(run, { window: since, tactical: null });
   const charters = store.listIntentCharters({ statuses: ['sealed', 'assumed'] }).filter(c =>
     c.trustTier !== 'unenrolled' && store.getDecision(c.decisionId)?.status !== 'superseded');
-  const queue = store.listClaims().filter(c => !ISOLATED_STATES.has(c.state));
+  const queue = store.listClaims().filter(c => !ISOLATED_CLAIM_STATES.has(c.state));
   const ready = c => ['OPEN', 'ARMED', 'REPAIR', 'RACING'].includes(c.state);
   const bound = c => charters.findLast(ch => ch.claims?.includes(c.id) || (!ch.claims?.length && c.goalDecisionIds.includes(ch.decisionId)));
   // Batch only work actually released together. The CLI gates the full proposal
@@ -378,7 +366,21 @@ export async function runKernelTick({
   // A slice whose prerequisites are not in the candidate head yet is not work for this tick. It is
   // skipped before anything is taken for it: no lease, no dispatch slot, no epoch, no budget. Once
   // they are admitted it is dispatched from the head that contains them.
+  const entropyDueFn = hooks.evaluateEntropyDue ?? evaluateEntropyDue;
+  const entropyDue = entropyDueFn({ store });
   const blocks = new Map([...prerequisiteBlocks(store, actionable), ...held]);
+  for (const c of actionable) {
+    const breaker = evaluateEntropyBreaker({
+      store, entropyDue, budgetDecisionId: config.budgetDecision, exempt: isCleanupClaim(c),
+    });
+    if (breaker.blocked && !blocks.has(c.id)) {
+      blocks.set(c.id, {
+        reason: 'entropy-breaker',
+        pending: [],
+        detail: breaker.detail,
+      });
+    }
+  }
   for (const [claimId, block] of blocks) {
     summary.blocked.push({ claimId, ...block });
     const said = `${block.reason}:${block.pending.join(',')}`;
@@ -518,9 +520,11 @@ export async function runKernelTick({
             const memoKey = { claimId: claim.id, baseSha, probesDigest };
             const memo = store.getProberCache(memoKey);
             if (memo) return { ...memo, cached: true };
+            const excludedVendors = [...new Set(strategies.map((_, idx) => runner.selectBuilderSpec(plan.modelTier, idx)?.vendor).filter(Boolean))];
             const out = await runner.runBlindProber({
               claim,
-              primaryVendor: runner.selectBuilderSpec(plan.modelTier, 0).vendor,
+              primaryVendor: excludedVendors[0],
+              excludedVendors,
               baseSha,
               repoDir,
               contextPack: compileContextPackFn({ ...packArgs, role: 'prober' }),
@@ -723,7 +727,7 @@ export async function runKernelTick({
       const onAdmitTx = () => {
         if (proven) return;
         const { state } = store.getClaim(claim.id);
-        if (ISOLATED_STATES.has(state)) throw new Error(`claim is ${state}: its candidate is not admitted`);
+        if (ISOLATED_CLAIM_STATES.has(state)) throw new Error(`claim is ${state}: its candidate is not admitted`);
         store.transitionClaim(claim.id, 'PROVEN');
         proven = true;
       };
@@ -797,7 +801,7 @@ export async function runKernelTick({
         if (outcome.kind === 'parked') {
           run.parked.add(claim.id);
           summary.parked.push(claim.id);
-        } else if (ISOLATED_STATES.has(store.getClaim(claim.id)?.state)) {
+        } else if (ISOLATED_CLAIM_STATES.has(store.getClaim(claim.id)?.state)) {
           // Quarantined or retired while its builders ran: whatever they produced is not admitted.
         } else if (outcome.kind === 'winner') {
           const { winner } = outcome;

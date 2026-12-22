@@ -1,14 +1,12 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import * as schemaMod from './schema.mjs';
+import { ISOLATED_CLAIM_STATES, cleanGitEnv, collectCommitChangedPaths, isTestFilePath as isTest, normalizeScopePath, readBlobs, scopesIntersect, sha256 } from './schema.mjs';
 import * as debtMod from './debt.mjs';
 import { isCleanupClaim } from './cluster.mjs';
-import { lex, readCommitBlobs, extractCommitContractSurface, diffSurfaceSignatures } from './graph.mjs';
+import { lex, extractCommitContractSurface, diffSurfaceSignatures } from './graph.mjs';
 import { checkWriteFences } from './intent.mjs';
 import { evaluateProbe, certifyStanding, detectLockfileEpochFloor, probeProfile } from './probe.mjs';
 export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
-
-const { cleanGitEnv, collectCommitChangedPaths, normalizeScopePath, scopesIntersect, sha256 } = schemaMod;
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
   const writes = trunkChanges.flatMap(change => change.writes ?? []);
@@ -139,7 +137,6 @@ export function checkContractSurfaces({ store, repoDir, claim, parentSha, integr
   return { violations, contractHashes: Object.fromEntries(hashes) };
 }
 
-const isTest = schemaMod.isTestFilePath ?? (file => /(?:^|\/)(?:__tests__|tests?|specs?)\/|[._-](?:test|spec)\./i.test(file));
 const targets = claim => [].concat(claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).filter(Boolean);
 const probesFor = (store, claim) => claim.requiredProbeIds.map(id => store.getProbe(id));
 
@@ -160,7 +157,7 @@ function changedBlobs(repoDir, baseSha, headSha) {
     if (to.startsWith('100')) ids.add(b);
     changes.push({ file: raw[i + 1], a, b, deleted: to === '000000' });
   }
-  const blobs = (schemaMod.readBlobs ?? readCommitBlobs)(repoDir, ids);
+  const blobs = readBlobs(repoDir, ids);
   const tokens = (file, id) => lex(blobs.get(id) ?? '', path.posix.extname(file)).tokens;
   return changes.map(row => ({ ...row, before: tokens(row.file, row.a), after: tokens(row.file, row.b) }));
 }
@@ -247,7 +244,7 @@ export async function admitToCandidateTrain({
   policyCheck, entropyGateFn = defaultGate,
 }) {
   const reject = (reason, detail = {}) => ({ admitted: false, newCandidateHead: null, zeroRetest: false, reason, ...detail });
-  const blocked = () => ['QUARANTINE', 'RETIRED'].includes(store.getClaim(change.claimId)?.state);
+  const blocked = () => ISOLATED_CLAIM_STATES.has(store.getClaim(change.claimId)?.state);
   if (blocked()) return reject('claim-ineligible');
   const { candidateHead } = store.getFrontier();
   const { baseSha, headSha } = resolveChange(repoDir, change);
@@ -313,10 +310,16 @@ export async function admitToCandidateTrain({
     const leak = retiredLeak(changedBlobs(repoDir, parentSha, commitSha), retired);
     if (leak) return reject('pending-retirement', { detail: 'Reintroduced pending retirement: ' + leak });
   }
-  const gate = await entropyGateFn(repoDir, { baseSha: parentSha, headSha: commitSha, claim: subject, stateDir: store.rootDir });
-  if (!gate.ok) return reject(gate.reason, {
-    violations: gate.violations, detail: gate.detail || gate.violations?.map(v => v.detail).join('\n') || gate.reason,
+  const kernelGate = await defaultGate(repoDir, { baseSha: parentSha, headSha: commitSha, claim: subject, stateDir: store.rootDir });
+  if (!kernelGate.ok) return reject(kernelGate.reason, {
+    violations: kernelGate.violations, detail: kernelGate.detail || kernelGate.violations?.map(v => v.detail).join('\n') || kernelGate.reason,
   });
+  if (typeof entropyGateFn === 'function' && entropyGateFn !== defaultGate) {
+    const extraGate = await entropyGateFn(repoDir, { baseSha: parentSha, headSha: commitSha, claim: subject, stateDir: store.rootDir });
+    if (!extraGate.ok) return reject(extraGate.reason, {
+      violations: extraGate.violations, detail: extraGate.detail || extraGate.violations?.map(v => v.detail).join('\n') || extraGate.reason,
+    });
+  }
   const failure = await witnessFailure(store, repoDir, subject, parentSha, commitSha);
   if (failure) return reject(failure, { detail: failure });
 
@@ -429,24 +432,6 @@ export async function ddminFaults(items, testBatchFn, dependsMap = {}) {
   return current;
 }
 
-async function promotionWave(store, repoDir, baseSha, headSha) {
-  const delta = await debtMod.measureDelta?.(repoDir, { baseSha, headSha, stateDir: store.rootDir });
-  // The bounded journal retains counters and paths, never the full sensor report.
-  const files = delta?.files;
-  const source = delta?.src?.tokens ?? delta?.src?.mass;
-  const netSrcTokens = delta?.netNonTestTokens ?? delta?.netSrcTokens ?? delta?.nonTest?.tokens
-    ?? (source != null ? source + (delta.doc?.tokens ?? delta.doc?.mass ?? 0) : undefined);
-  const netTestTokens = delta?.netTestTokens ?? delta?.test?.tokens ?? delta?.test?.mass;
-  if (netSrcTokens == null || netTestTokens == null) {
-    return { baseSha, headSha, ...lexicalDelta(changedBlobs(repoDir, baseSha, headSha)) };
-  }
-  return {
-    baseSha, headSha, netSrcTokens, netTestTokens, regexDelta: delta.regexDelta ?? delta.regexes,
-    dualTrackFiles: delta.dualTrackFiles ?? delta.hotFiles ?? (Array.isArray(files)
-      ? files.filter(f => (f.tokens ?? f.tokenDelta ?? f.mass) > 0).map(f => f.file) : []),
-  };
-}
-
 class CleanupRefusal extends Error {
   constructor(change, reason) {
     super(reason);
@@ -492,7 +477,7 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
   const rows = store.listAdmissions?.({ unpromotedOnly: true }) ?? [];
   const journal = new Map(rows.map(row => [row.changeId, row]));
   await verifyCuts(store, repoDir, chain, advancedTo, journal);
-  const wave = advancedTo && store.recordWaveEntropy && await promotionWave(store, repoDir, base, advancedTo);
+  const wave = advancedTo && store.recordWaveEntropy ? { baseSha: base, headSha: advancedTo } : null;
   let survivors = null;
   if (sync) {
     const upToDate = frontier.candidateHead === candidateHead && rows.length === chain.length && rows.every((row, index) =>

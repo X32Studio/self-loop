@@ -5,13 +5,13 @@ import os from 'node:os';
 import path from 'node:path';
 import { exec, execFileSync, spawn, spawnSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
-import { PROBE_TIERS, scopeCovers, cleanGitEnv, isTestFilePath, sha256 } from './schema.mjs';
+import { ISOLATED_CLAIM_STATES, PROBE_TIERS, SETTLED_CLAIM_STATES, scopeCovers, cleanGitEnv, isIndependentVendor, isTestFilePath, resolveReviewBase, sha256 } from './schema.mjs';
 import { measureMutationStrength, verifyConsolidationDominance } from './strength.mjs';
 import { createTwinReplayer, detectTwinDrift, recordTwinInteraction } from './twin.mjs';
 import { openStore } from './store.mjs';
 import { createWorktreePool, createAgentRunner, detectDefaultModelPool, inspectCommitDiff } from './runners.mjs';
 import { runUntilIdle } from './scheduler.mjs';
-import { compileAuditPack, evaluateEntropyDue, registerAuditFindings } from './audit.mjs';
+import { compileAuditPack, evaluateEntropyBreaker, evaluateEntropyDue, registerAuditFindings } from './audit.mjs';
 import { discoverTestFixtures, evaluateEntropyGate, harvestShortcuts, measureCleanliness, measureDelta, planConsolidation, scanContextHygiene, scanEntropyDebt, scanStructuralCleanliness, scanTree } from './debt.mjs';
 import * as probeMod from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
@@ -116,11 +116,12 @@ export const CLI_COMMANDS = [
     flags: { ...CLEANUP_FLAGS, 'charter <C>': 'Sealed charter covering the wave', 'allow-overlap': 'Allow overlapping write cones in the same parallel wave level', 'file <plan.json>': 'Cleanup flags supply claim defaults. With mode=occam every claim requires a cleanup contract. { "probe": {..profile..}, "decisions": [{id, text, kind, denyWrites, ..}], "contracts": [{id, owns, depends}], "claims": [{id, title, probe, after, writeScope, contracts, ..}] }' } },
   { cmd: 'dispatch', usage: 'self-loop dispatch --claim <id> [--role builder|prober] [--reset]', summary: 'Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)',
     flags: { 'claim <id>': 'Claim to hand off', 'role <r>': 'builder (default) | prober', 'budget <tokens>': 'Pack token budget', 'reset': 'Discard an existing unharvested dispatch worktree and re-dispatch cleanly',
+      'budget-decision <id>': 'Live owner directive authorizing additive dispatch while the entropy hard breaker is active',
       'max-concurrency <n>': 'Max concurrent active builder worktrees (default: config maxConcurrency, else 4)', 'allow-overlap': 'Override active write-cone collision check' } },
-  { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)',
-    flags: { 'claim <id>': 'Claim', 'role <r>': 'builder | prober', 'base <sha>': 'Snapshot commit', 'page <n>': 'Decision card page', 'budget <tokens>': 'Token budget', 'worktree': 'Read the working tree instead of a commit', 'manifest [path]': 'Also write the selfcheck manifest' } },
-  { cmd: 'where', usage: 'self-loop where <query> [--base <sha>] [--role builder|prober|lead] [--json]', summary: 'Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions',
-    flags: { 'query <q>': 'Symbol name, claim id or probe id (same as the positional <query>)', 'base <sha>': 'Read this commit instead of the working tree', 'role <r>': 'builder (default: a holdout probe is redacted) | prober | lead' } },
+  { cmd: 'pack', usage: 'self-loop pack --claim <id> [--role builder|prober|reviewer] [--commit <sha>] [--base <sha>] [--page <n>] [--json]', summary: 'Compile commit-pinned O(B) context pack with its @SEAMS map or context-blind reviewer diff pack (hides holdouts)',
+    flags: { 'claim <id>': 'Claim', 'role <r>': 'builder | prober | reviewer', 'commit <sha>': 'Candidate commit to diff (for --role reviewer)', 'base <sha>': 'Snapshot or diff base commit', 'page <n>': 'Decision card page', 'budget <tokens>': 'Token budget', 'worktree': 'Read the working tree instead of a commit', 'manifest [path]': 'Also write the selfcheck manifest' } },
+  { cmd: 'where', usage: 'self-loop where <query> [--base <sha>] [--role builder|prober|reviewer|lead] [--json]', summary: 'Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions',
+    flags: { 'query <q>': 'Symbol name, claim id or probe id (same as the positional <query>)', 'base <sha>': 'Read this commit instead of the working tree', 'role <r>': 'builder (default: holdout redacted) | reviewer (holdout redacted) | prober | lead' } },
   { cmd: 'selfcheck', usage: 'self-loop selfcheck --claim <id> [--manifest <path>]', summary: 'Run visible probes on the current worktree via private Git index', flags: { 'claim <id>': 'Claim', 'manifest <path>': 'Manifest written by pack/dispatch', 'jobs <n>': 'Parallel probes' } },
   { cmd: 'strength', usage: 'self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]', summary: 'Measure diff-targeted JS/TS mutation strength', flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Commit to mutate', 'base <sha>': 'Diff base', 'max-mutants <n>': 'Mutant budget' } },
   { cmd: 'twin', usage: 'self-loop twin record|replay|drift --cassette <path> ...', summary: 'Record, replay, and drift-check boundary twins',
@@ -128,9 +129,13 @@ export const CLI_COMMANDS = [
   { cmd: 'watch', usage: 'self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] [--require-full-window] -- <cmd>', summary: 'Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound',
     flags: { 'max-gap-ms <n>': 'Longest silence allowed between output lines, before first line, and before exit', 'for-ms <n>': 'Observe this long, then stop the command (default 4x the gap)', 'min-events <n>': 'Fewest lines that must arrive (default 2)', 'require-full-window': 'Fail if the command exits before --for-ms elapses' } },
   { cmd: 'verify', usage: 'self-loop verify --claim <id> [--commit <sha>] [--json]', summary: 'Clean-checkout Kernel observation + holdout check', flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Commit (default HEAD)', 'no-holdout': 'Skip holdout probes', 'jobs <n>': 'Parallel probes', 'require-complete': 'UNKNOWN is not green' } },
-  { cmd: 'challenge', usage: 'self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]', summary: 'Zero-veto adversarial challenge adjudication',
-    flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Candidate commit', 'cmd "<cmd>"': 'Red probe that proves the objection', 'id <id>': 'Challenge id', 'base <sha>': 'Green-witness base', 'vendor <v>': 'Prober vendor', 'model <m>': 'Prober model',
-      'notes "<t>"': 'Non-blocking note', 'probe-id <id>': 'Probe id', 'surface <s>': 'Probe surface', 'holdout': 'Keep the probe hidden', 'siblings <sha,..>': 'Sibling candidates', 'require-green-witness': 'Bind only if green somewhere', 'timeout-ms <n>': 'Probe timeout' } },
+  { cmd: 'challenge', usage: 'self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"] [--pillar <p> --evidence "<file>:<line> <why>"]', summary: 'Zero-veto adversarial challenge and cross-vendor four-pillars diff adjudication',
+    flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Candidate commit', 'cmd "<cmd>"': 'Red probe that proves the objection', 'id <id>': 'Challenge id', 'base <sha>': 'Green-witness or diff base', 'vendor <v>': 'Prober/reviewer vendor', 'model <m>': 'Prober/reviewer model',
+      'pillar <p>': 'Four-pillars violation: case-overfit | boundary-coupling | dual-truth | dual-control-plane',
+      'evidence "<file>:<line> <why>"': 'Added/modified diff line anchor proving the four-pillars violation',
+      'notes "<t>"': 'Non-blocking note (e.g. FOUR-PILLARS-CLEAN)', 'probe-id <id>': 'Probe id', 'surface <s>': 'Probe surface', 'holdout': 'Keep the probe hidden', 'siblings <sha,..>': 'Sibling candidates', 'require-green-witness': 'Bind only if green somewhere', 'timeout-ms <n>': 'Probe timeout' } },
+  { cmd: 'contest', usage: 'self-loop contest --claim <id> --probe <probeId> --reason "<why>" [--json]', summary: 'Escalate a claim conflicting with a standing probe to CONTESTED without spending repair budget',
+    flags: { 'claim <id>': 'Claim id to contest', 'probe <probeId>': 'Registered probe id locking conflicting or obsolete behavior', 'reason "<why>"': 'Concise reason for Owner/Lead ruling' } },
   { cmd: 'admit', usage: 'self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]', summary: 'Atomic candidate admission via merge-first OCC + collateral sweep',
     flags: { 'claim <id>': 'Claim', 'commit <sha>': 'Builder commit (default: the HEAD of the worktree `dispatch` created)', 'base <sha>': 'Commit the builder started from', 'tokens <n>': 'Measured tokens',
       'solo': 'The lead wrote this change itself in the orchestrator checkout (recorded as vendor=lead)', 'allow-green-base': 'Admit although every probe was already green on the base (behavior-preserving change)',
@@ -863,9 +868,40 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     return 1;
   };
   if (flags['require-review'] || cfg.review?.requireCrossVendor) {
-    const unreviewed = pendingChanges.filter((ch) => !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
-      && x.proberVendor && x.proberVendor !== (ch.builderVendor ?? ch.vendor))).map((ch) => ({ changeId: ch.id, claimId: ch.claimId }));
+    const unresolved = [];
+    for (const ch of pendingChanges) {
+      for (const x of store.listChallenges(ch.claimId)) {
+        if ((x.disposition === 'BLOCK' && x.candidateSha === ch.headCommit) || x.disposition === 'CONTESTED') {
+          unresolved.push({ changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition, pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '' });
+        }
+      }
+    }
+    if (unresolved.length) {
+      return refused('unresolved-challenge', { unresolved },
+        unresolved.map((u) => `${u.claimId} (${u.disposition}${u.pillar ? ` ${u.pillar}` : ''}${u.evidence ? `: ${u.evidence}` : u.notes ? `: ${u.notes}` : ''})`).join('; '));
+    }
+    const unreviewed = pendingChanges.filter((ch) => {
+      const builder = ch.builderVendor ?? ch.vendor ?? null;
+      return !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
+        && x.disposition === 'NOTE'
+        && !x.pillar
+        && !x.evidence
+        && isIndependentVendor(x.proberVendor, builder));
+    }).map((ch) => ({ changeId: ch.id, claimId: ch.claimId }));
     if (unreviewed.length) return refused('missing-independent-review', { unreviewed }, unreviewed.map((u) => u.claimId).join(', ') + ' lack a challenge from a vendor other than the builder');
+  }
+  const entropyDue = entropyDueFor(store, repoDir);
+  if (entropyDue.breaker && verifiedHead && verifiedHead !== tip) {
+    const pendingDelta = measureDelta(repoDir, { baseSha: verifiedHead, headSha: tip, stateDir });
+    const breaker = evaluateEntropyBreaker({
+      store, entropyDue, budgetDecisionId: flags['budget-decision'], exempt: pendingDelta.nonTest <= 0,
+    });
+    if (breaker.blocked) {
+      return refused('entropy-breaker', {
+        growthSinceAnchor: entropyDue.growthSinceAnchor, hardLimit: entropyDue.hardLimit,
+        netNonTest: pendingDelta.nonTest, budgetDecisionId: breaker.budgetDecisionId, authReason: breaker.reason,
+      }, `${breaker.detail} (wave adds +${pendingDelta.nonTest} non-test token(s))`);
+    }
   }
   const ratchets = [];
   for (const probe of [...new Set(standing.flatMap((c) => c.requiredProbeIds))].map((id) => store.getProbe(id)).filter((p) => p?.ratchet)) {
@@ -1864,7 +1900,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const query = typeof flags.query === 'string' ? flags.query : sub;
       if (!query) throw new Error('where requires a <query>: a symbol name, a claim id or a probe id');
       const role = flags.role === undefined || flags.role === true ? 'builder' : String(flags.role).trim().toLowerCase();
-      if (!['builder', 'prober', 'lead'].includes(role)) throw new Error(`Invalid --role: ${flags.role} (expected builder, prober or lead)`);
+      if (!['builder', 'prober', 'reviewer', 'lead'].includes(role)) throw new Error(`Invalid --role: ${flags.role} (expected builder, prober, reviewer or lead)`);
       const res = graphMod.lookupSymbolWhere(repoDir, query, { commitSha: flags.base ? gitSha(repoDir, flags.base) : null, store, role });
       console.log(flags.json ? JSON.stringify(res, null, 2) : renderWhere(res, role));
       return res.found ? 0 : 1;
@@ -1872,18 +1908,37 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
     if (cmd === 'pack') {
       const claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
+      const role = flags.role === undefined || flags.role === true ? 'builder' : String(flags.role).trim().toLowerCase();
+      if (!['builder', 'prober', 'reviewer'].includes(role)) throw new Error(`Invalid --role: ${flags.role} (expected builder, prober or reviewer)`);
       const front = store.getFrontier();
-      let baseSha = flags.base ? gitSha(repoDir, flags.base) : (front.candidateHead ?? front.verifiedHead ?? undefined);
-      if (!baseSha) {
-        try { baseSha = gitSha(repoDir, 'HEAD'); } catch { baseSha = undefined; }
+      let commitSha;
+      let baseSha;
+      if (role === 'reviewer') {
+        commitSha = flags.commit ? gitSha(repoDir, flags.commit) : (front.candidateHead ?? gitSha(repoDir, 'HEAD'));
+        const matchedChange = store.listChangesForClaim(claim.id).findLast((ch) => ch.headCommit === commitSha) ?? null;
+        baseSha = resolveReviewBase(repoDir, commitSha, {
+          explicitBase: flags.base ? gitSha(repoDir, flags.base) : null,
+          changeBase: matchedChange?.baseCommit ?? null,
+          verifiedHead: front.verifiedHead ?? null,
+        }) ?? undefined;
+      } else {
+        baseSha = flags.base ? gitSha(repoDir, flags.base) : (front.candidateHead ?? front.verifiedHead ?? undefined);
+        if (!baseSha) {
+          try { baseSha = gitSha(repoDir, 'HEAD'); } catch { baseSha = undefined; }
+        }
+        commitSha = flags.worktree ? null : baseSha;
       }
-      const packOptions = { preferWorktree: Boolean(flags.worktree), decisionPage: flags.page ? Number(flags.page) : 0 };
-      const commitSha = flags.worktree ? null : baseSha;
+      const packOptions = {
+        preferWorktree: Boolean(flags.worktree),
+        decisionPage: flags.page ? Number(flags.page) : 0,
+        ...(role === 'reviewer' ? { commitSha, diffBase: baseSha } : {}),
+      };
+      const defaultBudget = role === 'reviewer' ? 8000 : 3000;
       const pack = packMod.compileContextPack({
-        store, repoDir, claim, role: flags.role ?? 'builder', tokenBudget: flags.budget ? Number(flags.budget) : 3000, baseSha,
-        options: { ...packOptions, seamLines: seamLinesFor(repoDir, claim, commitSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha, stateDir }) },
+        store, repoDir, claim, role, tokenBudget: flags.budget ? Number(flags.budget) : defaultBudget, baseSha,
+        options: role === 'reviewer' ? packOptions : { ...packOptions, seamLines: seamLinesFor(repoDir, claim, commitSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha, stateDir }) },
       });
-      if (flags.manifest) writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes, stateDir);
+      if (flags.manifest && role !== 'reviewer') writeManifest(path.resolve(repoDir, flags.manifest === true ? manifestName : flags.manifest), claim, pack.visibleProbes, stateDir);
       console.log(flags.json ? JSON.stringify(pack, null, 2) : `${pack.stablePrefix}\n---\n${pack.dynamicTask}`);
       return 0;
     }
@@ -1987,6 +2042,16 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       }
       const front = store.getFrontier(), baseSha = front.candidateHead ?? front.verifiedHead ?? gitSha(repoDir, 'HEAD');
       if (role === 'builder') {
+        const entropyDue = entropyDueFor(store, repoDir);
+        const breaker = evaluateEntropyBreaker({
+          store, entropyDue, budgetDecisionId: flags['budget-decision'], exempt: clusterMod.isCleanupClaim(claim),
+        });
+        if (breaker.blocked) {
+          return refuse('entropy-breaker', breaker.detail,
+            { growthSinceAnchor: entropyDue.growthSinceAnchor, hardLimit: entropyDue.hardLimit, triggers: entropyDue.triggers, authReason: breaker.reason });
+        }
+      }
+      if (role === 'builder') {
         const dispatchDir = path.join(stateDir, 'dispatch');
         const active = (fs.existsSync(dispatchDir) ? fs.readdirSync(dispatchDir).sort() : []).filter((n) => n.endsWith('.json') && n !== 'wave.json')
           .map((n) => { try { return JSON.parse(fs.readFileSync(path.join(dispatchDir, n), 'utf8')); } catch { return null; } })
@@ -2038,10 +2103,19 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
     }
     if (cmd === 'challenge') {
       const candidateSha = gitSha(repoDir, flags.commit ?? 'HEAD');
-      const baseSha = flags.base ? gitSha(repoDir, flags.base) : (store.getFrontier().verifiedHead ?? candidateSha);
+      const matchedChange = flags.claim
+        ? store.listChangesForClaim(flags.claim).findLast((ch) => ch.headCommit === candidateSha) ?? null
+        : null;
+      const baseSha = resolveReviewBase(repoDir, candidateSha, {
+        explicitBase: flags.base ? gitSha(repoDir, flags.base) : null,
+        changeBase: matchedChange?.baseCommit ?? null,
+        verifiedHead: store.getFrontier().verifiedHead ?? null,
+      }) ?? undefined;
       const challenge = {
         id: flags.id ?? `chal-${Date.now()}`, claimId: flags.claim,
         proberVendor: flags.vendor ?? 'independent', proberModel: flags.model ?? 'prober', notes: flags.notes ?? '',
+        ...(flags.pillar !== undefined ? { pillar: flags.pillar } : {}),
+        ...(flags.evidence !== undefined ? { evidence: flags.evidence } : {}),
         probe: flags.cmd ? { id: flags['probe-id'] ?? `P-chal-${Date.now()}`, surface: flags.surface ?? 'cli',
           command: flags.cmd, holdout: Boolean(flags.holdout), timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs) } : null,
       };
@@ -2050,14 +2124,33 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         siblingCandidateShas: flags.siblings ? flags.siblings.split(',').map(ref => gitSha(repoDir, ref)) : [],
         requireGreenWitness: Boolean(flags['require-green-witness']),
       });
-      console.log(flags.json ? JSON.stringify(adj, null, 2) : `CHALLENGE DISPOSITION: ${adj.disposition} (${adj.reason})`);
+      console.log(flags.json ? JSON.stringify(adj, null, 2) : `CHALLENGE DISPOSITION: ${adj.disposition} (${adj.reason}${adj.pillar ? ` · ${adj.pillar}` : ''})`);
+      return 0;
+    }
+    if (cmd === 'contest') {
+      const claimId = typeof flags.claim === 'string' ? flags.claim.trim() : '';
+      const probeId = typeof flags.probe === 'string' ? flags.probe.trim() : '';
+      const reason = typeof flags.reason === 'string' ? flags.reason.trim() : '';
+      if (!claimId || !probeId || !reason) throw new Error('contest requires --claim <id> --probe <probeId> --reason "<why>"');
+      const claim = store.getClaim(claimId);
+      if (!claim) throw new Error(`Unknown claim: ${claimId}`);
+      if (SETTLED_CLAIM_STATES.has(claim.state)) {
+        throw new Error(`Cannot contest claim ${claimId} in terminal state ${claim.state}`);
+      }
+      const probe = store.getProbe(probeId);
+      if (!probe) throw new Error(`Unknown probe: ${probeId}`);
+      const summary = `CONTESTED ${probe.id}: ${reason}`;
+      const updated = store.transitionClaim(claim.id, 'CONTESTED', { lastFailureSummary: summary }, { spendBudget: false, cause: 'contest' });
+      store.appendEvent('claim.contested', { claimId: claim.id, probeId: probe.id, reason, spendBudget: false });
+      const out = { contested: true, claimId: updated.id, probeId: probe.id, state: updated.state, repairBudgetRemaining: updated.repairBudgetRemaining, lastFailureSummary: updated.lastFailureSummary };
+      console.log(flags.json ? JSON.stringify(out, null, 2) : `CONTESTED ${updated.id} (${probe.id}): ${reason}`);
       return 0;
     }
     if (cmd === 'admit') {
       let claim = store.getClaim(flags.claim);
       if (!claim) throw new Error(`Unknown claim: ${flags.claim}`);
       requireIntent([claim]);
-      if (['QUARANTINE', 'RETIRED'].includes(claim.state)) {
+      if (ISOLATED_CLAIM_STATES.has(claim.state)) {
         const msg = `Cannot admit change for ${claim.id} in terminal state ${claim.state}`;
         if (flags.json) console.log(JSON.stringify({ admitted: false, reason: 'terminal-claim-state', state: claim.state }, null, 2));
         else console.error(msg);

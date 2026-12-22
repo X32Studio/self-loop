@@ -4,11 +4,17 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  ISOLATED_CLAIM_STATES,
   KERNEL_MINT,
+  SETTLED_CLAIM_STATES,
+  TERMINAL_OR_ISOLATED_STATES,
   computeEvidenceKey,
+  isIndependentVendor,
+  isTestFilePath,
   normalizeClaim,
   normalizeReceipt,
   normalizeChallenge,
+  normalizeVendor,
 } from '../src/schema.mjs';
 import { openStore } from '../src/store.mjs';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
@@ -274,4 +280,31 @@ test('graph · Cargo workspace manifest DAG, cross-crate & brace-group Rust use,
   assert.ok(payload.findings.some(f => f.kind === 'domain-dep-violation' && f.from === 'crates/router/Cargo.toml' && f.to === 'crates/mail/Cargo.toml'));
   assert.ok(payload.findings.some(f => f.kind === 'domain-dep-violation' && f.from === 'crates/spi/Cargo.toml' && f.to === 'crates/kernel/Cargo.toml'));
   assert.ok(payload.findings.some(f => f.kind === 'manifest-cycle'));
+});
+
+test('single path truth recognizes Rust test files without false positives, and normalizeChallenge strips unknown pillars', () => {
+  for (const p of ['tests.rs', 'crates/core/src/tests.rs', 'foo_test.rs', 'crates/core/src/foo_tests.rs']) {
+    assert.equal(isTestFilePath(p), true, p);
+  }
+  for (const p of ['src/contests.rs', 'src/attests.rs', 'src/latest.rs']) {
+    assert.equal(isTestFilePath(p), false, p);
+  }
+  const ok = normalizeChallenge({ id: 'ch-ok', claimId: 'C-1', pillar: 'dual-truth', evidence: 'src/a.mjs:3 duplicate regex', blocker: true, verdict: 'BLOCK' });
+  assert.equal(ok.pillar, 'dual-truth');
+  assert.equal(ok.evidence, 'src/a.mjs:3 duplicate regex');
+  assert.equal('blocker' in ok, false);
+  assert.equal('verdict' in ok, false);
+  const bad = normalizeChallenge({ id: 'ch-bad', claimId: 'C-1', pillar: 'style-nitpick' });
+  assert.equal('pillar' in bad, false);
+  // Single vendor predicate and claim-state classifications.
+  assert.equal(normalizeVendor('  OpenAI '), 'openai');
+  assert.equal(normalizeVendor(null), '');
+  assert.equal(isIndependentVendor('  Beta ', ' alpha '), true);
+  assert.equal(isIndependentVendor(' Beta ', 'beta'), false);
+  assert.equal(isIndependentVendor(' Unknown ', 'alpha'), false);
+  assert.equal(isIndependentVendor('   ', 'alpha'), false);
+  assert.equal(isIndependentVendor('beta', 'unknown'), true);
+  assert.deepEqual([...ISOLATED_CLAIM_STATES].sort(), ['QUARANTINE', 'RETIRED']);
+  assert.deepEqual([...SETTLED_CLAIM_STATES].sort(), ['LANDED', 'MOOT', 'QUARANTINE', 'RETIRED']);
+  assert.deepEqual([...TERMINAL_OR_ISOLATED_STATES].sort(), ['CONTESTED', 'LANDED', 'MOOT', 'QUARANTINE', 'RETIRED']);
 });

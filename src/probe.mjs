@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
-import { cleanGitEnv, computeEvidenceKey, diagnosticRank, mapLimit, normalizeChallenge, normalizeProbe, normalizeSetup, sha256 } from './schema.mjs';
+import { FOUR_PILLARS, SETTLED_CLAIM_STATES, TERMINAL_OR_ISOLATED_STATES, cleanGitEnv, collectCommitChangedLines, computeEvidenceKey, diagnosticRank, isIndependentVendor, mapLimit, normalizeChallenge, normalizeProbe, normalizeSetup, normalizeVendor, resolveReviewBase, sha256 } from './schema.mjs';
 
 export const FLAKY_REASON = 'Non-deterministic outcome on identical input closure';
 const TIMEOUT_EXIT_CODE = 124;
@@ -1508,10 +1508,12 @@ function dedupKey(probe) {
 
 /**
  * Zero Prose Veto: a challenge blocks only through an executable probe that is reproducibly red on
- * the candidate commit. Everything else is recorded as a NOTE (or DEDUP) and never stops a claim.
+ * the candidate commit, or through a kernel-verified cross-vendor Four-Pillars diff violation
+ * anchored to a real added/modified line (capped at 1 repair round before escalating to CONTESTED).
+ * Everything else is recorded as a NOTE (or DEDUP) and never stops a claim.
  */
 export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSha, challenge,
-  siblingCandidateShas = [], computeClosureHashFn, requireGreenWitness = false }) {
+  siblingCandidateShas = [], computeClosureHashFn, requireGreenWitness = false, builderVendor = null }) {
   let norm;
   try {
     norm = normalizeChallenge(challenge);
@@ -1521,13 +1523,81 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
     store.putChallenge(norm, 'NOTE');
     return { disposition: 'NOTE', reason: 'invalid-probe-not-executable', detail: err.message };
   }
-  if (!norm.probe) {
+  const lookupReviewBase = (cand) => {
+    const changes = typeof store.listChangesForClaim === 'function' ? store.listChangesForClaim(norm.claimId) : [];
+    const matchedChange = changes.findLast((ch) => ch.headCommit === cand) ?? null;
+    const verifiedHead = typeof store.getFrontier === 'function' ? store.getFrontier()?.verifiedHead ?? null : null;
+    const diffBase = resolveReviewBase(path.resolve(repoDir), cand, {
+      explicitBase: baseSha ?? null,
+      changeBase: matchedChange?.baseCommit ?? null,
+      verifiedHead,
+    });
+    return { matchedChange, diffBase };
+  };
+  const hasPillarInput = challenge && (challenge.pillar != null || challenge.evidence != null);
+  if (!norm.probe && !hasPillarInput) {
+    if (candidateSha && repoDir) {
+      try { norm.candidateSha = (await resolveCommit(path.resolve(repoDir), candidateSha)).sha; } catch { /* keep null */ }
+      if (norm.candidateSha) {
+        const { diffBase } = lookupReviewBase(norm.candidateSha);
+        if (diffBase) norm.baseSha = diffBase;
+      }
+    }
     store.putChallenge(norm, 'NOTE');
     return { disposition: 'NOTE', reason: 'prose-only-no-executable-probe' };
   }
 
   candidateSha = (await resolveCommit(path.resolve(repoDir), candidateSha)).sha;
   norm.candidateSha = candidateSha;
+
+  if (!norm.probe && hasPillarInput) {
+    const { matchedChange, diffBase } = lookupReviewBase(candidateSha);
+    if (diffBase) norm.baseSha = diffBase;
+    const rawPillar = typeof challenge.pillar === 'string' ? challenge.pillar.trim() : '';
+    if (!FOUR_PILLARS.has(rawPillar)) {
+      store.putChallenge(norm, 'NOTE');
+      return { disposition: 'NOTE', reason: 'invalid-four-pillars-category' };
+    }
+    const proberNorm = normalizeVendor(norm.proberVendor);
+    const explicitVendor = normalizeVendor(builderVendor);
+    const candVendor = explicitVendor && explicitVendor !== 'unknown'
+      ? explicitVendor
+      : normalizeVendor(matchedChange?.builderVendor ?? matchedChange?.vendor ?? null);
+    const validProber = Boolean(proberNorm && proberNorm !== 'unknown');
+    const hasBuilderVendor = Boolean(candVendor && candVendor !== 'unknown');
+    if (!validProber || (hasBuilderVendor && !isIndependentVendor(proberNorm, [candVendor]))) {
+      store.putChallenge(norm, 'NOTE');
+      return {
+        disposition: 'NOTE',
+        reason: !validProber ? 'unknown-prober-vendor' : 'same-vendor-self-review',
+        pillar: norm.pillar,
+        evidence: norm.evidence,
+      };
+    }
+    const anchor = /^([^\s:]+):(\d+)\b/.exec(norm.evidence ?? '');
+    if (!anchor || !diffBase || !collectCommitChangedLines(repoDir, diffBase, candidateSha, anchor[1]).includes(Number(anchor[2]))) {
+      store.putChallenge(norm, 'NOTE');
+      return { disposition: 'NOTE', reason: 'evidence-outside-diff', pillar: norm.pillar, evidence: norm.evidence };
+    }
+    const priorBlocks = store.listChallenges(norm.claimId).filter((c) => c.disposition === 'BLOCK' && c.pillar);
+    const claim = typeof store.getClaim === 'function' ? store.getClaim(norm.claimId) : null;
+    if (priorBlocks.length > 0 || (claim && claim.repairBudgetRemaining <= 0)) {
+      store.putChallenge(norm, 'CONTESTED');
+      if (claim && !SETTLED_CLAIM_STATES.has(claim.state)) {
+        store.transitionClaim(claim.id, 'CONTESTED', {
+          lastFailureSummary: `CONTESTED ${norm.pillar}: ${norm.evidence}`,
+        }, { spendBudget: false, cause: 'four-pillars-contested' });
+      }
+      return { disposition: 'CONTESTED', reason: 'four-pillars-dispute-cap', pillar: norm.pillar, evidence: norm.evidence };
+    }
+    store.putChallenge(norm, 'BLOCK');
+    if (claim && !TERMINAL_OR_ISOLATED_STATES.has(claim.state) && claim.state !== 'REPAIR') {
+      store.transitionClaim(claim.id, 'REPAIR', {
+        lastFailureSummary: `FOUR-PILLARS BLOCK [${norm.pillar}]: ${norm.evidence}`,
+      }, { cause: 'four-pillars-block' });
+    }
+    return { disposition: 'BLOCK', reason: 'four-pillars-violation', pillar: norm.pillar, evidence: norm.evidence };
+  }
   const key = dedupKey(norm.probe);
   // Only a challenge that actually ran the command counts; a DEDUP record never executed anything.
   const duplicate = store

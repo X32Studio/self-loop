@@ -17,6 +17,10 @@ export const PONYTAIL_LADDER_PROMPT = [
   '  5. Installed Manifest: Reuse already-installed packages; avoid adding new third-party dependencies.',
   '  6. Minimum Viable Diff: Write the smallest safe change; never skip security, data-loss, or boundary validation.',
   '  Deliberate pragmatic shortcuts or product-side lubrications may be tagged inline with `shortcut: <reason>` or `lubricate: <reason>`.',
+  'FOUR PILLARS (First Principles · Modularity · Single Source of Truth · Single Control Plane):',
+  '  - Default fail-closed on missing or invalid state while preserving raw data.',
+  '  - Do not add unauthorized dual-track compatibility branches or hardcoded test samples.',
+  '  - If a standing probe locks obsolete behavior, escalate via `self-loop contest` instead of patching around it.',
 ].join('\n');
 const IGNORED_DIRS = new Set(['.git', '.warp', 'node_modules', 'dist', 'build', '.next', 'coverage']);
 const TAG_RE = /^\s*(?:\/\/|#|\/\*+|\*|--)\s*(shortcut|ponytail|lubricate)\s*:\s*(.+?)(?:\*\/)?$/i;

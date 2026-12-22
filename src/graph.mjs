@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
-import { classifyPath, cleanGitEnv, isTestFilePath, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
+import { classifyPath, cleanGitEnv, isHoldoutClearedRole, isTestFilePath, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
 
 const jsExtensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
 const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
@@ -1105,7 +1105,7 @@ export function lookupSymbolWhere(repoDir, query, { commitSha = null, store = nu
   const kind = claim ? 'claim' : probe ? 'probe' : 'symbol';
   const result = { found: Boolean(claim || probe), kind, query, definitions: [], callers: [],
     contracts: [], claims: [], probes: [], decisions: [] };
-  const builder = String(role).trim().toLowerCase() === 'builder';
+  const builder = !isHoldoutClearedRole(role, { allowLead: true });
   if (builder && probe?.holdout) {
     return { ...result, redactedHoldout: true, probes: [{ id: probe.id, holdout: true, redacted: true }] };
   }

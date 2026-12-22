@@ -24,9 +24,14 @@ Use the **intent-negotiator** skill in the foreground Host Session. Advisory own
 - A fast-pass stops questions and leaves an **assumed** decision. For a one-bit retraction, use `self-loop intent resolve --id <decision> --word <word> --text "<reply>" --choice reject`. Only the host captures prompts. Never invoke the prompt hook as an agent.
 
 ## 1. Constitutional Operating Rules
+- **Constitutional Operating Rules — Four Pillars (First Principles · Modularity · Single Source of Truth · Single Control Plane):**
+  - Default fail-closed on missing or invalid state while preserving raw data.
+  - No unauthorized dual-track compatibility branches or hardcoded test samples.
+  - If a standing probe locks obsolete behavior, escalate via `self-loop contest --claim <id> --probe <probeId> --reason "<why>"` (zero budget deduction; single conflict escalation channel).
 - **Rigid Code Physics (100% enforced by the Self-Loop Kernel)**:
   - **Only the Kernel observes green**: Every probe executes in an isolated temporary Git index checkout; dirty working-tree files and prose claims ("I tested it") never mint a `Receipt`.
-  - **Zero Prose Veto**: Nitpicking has no schema blocker field. Adversarial challenges (`self-loop challenge`) block **only** when backed by a reproducible red probe through a public entrypoint; prose opinions become non-blocking `NOTE`s.
+  - **Zero Prose Veto**: Nitpicking has no schema blocker field. Adversarial challenges (`self-loop challenge`) block **only** when backed by a reproducible red probe through a public entrypoint or a cross-vendor Four-Pillars diff violation (`case-overfit | boundary-coupling | dual-truth | dual-control-plane`) anchored to a real added/modified `<file>:<line>` (capped at 1 repair round before escalating to `CONTESTED`); prose opinions become non-blocking `NOTE`s.
+  - **Context-Blind Review**: Run `self-loop pack --claim <id> --role reviewer` to compile a diff-only review pack with no failure narrative, and gate merges with `self-loop promote --require-review`.
   - **Monotonic Dispute Cap (`budget = 1`)**: Each claim gets at most 1 repair attempt; non-converging or conflicting changes isolate automatically to `QUARANTINE` while healthy siblings ship.
 - **Flexible Model Judgment (Never dogmatic)**:
   - No `<500L` file-size gates (judge structure by token mass, domain cohesion in `domains.json`, and behavioral completeness), no `0-comment` blocks, no mandatory pre-coding `judge-frame` ceremony.
@@ -234,14 +239,15 @@ For a test-only consolidation, add `--consolidate` to `self-loop fix` or `self-l
 - `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--signatures|--no-signatures] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces that let slices build in parallel
 - `self-loop wave --file <plan.json>` — Register a whole feature at once: decisions (intent add flags), contracts (contract freeze flags), claims (fix flags + after), probe profile
 - `self-loop dispatch --claim <id> [--role builder|prober] [--reset]` — Create an isolated builder worktree + pack file and print the hand-off (the lead never edits product files)
-- `self-loop pack --claim <id> [--role builder|prober] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack with its @SEAMS map (hides holdouts)
-- `self-loop where <query> [--base <sha>] [--role builder|prober|lead] [--json]` — Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions
+- `self-loop pack --claim <id> [--role builder|prober|reviewer] [--commit <sha>] [--base <sha>] [--page <n>] [--json]` — Compile commit-pinned O(B) context pack with its @SEAMS map or context-blind reviewer diff pack (hides holdouts)
+- `self-loop where <query> [--base <sha>] [--role builder|prober|reviewer|lead] [--json]` — Locate a symbol, claim or probe in under 150 tokens: definition, callers, contracts, claims/probes & decisions
 - `self-loop selfcheck --claim <id> [--manifest <path>]` — Run visible probes on the current worktree via private Git index
 - `self-loop strength --claim <id> [--commit <sha>] [--base <sha>] [--max-mutants <n>]` — Measure diff-targeted JS/TS mutation strength
 - `self-loop twin record|replay|drift --cassette <path> ...` — Record, replay, and drift-check boundary twins
 - `self-loop watch --max-gap-ms <n> [--for-ms <n>] [--min-events <n>] [--require-full-window] -- <cmd>` — Kernel-timed liveness probe: fail when an output stream goes silent longer than the bound
 - `self-loop verify --claim <id> [--commit <sha>] [--json]` — Clean-checkout Kernel observation + holdout check
-- `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"]` — Zero-veto adversarial challenge adjudication
+- `self-loop challenge --claim <id> --commit <sha> [--cmd "<cmd>"] [--pillar <p> --evidence "<file>:<line> <why>"]` — Zero-veto adversarial challenge and cross-vendor four-pillars diff adjudication
+- `self-loop contest --claim <id> --probe <probeId> --reason "<why>" [--json]` — Escalate a claim conflicting with a standing probe to CONTESTED without spending repair budget
 - `self-loop admit --claim <id> [--commit <sha>] [--base <sha>] [--tokens <n>] [--json]` — Atomic candidate admission via merge-first OCC + collateral sweep
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head
 - `self-loop push [--remote <name|url>] [--dry-run] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)
