@@ -12,7 +12,7 @@ for arg in "$@"; do
     --disable-v3-hooks) HOOK_MODE=disable ;;
     -h|--help)
       cat <<'EOF'
-Self-Loop v3 Installer
+Self-Loop v4 Installer
 
 Usage:
   ./install.sh [--local] [--migrate-v09] [--enable-v3-hooks|--disable-v3-hooks]
@@ -42,7 +42,7 @@ BRANCH="${SELF_LOOP_BRANCH:-${WARP_BRANCH:-main}}"
 INSTALL_DIR="${SELF_LOOP_HOME:-${WARP_HOME:-$HOME/.self-loop}}"
 BIN_DIR="${SELF_LOOP_BIN_DIR:-${WARP_BIN_DIR:-$HOME/.local/bin}}"
 
-echo "==> Installing Self-Loop v3 to $INSTALL_DIR ..."
+echo "==> Installing Self-Loop v4 to $INSTALL_DIR ..."
 mkdir -p "$BIN_DIR"
 
 if [ -n "$LOCAL_SRC" ]; then
@@ -184,7 +184,7 @@ echo "==> Running self-verification suite on this host ($(node -v)) ..."
 (cd "$INSTALL_DIR" && npm test --silent && ./bin/self-loop check --repo .)
 
 echo ""
-echo "Self-Loop v3 installed and verified!"
+echo "Self-Loop v4 installed and verified!"
 echo "   Binary   : $BIN_DIR/self-loop"
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   echo "   NOTE     : Add $BIN_DIR to PATH: export PATH=\"$BIN_DIR:\$PATH\""

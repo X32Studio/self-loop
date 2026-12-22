@@ -1,4 +1,4 @@
-# Self-Loop v3.9 · Architecture & Seam Contracts
+# Self-Loop v4.0 · Architecture & Seam Contracts
 
 The six import layers (`L0` through `L5`) form a directed acyclic graph organized into four domains in `domains.json` (`foundation`, `context`, `oracle`, `execution`) plus the `src/cli.mjs` adapter. The runtime spans 15,006 LOC, with 14,996 LOC in 17 source modules and 10 in `bin/self-loop`.
 

@@ -1,4 +1,4 @@
-# Self-Loop v3.9
+# Self-Loop v4.0
 
 **Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
@@ -8,13 +8,13 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.14.0-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
-[![Kernel LOC](https://img.shields.io/badge/kernel-15%2C006%20LOC-0D1117.svg)](./src)
+[![Kernel LOC](https://img.shields.io/badge/kernel-16%2C901%20LOC-0D1117.svg)](./src)
 
 **Two agents pass every unit test in separate worktrees.** Merge their commits and the cache writer sends a format the reader can’t read. Now imagine spending 20 minutes bisecting across a lockfile upgrade. Give 25 bug reports to 25 agent loops and they can chase the same three root causes in parallel. After 100 waves, duplicate helpers pile up, context bloats and fossilized tests block refactors.
 
 Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
 
-**Self-Loop v3.9** is a **15,627-line, zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the 4Q summary or `self-loop metrics` for the breakdown.
+**Self-Loop v4.0** is a **16,911-line, zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the 4Q summary or `self-loop metrics` for the breakdown.
 
 ---
 
@@ -75,11 +75,11 @@ self-loop push --dry-run main
 self-loop push main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v3 v3.9.1`.
+The default remote is `origin`. Use `--remote <name|url>` to choose another. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v3 v4.0.0`.
 
 ---
 
-## Self-Loop v3.9 · Four First-Principles Quantities & Verified Capabilities
+## Self-Loop v4.0 · Four First-Principles Quantities & Verified Capabilities
 
 Run these commands from the repository root. The first four rows use test fixtures so you can reproduce the behavior even with an empty local store.
 

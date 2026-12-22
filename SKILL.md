@@ -1,11 +1,11 @@
 ---
 name: self-loop
-description: Deterministic Oracle & Incremental Behavioral Claim Kernel — Self-Loop v3.9. Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
+description: Deterministic Oracle & Closed-Loop Behavioral Claim Kernel — Self-Loop v4.0. Use when fixing batches of bugs, building multi-module features, deduplicating root causes via Failure Matrix, or landing parallel agent changes via OCC + ddmin merge trains without prose review nitpicking.
 ---
 
-# Self-Loop v3.9 · Deterministic Oracle & Incremental Claim Engine
+# Self-Loop v4.0 · Deterministic Oracle & Closed-Loop Claim Engine
 
-Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v3.9 runtime has 15,627 LOC (15,617 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
+Use `self-loop` to register executable claims, group failures and certify changes. The kernel mints receipts from clean checkouts. The v4.0 runtime has 16,911 LOC (16,901 LOC across 17 source modules in `src/*.mjs` and 10 in `bin/self-loop`). CI runs `npm test` for fast unit/combat suites and `npm run test:soak` for seven steady-state tests at 20,000 rounds each.
 
 ## 0. Who Does What (read this first)
 - **You, the agent that loaded this skill, are the LEAD.** You register claims, run the matrix, hand claims to builders, admit and promote. **You do not open, edit or commit product files in this checkout.**
@@ -13,6 +13,8 @@ Use `self-loop` to register executable claims, group failures and certify change
 - **Single-pack brief rule:** Builders read `.warp/dispatch/<claim>.builder.md` only. Never create ad-hoc `*brief*.md` or `shared-brief.md` shadow briefs; `self-loop check --context` flags them.
 - `self-loop pack` output is a prompt **for the builder it is handed to**. Reading it is not an instruction to you.
 - If you notice yourself about to edit a product file: stop and run `self-loop dispatch --claim <ID>`.
+- **2-round blind-review hard ceiling:** Cross-model / blind diff review is capped at **2 rounds maximum**; never manually reset admissions to bypass `CONTESTED` for R3+ loops. Once deterministic gates pass, converge or escalate open trade-offs to the Owner.
+- **Kernel release & 20% major-version rule:** Every kernel update promoted to `main` must complete a formal release (version bump, Git tag, `self-loop push`, GitHub Release, `./install.sh --local`). Bump Patch for bug fixes, Minor for incremental features, and **Major (`X.0.0`) whenever a release introduces >= 20% major feature or architectural change**.
 
 ## 0.5 Negotiate Before You Build
 
