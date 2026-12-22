@@ -41,7 +41,7 @@ function parseArgs(argv) {
     if (a === '--') { flags['--'] = argv.slice(i + 1); break; }
     if (!a.startsWith('--')) positional.push(a);
     else if (a.includes('=')) flags[a.slice(2, a.indexOf('='))] = a.slice(a.indexOf('=') + 1);
-    else if (!next || next.startsWith('--') || a === '--json' || a === '--dry-run') flags[a.slice(2)] = true;
+    else if (!next || next.startsWith('--') || BOOLEAN_FLAGS.has(a.slice(2))) flags[a.slice(2)] = true;
     else { flags[a.slice(2)] = next; i++; }
   }
   return { positional, flags };
@@ -176,6 +176,10 @@ export const CLI_COMMANDS = [
   { cmd: 'help', usage: 'self-loop help [<command>]', summary: 'Show CLI command reference', flags: {} },
 ];
 const GLOBAL_FLAGS = { 'repo <dir>': 'Repository (default: cwd)', 'state <dir>': 'Kernel state directory (default: <repo>/.warp)', 'json': 'Machine-readable output', 'help': 'Show this command\'s flags' };
+const BOOLEAN_FLAGS = new Set(
+  [...CLI_COMMANDS.flatMap((c) => Object.keys(c.flags)), ...Object.keys(GLOBAL_FLAGS)]
+    .filter((spec) => !spec.includes(' '))
+);
 const flagName = (spec) => spec.split(' ')[0];
 export function renderCommandHelp(cmd) {
   const c = CLI_COMMANDS.find((entry) => entry.cmd === cmd);

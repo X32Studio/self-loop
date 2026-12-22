@@ -172,8 +172,9 @@ test('push --wait-ci polls GitHub Actions until green, fails closed with log exc
   cli('promote', '--target', 'main');
   fs.writeFileSync(stateFile, JSON.stringify({ mode: 'pass', polls: 0 }));
   const ghEnv = { ...env, PATH: `${fakeBin}:${env.PATH}`, SELF_LOOP_GH_REPO: 'X32Studio/self-loop', SELF_LOOP_CI_POLL_MS: '15' };
-  const greenOut = JSON.parse(spawnCli(repoDir, ['push', '--wait-ci', '--json', 'main'], { env: ghEnv, expect: 0 }).stdout);
+  const greenOut = JSON.parse(spawnCli(repoDir, ['push', '--wait-ci', 'main', 'HEAD:v4', '--json'], { env: ghEnv, expect: 0 }).stdout);
   assert.equal(greenOut.ok, true);
+  assert.deepEqual(greenOut.refs, ['main', 'HEAD:v4']);
   assert.equal(greenOut.ci.status, 'passed');
   assert.equal(greenOut.ci.runs.length, 1);
   assert.ok(JSON.parse(fs.readFileSync(stateFile, 'utf8')).polls >= 2, 'waited across in_progress -> completed');
