@@ -1,29 +1,28 @@
 {
   "name": "self-loop",
   "version": "4.0.0",
-  "license": "MIT",
+  "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/X32Studio/self-loop.git"
   },
   "description": "Self-Loop v4.0: Deterministic Oracle, Four-Pillars Kernel, Closed-Loop Outcome Telemetry & Upstream Feedback Engine for Multi-Agent Software Engineering",
   "type": "module",
+  "engines": {
+    "node": ">=22.14.0"
+  },
+  "bin": {
+    "self-loop": "./bin/self-loop"
+  },
   "exports": {
     ".": "./src/cli.mjs",
     "./intent": "./src/intent.mjs",
     "./intent/core": "./src/negotiator.mjs",
     "./package.json": "./package.json"
   },
-  "bin": {
-    "self-loop": "./bin/self-loop"
-  },
   "scripts": {
     "test": "node --no-warnings --test test/*.test.mjs",
     "test:soak": "node --no-warnings --test test/soak/*.soak.mjs",
-    "benchmark": "node --no-warnings --test test/e2e-replay-benchmark.test.mjs",
-    "check": "node --no-warnings src/cli.mjs check --repo . --docs"
-  },
-  "engines": {
-    "node": ">=22.14.0"
+    "check": "node --no-warnings ./src/cli.mjs check --repo ."
   }
 }

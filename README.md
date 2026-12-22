@@ -5,7 +5,7 @@
 [![Release](https://img.shields.io/github/v/release/X32Studio/self-loop?color=34D399&label=Release)](https://github.com/X32Studio/self-loop/releases/latest)
 [![Fast tests](https://img.shields.io/badge/Fast_tests-suite-34D399.svg)](./test)
 [![20k soak tests](https://img.shields.io/badge/20k_soak_tests-7-34D399.svg)](./test/soak)
-[![License: MIT](https://img.shields.io/badge/License-MIT-E5B869.svg)](./LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](./LICENSE)
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22.14.0-34D399.svg)](./package.json)
 [![Dependencies](https://img.shields.io/badge/dependencies-0-E5B869.svg)](./package.json)
 [![Kernel LOC](https://img.shields.io/badge/kernel-16%2C901%20LOC-0D1117.svg)](./src)
@@ -261,4 +261,4 @@ Full module signatures and seam contracts are documented in [`ARCHITECTURE.md`](
 
 ## License
 
-Released under the [MIT License](./LICENSE).
+Released under the [MIT + NO CLAUDE License (MITNC-1.0)](./LICENSE).
