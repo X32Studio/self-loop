@@ -40,6 +40,7 @@ const REVIEWER_PROTOCOL = [
   '- `dual-truth`: duplicate schemas, shadow regexes/classifiers, or divergent state projections (`<file>:<line>`).',
   '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or escalation duty (`<file>:<line>`).',
   'Structural findings require a changed `<file>:<line>` in the diff; `sham-verification` may cite `<file>:<line>`, `probe:<probeId>`, or `decision:<decisionId>`.',
+  'For implicit cross-boundary breakage static exports miss (wire/JSON/DB schema, async order), pass an executable repro via `--cmd` instead of prose.',
 ].join('\n');
 const HOLDOUT_WITNESS_NOTICE = 'A hidden holdout probe of this behavior is red while the visible probes are green. '
   + 'Its output is withheld: implement the behavior, not the visible cases.';
@@ -689,6 +690,7 @@ export function compileContextPack({
       '## Verdict Commands (Single Control Plane)',
       `Clean: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --notes "FOUR-PILLARS-CLEAN"\``,
       `Block: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --pillar <sham-verification|case-overfit|boundary-coupling|dual-truth|dual-control-plane> --evidence "<file>:<line>|probe:<id>|decision:<id> <why>"\``,
+      `Probe: \`self-loop challenge --claim ${claim.id} --commit ${commitSha ?? '<sha>'}${baseArg} --vendor <vendor> [--model <model>] --cmd "<executable-downstream-repro>"\``,
       '',
       `## Pure Diff (${diffBase ? `${diffBase.slice(0, 10)}..` : ''}${commitSha ? commitSha.slice(0, 10) : 'HEAD'})`,
     ];

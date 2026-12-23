@@ -672,12 +672,14 @@ test('fixtures · discovery is pinned to the commit: a dirty working tree change
   const r = repo({
     ...FIXTURES.core.files,
     'packages/core/test/support/world.ts': 'export class WorldBuilder {\n  rows: number[] = [];\n  add(n: number) { this.rows.push(n); return this; }\n}\n',
+    'packages/core/test/harness/live-smoke.sh': '#!/bin/sh\nset -eu\n# Wave-0 real-surface launch/doctor/drive/cleanup harness\nexit 0\n',
     'packages/web/test/helpers.ts': 'export function makeRequest(url: string) {\n  return { url, headers: {} };\n}\n',
   });
   const pinned = discoverTestFixtures(r.dir, ['packages/core'], { commitSha: r.base });
   assert.ok(pinned.every((line) => typeof line === 'string'));
   assert.ok(pinned.some((line) => line.includes('packages/core/test/host.ts') && line.includes('createScriptedHost')), pinned.join('\n'));
   assert.ok(pinned.some((line) => line.includes('packages/core/test/support/world.ts') && line.includes('WorldBuilder')), pinned.join('\n'));
+  assert.ok(pinned.some((line) => line.includes('packages/core/test/harness/live-smoke.sh') && line.includes('executable verification harness')), pinned.join('\n'));
   assert.ok(!pinned.some((line) => line.includes('packages/web/')), 'out of scope');
   assert.ok(discoverTestFixtures(r.dir, [], { commitSha: r.base }).some((line) => line.includes('packages/web/test/helpers.ts')));
   assert.equal(discoverTestFixtures(r.dir, [], { commitSha: r.base, maxFixtures: 1 }).length, 1);

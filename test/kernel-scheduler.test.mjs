@@ -349,6 +349,7 @@ test('Mode-2 scheduler preserves pillar sham-verification strikes across rectifi
   const workPool = createWorktreePool(repoDir, path.join(stateDir, 'wt'));
   let attempt = 0;
   const seenPrompts = [];
+  const seenWorktrees = [];
   const runner = createAgentRunner({
     models: [
       { tier: 'strong', vendor: 'alpha', model: 'a1', adapter: 'scripted' },
@@ -357,6 +358,7 @@ test('Mode-2 scheduler preserves pillar sham-verification strikes across rectifi
     scriptedBuilder: async ({ wtDir, prompt }) => {
       attempt++;
       seenPrompts.push(prompt);
+      seenWorktrees.push(path.basename(wtDir));
       fs.writeFileSync(path.join(wtDir, 'src/bot.mjs'), `export const ask = () => "mock-${attempt}";\n`);
       return { vendor: 'alpha', model: 'a1', tokensUsed: 10 };
     },
@@ -366,7 +368,9 @@ test('Mode-2 scheduler preserves pillar sham-verification strikes across rectifi
   });
   const { ticks } = await runUntilIdle({ store, repoDir, workPool, runner, hooks: probeMod, maxTicks: 5 });
   assert.equal(attempt, 3, 'initial attempt + 2 mandatory rectifications, then halted');
-  assert.ok(seenPrompts[1].includes('SEVERE INTEGRITY REPRIMAND 1/2'));
+  assert.ok(seenWorktrees.every((name) => !/(?:arena|candidate|alpha|beta)/i.test(name)), `worktree path leaked strategy/vendor: ${seenWorktrees.join(', ')}`);
+  assert.ok(seenPrompts[1].includes('SEVERE INTEGRITY REPRIMAND 1/2') && seenPrompts[1].includes('Falsify the implicit premise'));
+  assert.equal(seenPrompts[1].includes('beta/b1'), false, 'auditor vendor/model identity is blinded from builder reprimand');
   assert.ok(seenPrompts[2].includes('SEVERE INTEGRITY REPRIMAND 2/2'));
   assert.equal(store.getClaim('BOT-1').state, 'CONTESTED');
   assert.ok(store.getClaim('BOT-1').lastFailureSummary.includes('[HOST-AGENT ESCALATION'));

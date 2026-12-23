@@ -1688,8 +1688,9 @@ export async function adjudicateChallenge({ store, repoDir, candidateSha, baseSh
       }
       const strike = priorOtherCommits.length + 1;
       const reprimand = `[SEVERE INTEGRITY REPRIMAND ${strike}/2 — MANDATORY RECTIFICATION] `
-        + `Impartial cross-vendor auditor (${norm.proberVendor}/${norm.proberModel}) convicted sham/perfunctory verification or intent evasion: ${norm.evidence}. `
-        + 'Your existing worktree code is preserved, NOT discarded. You are strictly ordered to rip out every mock/stub, canned passphrase, vacuous probe, or rigid shortcut and prove real end-to-end NORTH_STAR behavior now '
+        + `Impartial cross-vendor auditor convicted sham/perfunctory verification or intent evasion: ${norm.evidence}. `
+        + 'Your worktree is preserved, NOT discarded. Falsify the implicit premise of your previous attempt with a direct command before patching; '
+        + 'rip out every mock/stub, canned passphrase, vacuous probe, or rigid shortcut and prove real end-to-end NORTH_STAR behavior now '
         + `(${strike === 1 ? 'rectification attempt 1 of 2' : 'FINAL rectification attempt 2 of 2 — failing again halts your loop and hands your worktree & violation dossier to the Host Agent'}).`;
       store.putChallenge(norm, 'BLOCK');
       if (claim && !SETTLED_CLAIM_STATES.has(claim.state) && claim.state !== 'CONTESTED') {

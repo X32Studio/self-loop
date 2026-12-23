@@ -870,6 +870,8 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.ok(revPack.dynamicTask.indexOf('D-ZZZ-LIVE-NO-MOCK') < revPack.dynamicTask.indexOf('D-AAA-CHECKED-01'), 'UNCHECKED directives appear first');
   assert.ok(revPack.dynamicTask.includes('more checked directive(s); see NORTH_STAR.md'));
   assert.ok(revPack.dynamicTask.includes('P-SHAM-CLAIM') && revPack.dynamicTask.includes('MOCK_STUB_OK'));
+  assert.ok(revPack.dynamicTask.includes('--cmd "<executable-downstream-repro>"'), 'reviewer pack exposes cross-boundary blast-radius --cmd probe option');
+  assert.equal(revPack.dynamicTask.includes('alpha'), false, 'builder vendor identity is blinded from reviewer pack');
   assert.equal(revPack.dynamicTask.includes('P-SHAM-CLAIM-holdout'), false, 'holdout probe stays hidden');
 
   // Unanchored / nonexistent probe or same-vendor sham-verification downgrades to NOTE.

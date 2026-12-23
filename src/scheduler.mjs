@@ -465,7 +465,7 @@ export async function runKernelTick({
       // Launch K builders AND (when risk-priced) 1 cross-vendor Blind Prober concurrently!
       const builderPromises = strategies.map(async (strategy, idx) => {
         const spec = runner.selectBuilderSpec(plan.modelTier, idx);
-        const wt = workPool.acquire(`${claim.id}-${strategy}-${idx}`, baseSha);
+        const wt = workPool.acquire(`${claim.id}-w${idx}`, baseSha);
         try {
           // One ledger row per call, written before it: if the call dies (or this process does), it
           // was still billed and its usage is unknown, not zero. The report below fills the row in.

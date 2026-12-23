@@ -199,7 +199,7 @@ function unknownFlags(cmd, flags) {
   });
 }
 const VALID_COMMAND_SET = new Set(CLI_COMMANDS.map((c) => c.cmd));
-const BANNER = 'Self-Loop v5.1';
+const BANNER = 'Self-Loop v5.2';
 
 export function renderGeneratedDocBlocks(repoDir) {
   const g = graphMod.scanModuleGraph(repoDir, ['src']);
@@ -789,9 +789,10 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     console.log(flags.json ? JSON.stringify({ advancedTo: null, refused: true, reason, ...detail }, null, 2) : `PROMOTION REFUSED (${reason}): ${line}`);
     return 1;
   };
-  const { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges } = trainMod.partitionContestedChanges(store, pendingChanges);
-  const latestByClaim = new Map(eligibleChanges.map((ch) => [ch.claimId, ch]));
-  const latestChanges = eligibleChanges.filter((ch) => latestByClaim.get(ch.claimId)?.id === ch.id);
+  const requireReview = Boolean(flags['require-review'] || cfg.review?.requireCrossVendor);
+  const {
+    eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, unresolvedChallenges: unresolved, unreviewedChanges: unreviewed,
+  } = trainMod.partitionContestedChanges(store, pendingChanges, { requireReview });
   if (contestedChanges.length > 0) {
     const latestContested = new Map(contestedChanges.map((ch) => [ch.claimId, ch]));
     const contested = [...latestContested.values()].map((ch) => {
@@ -805,32 +806,10 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     return refused('contested-claim', { contestedClaimIds: [...contestedClaimIds], changeIds: contestedChanges.map((c) => c.id), contested },
       contested.map((c) => `${c.claimId} (${c.state}${c.summary ? `: ${c.summary}` : ''})`).join('; '));
   }
-  const requireReview = Boolean(flags['require-review'] || cfg.review?.requireCrossVendor);
-  const unresolved = [];
-  for (const ch of latestChanges) {
-    for (const x of store.listChallenges(ch.claimId)) {
-      if (x.candidateSha === ch.headCommit && (x.disposition === 'BLOCK' || x.disposition === 'CONTESTED')
-          && (requireReview || x.pillar === 'sham-verification')) {
-        unresolved.push({ changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition, pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '' });
-      }
-    }
-  }
   if (unresolved.length) {
     return refused('unresolved-challenge', { unresolved },
       unresolved.map((u) => `${u.claimId} (${u.disposition}${u.pillar ? ` ${u.pillar}` : ''}${u.evidence ? `: ${u.evidence}` : u.notes ? `: ${u.notes}` : ''})`).join('; '));
   }
-  const needsIndependentReview = (ch) => requireReview || store.listChallenges(ch.claimId).some(
-    (x) => x.pillar === 'sham-verification' && (x.disposition === 'BLOCK' || x.disposition === 'CONTESTED'),
-  );
-  const unreviewed = latestChanges.filter((ch) => {
-    if (!needsIndependentReview(ch)) return false;
-    const builder = ch.builderVendor ?? ch.vendor ?? null;
-    return !store.listChallenges(ch.claimId).some((x) => x.candidateSha === ch.headCommit
-      && x.disposition === 'NOTE'
-      && !x.pillar
-      && !x.evidence
-      && isIndependentVendor(x.proberVendor, builder));
-  }).map((ch) => ({ changeId: ch.id, claimId: ch.claimId }));
   if (unreviewed.length) return refused('missing-independent-review', { unreviewed }, unreviewed.map((u) => u.claimId).join(', ') + ' lack a challenge from a vendor other than the builder');
   const entropyDue = entropyDueFor(store, repoDir);
   if (entropyDue.breaker && verifiedHead && verifiedHead !== tip) {
@@ -1942,7 +1921,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const snap = store.statusSnapshot();
       const out = { ok: true, repoDir, stateDir, models: written.models, frontier: snap.frontier,
         ...(suggestedSetup ? { suggestedSetup } : {}), ...(flags['auto-setup'] ? { setupApplied } : {}) };
-      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v5.1 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
+      console.log(flags.json ? JSON.stringify(out, null, 2) : [`Initialized Self-Loop v5.2 at ${stateDir} (models: ${models.map((m) => `${m.tier}=${m.adapter}:${m.model}`).join(', ')})`,
         ...(setupApplied ? [`  probe.setup: ${suggestedSetup.id} = ${suggestedSetup.command} (builds ${suggestedSetup.outputs.join(', ')} per commit)`]
           : flags['auto-setup'] ? [`  probe.setup unchanged: ${suggestedSetup ? `a declared setup already builds ${suggestedSetup.outputs.join(', ')}` : 'no pnpm-lock.yaml, yarn.lock or package-lock.json here'}`] : [])].join('\n'));
       return 0;

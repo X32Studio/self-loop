@@ -9,7 +9,7 @@ import {
   scanModuleGraph, dependencyCone, extractContractSurface, computeInputClosureHash, checkLayerViolations,
 } from '../src/graph.mjs';
 import { buildFailureMatrix, sweepCollateralFixes } from '../src/cluster.mjs';
-import { checkOccCompatibility, admitToCandidateTrain, advanceVerifiedTrain, ddminFaults } from '../src/train.mjs';
+import { checkOccCompatibility, admitToCandidateTrain, advanceVerifiedTrain, ddminFaults, partitionContestedChanges } from '../src/train.mjs';
 import { normalizeProbe, computeEvidenceKey } from '../src/schema.mjs';
 import { evaluateProbe, adjudicateChallenge } from '../src/probe.mjs';
 import { createWorktreePool, formatClaimCommitMessage, validateCommitShape } from '../src/runners.mjs';
@@ -423,4 +423,131 @@ test('extractDiff squashes a builder wip commit and dirty edits into one kernel 
   revGit('commit', '-qam', 'wip');
   revGit('revert', '--no-edit', 'HEAD');
   assert.deepEqual([pool.extractDiff(reverted).changed, pool.extractDiff(reverted).headCommit], [false, base]);
+});
+
+test('BFS model check · exhaustive direct-code state exploration proves sham 2-strike safety, post-sham re-audit probation, and retire deadlock freedom', async t => {
+  const { repoDir, git, baseSha: S0 } = fixture(t, { 'a.js': 'export const a = 0;\n', 'b.js': 'export const b = 0;\n' });
+  const commit = (file, body, parent = S0) => {
+    git('checkout', '-q', '--detach', parent);
+    fs.writeFileSync(path.join(repoDir, file), body);
+    git('add', file);
+    git('commit', '-qm', file);
+    return { sha: git('rev-parse', 'HEAD'), tree: git('rev-parse', 'HEAD^{tree}') };
+  };
+  const SA1 = commit('a.js', 'export const a = 1;\n', S0);
+  const SA2 = commit('a.js', 'export const a = 2;\n', SA1.sha);
+  const SA = [SA1, SA2, commit('a.js', 'export const a = 3;\n', SA2.sha)];
+  const SB = commit('b.js', 'export const b = 1;\n', S0);
+  git('checkout', '-q', '--detach', S0);
+
+  const memStore = (snap = null) => {
+    const d = snap ? structuredClone(snap) : {
+      frontier: { verifiedHead: S0, candidateHead: S0 },
+      probes: { 'P-A': { id: 'P-A', surface: 'cli', command: 'true', holdout: false }, 'P-B': { id: 'P-B', surface: 'cli', command: 'true', holdout: false } },
+      claims: { A: { id: 'A', state: 'ARMED', repairBudgetRemaining: 1, requiredProbeIds: ['P-A'], goalDecisionIds: [] }, B: { id: 'B', state: 'ARMED', repairBudgetRemaining: 1, requiredProbeIds: ['P-B'], goalDecisionIds: [] } },
+      changes: [], admissions: [], challenges: [],
+    };
+    return {
+      data: d, getFrontier: () => ({ ...d.frontier }), setCandidateHead: (sha) => (d.frontier.candidateHead = sha),
+      getProbe: (id) => d.probes[id] ?? null, getDecision: () => null, getClaim: (id) => (d.claims[id] ? { ...d.claims[id] } : null),
+      transitionClaim: (id, state, patch = {}) => Object.assign(d.claims[id], patch, { state }),
+      retireClaimsAndProbes: ({ claimIds = [] }) => claimIds.forEach((id) => { if (d.claims[id]) d.claims[id].state = 'RETIRED'; }),
+      putChange: (ch) => (d.changes.push(ch), ch), getChange: (id) => d.changes.find((c) => c.id === id) ?? null,
+      listChangesForClaim: (id) => d.changes.filter((c) => c.claimId === id),
+      recordAdmission: (row) => d.admissions.push(row), listAdmissions: () => [...d.admissions],
+      listChallenges: (id) => d.challenges.filter((c) => c.claimId === id), appendEvent: () => {},
+      putChallenge: (ch, disposition) => {
+        const rec = { ...ch, disposition }, i = d.challenges.findIndex((x) => x.id === ch.id);
+        if (i >= 0) d.challenges[i] = rec; else d.challenges.push(rec);
+        return rec;
+      },
+    };
+  };
+  const admit = (s, id, c, file, idx) => {
+    const ch = s.putChange({ id: `ch-${id}-${idx}`, claimId: id, baseCommit: S0, headCommit: c.sha, writes: [file], vendor: 'alpha' });
+    s.recordAdmission({ changeId: ch.id, claimId: id, baseSha: S0, parentSha: s.getFrontier().candidateHead, integratedSha: c.sha, treeSha: c.tree });
+    s.setCandidateHead(c.sha);
+    s.transitionClaim(id, 'PROVEN');
+    return true;
+  };
+  async function step(s, act) {
+    const a = s.getClaim('A'), aCh = s.listChangesForClaim('A'), n = aCh.length, curA = aCh.at(-1)?.headCommit ?? null;
+    const curChals = s.listChallenges('A').filter((c) => c.candidateSha === curA);
+    if (act === 'admit_A') return n < 3 && ['ARMED', 'REPAIR'].includes(a.state) && admit(s, 'A', SA[n], 'a.js', n + 1);
+    if (act === 'admit_B') return !s.listChangesForClaim('B').length && s.getClaim('B').state === 'ARMED' && admit(s, 'B', SB, 'b.js', 1);
+    if (act.startsWith('sham_')) {
+      const v = act.split('_')[1];
+      if (!curA || curChals.some((c) => c.proberVendor === v) || ['LANDED', 'RETIRED', ...(v === 'alpha' ? [] : ['CONTESTED'])].includes(a.state)) return false;
+      if ((v === 'alpha' && n !== 1) || (v === 'gamma' && (n !== 1 || !curChals.some((c) => c.proberVendor === 'beta' && c.pillar)))) return false;
+      const res = await adjudicateChallenge({ store: s, repoDir, candidateSha: curA, baseSha: S0,
+        challenge: { id: `${v}-${n}`, claimId: 'A', proberVendor: v, pillar: 'sham-verification', evidence: 'probe:P-A sham' } });
+      if (v === 'alpha') { assert.equal(res.disposition, 'NOTE'); return true; }
+      const hits = new Set(s.listChallenges('A').filter((c) => c.pillar === 'sham-verification' && c.disposition !== 'NOTE').map((c) => c.candidateSha)).size;
+      assert.equal(res.disposition, hits < 3 ? 'BLOCK' : 'CONTESTED');
+      assert.equal(hits < 3 ? res.strike : res.escalatedToHost, hits < 3 ? hits : true);
+      return true;
+    }
+    if (act === 'clean_beta') {
+      if (!curA || a.state !== 'PROVEN' || curChals.some((c) => c.proberVendor === 'beta')) return false;
+      const res = await adjudicateChallenge({ store: s, repoDir, candidateSha: curA, baseSha: S0,
+        challenge: { id: `ok-${n}`, claimId: 'A', proberVendor: 'beta', notes: 'FOUR-PILLARS-CLEAN' } });
+      return res.disposition === 'NOTE';
+    }
+    if (act === 'contest_A' && !['LANDED', 'RETIRED', 'CONTESTED'].includes(a.state)) return (s.transitionClaim('A', 'CONTESTED'), true);
+    if (act === 'retire_A' && a.state !== 'RETIRED') return (s.retireClaimsAndProbes({ claimIds: ['A'] }), true);
+    return false;
+  }
+  const keyOf = (s) => [s.getClaim('A').state, s.getClaim('B').state, s.listAdmissions().map((r) => r.changeId).join(','),
+    s.listChallenges('A').map((c) => `${c.candidateSha.slice(0, 6)}:${c.pillar ?? '-'}:${c.disposition}:${c.proberVendor}`).sort().join('|')].join(';');
+  function checkInv(s, trace, partFn = partitionContestedChanges) {
+    const part = partFn(s, s.listAdmissions().map((r) => s.getChange(r.changeId)), { requireReview: false });
+    const blocked = part.contestedChanges.length > 0 || part.unresolvedChallenges.length > 0 || part.unreviewedChanges.length > 0;
+    const a = s.getClaim('A'), chals = s.listChallenges('A'), latestA = part.eligibleChanges.findLast((c) => c.claimId === 'A');
+    if (!blocked && latestA) {
+      if (['RETIRED', 'QUARANTINE', 'CONTESTED', 'REPAIR'].includes(a.state)) throw new Error(`INV-NO-TAINTED-PROMOTE: ${trace}`);
+      if (chals.some((c) => c.candidateSha === latestA.headCommit && c.disposition !== 'NOTE')) throw new Error(`INV-UNRESOLVED: ${trace}`);
+      if (chals.some((c) => c.pillar === 'sham-verification' && c.disposition !== 'NOTE')
+          && !chals.some((c) => c.candidateSha === latestA.headCommit && c.disposition === 'NOTE' && !c.pillar && !c.evidence && c.proberVendor !== 'alpha')) {
+        throw new Error(`INV-NO-SHAM-BYPASS: ${trace}`);
+      }
+    }
+    if (a.state === 'RETIRED' && blocked) throw new Error(`INV-RETIRE-DEADLOCK-FREE: ${trace}`);
+  }
+
+  const ACTIONS = ['admit_A', 'admit_B', 'sham_alpha', 'sham_beta', 'sham_gamma', 'clean_beta', 'contest_A', 'retire_A'];
+  const root = memStore(), visited = new Map([[keyOf(root), { snap: root.data, trace: [] }]]), queue = [keyOf(root)];
+  while (queue.length) {
+    assert.ok(visited.size <= 1500);
+    const cur = visited.get(queue.shift());
+    checkInv(memStore(cur.snap), cur.trace);
+    for (const act of ACTIONS) {
+      const next = memStore(cur.snap);
+      if (!(await step(next, act))) continue;
+      const k = keyOf(next);
+      if (!visited.has(k)) { visited.set(k, { snap: next.data, trace: [...cur.trace, act] }); queue.push(k); }
+    }
+  }
+  assert.ok(visited.size >= 100);
+  const catches = (tag, fn) => [...visited.values()].find(({ snap, trace }) => {
+    try { checkInv(memStore(snap), trace, fn); return false; } catch (e) { return e.message.includes(tag); }
+  })?.trace;
+  assert.ok((catches('INV-NO-SHAM-BYPASS', (s, p) => ({ ...partitionContestedChanges(s, p), unreviewedChanges: [] }))?.length ?? 99) <= 4);
+  assert.ok((catches('INV-RETIRE-DEADLOCK-FREE', (s, p) => { const r = partitionContestedChanges(s, p); return { ...r, contestedChanges: r.isolatedChanges }; })?.length ?? 99) <= 3);
+
+  const rs = openStore(path.join(repoDir, '.warp-mc'));
+  t.after(() => rs.close());
+  rs.setVerifiedHead(S0, null); rs.setCandidateHead(S0, null);
+  rs.putProbe({ id: 'P-A', surface: 'cli', command: 'true' });
+  rs.putClaim({ id: 'A', title: 'Claim A', state: 'PROVEN', scope: ['a.js'], requiredProbeIds: ['P-A'] });
+  const c1 = rs.putChange({ id: 'ch-1', claimId: 'A', baseCommit: S0, headCommit: SA[0].sha, writes: ['a.js'], vendor: 'alpha' });
+  const c2 = rs.putChange({ id: 'ch-2', claimId: 'A', baseCommit: SA[0].sha, headCommit: SA[1].sha, writes: ['a.js'], vendor: 'alpha' });
+  rs.recordAdmission({ changeId: c1.id, claimId: 'A', baseSha: S0, parentSha: S0, integratedSha: SA[0].sha, treeSha: SA[0].tree });
+  rs.recordAdmission({ changeId: c2.id, claimId: 'A', baseSha: SA[0].sha, parentSha: SA[0].sha, integratedSha: SA[1].sha, treeSha: SA[1].tree });
+  rs.setCandidateHead(SA[1].sha, S0);
+  await adjudicateChallenge({ store: rs, repoDir, candidateSha: SA[0].sha, baseSha: S0, challenge: { id: 's1', claimId: 'A', proberVendor: 'beta', pillar: 'sham-verification', evidence: 'probe:P-A sham' } });
+  rs.transitionClaim('A', 'PROVEN');
+  const blocked = await advanceVerifiedTrain({ store: rs, repoDir, pendingChanges: [c1, c2], syncCandidate: true, batchVerifierFn: async () => true });
+  assert.deepEqual([blocked.advancedTo, blocked.conflicts[0].reason], [null, 'missing-independent-review']);
+  await adjudicateChallenge({ store: rs, repoDir, candidateSha: SA[1].sha, baseSha: S0, challenge: { id: 'ok2', claimId: 'A', proberVendor: 'beta', notes: 'FOUR-PILLARS-CLEAN' } });
+  assert.equal((await advanceVerifiedTrain({ store: rs, repoDir, pendingChanges: [c1, c2], syncCandidate: true, batchVerifierFn: async () => true })).advancedTo, SA[1].sha);
 });

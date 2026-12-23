@@ -1204,8 +1204,8 @@ function findClones(ctx) {
   }
   return clones.sort((a, b) => b.run - a.run || b.type2Run - a.type2Run);
 }
-const HELPER_NAME = /(?:helper|fixture|harness|support|mock|host|setup|builder|util|factory|fake|stub|scripted|driver|world)/i;
-const HELPER_DIR = /(?:^|\/)(?:test-support|test-utils|testing|helpers|fixtures|support|__mocks__)\//i;
+const HELPER_NAME = /(?:helper|fixture|harness|smoke|support|mock|host|setup|builder|util|factory|fake|stub|scripted|driver|world)/i;
+const HELPER_DIR = /(?:^|\/)(?:test-support|test-utils|testing|helpers|fixtures|harness|smoke|drivers|support|__mocks__)\//i;
 function fixtureRows(tree, read, scope = []) {
   const workspaces = workspacesOf(tree, read);
   const importers = new Map();
@@ -1215,21 +1215,26 @@ function fixtureRows(tree, read, scope = []) {
       if (tree.get(target)?.cls === 'test') importers.set(target, (importers.get(target) ?? 0) + 1);
     }
   }
+  const isExecHarness = (file, rec) => file.toLowerCase().split('/').some((p) => p === 'harness' || p === 'smoke')
+    && (rec.code || ['', '.sh', '.bash'].includes(path.posix.extname(file).toLowerCase()));
   const rows = [];
   for (const [file, { cls, rec }] of tree) {
-    if (cls !== 'test' || !rec.code) continue;
+    const harness = cls === 'test' && isExecHarness(file, rec);
+    if (cls !== 'test' || (!rec.code && !harness)) continue;
     const meta = metaOf(rec);
     const named = !/\.(?:test|spec|probe)\.[^/]+$/.test(file) && (HELPER_NAME.test(path.posix.basename(file)) || HELPER_DIR.test(file));
-    const exportsList = named ? meta.e.filter((s) => s !== '*' && s !== 'default') : meta.s;
-    if (!exportsList.length) continue;
-    rows.push({ file, exports: exportsList, lines: rec.lines, importers: importers.get(file) ?? 0, named, pkg: inferPackageRoot(file) });
+    const exports = named ? meta.e.filter((s) => s !== '*' && s !== 'default') : meta.s;
+    if (!exports.length && !(named && harness)) continue;
+    rows.push({ file, exports, lines: rec.lines, importers: importers.get(file) ?? 0, named, pkg: inferPackageRoot(file) });
   }
   const pkgs = new Set(scope.map((s) => inferPackageRoot(slashed(s))));
   const inScope = (row) => !scope.length || pkgs.has(row.pkg) || row.pkg === '.' || scope.some((s) => scopeCovers(s, row.file));
   const scoped = rows.filter(inScope);
   return (scoped.length ? scoped : rows).sort((a, b) => Number(b.named) - Number(a.named) || b.importers - a.importers || b.lines - a.lines || (a.file < b.file ? -1 : 1));
 }
-const fixtureLine = (row) => `- ${row.file} · exports ${list(row.exports, 6)} (${row.lines} lines${row.importers ? `, imported by ${row.importers} test file(s)` : ''}): import it instead of copying`;
+const fixtureLine = (row) => row.exports.length
+  ? `- ${row.file} · exports ${list(row.exports, 6)} (${row.lines} lines${row.importers ? `, imported by ${row.importers} test file(s)` : ''}): import it instead of copying`
+  : `- ${row.file} · executable verification harness (${row.lines} lines): invoke in probes instead of writing mocks`;
 export function discoverTestFixtures(repoDir, scope = [], { commitSha = null, maxFixtures = 10, stateDir = null } = {}) {
   try {
     const tree = scanTree(repoDir, { commitSha, stateDir });

@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process';
 import path from 'node:path';
-import { ISOLATED_CLAIM_STATES, cleanGitEnv, collectCommitChangedPaths, isTestFilePath as isTest, normalizeScopePath, readBlobs, scopesIntersect, sha256 } from './schema.mjs';
+import { ISOLATED_CLAIM_STATES, cleanGitEnv, collectCommitChangedPaths, isIndependentVendor, isTestFilePath as isTest, normalizeScopePath, readBlobs, scopesIntersect, sha256 } from './schema.mjs';
 import * as debtMod from './debt.mjs';
 import { isCleanupClaim } from './cluster.mjs';
 import { lex, extractCommitContractSurface, diffSurfaceSignatures } from './graph.mjs';
@@ -17,24 +17,41 @@ export function isContestedChange(store, change) {
   return challenges.some((x) => x.disposition === 'CONTESTED' && x.candidateSha === change.headCommit);
 }
 
-export function partitionContestedChanges(store, pendingChanges) {
-  const latestByClaim = new Map();
-  for (const ch of pendingChanges) latestByClaim.set(ch.claimId, ch);
-  const isolatedClaimIds = new Set(
-    [...latestByClaim.values()]
-      .filter((ch) => ISOLATED_CLAIM_STATES.has(store.getClaim?.(ch.claimId)?.state))
-      .map((ch) => ch.claimId),
-  );
-  const activeChanges = pendingChanges.filter((ch) => !isolatedClaimIds.has(ch.claimId));
-  const contestedClaimIds = new Set(
-    [...latestByClaim.values()]
-      .filter((ch) => !isolatedClaimIds.has(ch.claimId) && isContestedChange(store, ch))
-      .map((ch) => ch.claimId),
-  );
+export function partitionContestedChanges(store, pendingChanges, { requireReview = false } = {}) {
+  const latestByClaim = new Map(pendingChanges.map((ch) => [ch.claimId, ch]));
+  const isolatedClaimIds = new Set();
+  const contestedClaimIds = new Set();
+  for (const [claimId, ch] of latestByClaim) {
+    if (ISOLATED_CLAIM_STATES.has(store.getClaim?.(claimId)?.state)) isolatedClaimIds.add(claimId);
+    else if (isContestedChange(store, ch)) contestedClaimIds.add(claimId);
+  }
   const isolatedChanges = pendingChanges.filter((ch) => isolatedClaimIds.has(ch.claimId));
-  const contestedChanges = activeChanges.filter((ch) => contestedClaimIds.has(ch.claimId));
-  const eligibleChanges = activeChanges.filter((ch) => !contestedClaimIds.has(ch.claimId));
-  return { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, isolatedClaimIds };
+  const contestedChanges = pendingChanges.filter((ch) => contestedClaimIds.has(ch.claimId));
+  const eligibleChanges = pendingChanges.filter((ch) => !isolatedClaimIds.has(ch.claimId) && !contestedClaimIds.has(ch.claimId));
+  const latestChanges = eligibleChanges.filter((ch) => latestByClaim.get(ch.claimId)?.id === ch.id);
+  const isBlocking = (x) => x.disposition === 'BLOCK' || x.disposition === 'CONTESTED';
+  const unresolvedChallenges = [];
+  const unreviewedChanges = [];
+  for (const ch of latestChanges) {
+    const challenges = store.listChallenges?.(ch.claimId) ?? [];
+    for (const x of challenges) {
+      if (x.candidateSha === ch.headCommit && isBlocking(x) && (requireReview || x.pillar === 'sham-verification')) {
+        unresolvedChallenges.push({
+          changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition,
+          pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '',
+        });
+      }
+    }
+    if ((requireReview || challenges.some((x) => x.pillar === 'sham-verification' && isBlocking(x)))
+        && !challenges.some((x) => x.candidateSha === ch.headCommit && x.disposition === 'NOTE'
+          && !x.pillar && !x.evidence && isIndependentVendor(x.proberVendor, ch.builderVendor ?? ch.vendor ?? null))) {
+      unreviewedChanges.push({ changeId: ch.id, claimId: ch.claimId });
+    }
+  }
+  return {
+    eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, isolatedClaimIds,
+    latestChanges, unresolvedChallenges, unreviewedChanges,
+  };
 }
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
@@ -867,6 +884,10 @@ export async function advanceVerifiedTrain({
   const bisect = isolationMode === 'bisect';
   const tip = { claimIds: [], failures: [] }; // what the last tip certification was red on
   async function verify(batch, sha, phase) {
+    if (phase === 'prefix') {
+      const sub = partitionContestedChanges(store, batch);
+      if (sub.unresolvedChallenges.length || sub.unreviewedChanges.length) return false;
+    }
     const context = { phase, preferClaimIds: tip.claimIds, failFast: phase === 'prefix' };
     // v3.2 pinned the enumerable shape of this context. The red set is read by name and a spread
     // does not carry it. ddmin memoizes a subset for both phases, so it never narrows a trial.
@@ -887,15 +908,18 @@ export async function advanceVerifiedTrain({
     return verdict === 'PASS';
   }
   const withWitnesses = result => (tip.failures.length ? { ...result, tipFailures: tip.failures } : result);
-  const { eligibleChanges, contestedChanges, isolatedChanges } = partitionContestedChanges(store, pendingChanges);
-  if (contestedChanges.length) {
-    return withWitnesses({
-      advancedTo: null,
-      promotedIds: [],
-      quarantinedIds: [],
-      deferredRebaseIds: [],
-      conflicts: [{ changeIds: contestedChanges.map((c) => c.id), reason: 'contested-claim' }],
-    });
+  const {
+    eligibleChanges, contestedChanges, isolatedChanges, unresolvedChallenges, unreviewedChanges,
+  } = partitionContestedChanges(store, pendingChanges);
+  const gateConflict = contestedChanges.length
+    ? { changeIds: contestedChanges.map((c) => c.id), reason: 'contested-claim' }
+    : unresolvedChallenges.length
+      ? { changeIds: [...new Set(unresolvedChallenges.map((u) => u.changeId))], reason: 'unresolved-challenge' }
+      : unreviewedChanges.length
+        ? { changeIds: unreviewedChanges.map((u) => u.changeId), reason: 'missing-independent-review' }
+        : null;
+  if (gateConflict) {
+    return withWitnesses({ advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [], conflicts: [gateConflict] });
   }
   if (isolatedChanges.length && !eligibleChanges.length) {
     const frontier = store.getFrontier?.() ?? {};
