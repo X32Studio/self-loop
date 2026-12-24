@@ -32,15 +32,14 @@ jobs:
           git config --global user.name "Self-Loop CI"
           git config --global user.email "ci@self-loop.local"
 
-      - name: Verify zero runtime dependencies, strict architecture layer DAG, generated docs & shortcut ledger
+      - name: Verify zero runtime dependencies, strict architecture layer DAG, generated docs & context hygiene
         run: |
           node -e "const p=JSON.parse(require('fs').readFileSync('package.json','utf8')); if(p.dependencies||p.devDependencies) process.exit(1);"
-          ./bin/self-loop check --repo . --strict --docs
-          ./bin/self-loop debt --repo .
-          ./bin/self-loop metrics --repo .
+          ./bin/self-loop check --repo . --strict --docs --context
+          ./bin/self-loop status --repo . --json
 
-      - name: Run fast tests including task cleanup, intent gates, hooks, offline installation and batch replay
+      - name: Run fast tests including task cleanup, fences, hooks, offline installation and batch train
         run: npm test
 
-      - name: Run steady-state soak tests including charter retention
+      - name: Run steady-state 20k soak tests
         run: npm run test:soak
