@@ -890,3 +890,41 @@ test('an enforced trust root records an owner directive only when its word is MA
   assert.equal(ingestOwnerDirective(store, { id: 'D-unenrolled', wordId: 'W-x', rawText: 'Unenrolled repo', trust: { tier: 'unenrolled', enforced: false } }).tier, 'owner_directive');
   assert.equal(ingestOwnerDirective(store, { id: 'D-default', wordId: 'W-y', rawText: 'No trust given' }).tier, 'owner_directive');
 });
+
+test('v5.2.2 feedback · cross-commit flip under narrow --reads does not falsely quarantine probe as flaky, while same-commit flip still quarantines', async (t) => {
+  const store = makeStore(t);
+  // Commit B (missing upstream export) vs Commit A (with upstream export), while narrow `reads` covers only consumer.mjs.
+  const repo = makeRepo({
+    'spi/lib.mjs': 'export const missing = 1;\n',
+    'edge/consumer.mjs': 'import { ready } from "../spi/lib.mjs";\nif (!ready) process.exit(1);\n',
+  });
+  const commitWithoutUpstream = repo.head;
+  writeFiles(repo.dir, { 'spi/lib.mjs': 'export const ready = true;\n' });
+  const commitWithUpstream = commitAll(repo.dir, 'add upstream export');
+  const narrowProbe = store.putProbe({
+    id: 'p-narrow-reads',
+    command: 'node edge/consumer.mjs',
+    reads: ['edge/consumer.mjs'],
+  });
+
+  const onTip = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithUpstream, probe: narrowProbe });
+  assert.deepEqual([onTip.receipt.passed, onTip.flakyQuarantined], [true, false]);
+
+  const onBisectPrefix = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithoutUpstream, probe: narrowProbe, forceRun: true });
+  assert.equal(onBisectPrefix.receipt.evidenceKey, onTip.receipt.evidenceKey, 'narrow reads share evidenceKey across commits');
+  assert.equal(onBisectPrefix.receipt.passed, false);
+  assert.equal(onBisectPrefix.flakyQuarantined, false, 'cross-commit flip under narrow reads is an undeclared upstream dependency, not flakiness');
+  assert.equal(Boolean(store.getProbe('p-narrow-reads').flaky), false);
+
+  // Same-commit non-deterministic flip with narrow reads MUST still quarantine as flaky.
+  const flipState = path.join(SANDBOX, 'narrow-same-commit-flip');
+  const sameCommitFlaky = store.putProbe({
+    id: 'p-narrow-flaky',
+    command: `node -e "const fs=require('node:fs'); if(fs.existsSync('${flipState}')){process.exit(1)} fs.writeFileSync('${flipState}','1')"`,
+    reads: ['edge/consumer.mjs'],
+  });
+  const first = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithUpstream, probe: sameCommitFlaky });
+  const second = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithUpstream, probe: sameCommitFlaky, forceRun: true });
+  assert.deepEqual([first.receipt.passed, second.receipt.passed, second.flakyQuarantined], [true, false, true]);
+  assert.equal(store.getProbe('p-narrow-flaky').flaky, true);
+});

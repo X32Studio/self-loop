@@ -947,3 +947,79 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.equal(inStore(s => s.getFrontier().candidateHead), promoted.advancedTo);
   assert.equal(inStore(s => s.listAdmissions({ unpromotedOnly: true }).length), 0);
 });
+
+test('v5.2.2 feedback · matrix protects active builder worktrees from MOOT deletion, cleanupSeal survives --supersedes & --allow-amend, and promote gates unchecked owner_directive cards', t => {
+  const { repoDir } = createTempGitRepoFixture(t, {
+    'src/app.mjs': 'export const deadA = () => 111;\nexport const deadB = () => 222;\nexport const keep = () => 333;\n',
+    'src/extra.mjs': 'export const extra = 1;\n',
+    'tests/base.test.mjs': 'import test from "node:test"; test("base", () => {});\n',
+  });
+  const cliIn = (args, expect = 0) => {
+    const res = spawnSync(warpBin, args, { cwd: repoDir, encoding: 'utf8' });
+    assert.equal(res.status, expect, `${args.join(' ')}\nstdout: ${res.stdout}\nstderr: ${res.stderr}`);
+    return res;
+  };
+  const cli = (args, expect = 0) => JSON.parse(cliIn([...args, '--json'], expect).stdout);
+  const inStore = (fn) => { const s = openStore(path.join(repoDir, '.warp')); try { return fn(s); } finally { s.close(); } };
+
+  cli(['init']);
+  // 1. FB-ef9f153b7b: active builder worktree with wildcard probe passing on baseline is never marked MOOT or purged.
+  cli(['fix', '--id', 'ACTIVE-WT', '--title', 'Add new feature & test', '--scope', 'src/extra.mjs,tests', '--probe', 'node --no-warnings --test tests/*.test.mjs']);
+  cli(['fix', '--id', 'IDLE-MOOT', '--title', 'Already green idle claim', '--scope', 'src/extra.mjs', '--probe', 'node --no-warnings --test tests/*.test.mjs']);
+  const dispActive = cli(['dispatch', '--claim', 'ACTIVE-WT']);
+  fs.writeFileSync(path.join(dispActive.worktree, 'src/extra.mjs'), 'export const extra = 99;\nexport const dropLater = 1;\n');
+  fs.writeFileSync(path.join(dispActive.worktree, 'tests/new.test.mjs'),
+    'import test from "node:test"; import assert from "node:assert/strict"; import { extra } from "../src/extra.mjs"; test("new", () => assert.equal(extra, 99));\n');
+  const mat = cli(['matrix']);
+  assert.deepEqual(mat.alreadySatisfiedClaimIds, ['IDLE-MOOT'], 'only idle claim is MOOT; active builder worktree is protected');
+  assert.equal(inStore(s => s.getClaim('ACTIVE-WT').state), 'ARMED');
+  cli(['gc']);
+  assert.equal(fs.existsSync(path.join(dispActive.worktree, 'tests/new.test.mjs')), true, 'active worktree edits survive matrix + gc');
+  assert.equal(cli(['admit', '--claim', 'ACTIVE-WT', '--allow-green-base']).admitted, true);
+
+  // Even if an unharvested dirty worktree is manually moved to MOOT, gc must never delete its unharvested code.
+  cli(['fix', '--id', 'DIRTY-MOOT', '--title', 'Dirty moot guard', '--scope', 'src/extra.mjs', '--probe', 'true']);
+  const dispDirty = cli(['dispatch', '--claim', 'DIRTY-MOOT']);
+  fs.writeFileSync(path.join(dispDirty.worktree, 'src/extra.mjs'), 'export const extra = 777;\n');
+  inStore(s => s.transitionClaim('DIRTY-MOOT', 'MOOT'));
+  cli(['gc']);
+  assert.equal(fs.existsSync(dispDirty.worktree), true, 'dirty MOOT worktree is never deleted without forcePrune');
+
+  // 2. FB-fd55a906cd & FB-aaf69fc144: claim add --allow-amend --retire refreshes active worktree manifest & avoids witness-drift, and probe add --supersedes preserves cleanupSeal.
+  cli(['fix', '--id', 'AMEND-CUT', '--probe-id', 'P-CUT-V1', '--title', 'Retire dead symbols', '--scope', 'src/app.mjs',
+    '--subtract', '--retire', 'src/app.mjs#deadA', '--probe', 'grep -q "keep" src/app.mjs']);
+  const dispCut1 = cli(['dispatch', '--claim', 'AMEND-CUT']);
+  fs.writeFileSync(path.join(dispCut1.worktree, 'src/app.mjs'), 'export const deadB = () => 222;\nexport const keep = () => 333;\n');
+  assert.equal(cli(['admit', '--claim', 'AMEND-CUT']).admitted, true);
+
+  // Amend claim to retire deadB after deadA was admitted, dispatch a second worktree, and amend while worktree is active.
+  cli(['claim', 'add', '--id', 'AMEND-CUT', '--allow-amend', '--title', 'Retire deadB too', '--scope', 'src/app.mjs',
+    '--probes', 'P-CUT-V1', '--subtract']);
+  const dispCut2 = cli(['dispatch', '--claim', 'AMEND-CUT']);
+  cli(['claim', 'add', '--id', 'AMEND-CUT', '--allow-amend', '--title', 'Retire deadB too', '--scope', 'src/app.mjs',
+    '--probes', 'P-CUT-V1', '--subtract', '--retire', 'src/app.mjs#deadB']);
+  const manifest = JSON.parse(fs.readFileSync(path.join(dispCut2.worktree, '.warp-selfcheck.json'), 'utf8'));
+  assert.deepEqual(manifest.claim.retire, ['src/app.mjs#deadB'], 'active worktree manifest refreshed on --allow-amend');
+  fs.writeFileSync(path.join(dispCut2.worktree, 'src/app.mjs'), 'export const keep = () => 333;\n');
+  assert.equal(cli(['admit', '--claim', 'AMEND-CUT']).admitted, true, 'amended subtract/retire claim admits without witness-drift');
+
+  // Supersede P-CUT-V1 -> P-CUT-V2 before promote: must not trigger witness-drift!
+  cli(['probe', 'add', '--id', 'P-CUT-V2', '--supersedes', 'P-CUT-V1', '--cmd', 'grep -q "keep = () => 333" src/app.mjs']);
+
+  // 3. FB-50e5b3c967 & FB-c31c4d71f9: retired subtract sibling doesn't block admit/promote, and unchecked goal owner_directive warns & gates promote.
+  cli(['fix', '--id', 'RET-SUB', '--title', 'Retired subtract', '--scope', 'src/extra.mjs', '--subtract', '--probe', 'grep -q "extra" src/extra.mjs']);
+  const dispRet = cli(['dispatch', '--claim', 'RET-SUB']);
+  fs.writeFileSync(path.join(dispRet.worktree, 'src/extra.mjs'), 'export const extra=99;\n');
+  assert.equal(cli(['admit', '--claim', 'RET-SUB']).admitted, true);
+  cli(['retire', '--claims', 'RET-SUB']);
+
+  inStore(s => s.putDecision({ id: 'D-GOAL-UNCHECKED', kind: 'goal', tier: 'owner_directive', status: 'live', sourceWordId: 'W-g1', text: 'Pure fluid ReAct loop', probeIds: [], denyWrites: [] }, { caller: 'owner' }));
+  const refused = cli(['promote', '--require-directives'], 1);
+  assert.equal(refused.reason, 'unchecked-owner-directive');
+  assert.deepEqual(refused.uncheckedDirectives, ['D-GOAL-UNCHECKED']);
+
+  const promoted = cli(['promote']);
+  assert.ok(promoted.advancedTo, 'superseded cleanupSeal + amended retire + retired sibling promote cleanly');
+  assert.deepEqual(promoted.uncheckedDirectives, ['D-GOAL-UNCHECKED']);
+  assert.ok(promoted.attention.some((a) => a.includes('D-GOAL-UNCHECKED') && a.includes('UNCHECKED owner directive')));
+});

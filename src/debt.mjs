@@ -172,7 +172,7 @@ function lexCode(text, lang) {
       const s = text.charCodeAt(j);
       if (s === 92) { j += 2; continue; }
       if (s === q) return j + 1;
-      if (s === 10) return j;
+      if (s === 10 && !(lang.rust && q === 34)) return j;
       j++;
     }
     return n;
@@ -239,6 +239,23 @@ function lexCode(text, lang) {
         push(text.slice(i, end), R, 1 + innerRuns(text, i + 1, j));
         regexes++;
         i = end;
+        continue;
+      }
+    }
+    if (lang.rust && (c === 114 || c === 98 || c === 99)) {
+      const p = i + ((c === 98 || c === 99) && d === 114 ? 2 : 1);
+      const isRaw = text.charCodeAt(p - 1) === 114;
+      let hashes = 0;
+      if (isRaw) while (p + hashes < n && text.charCodeAt(p + hashes) === 35) hashes++;
+      const qAt = p + hashes, q = text.charCodeAt(qAt);
+      if (q === 34 || (!isRaw && hashes === 0 && q === 39 && !(isWordCode(text.charCodeAt(qAt + 1)) && text.charCodeAt(qAt + 2) !== 39))) {
+        const closeSeq = isRaw ? '"' + '#'.repeat(hashes) : '';
+        const close = isRaw ? text.indexOf(closeSeq, qAt + 1) : -1;
+        const end = isRaw ? (close < 0 ? n : close + closeSeq.length) : simpleString(qAt, q);
+        const closeLen = isRaw ? 1 + hashes : 1;
+        const closed = end <= n && end - closeLen > qAt && text.charCodeAt(end - closeLen) === q;
+        push(text.slice(i, end), S, 1 + innerRuns(text, qAt + 1, closed ? end - closeLen : end));
+        i = advance(i, end);
         continue;
       }
     }
@@ -327,7 +344,24 @@ const sampled = (all) => {
   for (const g of all) if ((g & SAMPLE_MASK) === 0) keep.add(g);
   return Uint32Array.from(keep);
 };
-const unquote = (literal) => literal.replace(/^[`'"]|[`'"]$/g, '');
+function unquote(s) {
+  let a = 0, b = s.length;
+  if (b >= 6 && (s.startsWith('"""') || s.startsWith("'''")) && s.endsWith(s.slice(0, 3))) return s.slice(3, b - 3);
+  if ((s[a] === 'b' || s[a] === 'c') && (s[a + 1] === 'r' || s[a + 1] === '"' || s[a + 1] === "'")) a++;
+  if (s[a] === 'r') {
+    a++;
+    let h = 0;
+    while (s[a + h] === '#') h++;
+    if (s[a + h] === '"') {
+      const open = a + h + 1;
+      const closed = b - open >= 1 + h && s[b - 1 - h] === '"' && s.slice(b - h) === '#'.repeat(h);
+      return s.slice(open, closed ? b - 1 - h : b);
+    }
+    a = 0;
+  }
+  if ("'\"`".includes(s[a])) { const q = s[a++]; if (b > a && s[b - 1] === q) b--; }
+  return s.slice(a, b);
+}
 function normalizePredicate(toks, kinds, from, to) {
   const out = [];
   for (let k = from; k < to && out.length < 48; k++) {
@@ -628,7 +662,7 @@ export function measureBlob(source, filePath = '') {
   out.tokens = out.mass;
   return out;
 }
-const CACHE_VERSION = 4;
+const CACHE_VERSION = 5;
 const MEMORY_MAX = 50_000;
 const MEMORY = new Map(); // key -> rec, for repositories without a state directory
 const DISK = new Map(); // cache file -> { stamp, blobs, store }
@@ -1495,6 +1529,20 @@ function checkLifecycle(ctx, delta, claim) {
     const headFiles = pick(head, true);
     const text = ctx.read([...baseFiles, ...headFiles]);
     const retired = new Set((claim?.retire ?? claim?.retires ?? []).map((r) => parseTarget(r).symbol).filter(Boolean));
+    let allSrcEntries = null, allSrcText = null;
+    const hasStringRead = (sym) => {
+      allSrcEntries ??= [...head].filter(([, e]) => e.cls === 'src' && e.rec.code);
+      allSrcText ??= ctx.read(allSrcEntries);
+      for (const [file, e] of allSrcEntries) {
+        const body = allSrcText(e);
+        if (!body.includes(sym)) continue;
+        const lexed = lexCode(body, langOf(extOf(file), body));
+        for (let i = 0; i < lexed.toks.length; i++) {
+          if (lexed.kinds[i] === S && lexed.toks[i + 1] !== ':' && unquote(lexed.toks[i]) === sym) return true;
+        }
+      }
+      return false;
+    };
     const zombies = [];
     for (const name of names) {
       const word = new RegExp(`\\b${escapeRe(name)}\\b`, 'g');
@@ -1513,7 +1561,7 @@ function checkLifecycle(ctx, delta, claim) {
       const was = tally(baseFiles.filter(([, e]) => e.rec.ids.includes(fnv(name))));
       if (was.reads < 1) continue;
       const now = tally(headFiles.filter(([, e]) => e.cls === 'data' || e.rec.ids.includes(fnv(name))));
-      if (now.reads === 0 && now.keys > 0) zombies.push(name);
+      if (now.reads === 0 && now.keys > 0 && !hasStringRead(name)) zombies.push(name);
     }
     if (zombies.length) {
       say('zombie-declaration', `${list(zombies, 5)} lost its last src read but is still declared as a property, type member or data key: delete the declaration too, or keep a reader`, { symbols: zombies });

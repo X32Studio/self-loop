@@ -28,7 +28,7 @@ git clone https://github.com/X32Studio/self-loop.git
 cd self-loop
 npm test            # Fast unit & combat test suites
 npm run test:soak   # 7 steady-state tests at 20,000 rounds each
-npm run benchmark   # Replay the 25-ticket batch
+node --no-warnings --test test/e2e-replay-benchmark.test.mjs   # Replay the 25-ticket batch
 ./bin/self-loop check --repo . --strict --docs --context
 ```
 
@@ -74,7 +74,7 @@ self-loop push --dry-run main
 self-loop push --wait-ci main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v5 v5.2.1` (add `--wait-ci` to gate release sign-off on green CI).
+The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish multiple existing branches and a tag together, use `self-loop push main v5 v5.2.2` (add `--wait-ci` to gate release sign-off on green CI).
 
 ---
 

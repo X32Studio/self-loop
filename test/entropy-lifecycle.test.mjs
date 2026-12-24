@@ -1521,3 +1521,36 @@ test('admitToCandidateTrain always enforces kernel entropy gate, and evaluateEnt
   assert.equal(hotTripped.hardLimit, 8000);
   assert.equal(hotTripped.breaker, true);
 });
+
+test('v5.2.2 feedback · Rust raw strings do not leak prose identifiers and cross-language string-literal env consumers prevent false zombie-declaration', () => {
+  const r = repo({
+    'crates/edge/src/ask.rs': [
+      'pub fn prompt() -> &\'static str {',
+      '  r#"',
+      '    Check "account" access and workspace_quota before answering.',
+      '  "#',
+      '}',
+      'pub fn check_token() -> Option<String> { std::env::var("ORGFLOW_CONTROL_TOKEN").ok() }',
+    ].join('\n') + '\n',
+    'packages/launcher/src/read.mjs': 'export const readLegacy = () => process.env.ORGFLOW_CONTROL_TOKEN;\n',
+    'packages/launcher/src/spawn.mjs': 'export const buildEnv = (val) => ({ ORGFLOW_CONTROL_TOKEN: val });\n',
+    'contracts/schemas/account.schema.json': '{\n  "properties": {\n    "account": { "type": "string" },\n    "workspace_quota": { "type": "number" }\n  }\n}\n',
+  });
+
+  // 1. FB-2db48d5c26 + FB-caca0ae5d8: delete multi-line Rust raw string containing "account" & "workspace_quota",
+  // and delete JS `process.env.ORGFLOW_CONTROL_TOKEN` reader while keeping `{ ORGFLOW_CONTROL_TOKEN: val }` consumed by Rust `env::var("ORGFLOW_CONTROL_TOKEN")`.
+  const cleanHead = r.commit({
+    'crates/edge/src/ask.rs': 'pub fn check_token() -> Option<String> { std::env::var("ORGFLOW_CONTROL_TOKEN").ok() }\n',
+    'packages/launcher/src/read.mjs': 'export const readLegacy = () => null;\n',
+  });
+  const cleanGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: cleanHead, claim: { id: 'CLEAN-RUST-ENV' } });
+  assert.equal(cleanGate.ok, true, JSON.stringify(cleanGate.violations));
+
+  // 2. Negative control ("able to fail"): once Rust ALSO drops `env::var("ORGFLOW_CONTROL_TOKEN")` while JS still declares `{ ORGFLOW_CONTROL_TOKEN: val }`, zombie-declaration fires.
+  const zombieHead = r.commit({
+    'crates/edge/src/ask.rs': 'pub fn check_token() -> Option<String> { None }\n',
+  });
+  const zombieGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: zombieHead, claim: { id: 'REAL-ZOMBIE-ENV' } });
+  assert.equal(zombieGate.ok, false);
+  assert.deepEqual(zombieGate.violations.map((v) => [v.rule, v.symbols]), [['zombie-declaration', ['ORGFLOW_CONTROL_TOKEN']]]);
+});

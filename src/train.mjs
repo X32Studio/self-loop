@@ -187,12 +187,33 @@ export function checkContractSurfaces({ store, repoDir, claim, parentSha, integr
 
 const targets = claim => [].concat(claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).filter(Boolean);
 const probesFor = (store, claim) => claim.requiredProbeIds.map(id => store.getProbe(id));
+const probeOracle = (store, id) => {
+  let p = store.getProbe(id);
+  const seen = new Set();
+  while (p?.supersedes && !seen.has(p.id)) {
+    seen.add(p.id);
+    const prev = store.getProbe(p.supersedes);
+    if (prev?.supersededBy !== p.id) break;
+    p = prev;
+  }
+  return p && [p.id, p.command, p.cwd, p.reads, p.pinnedOracleSha, p.pinnedPaths, p.ratchet, p.holdout, p.surface, p.twinCassette];
+};
 
 function cleanupSeal(store, claim) {
   if (!isCleanupClaim(claim) && !claim?.bad) return null;
   const { subtract, consolidate, bad, minTokens, mutate, allowClone, writeScope } = claim;
   return sha256({ subtract, consolidate, bad, minTokens, mutate, allowClone, writeScope,
-    retire: targets(claim), probes: probesFor(store, claim) });
+    retire: targets(claim), probes: (claim.requiredProbeIds ?? []).map(id => probeOracle(store, id)) });
+}
+
+function activeSealedRows(store) {
+  const latest = new Map();
+  for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
+    const cl = store.getClaim?.(row.claimId);
+    if (!cl || ISOLATED_CLAIM_STATES.has(cl.state)) continue;
+    latest.set(row.claimId, row);
+  }
+  return latest;
 }
 
 // Only changed blobs are needed for pending retirements and the pre-sensor fallback.
@@ -352,9 +373,13 @@ async function prepareAdmission({
 
   const subject = store.getClaim(change.claimId);
   const seal = cleanupSeal(store, subject);
-  for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
-    const prior = store.getClaim(row.claimId);
-    if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, prior)) return reject('witness-drift');
+  for (const [claimId, row] of activeSealedRows(store)) {
+    if (claimId === change.claimId) continue;
+    const prior = store.getClaim(claimId);
+    if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, prior)) {
+      if (prior.state === 'PROVEN') return reject('witness-drift');
+      continue;
+    }
     retired.push(...targets(prior));
   }
   if (retired.length) {
@@ -491,7 +516,9 @@ class CleanupRefusal extends Error {
 }
 
 async function verifyCuts(store, repoDir, chain, advancedTo, journal) {
+  const latestByClaim = new Map(chain.map((entry) => [entry.change.claimId, entry]));
   for (const { change, parentSha, sha } of chain) {
+    if (latestByClaim.get(change.claimId)?.change.id !== change.id) continue;
     const row = journal.get(change.id);
     const claim = store.getClaim(change.claimId);
     const seal = cleanupSeal(store, claim);
@@ -506,12 +533,13 @@ async function verifyCuts(store, repoDir, chain, advancedTo, journal) {
       if (failure) throw new CleanupRefusal(change, failure);
     }
     if (sha !== advancedTo) {
+      const own = chain.filter((e) => e.change.claimId === change.claimId);
       const later = changedBlobs(repoDir, sha, advancedTo);
       if (retiredLeak(later, targets(claim))) throw new CleanupRefusal(change, 'pending-retirement');
-      const writes = new Set(collectCommitChangedPaths(repoDir, parentSha, sha));
+      const writes = new Set(own.flatMap((e) => collectCommitChangedPaths(repoDir, e.parentSha, e.sha)));
       if (claim.subtract && later.some(row => writes.has(row.file))) {
         // Do not let a subsequent edit silently undo a cut with no named retirement.
-        const final = changedBlobs(repoDir, parentSha, advancedTo).filter(row => writes.has(row.file));
+        const final = changedBlobs(repoDir, own[0].parentSha, advancedTo).filter(row => writes.has(row.file));
         if (lexicalDelta(final).netSrcTokens >= 0) throw new CleanupRefusal(change, 'subtraction-violated');
       }
     }
@@ -547,8 +575,9 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
     }
   }
   const unsettled = new Set([...culprits, ...deferred].map(change => change.claimId));
+  const latestInChain = new Map(chain.map(entry => [entry.change.claimId, entry.change]));
   store.tx(() => {
-    for (const { change } of chain) {
+    for (const change of latestInChain.values()) {
       if ((journal.get(change.id)?.cleanupSeal ?? null) !== cleanupSeal(store, store.getClaim(change.claimId))) {
         throw new CleanupRefusal(change, 'witness-drift');
       }
@@ -946,9 +975,8 @@ export async function advanceVerifiedTrain({
   const finish = withWitnesses;
   try {
     // Refuse changed commands before even the first tip trial can run them.
-    for (const row of store.listAdmissions?.({ unpromotedOnly: true }) ?? []) {
-      if (ISOLATED_CLAIM_STATES.has(store.getClaim?.(row.claimId)?.state)) continue;
-      if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, store.getClaim(row.claimId))) {
+    for (const [claimId, row] of activeSealedRows(store)) {
+      if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, store.getClaim(claimId))) {
         throw new CleanupRefusal({ id: row.changeId }, 'witness-drift');
       }
     }

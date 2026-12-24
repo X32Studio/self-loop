@@ -153,7 +153,9 @@ export const CLI_COMMANDS = [
   { cmd: 'promote', usage: 'self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]', summary: 'Certify standing obligations in parallel, stream tip failures, isolate the red set & advance Verified Head',
     flags: { 'verify-cmd "<cmd>"': 'Whole-repo build/e2e command run on the candidate head', 'verify-timeout-ms <n>': 'Its timeout (default: config probe.timeoutMs, else 30000)', 'target <branch>': 'Branch to fast-forward',
       'jobs <n>': 'Parallel probes (default: CPU count, at most 8)', 'budget-decision <id>': 'Live owner directive authorizing this growth budget', 'full-sweep': 'Also certify demoted and soak probes',
-      'require-review': 'Refuse unless every pending change has a challenge from a vendor other than its builder (config review.requireCrossVendor)' } },
+      'require-review': 'Refuse unless every pending change has a challenge from a vendor other than its builder (config review.requireCrossVendor)',
+      'require-directives': 'Refuse when any live owner_directive or invariant/non-goal has 0 bound probes and 0 write fences (config intent.gate=enforce)',
+      'allow-unchecked-directives': 'Override unchecked owner_directive refusal during promote' } },
   { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--wait-ci] [--ci-timeout-ms <n>] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote (blocks unpromoted commits, dirty trees & force-pushes)',
     flags: { 'remote <name|url>': 'Git remote name or URL (default: origin)', 'dry-run': 'Verify frontier & remote fast-forward eligibility without pushing',
       'wait-ci': 'Wait for remote GitHub Actions CI on Verified Head and fail closed on red or timeout', 'ci-timeout-ms <n>': 'Max wait for --wait-ci in ms (default: 600000)' } },
@@ -766,12 +768,20 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   if (!tip) throw new Error('Initialize the train before promotion');
   const expected = flags.target ? branchTip(repoDir, flags.target) : null;
   const standing = store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] });
+  const liveDecisions = store.listDecisions({ statuses: ['live'] });
+  const witnesses = intentMod.classifyWitnesses(liveDecisions, (id) => store.getProbe(id));
   const unmet = [];
+  const uncheckedDirectives = [];
   const uncheckedHardDirectives = [];
-  for (const d of store.listDecisions({ statuses: ['live'] })) {
-    const probes = (d.probeIds ?? []).map((id) => store.getProbe(id)).filter(Boolean);
+  for (const d of liveDecisions) {
+    const w = witnesses.get(d.id) ?? { probes: [], fences: [] };
+    const probes = w.probes.map((id) => store.getProbe(id)).filter(Boolean);
     if (!probes.length) {
-      if (['invariant', 'non-goal'].includes(d.kind) && !(d.denyWrites ?? []).length) uncheckedHardDirectives.push(d.id);
+      if (!w.fences.length) {
+        const isHard = ['invariant', 'non-goal'].includes(d.kind);
+        if (isHard) uncheckedHardDirectives.push(d.id);
+        if (d.tier === 'owner_directive' || isHard) uncheckedDirectives.push(d.id);
+      }
       continue;
     }
     const held = verifiedHead && (await Promise.all(probes.map((probe) => probeMod.evaluateProbe({ store, repoDir, commitSha: verifiedHead, probe }))))
@@ -811,6 +821,12 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
       unresolved.map((u) => `${u.claimId} (${u.disposition}${u.pillar ? ` ${u.pillar}` : ''}${u.evidence ? `: ${u.evidence}` : u.notes ? `: ${u.notes}` : ''})`).join('; '));
   }
   if (unreviewed.length) return refused('missing-independent-review', { unreviewed }, unreviewed.map((u) => u.claimId).join(', ') + ' lack a challenge from a vendor other than the builder');
+  const requireDirectives = !flags['allow-unchecked-directives'] && Boolean(flags['require-directives'] || cfg.intent?.requireDirectives || cfg.intent?.gate === 'enforce');
+  const blockingUnchecked = uncheckedDirectives.filter((id) => id !== flags['budget-decision']);
+  if (requireDirectives && blockingUnchecked.length) {
+    return refused('unchecked-owner-directive', { uncheckedDirectives: blockingUnchecked },
+      `${blockingUnchecked.join(', ')} have 0 bound probes and 0 write fences`);
+  }
   const entropyDue = entropyDueFor(store, repoDir);
   if (entropyDue.breaker && verifiedHead && verifiedHead !== tip) {
     const pendingDelta = measureDelta(repoDir, { baseSha: verifiedHead, headSha: tip, stateDir });
@@ -858,7 +874,8 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
       onFailure: context.phase === 'tip' ? onTipFailure : null,
     });
   };
-  const preCertifySha = isolatedChanges.length === 0 ? tip : (eligibleChanges.length === 0 ? (verifiedHead ?? tip) : null);
+  const cleanBase = verifiedHead ?? pendingChanges[0]?.baseCommit ?? null;
+  const preCertifySha = isolatedChanges.length === 0 ? tip : (eligibleChanges.length === 0 ? cleanBase : null);
   const tipEval = preCertifySha ? await runCertify(eligibleChanges, preCertifySha, { phase: 'tip', failFast: false }) : null;
   if (tipEval?.verdict === 'UNKNOWN') {
     tryPassiveFeedback(() => recordFeedbackEvent({
@@ -899,7 +916,7 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
     });
     if (isolatedChanges.length > 0 && eligibleChanges.length === 0) {
       if (tipEval?.passed) {
-        result.advancedTo = verifiedHead ?? tip;
+        result.advancedTo = cleanBase;
       } else if (tipEval) {
         result.conflicts.push({ changeIds: [], reason: 'verification-failed' });
       }
@@ -936,10 +953,11 @@ async function promote(store, repoDir, flags, cfg = {}, stateDir = path.join(rep
   const scan = scanStructuralCleanliness(repoDir, { commitSha: result.advancedTo ?? tip, stateDir });
   Object.assign(result, { testToSrcRatio: scan.testToSrcRatio, totalTestLines: scan.totalTestLines, totalSrcLines: scan.totalSrcLines });
   result.regressedDecisions = (effectiveTipEval?.failedClaimIds ?? []).filter((id) => id.startsWith('decision:')).map((id) => id.slice(9));
+  if (uncheckedDirectives.length) result.uncheckedDirectives = uncheckedDirectives;
   if (uncheckedHardDirectives.length) result.uncheckedHardDirectives = uncheckedHardDirectives;
   result.attention = [
     ...unmet.map((id) => `decision ${id}: its probe is not green on Verified Head and no claim in flight owes it`),
-    ...uncheckedHardDirectives.map((id) => `decision ${id}: UNCHECKED hard directive (0 probes and 0 write fences defend it)`),
+    ...uncheckedDirectives.map((id) => `decision ${id}: UNCHECKED ${uncheckedHardDirectives.includes(id) ? 'hard' : 'owner'} directive (0 probes and 0 write fences defend it)`),
   ];
   if (delta && result.advancedTo !== verifiedHead) {
     const audit = entropyDueFor(store, repoDir, delta.stock.head);
@@ -1881,6 +1899,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       }
       return storeRef.putClaim({ ...claim, goalDecisionIds, requiredProbeIds }, { allowAmend });
     });
+    reapTickets(storeRef, repo, state, { refreshClaimId: c.id });
     return { claim: c, requiredProbeIds };
   }
   try {
@@ -2067,9 +2086,10 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       return 0;
     }
     if (cmd === 'matrix') {
+      const { protectedClaimIds } = reapTickets(store, repoDir, stateDir);
       const baseSha = flags.base ? gitSha(repoDir, flags.base) : (store.getFrontier().candidateHead ?? gitSha(repoDir, 'HEAD'));
       const open = store.listClaims().filter((c) => ['OPEN', 'ARMED'].includes(c.state));
-      const res = await clusterMod.buildFailureMatrix({ store, repoDir, baseSha, claims: open, jobs: flags.jobs, evaluateProbeFn: probeMod.evaluateProbe });
+      const res = await clusterMod.buildFailureMatrix({ store, repoDir, baseSha, claims: open, jobs: flags.jobs, evaluateProbeFn: probeMod.evaluateProbe, protectedClaimIds });
       for (const c of open) if (store.getClaim(c.id)?.state === 'OPEN') store.transitionClaim(c.id, 'ARMED');
       console.log(flags.json ? JSON.stringify(res, null, 2)
         : `Failure Matrix @ ${baseSha.slice(0, 10)}: ${res.alreadySatisfiedClaimIds.length} MOOT (already green), ${res.clusters.length} root-cause cluster(s) from ${open.length} ticket(s)`);

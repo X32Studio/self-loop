@@ -126,7 +126,7 @@ export async function checkClaimSatisfied({ store, repoDir, candidateSha, claim,
   return [...rows.get(claim.id).values()].every(cell => cell.passed);
 }
 
-export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = baseSha, claims, evaluateProbeFn, jobs = 1 }) {
+export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = baseSha, claims, evaluateProbeFn, jobs = 1, protectedClaimIds = null }) {
   const groups = new Map();
   const unknownClaimIds = [];
   const rows = new Map();
@@ -146,7 +146,7 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
     if (!row.size) continue;
     const failures = [...row].filter(([, cell]) => !cell.passed);
     if (!failures.length) {
-      if (!isCleanupClaim(claim)) alreadySatisfiedClaimIds.push(claim.id);
+      if (!isCleanupClaim(claim) && !protectedClaimIds?.has?.(claim.id)) alreadySatisfiedClaimIds.push(claim.id);
       continue;
     }
     if (failures.some(([, cell]) => cell.unknown)) {
@@ -207,10 +207,10 @@ export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = 
  */
 export async function sweepCollateralFixes({
   store, repoDir, candidateSha, primaryClaimId, changeId, evaluateProbeFn, estimatedTokensPerClaim = 15000,
-  jobs = 1, sameClusterOnly = false,
+  jobs = 1, sameClusterOnly = false, protectedClaimIds = null,
 }) {
   const primary = store.getClaim(primaryClaimId);
-  const eligible = claim => claim && !isCleanupClaim(claim) && claim.id !== primaryClaimId && ['OPEN', 'ARMED'].includes(claim.state);
+  const eligible = claim => claim && !isCleanupClaim(claim) && claim.id !== primaryClaimId && !protectedClaimIds?.has?.(claim.id) && ['OPEN', 'ARMED'].includes(claim.state);
   function priority(claim) {
     if (primary?.rootCauseCluster && primary.rootCauseCluster === claim.rootCauseCluster) return 0;
     return scopesIntersect(primary?.scope, claim.scope) ? 1 : 2;

@@ -1212,10 +1212,16 @@ async function observeProbe({
       const before = store.getCachedReceipt(evidenceKey);
       // A failed producer is a build failure. The consumer never ran, so there is no
       // observation of its behavior to compare or quarantine. Non-pure probes (live LLM/service) are stochastic by contract.
+      // Only a flip on the same commit (or an identical full-tree closure) proves non-determinism;
+      // a flip across distinct commits under narrow `reads` indicates an undeclared upstream dependency.
+      const sameTreeOrFullClosure = !before?.commitSha || before.commitSha === commit.sha || !p.reads?.length;
       if (p.pure !== false && !setupFailed && !before?.setupFailed && before?.verdict && before.verdict !== 'UNKNOWN'
-          && verdict !== 'UNKNOWN' && before.passed !== passed) {
+          && verdict !== 'UNKNOWN' && before.passed !== passed && sameTreeOrFullClosure) {
         store.markProbeFlaky(p.id, FLAKY_REASON);
         flakyQuarantined = true;
+      }
+      if (!passed && session?.verifiedEvidence.get(evidenceKey)?.receipt?.commitSha !== commit.sha) {
+        session?.verifiedEvidence.delete(evidenceKey);
       }
       // macOS may resolve /var to /private/var in diagnostics.
       const realRoot = fs.realpathSync(root);

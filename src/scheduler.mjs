@@ -12,7 +12,7 @@ import { createCertificationSession, evaluateProbe, evaluateClaimProbes } from '
 import { charterDigest, detectTrustTier, gatePathY, buildStandingDecisionClaims, checkWriteFences, describeFenceViolation } from './intent.mjs';
 import { scoreRisk } from './risk.mjs';
 import { verifyConsolidationDominance, measureMutationStrength } from './strength.mjs';
-import { admitBatch, checkContractSurfaces, validateCommitShape, admitToCandidateTrain, advanceVerifiedTrain } from './train.mjs';
+import { admitBatch, checkContractSurfaces, partitionContestedChanges, validateCommitShape, admitToCandidateTrain, advanceVerifiedTrain } from './train.mjs';
 import { gitRaw as git, gitSha, updateGitRef, createWorktreePool, inspectCommitDiff, selectWinningCandidate } from './runners.mjs';
 
 const DEFAULT_LEASE_TTL_MS = 45 * 60_000;
@@ -1054,7 +1054,9 @@ export async function runKernelTick({
   const pendingChanges = journaled.length === journal.length && journaled.length > 0 ? journaled : newlyAdmittedChanges;
   if (pendingChanges.length > 0) {
     try {
-      const batchVerifierFn = config.batchVerifierFn ?? standingVerifier(pendingChanges, await heldDecisionClaims());
+      const batchVerifierFn = config.batchVerifierFn ?? standingVerifier(
+        partitionContestedChanges(store, pendingChanges).eligibleChanges, await heldDecisionClaims(),
+      );
       const adv = await advanceVerifiedTrainFn({
         store,
         repoDir,
@@ -1159,24 +1161,44 @@ function isDispatchedWorktreeDirty(wtDir) {
     return git(wtDir, ['status', '--porcelain', '-z']).split('\0').some(row => row && row !== '?? ' + manifestName);
   } catch { return true; }
 }
-export function reapTickets(store, repoDir, stateDir, { forcePrune = false } = {}) {
+export function reapTickets(store, repoDir, stateDir, { forcePrune = false, refreshClaimId = null } = {}) {
   const dir = path.join(stateDir, 'dispatch');
+  if (refreshClaimId) {
+    const t = readTicket(ticketFile(stateDir, refreshClaimId));
+    const cl = store.getClaim(refreshClaimId);
+    if (cl && t?.wtDir && fs.existsSync(t.wtDir) && (t.role ?? 'builder') === 'builder') {
+      const base = t.baseSha ?? resolveHeadSha(repoDir, store);
+      const pack = compileContextPack({ store, repoDir, claim: cl, role: 'builder', baseSha: base, tokenBudget: 3000 });
+      if (t.packFile) fs.writeFileSync(t.packFile, pack.stablePrefix + '\n---\n' + pack.dynamicTask);
+      writeSelfcheckManifest(t.wtDir, { claim: cl, visibleProbes: pack.visibleProbes, stateDir, repoDir });
+    }
+  }
+  const protectedClaimIds = new Set();
+  let unsettledCount = 0;
   for (const name of fs.existsSync(dir) ? fs.readdirSync(dir).filter((n) => n.endsWith('.json')) : []) {
     const ticket = readTicket(path.join(dir, name));
     const ids = ticket?.wave ?? [ticket?.claimId];
     const claims = ids.map((id) => store.getClaim(id)).filter(Boolean);
-    if (claims.some((c) => !SETTLED_CLAIM_STATES.has(c.state))) continue;
-    const allHarvested = claims.length > 0 && claims.every((c) => c.state === 'LANDED' || c.state === 'MOOT');
-    if (ticket?.wtDir && !forcePrune && !allHarvested && fs.existsSync(ticket.wtDir) && (ticket.harvested ? isDispatchedWorktreeDirty(ticket.wtDir) : hasBuilderWork(ticket))) continue;
+    if (claims.some((c) => !SETTLED_CLAIM_STATES.has(c.state))) {
+      unsettledCount++;
+      if ((ticket?.role ?? 'builder') === 'builder' && ticket?.wtDir && fs.existsSync(ticket.wtDir)) {
+        for (const id of ids) if (id) protectedClaimIds.add(id);
+      }
+      continue;
+    }
+    const allLanded = claims.length > 0 && claims.every((c) => c.state === 'LANDED');
+    if (ticket?.wtDir && !forcePrune && !allLanded && fs.existsSync(ticket.wtDir) && (ticket.harvested ? isDispatchedWorktreeDirty(ticket.wtDir) : hasBuilderWork(ticket))) {
+      if ((ticket?.role ?? 'builder') === 'builder') for (const id of ids) if (id) protectedClaimIds.add(id);
+      continue;
+    }
     if (ticket?.wtDir) createWorktreePool(repoDir, managedWorktreesDir(stateDir)).release(ticket);
     if (ticket?.claimId) removeTicketFiles(stateDir, ticket.claimId, ticket);
     fs.rmSync(path.join(dir, name), { force: true });
   }
+  return { protectedClaimIds, unsettledCount };
 }
 function coordinated(store, repoDir, stateDir) {
-  reapTickets(store, repoDir, stateDir);
-  const dir = path.join(stateDir, 'dispatch');
-  return fs.existsSync(dir) && fs.readdirSync(dir).some((name) => name.endsWith('.json'));
+  return reapTickets(store, repoDir, stateDir).unsettledCount > 0;
 }
 export function leadEdits(store, repoDir) {
   if (store.listClaims({ states: UNFINISHED }).length < 2) return [];
@@ -1197,12 +1219,13 @@ export function entropyDueFor(store, repoDir, stock) {
   }
   return evaluateEntropyDue({ store, history, testToSrcRatio: stock?.src ? stock.test / stock.src : 0 });
 }
-function activeBuilders(stateDir) {
+function activeBuilders(stateDir, store = null) {
   const dir = path.join(stateDir, 'dispatch');
   return (fs.existsSync(dir) ? fs.readdirSync(dir).sort() : [])
     .filter(name => name.endsWith('.json') && name !== 'wave.json')
     .map(name => readTicket(path.join(dir, name)))
-    .filter(t => t?.claimId && !t.harvested && (t.role ?? 'builder') === 'builder' && t.wtDir && fs.existsSync(t.wtDir));
+    .filter(t => t?.claimId && !t.harvested && (t.role ?? 'builder') === 'builder'
+      && t.wtDir && fs.existsSync(t.wtDir) && (!store || !SETTLED_CLAIM_STATES.has(store.getClaim(t.claimId)?.state)));
 }
 
 function hasBuilderWork(ticket) {
@@ -1215,7 +1238,7 @@ export function dispatchClaims({ store, repoDir, stateDir, flags, claimIds, batc
   if (!['builder', 'prober'].includes(role)) throw new Error('Invalid --role: ' + role + ' (expected builder or prober)');
   reapTickets(store, repoDir, stateDir);
   const baseSha = resolveHeadSha(repoDir, store);
-  const active = activeBuilders(stateDir);
+  const active = activeBuilders(stateDir, store);
   const selected = new Map(), skipped = [];
   const ids = flags.ready ? store.listClaims({ states: ['OPEN', 'ARMED', 'REPAIR'] }).map(c => c.id) : claimIds;
   let graph, entropyDue;
@@ -1394,6 +1417,7 @@ async function finishAdmission({ store, repoDir, flags, stateDir }, item, workPo
       primaryClaimId: claim.id,
       changeId: change.id,
       evaluateProbeFn: observe,
+      protectedClaimIds: reapTickets(store, repoDir, stateDir).protectedClaimIds,
     });
   const clusterRefuted = sweep.refutedClaimIds ?? [];
   for (const id of clusterRefuted) store.putClaim({ ...store.getClaim(id), rootCauseCluster: null });
@@ -1422,7 +1446,7 @@ async function finishAdmission({ store, repoDir, flags, stateDir }, item, workPo
 // The CLI only chooses a projection. All tickets and explicit commits take the same train.
 export async function admitClaims(request) {
   const { store, repoDir, stateDir, flags, batch } = request;
-  const ids = flags.ready ? activeBuilders(stateDir).filter(hasBuilderWork).map(t => t.claimId) : request.claimIds;
+  const ids = flags.ready ? activeBuilders(stateDir, store).filter(hasBuilderWork).map(t => t.claimId) : request.claimIds;
   const workPool = createWorktreePool(repoDir, managedWorktreesDir(stateDir));
   const session = createCertificationSession(), observations = new Map(), items = new Map();
   const rejected = [], deferredRebaseClaimIds = [], admittedClaimIds = [], changeIds = [], attention = [], collateralSaved = [];
