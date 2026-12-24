@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import * as nodeModule from 'node:module';
 import { execFileSync, spawn } from 'node:child_process';
-import { JS_TS_FILE_RE, cleanGitEnv, inferPackageRoot, isTestFilePath, readBlobs, sha256 } from './schema.mjs';
+import { JS_TS_FILE_RE, cleanGitEnv, inferPackageRoot, isTestFilePath, readBlobs, scopesIntersect, sha256 } from './schema.mjs';
 import { traceImports } from './debt.mjs';
 
 const REGEX_PRECEDING_WORDS = new Set([
@@ -322,6 +322,12 @@ function relativeInside(workDir, file) {
  * With `computeZeroRent` (default) the full probe x mutant matrix is observed; otherwise each
  * mutant stops at its first kill and `zeroRentProbeIds` stays empty.
  */
+async function execProbe(runProbeCmdFn, probe, dir, mutant, timeoutMs) {
+  const cwd = path.join(dir, probe.cwd || '.');
+  if (runProbeCmdFn) return interpretOutcome(await runProbeCmdFn({ probe, cwd, workDir: dir, mutant, timeoutMs }));
+  return interpretOutcome(await runInGroup(probe.command, { cwd, timeoutMs }));
+}
+
 export async function measureMutationStrength({
   workDir,
   targetFiles,
@@ -334,11 +340,7 @@ export async function measureMutationStrength({
 }) {
   const root = path.resolve(workDir);
   const activeProbes = (probes ?? []).filter((p) => p && p.flaky !== true);
-  const runProbe = async (probe, dir, mutant, timeoutMs) => {
-    const cwd = path.join(dir, probe.cwd || '.');
-    if (runProbeCmdFn) return interpretOutcome(await runProbeCmdFn({ probe, cwd, workDir: dir, mutant, timeoutMs }));
-    return interpretOutcome(await runInGroup(probe.command, { cwd, timeoutMs }));
-  };
+  const runProbe = (probe, dir, mutant, timeoutMs) => execProbe(runProbeCmdFn, probe, dir, mutant, timeoutMs);
 
   // Baseline: a probe that is already red on unmutated code would "kill" everything and prove nothing.
   const baselineFailedProbeIds = [];
@@ -503,7 +505,7 @@ function changedFiles(git, from, to) {
 /** Compare kill identities on one immutable product revision, then replay real regressions. */
 export async function verifyConsolidationDominance({
   repoDir, commitSha = 'HEAD', baseSha = null, targetFiles = null, mutate = null, claim = null, beforeProbes = [], afterProbes = [],
-  historicalWitnesses = [], maxMutants = 20, concurrency = 4, allowSourceEdits = false, timeoutMs = 15000,
+  historicalWitnesses = [], maxMutants = 20, concurrency = 4, allowSourceEdits = false, timeoutMs = null, runProbeCmdFn = null,
 }) {
   const git = (args, opts) => execFileSync('git', args, {
     cwd: repoDir, encoding: 'utf8', env: cleanGitEnv(), maxBuffer: 64 * 1024 * 1024, ...opts,
@@ -521,21 +523,26 @@ export async function verifyConsolidationDominance({
 
   const named = [targetFiles, mutate, claim?.mutate].find((files) => Array.isArray(files) && files.length);
   const files = named ?? (targetFiles ? [] : discoverMutationTargets(git, repoDir, base, head));
+  const touchedTests = base ? changedFiles(git, base, head).filter(isProbeFile) : [];
+  const relevantPaths = [...files, ...touchedTests];
+  const inScope = (p) => !relevantPaths.length || !p?.reads?.length || p.readsUnsound || scopesIntersect(p.reads, relevantPaths);
   const timed = probes => probes.map(p => {
     const cwd = path.relative(repoDir, path.resolve(repoDir, p.cwd || '.'));
     if (cwd) relativeInside(repoDir, cwd);
-    return { ...p, cwd, timeoutMs: Math.min(timeoutMs, p.timeoutMs ?? timeoutMs) };
+    const own = Number.isFinite(p.timeoutMs) && p.timeoutMs > 0 ? p.timeoutMs : null;
+    const cap = Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.min(timeoutMs, own ?? timeoutMs) : (own ?? 30_000);
+    return { ...p, cwd, timeoutMs: cap };
   });
-  const after = timed(afterProbes);
+  const afterAll = timed(afterProbes);
   const measure = (probes, tests) => withProbeTree(git, head, tests, workDir => {
     for (const file of files) {
       const target = path.join(workDir, relativeInside(workDir, file));
       if (fs.realpathSync(target) !== target) throw new RangeError(`Cannot mutate a symlink: ${file}`);
     }
-    return measureMutationStrength({ workDir, targetFiles: files, probes, maxMutants, concurrency, computeZeroRent: true });
+    return measureMutationStrength({ workDir, targetFiles: files, probes, runProbeCmdFn, maxMutants, concurrency, computeZeroRent: true });
   });
-  const beforeStrength = await measure(timed(beforeProbes), base);
-  const afterStrength = await measure(after, head);
+  const beforeStrength = await measure(timed(beforeProbes).filter(inScope), base);
+  const afterStrength = await measure(afterAll.filter(inScope), head);
   const kills = strength => [...new Set(Object.values(strength.probeKills).flat())].sort();
   const beforeKills = kills(beforeStrength);
   const afterKills = kills(afterStrength);
@@ -545,11 +552,9 @@ export async function verifyConsolidationDominance({
   const gainedKills = afterKills.filter(id => !beforeSet.has(id));
 
   const replay = ref => withProbeTree(git, resolve(ref), head, async dir => {
-    for (const probe of after) {
+    for (const probe of afterAll) {
       if (probe.flaky) continue;
-      const cwd = path.join(dir, probe.cwd || '.');
-      const result = await runInGroup(probe.command, { cwd, timeoutMs: probe.timeoutMs });
-      if (result.exitCode !== 0) return false;
+      if (await execProbe(runProbeCmdFn, probe, dir, null, probe.timeoutMs) !== 'pass') return false;
     }
     return true;
   });

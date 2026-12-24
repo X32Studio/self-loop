@@ -1386,7 +1386,7 @@ async function harvest({ store, repoDir, stateDir, flags, cfg, requireIntent }, 
     ]);
     const beforeProbes = [...standingIds].map((id) => store.getProbe(id)).filter(live);
     const afterProbes = [...beforeProbes, ...claim.requiredProbeIds.filter((id) => !standingIds.has(id)).map((id) => store.getProbe(id)).filter((probe) => probe && !probe.flaky)];
-    const dom = await verifyConsolidationDominance({ repoDir, baseSha, commitSha: headSha, beforeProbes, afterProbes, targetFiles: claim.mutate?.length ? claim.mutate : null, allowSourceEdits: false });
+    const dom = await verifyConsolidationDominance({ repoDir, baseSha, commitSha: headSha, claim, beforeProbes, afterProbes, targetFiles: claim.mutate?.length ? claim.mutate : null, allowSourceEdits: false });
     if (!dom.ok) return refuseConsolidation(dom);
     consolidation = { dominated: true, totalMutants: dom.totalMutants, beforeKills: dom.beforeKills.length, afterKills: dom.afterKills.length, gainedKills: dom.gainedKills.length, zeroRentProbeIds: dom.zeroRentProbeIds };
   }

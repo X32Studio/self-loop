@@ -1554,3 +1554,113 @@ test('v5.2.2 feedback · Rust raw strings do not leak prose identifiers and cros
   assert.equal(zombieGate.ok, false);
   assert.deepEqual(zombieGate.violations.map((v) => [v.rule, v.symbols]), [['zombie-declaration', ['ORGFLOW_CONTROL_TOKEN']]]);
 });
+
+test('v5.2.3 feedback · verifyConsolidationDominance skips reads-disjoint probes, honors probe timeoutMs without 15s clamp, and keeps readsUnsound probes fail-closed', async (t) => {
+  const { repoDir, commit } = lifecycleFixture(t);
+  const baseSha = commit({ 'src/flags.mjs': good, 'test/a.mjs': mergedTest, 'test/b.mjs': mergedTest });
+  const commitSha = commit({ 'test/a.mjs': null, 'test/b.mjs': null, 'test/merged.mjs': mergedTest });
+  const sideLog = path.join(ROOT, `v523-disjoint-${++serial}.log`);
+  const unsoundLog = path.join(ROOT, `v523-unsound-${serial}.log`);
+  t.after(() => { fs.rmSync(sideLog, { force: true }); fs.rmSync(unsoundLog, { force: true }); });
+
+  const slowInScope = {
+    id: 'p-slow-in-scope',
+    command: `node -e "setTimeout(async()=>{const m=await import('./src/flags.mjs'); if(!m.left||m.right) process.exit(1);}, 180)"`,
+    reads: ['src/flags.mjs'],
+    timeoutMs: 45_000,
+  };
+  const disjointUnrelated = {
+    id: 'p-disjoint-unrelated',
+    command: `${process.execPath} -e 'require("node:fs").appendFileSync(process.argv[1], "ran\\n"); process.exit(1)' ${JSON.stringify(sideLog)}`,
+    reads: ['crates/unrelated/src'],
+    timeoutMs: 60_000,
+  };
+  const unsoundMustRun = {
+    id: 'p-unsound-must-run',
+    command: `${process.execPath} -e 'require("node:fs").appendFileSync(process.argv[1], "ran\\n"); process.exit(0)' ${JSON.stringify(unsoundLog)}`,
+    reads: ['crates/unrelated/src'],
+    readsUnsound: true,
+  };
+
+  // Real shell execution: skips valid reads-disjoint probes and keeps readsUnsound probes fail-closed.
+  const ok = await verifyConsolidationDominance({
+    repoDir, baseSha, commitSha,
+    beforeProbes: [slowInScope, disjointUnrelated, unsoundMustRun],
+    afterProbes: [mergedProbe, disjointUnrelated, unsoundMustRun],
+  });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.beforeKills.length, 2);
+  assert.equal(fs.existsSync(sideLog), false, 'valid reads-disjoint probe must not execute during consolidation dominance');
+  assert.equal(fs.existsSync(unsoundLog), true, 'readsUnsound probe must remain fail-closed and execute');
+
+  // Verify default timeoutMs=null preserves probe timeoutMs > 15s (and 30s fallback) without 15s clamp.
+  const seenBaselineTimeouts = new Map();
+  await verifyConsolidationDominance({
+    repoDir, baseSha, commitSha, maxMutants: 0,
+    beforeProbes: [slowInScope, { id: 'p-default-timeout', command: 'true', reads: ['src/flags.mjs'] }],
+    afterProbes: [mergedProbe],
+    runProbeCmdFn: async ({ probe, mutant, timeoutMs }) => {
+      if (!mutant) seenBaselineTimeouts.set(probe.id, timeoutMs);
+      return { exitCode: 0 };
+    },
+  });
+  assert.equal(seenBaselineTimeouts.get('p-slow-in-scope'), 45_000, 'probe timeoutMs > 15s must not be clamped to 15s');
+  assert.equal(seenBaselineTimeouts.get('p-default-timeout'), 30_000, 'omitted probe timeoutMs defaults to 30s');
+
+  // Own probe timeoutMs and explicit caller timeoutMs cap are both enforced in real execution.
+  const ownCap = await verifyConsolidationDominance({
+    repoDir, baseSha, commitSha,
+    beforeProbes: [{ ...slowInScope, timeoutMs: 50 }],
+    afterProbes: [mergedProbe],
+  });
+  assert.deepEqual(ownCap.beforeKills, [], 'probe own timeoutMs is enforced when caller omits timeoutMs');
+
+  const capped = await verifyConsolidationDominance({
+    repoDir, baseSha, commitSha,
+    beforeProbes: [slowInScope],
+    afterProbes: [mergedProbe],
+    timeoutMs: 50,
+  });
+  assert.deepEqual(capped.beforeKills, [], 'explicit timeoutMs cap still clamps slow baseline probe');
+});
+
+test('v5.2.3 feedback · verifyCuts prices test-only --subtract claims by net test tokens when a later commit edits the same test file', async (t) => {
+  const { repoDir, store, admit, change } = auditFixture(t, {
+    'test/extra.test.mjs': 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\nexport const e = 5;\n',
+  });
+  store.putClaim({ id: 'test-cut', subtract: true, scope: ['test/extra.test.mjs'], requiredProbeIds: ['behavior'] });
+  const c1 = change('test-cut', { 'test/extra.test.mjs': 'export const a = 1;\n' });
+  const adm1 = await admit(c1);
+  assert.equal(adm1.admitted, true);
+
+  // Sibling touches the same test file with a small addition while net test tokens stay strongly negative -> MUST promote cleanly.
+  store.putClaim({ id: 'test-sib', scope: ['test/extra.test.mjs'], requiredProbeIds: ['behavior'] });
+  const c2 = change('test-sib', { 'test/extra.test.mjs': 'export const a = 1;\nexport const keep = 2;\n' }, adm1.newCandidateHead);
+  const adm2 = await admit(c2);
+  assert.equal(adm2.admitted, true);
+  const promoted = await advanceVerifiedTrain({
+    store, repoDir, pendingChanges: [c1, c2], isolationMode: 'bisect', syncCandidate: true, batchVerifierFn: async () => true,
+  });
+  assert.equal(promoted.advancedTo, adm2.newCandidateHead);
+  assert.deepEqual(promoted.promotedIds, [c1.id, c2.id]);
+
+  // Negative control ("able to fail"): if a later sibling re-bloats the test file past net >= 0, subtraction-violated MUST fire.
+  const { repoDir: repo2, store: store2, admit: admit2, change: change2 } = auditFixture(t, {
+    'test/extra.test.mjs': 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\n',
+  });
+  store2.putClaim({ id: 'test-cut-2', subtract: true, scope: ['test/extra.test.mjs'], requiredProbeIds: ['behavior'] });
+  const d1 = change2('test-cut-2', { 'test/extra.test.mjs': 'export const a = 1;\n' });
+  const a1 = await admit2(d1);
+  assert.equal(a1.admitted, true);
+  store2.putClaim({ id: 'test-bloat', scope: ['test/extra.test.mjs'], requiredProbeIds: ['behavior'] });
+  const d2 = change2('test-bloat', {
+    'test/extra.test.mjs': 'export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\n',
+  }, a1.newCandidateHead);
+  const a2 = await admit2(d2);
+  assert.equal(a2.admitted, true);
+  const blocked = await advanceVerifiedTrain({
+    store: store2, repoDir: repo2, pendingChanges: [d1, d2], isolationMode: 'bisect', syncCandidate: true, batchVerifierFn: async () => true,
+  });
+  assert.equal(blocked.advancedTo, null);
+  assert.equal(blocked.conflicts[0].reason, 'subtraction-violated');
+});

@@ -536,8 +536,9 @@ async function verifyCuts(store, repoDir, chain, advancedTo, journal) {
       const writes = new Set(own.flatMap((e) => collectCommitChangedPaths(repoDir, e.parentSha, e.sha)));
       if (claim.subtract && later.some(row => writes.has(row.file))) {
         // Do not let a subsequent edit silently undo a cut with no named retirement.
-        const final = changedBlobs(repoDir, own[0].parentSha, advancedTo).filter(row => writes.has(row.file));
-        if (lexicalDelta(final).netSrcTokens >= 0) throw new CleanupRefusal(change, 'subtraction-violated');
+        const finalDelta = lexicalDelta(changedBlobs(repoDir, own[0].parentSha, advancedTo).filter(row => writes.has(row.file)));
+        const net = [...writes].some(f => !isTest(f)) ? finalDelta.netSrcTokens : finalDelta.netTestTokens;
+        if (net >= 0) throw new CleanupRefusal(change, 'subtraction-violated');
       }
     }
     for (const probe of probesFor(store, claim)) {
