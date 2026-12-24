@@ -1086,27 +1086,33 @@ async function observeProbe({
   const ensureCheckout = async () => (checkout ??= await materializeCommit(repo, commit.sha, deps, restore ? oracle : null, refs, null, batch));
 
   try {
-    let inputClosureHash;
-    if (p.reads.length === 0 || leak) {
-      inputClosureHash = commit.tree;
+    const storedProbe = store.getProbe(p.id);
+    const readsUnsound = Boolean(storedProbe?.readsUnsound);
+    let rawClosure;
+    if (p.reads.length === 0 || readsUnsound || leak) {
+      rawClosure = commit.tree;
     } else {
       const memoKey = [repo, commit.sha, closureFnId(computeClosureHashFn), JSON.stringify([p.reads, oracle])].join('\0');
-      inputClosureHash = closureMemo.get(memoKey);
-      if (!inputClosureHash) {
+      rawClosure = closureMemo.get(memoKey);
+      if (!rawClosure) {
         const computed = computeClosureHashFn
           ? await computeClosureHashFn((await ensureCheckout()).treeDir, p.reads)
           : await gitClosureHash(repo, commit, [...new Set(p.reads.map(normalizeRead))].sort());
         if (typeof computed !== 'string' || !computed) throw new TypeError('computeClosureHashFn must return a non-empty string');
-        inputClosureHash = memoSet(closureMemo, memoKey, computed);
+        rawClosure = memoSet(closureMemo, memoKey, computed);
       }
     }
 
-    if (oracle) inputClosureHash = sha256({ inputClosureHash, oracle });
-    // Whatever else the probe can observe is part of its identity: the setup outputs restored into
-    // its checkout and the refs it may read. A probe that uses neither keeps its v3.2 evidence key.
-    if (plan.length || refs.packed || refs.shallow !== null) {
-      inputClosureHash = sha256({ inputClosureHash, setups: plan.map(s => s.key), refs: { ...refs, shallow: refs.shallow ?? 'unshallow' } });
-    }
+    const finalizeClosure = (raw) => {
+      let h = oracle ? sha256({ inputClosureHash: raw, oracle }) : raw;
+      // Whatever else the probe can observe is part of its identity: the setup outputs restored into
+      // its checkout and the refs it may read. A probe that uses neither keeps its v3.2 evidence key.
+      if (plan.length || refs.packed || refs.shallow !== null) {
+        h = sha256({ inputClosureHash: h, setups: plan.map(s => s.key), refs: { ...refs, shallow: refs.shallow ?? 'unshallow' } });
+      }
+      return h;
+    };
+    const inputClosureHash = finalizeClosure(rawClosure);
 
     let envHash = Object.keys(env).length > 0 ? sha256(env) : 'default';
     if (p.twinCassette) {
@@ -1117,14 +1123,15 @@ async function observeProbe({
     // A ratchet verdict depends on the bound it was held to, so the bound is part of the evidence.
     const bound = !p.ratchet ? null : ratchetBound !== undefined ? ratchetBound
       : (typeof store.getProbeWatermark === 'function' ? store.getProbeWatermark(p.id) : null);
-    const evidenceKey = computeEvidenceKey({
-      probeId: p.id, command: p.command, inputClosureHash, envHash,
+    const keyForClosure = (closure) => computeEvidenceKey({
+      probeId: p.id, command: p.command, inputClosureHash: closure, envHash,
       cwd: p.cwd, timeoutMs: p.timeoutMs, dependencyDigest: deps.digest,
       ratchet: p.ratchet && { ...p.ratchet, bound: Number.isFinite(bound) ? bound : null },
     });
+    const evidenceKey = keyForClosure(inputClosureHash);
     if (evidenceOnly) return evidenceKey;
     // The store is the authority on quarantine: a stale probe object must not revive a flaky cache.
-    const knownFlaky = p.flaky || store.getProbe(p.id)?.flaky === true;
+    const knownFlaky = p.flaky || storedProbe?.flaky === true;
     const cacheable = p.pure !== false && !knownFlaky;
     // Only evidence observed in this session (or imported PASS when !forceRun) can satisfy another prefix.
     // Do this after computing all inputs, including setup keys, refs and the oracle pin.
@@ -1209,19 +1216,27 @@ async function observeProbe({
       }
       const passed = verdict === 'PASS';
       let flakyQuarantined = false;
+      let readsWidened = false;
+      let receiptClosure = inputClosureHash;
+      let receiptKey = evidenceKey;
       const before = store.getCachedReceipt(evidenceKey);
       // A failed producer is a build failure. The consumer never ran, so there is no
       // observation of its behavior to compare or quarantine. Non-pure probes (live LLM/service) are stochastic by contract.
-      // Only a flip on the same commit (or an identical full-tree closure) proves non-determinism;
-      // a flip across distinct commits under narrow `reads` indicates an undeclared upstream dependency.
-      const sameTreeOrFullClosure = !before?.commitSha || before.commitSha === commit.sha || !p.reads?.length;
+      // Only a flip on the same commit (or full-tree closure) proves non-determinism; a cross-commit flip under narrow
+      // `reads` falsifies that read set, so we permanently widen future evidence keys to the full tree (fail-closed)
+      // without falsely quarantining the probe as flaky.
+      const sameTreeOrFullClosure = !before?.commitSha || before.commitSha === commit.sha || !p.reads?.length || readsUnsound;
       if (p.pure !== false && !setupFailed && !before?.setupFailed && before?.verdict && before.verdict !== 'UNKNOWN'
-          && verdict !== 'UNKNOWN' && before.passed !== passed && sameTreeOrFullClosure) {
-        store.markProbeFlaky(p.id, FLAKY_REASON);
-        flakyQuarantined = true;
-      }
-      if (!passed && session?.verifiedEvidence.get(evidenceKey)?.receipt?.commitSha !== commit.sha) {
-        session?.verifiedEvidence.delete(evidenceKey);
+          && verdict !== 'UNKNOWN' && before.passed !== passed) {
+        if (sameTreeOrFullClosure) {
+          store.markProbeFlaky(p.id, FLAKY_REASON);
+          flakyQuarantined = true;
+        } else {
+          readsWidened = true;
+          store.markProbeReadsUnsound?.(p.id, { commitA: before.commitSha, commitB: commit.sha, reads: p.reads });
+          receiptClosure = finalizeClosure(commit.tree);
+          receiptKey = keyForClosure(receiptClosure);
+        }
       }
       // macOS may resolve /var to /private/var in diagnostics.
       const realRoot = fs.realpathSync(root);
@@ -1240,7 +1255,7 @@ async function observeProbe({
         id,
         witnessPath,
         dependencyDigest: deps.digest,
-        evidenceKey,
+        evidenceKey: receiptKey,
         commitSha: commit.sha,
         probeId: p.id,
         exitCode: run.exitCode,
@@ -1254,18 +1269,23 @@ async function observeProbe({
         ratchetValue,
         setupFailed: Boolean(setupFailed),
         verdict,
-        inputClosureHash,
+        inputClosureHash: receiptClosure,
         envHash,
       });
       const consumerExecuted = !drifted && !setupFailed;
-      return { receipt, cacheHit: false, flakyQuarantined, setupsBuilt: built, consumerExecuted };
+      return { receipt, cacheHit: false, flakyQuarantined, setupsBuilt: built, consumerExecuted, readsWidened };
     })();
 
     if (cacheable && !forceRun) inflight.set(flightKey, execution);
     if (reuse && p.shareable) session.inflightEvidence.set(evidenceKey, execution);
     try {
-      const result = await execution;
-      if (reuse && !result.flakyQuarantined && result.receipt.verdict !== 'UNKNOWN') {
+      const { readsWidened, ...result } = await execution;
+      if (readsWidened && session) {
+        session.verifiedEvidence.delete(evidenceKey);
+        if (reuse && result.receipt.verdict !== 'UNKNOWN') {
+          session.verifiedEvidence.set(result.receipt.evidenceKey, { receipt: result.receipt, imported: false });
+        }
+      } else if (reuse && !result.flakyQuarantined && result.receipt.verdict !== 'UNKNOWN') {
         session.verifiedEvidence.set(evidenceKey, { receipt: result.receipt, imported: false });
       }
       return result;

@@ -891,40 +891,68 @@ test('an enforced trust root records an owner directive only when its word is MA
   assert.equal(ingestOwnerDirective(store, { id: 'D-default', wordId: 'W-y', rawText: 'No trust given' }).tier, 'owner_directive');
 });
 
-test('v5.2.2 feedback · cross-commit flip under narrow --reads does not falsely quarantine probe as flaky, while same-commit flip still quarantines', async (t) => {
+test('v5.2.2 feedback · cross-commit flip under narrow --reads widens to full-tree closure (never fail-open cache hit or false flaky), while same-commit flip still quarantines', async (t) => {
   const store = makeStore(t);
-  // Commit B (missing upstream export) vs Commit A (with upstream export), while narrow `reads` covers only consumer.mjs.
+  // Commit B (missing upstream export -> FAIL) vs Commit A (with upstream export -> PASS), while narrow `reads` covers only consumer.mjs.
   const repo = makeRepo({
     'spi/lib.mjs': 'export const missing = 1;\n',
     'edge/consumer.mjs': 'import { ready } from "../spi/lib.mjs";\nif (!ready) process.exit(1);\n',
   });
-  const commitWithoutUpstream = repo.head;
+  const commitB = repo.head;
   writeFiles(repo.dir, { 'spi/lib.mjs': 'export const ready = true;\n' });
-  const commitWithUpstream = commitAll(repo.dir, 'add upstream export');
+  const commitA = commitAll(repo.dir, 'add upstream export');
   const narrowProbe = store.putProbe({
     id: 'p-narrow-reads',
     command: 'node edge/consumer.mjs',
     reads: ['edge/consumer.mjs'],
   });
 
-  const onTip = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithUpstream, probe: narrowProbe });
-  assert.deepEqual([onTip.receipt.passed, onTip.flakyQuarantined], [true, false]);
+  // Order 1 (fail-open repro without session): B fails -> A passes -> B must NOT hit A's PASS cache!
+  const b1 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitB, probe: narrowProbe });
+  assert.deepEqual([b1.receipt.passed, b1.flakyQuarantined], [false, false]);
+  const a1 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitA, probe: narrowProbe, forceRun: true });
+  assert.deepEqual([a1.receipt.passed, a1.flakyQuarantined], [true, false]);
+  assert.equal(Boolean(store.getProbe('p-narrow-reads').flaky), false, 'cross-commit flip is under-declared reads, not flakiness');
+  assert.equal(store.getProbe('p-narrow-reads').readsUnsound, true, 'under-declared narrow reads are marked unsound and widened to full tree');
+  assert.notEqual(a1.receipt.evidenceKey, b1.receipt.evidenceKey, 'widened receipt is stored under full-tree evidence key');
 
-  const onBisectPrefix = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithoutUpstream, probe: narrowProbe, forceRun: true });
-  assert.equal(onBisectPrefix.receipt.evidenceKey, onTip.receipt.evidenceKey, 'narrow reads share evidenceKey across commits');
-  assert.equal(onBisectPrefix.receipt.passed, false);
-  assert.equal(onBisectPrefix.flakyQuarantined, false, 'cross-commit flip under narrow reads is an undeclared upstream dependency, not flakiness');
-  assert.equal(Boolean(store.getProbe('p-narrow-reads').flaky), false);
+  const b2 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitB, probe: narrowProbe });
+  assert.deepEqual([b2.receipt.passed, b2.cacheHit, b2.receipt.commitSha, b2.flakyQuarantined], [false, false, commitB, false]);
+  const a2 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitA, probe: narrowProbe });
+  assert.deepEqual([a2.receipt.passed, a2.cacheHit, a2.receipt.commitSha], [true, true, commitA]);
+  const b3 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitB, probe: narrowProbe });
+  assert.deepEqual([b3.receipt.passed, b3.cacheHit, b3.receipt.commitSha], [false, true, commitB]);
 
-  // Same-commit non-deterministic flip with narrow reads MUST still quarantine as flaky.
+  // Fixing reads via putProbe clears readsUnsound; keeping identical reads preserves readsUnsound.
+  store.putProbe({ id: 'p-narrow-reads', command: 'node edge/consumer.mjs', reads: ['edge/consumer.mjs'] });
+  assert.equal(store.getProbe('p-narrow-reads').readsUnsound, true);
+  store.putProbe({ id: 'p-narrow-reads', command: 'node edge/consumer.mjs', reads: ['edge/consumer.mjs', 'spi/lib.mjs'] });
+  assert.equal(Boolean(store.getProbe('p-narrow-reads').readsUnsound), false);
+
+  // Order 2 (real admit -> promote certification session): A passes into store, promote session imports A,
+  // then cold forceRun on B flips -> session must evict narrow key and never serve A's PASS for B!
+  const { createCertificationSession } = await import('../src/probe.mjs');
+  const session = createCertificationSession();
+  const sesProbe = store.putProbe({ id: 'p-narrow-session', command: 'node edge/consumer.mjs', reads: ['edge/consumer.mjs'] });
+  assert.equal((await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitA, probe: sesProbe })).receipt.passed, true);
+  const sA1 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitA, probe: sesProbe, session });
+  assert.deepEqual([sA1.receipt.passed, sA1.cacheHit], [true, true]);
+  const sB1 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitB, probe: sesProbe, session, forceRun: true });
+  assert.deepEqual([sB1.receipt.passed, sB1.flakyQuarantined], [false, false]);
+  const sB2 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitB, probe: sesProbe, session });
+  assert.deepEqual([sB2.receipt.passed, sB2.receipt.commitSha], [false, commitB]);
+  const sA2 = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitA, probe: sesProbe, session });
+  assert.deepEqual([sA2.receipt.passed, sA2.receipt.commitSha], [true, commitA]);
+
+  // Same-commit non-deterministic flip (both before and after widening) MUST still quarantine as flaky.
   const flipState = path.join(SANDBOX, 'narrow-same-commit-flip');
   const sameCommitFlaky = store.putProbe({
     id: 'p-narrow-flaky',
     command: `node -e "const fs=require('node:fs'); if(fs.existsSync('${flipState}')){process.exit(1)} fs.writeFileSync('${flipState}','1')"`,
     reads: ['edge/consumer.mjs'],
   });
-  const first = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithUpstream, probe: sameCommitFlaky });
-  const second = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitWithUpstream, probe: sameCommitFlaky, forceRun: true });
+  const first = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitA, probe: sameCommitFlaky });
+  const second = await evaluateProbe({ store, repoDir: repo.dir, commitSha: commitA, probe: sameCommitFlaky, forceRun: true });
   assert.deepEqual([first.receipt.passed, second.receipt.passed, second.flakyQuarantined], [true, false, true]);
   assert.equal(store.getProbe('p-narrow-flaky').flaky, true);
 });

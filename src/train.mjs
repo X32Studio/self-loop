@@ -376,10 +376,7 @@ async function prepareAdmission({
   for (const [claimId, row] of activeSealedRows(store)) {
     if (claimId === change.claimId) continue;
     const prior = store.getClaim(claimId);
-    if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, prior)) {
-      if (prior.state === 'PROVEN') return reject('witness-drift');
-      continue;
-    }
+    if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, prior)) return reject('witness-drift');
     retired.push(...targets(prior));
   }
   if (retired.length) {

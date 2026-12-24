@@ -722,6 +722,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       if (existing && !allowSupersede && oracleOf(existing) !== oracleOf(p) && isProbeBound(p.id).bound) {
         throw new Error('probe-immutable: probe ' + p.id + ' is bound and cannot be rewritten in place; use --supersedes');
       }
+      if (existing?.readsUnsound && canonicalJson(existing.reads) === canonicalJson(p.reads)) p.readsUnsound = true;
       // Registration without an explicit tier must not undo a concurrent demotion or late red,
       // and re-registering a superseded probe must never clear supersededBy or reactivate it.
       const row = db.prepare(`
@@ -887,6 +888,17 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
       const updated = { ...p, flaky: true, flakyReason: reason };
       db.prepare('UPDATE probes SET flaky = 1, json = ? WHERE id = ?').run(JSON.stringify(updated), probeId);
       appendEvent('probe.flaky_quarantined', { probeId, reason });
+      return updated;
+    });
+  }
+
+  function markProbeReadsUnsound(probeId, detail = {}) {
+    return tx(() => {
+      const p = getProbe(probeId);
+      if (!p) return null;
+      const updated = { ...p, readsUnsound: true };
+      db.prepare('UPDATE probes SET json = ? WHERE id = ?').run(JSON.stringify(updated), probeId);
+      appendEvent('probe.reads_underdeclared', { probeId, ...detail });
       return updated;
     });
   }
@@ -1645,6 +1657,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
     listProbeRents,
     demoteZeroRentProbes,
     markProbeFlaky,
+    markProbeReadsUnsound,
     putClaim,
     getClaim,
     listClaims,
