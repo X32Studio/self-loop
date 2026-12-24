@@ -11,7 +11,7 @@ Single governing meta-document. A claim binds one observable outcome to its owne
 
 - **Four Pillars** — First Principles · Modularity · Single Source of Truth · Single Control Plane. Start from the behavior, assign one owner per surface and run every transition through the kernel.
 - **Occam's Razor** — Do not multiply entities, flags, wrappers or branches beyond necessity. Prefer subtraction and unification (`k=1` is a batch of 1). No <500L file-size gates.
-- **4Q** — Verification Throughput · Intent Bitrate · Contract Graph Width · Cleanliness (`self-loop metrics`). Reuse receipts on identical inputs, ask only outcome-changing questions, parallelize disjoint scopes and delete dead code.
+- **4Q** — Verification Throughput · Intent Bitrate · Contract Graph Width · Cleanliness (`self-loop status`). Reuse receipts on identical inputs, ask only outcome-changing questions, parallelize disjoint scopes and delete dead code.
 - **Anti-Sham Deterrence** — Impartial cross-vendor audit (`self-loop pack --role reviewer` + `self-loop challenge --pillar sham-verification`) checks `NORTH_STAR` directives, probe commands, receipts and diff. Faking green with mocks/stubs, canned passphrases, vacuous probes, rigid shortcuts or unchecked directives preserves the worktree and issues up to **2 severe reprimands & in-place rectifications**; failing twice escalates the worktree + dossier to the Host Agent. Use `self-loop contest` (0 penalty) when live verification or a stale probe blocks you.
 - Fail closed on missing or invalid evidence while preserving raw data, owner words and worktrees. Encode recurring lessons as probes or checks and delete the prose. Only the host records owner replies.
 
@@ -19,7 +19,7 @@ Single governing meta-document. A claim binds one observable outcome to its owne
 
 Keep the coordinator checkout clear of product edits during parallel work.
 
-1. **Intent.** Run `self-loop intent sense` (use `intent-negotiator` for ambiguity or high impact), bind decisions to probes or write fences and audit gaps with `self-loop intent audit`. If live E2E checks lack an isolated driver, land a Wave-0 harness under `test/harness/` first so `@FIXTURES` makes real-surface checks cheaper than mocks.
+1. **Intent.** Record owner directives with `self-loop intent add`, inspect `.warp/NORTH_STAR.md` via `self-loop intent show`, and audit decision witnesses and integrity with `self-loop intent audit`. If live E2E checks lack an isolated driver, land a Wave-0 harness under `test/harness/` first so `@FIXTURES` makes real-surface checks cheaper than mocks.
 2. **Ownership.** Freeze shared surfaces (`self-loop contract freeze`) and register work via `self-loop wave` or `self-loop fix` (`--after`, `--write-scope`). Split by domain or package (`--allow-cross-domain` only for intentional exceptions).
 3. **Triage.** Run `self-loop matrix`; skip MOOT claims, pick one representative per shared failure and resolve `UNKNOWN` infra before blaming a builder.
 4. **Dispatch.** Run `self-loop dispatch --ready --json` (`--claims A,B` for an explicit set). Each worker gets an isolated worktree and cached-hint pack with zero probe execution.

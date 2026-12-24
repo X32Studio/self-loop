@@ -120,12 +120,6 @@ export function isCleanupClaim(claim) {
   return Boolean(claim && (claim.subtract || claim.consolidate || (claim.retire ?? claim.retires ?? claim.retireTargets)?.length > 0));
 }
 
-export async function checkClaimSatisfied({ store, repoDir, candidateSha, claim, evaluateProbeFn, jobs = 1 }) {
-  if (isCleanupClaim(claim) || !claim.requiredProbeIds?.length || claim.requiredProbeIds.some(id => !store.getProbe(id))) return false;
-  const rows = await evaluateRows({ store, repoDir, commitSha: candidateSha, claims: [claim], evaluateProbeFn, jobs });
-  return [...rows.get(claim.id).values()].every(cell => cell.passed);
-}
-
 export async function buildFailureMatrix({ store, repoDir, baseSha, commitSha = baseSha, claims, evaluateProbeFn, jobs = 1, protectedClaimIds = null }) {
   const groups = new Map();
   const unknownClaimIds = [];

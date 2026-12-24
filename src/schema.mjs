@@ -16,27 +16,19 @@ export const ISOLATED_CLAIM_STATES = new Set(['QUARANTINE', 'RETIRED']);
 export const SETTLED_CLAIM_STATES = new Set(['LANDED', 'MOOT', 'QUARANTINE', 'RETIRED']);
 export const TERMINAL_OR_ISOLATED_STATES = new Set(['LANDED', 'MOOT', 'QUARANTINE', 'RETIRED', 'CONTESTED']);
 // Fail-closed: holdout probes are disclosed only to roles that never write the implementation.
-export const HOLDOUT_CLEARED_ROLES = new Set(['prober', 'blind-prober', 'blind_prober', 'kernel', 'verifier', 'judge']);
+const HOLDOUT_CLEARED_ROLES = new Set(['prober', 'blind-prober', 'blind_prober', 'kernel', 'verifier', 'judge']);
 
 /** True iff `role` may view holdout probes. Fail-closed; `allowLead` opts in `lead` (e.g. `where`). */
 export function isHoldoutClearedRole(role, { allowLead = false } = {}) {
   const name = String(role ?? '').trim().toLowerCase();
   return HOLDOUT_CLEARED_ROLES.has(name) || (allowLead && name === 'lead');
 }
-const CHANGE_STRATEGIES = new Set(['direct', 'arena_primary', 'arena_lubricate', 'repair']);
+const CHANGE_STRATEGIES = new Set(['direct', 'repair']);
 export const KERNEL_MINT = Symbol.for('self-loop-v3.kernel-mint');
 
 const SCRUBBED_GIT_ENV_KEYS = [
-  'GIT_DIR',
-  'GIT_WORK_TREE',
-  'GIT_INDEX_FILE',
-  'GIT_SHALLOW_FILE',
-  'GIT_OBJECT_DIRECTORY',
-  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
-  'GIT_COMMON_DIR',
-  'GIT_NAMESPACE',
-  'GIT_PREFIX',
-  'GIT_SUPER_PREFIX',
+  'GIT_DIR', 'GIT_WORK_TREE', 'GIT_INDEX_FILE', 'GIT_SHALLOW_FILE', 'GIT_OBJECT_DIRECTORY',
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES', 'GIT_COMMON_DIR', 'GIT_NAMESPACE', 'GIT_PREFIX', 'GIT_SUPER_PREFIX',
 ];
 
 export function cleanGitEnv(extraEnv = {}) {
@@ -62,13 +54,8 @@ const NOT_A_PACKAGE = new Set(['src', 'test', 'tests', 'acceptance', 'spec']);
 
 const slashed = (file) => String(file ?? '').replaceAll('\\', '/').replace(/^\.\//, '');
 
-export function isCodeFilePath(file) {
-  return CODE_FILE_RE.test(slashed(file));
-}
-
-export function isTestFilePath(file) {
-  return TEST_FILE_RE.test(slashed(file));
-}
+export const isCodeFilePath = (file) => CODE_FILE_RE.test(slashed(file));
+export const isTestFilePath = (file) => TEST_FILE_RE.test(slashed(file));
 
 /** `packages/<pkg>` (also apps, crates, services), `<pkg>` for `<pkg>/(src|test|tests)/...`, else `.`. */
 export function inferPackageRoot(file) {
@@ -78,10 +65,7 @@ export function inferPackageRoot(file) {
   return '.';
 }
 
-/**
- * The class a path is measured in. Generated output is a class of its own, never invisible: code moved
- * into `dist/` still weighs. Frozen snapshots and style sheets are classes too, so a copy there is said, not refused.
- */
+/** Path classification used by entropy, cleanliness and train gates. */
 export function classifyPath(file) {
   const f = slashed(file);
   if (GENERATED_RE.test(f)) return 'generated';
@@ -94,10 +78,10 @@ export function classifyPath(file) {
   return 'other';
 }
 
-/**
- * Many blobs through one `git cat-file --batch`. `specs` (any iterable) are `<rev>:<path>` or object names;
- * the map is keyed by spec. A missing object, a non-blob or binary content (a NUL byte) is left out.
- */
+const gitExec = (repoDir, args, { env, stderr = 'ignore', maxBuffer = 64 * 1024 * 1024 } = {}) =>
+  execFileSync('git', args, { cwd: repoDir, env: cleanGitEnv(env), encoding: 'utf8', stdio: ['ignore', 'pipe', stderr], maxBuffer });
+
+/** Read multiple blobs via one `git cat-file --batch`, omitting missing, non-blob, or binary entries. */
 export function readBlobs(repoDir, specs) {
   const list = [...new Set([...(specs ?? [])].map(String).filter((s) => s && !/[\n\r]/.test(s)))];
   const out = new Map();
@@ -107,63 +91,53 @@ export function readBlobs(repoDir, specs) {
     buf = execFileSync('git', ['cat-file', '--batch'], {
       cwd: repoDir, env: cleanGitEnv({ GIT_OPTIONAL_LOCKS: '0' }), input: list.join('\n') + '\n', maxBuffer: 2 ** 31 - 1, stdio: ['pipe', 'pipe', 'ignore'],
     });
-  } catch {
-    return out;
-  }
-  let at = 0;
-  for (const spec of list) {
+  } catch { return out; }
+  for (let at = 0, i = 0; i < list.length; i++) {
     const nl = buf.indexOf(10, at);
     if (nl < 0) break;
     const header = buf.toString('latin1', at, nl).split(' ');
     at = nl + 1;
     const size = Number(header[2]);
-    if (header.length !== 3 || !Number.isInteger(size)) continue; // `<spec> missing` / `ambiguous`: no body follows
+    if (header.length !== 3 || !Number.isInteger(size)) continue;
     const body = buf.subarray(at, at + size);
     at += size + 1;
-    if (header[1] === 'blob' && !body.includes(0)) out.set(spec, body.toString('utf8'));
+    if (header[1] === 'blob' && !body.includes(0)) out.set(list[i], body.toString('utf8'));
   }
   return out;
 }
 
-/**
- * Every path whose content, mode or type differs between two commits: what a write fence, a contract
- * surface and a bisection suspect are judged on. The trees are compared by plumbing, so nothing a
- * builder can configure hides a path: `-z` keeps it byte-exact (spaces, tabs, quotes, newlines,
- * non-ASCII names), `--no-renames` lists a move on both sides (the path it left is written too), a
- * mode-only or type change is a change, and `--ignore-submodules=none` overrides an in-tree
- * `.gitmodules` that says `ignore = all`, which would otherwise drop a moved submodule pointer.
- * Without `fromSha` the commit is compared with its first parent, and a root commit with nothing.
- */
+/** Regular/symlink entries of a commit tree via one `git ls-tree -r -z --full-tree`. */
+export function listCommitTree(repoDir, commitSha) {
+  const raw = gitExec(repoDir, ['ls-tree', '-r', '-z', '--full-tree', commitSha], { env: { GIT_OPTIONAL_LOCKS: '0' } });
+  const out = [];
+  for (const entry of raw.split('\0')) {
+    const tab = entry.indexOf('\t');
+    if (tab < 0) continue;
+    const [mode, type, sha] = entry.slice(0, tab).trim().split(/\s+/);
+    out.push({ mode, type, sha, file: entry.slice(tab + 1) });
+  }
+  return out;
+}
+
+/** Plumbing diff of every path whose content, mode or type changed between two commits (`--no-renames`, `-z`). */
 export function collectCommitChangedPaths(repoDir, fromSha, toSha) {
   const from = fromSha ? String(fromSha) : null;
   const to = toSha ? String(toSha) : '';
   if (!to || to.startsWith('-') || from?.startsWith('-')) throw new RangeError('collectCommitChangedPaths requires a commit to compare');
   if (from === to) return [];
-  const git = (args, stdio = 'pipe') => execFileSync('git', args, {
-    cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', stdio], maxBuffer: 64 * 1024 * 1024,
-  });
   let parent = from;
   if (!parent) {
-    try { parent = git(['rev-parse', '--verify', '--quiet', `${to}^1^{commit}`], 'ignore').trim(); } catch { parent = null; }
+    try { parent = gitExec(repoDir, ['rev-parse', '--verify', '--quiet', `${to}^1^{commit}`]).trim(); } catch { parent = null; }
   }
   const trees = parent ? [`${parent}^{commit}`, `${to}^{commit}`] : ['--root', `${to}^{commit}`];
-  const out = git(['diff-tree', '-r', '--no-commit-id', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', ...trees]);
+  const out = gitExec(repoDir, ['diff-tree', '-r', '--no-commit-id', '--name-only', '-z', '--no-renames', '--ignore-submodules=none', ...trees], { stderr: 'pipe' });
   return [...new Set(out.split('\0').filter(Boolean))].sort();
 }
 
-/**
- * 1-indexed line numbers added or modified in `file` between `baseSha` and `headSha`
- * (`git diff -U0 --no-renames`). Returns `[]` when the diff cannot be computed.
- */
+/** 1-indexed line numbers added or modified in `file` between `baseSha` and `headSha`. */
 export function collectCommitChangedLines(repoDir, baseSha, headSha, file) {
   let diff;
-  try {
-    diff = execFileSync('git', ['diff', '-U0', '--no-renames', baseSha, headSha, '--', file], {
-      cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    });
-  } catch {
-    return [];
-  }
+  try { diff = gitExec(repoDir, ['diff', '-U0', '--no-renames', baseSha, headSha, '--', file]); } catch { return []; }
   const lines = [];
   for (const hunk of diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
     const start = Number(hunk[1]);
@@ -173,22 +147,12 @@ export function collectCommitChangedLines(repoDir, baseSha, headSha, file) {
   return lines;
 }
 
-/**
- * Resolve the single diff base commit for a review or challenge against `candidateSha`.
- * Explicit `explicitBase` wins when supplied; otherwise picks the first valid commit among
- * `changeBase`, `${candidateSha}^1`, and `verifiedHead` (excluding `candidateSha` itself).
- */
+/** Resolve the single diff base commit for a review or challenge against `candidateSha`. */
 export function resolveReviewBase(repoDir, candidateSha, { explicitBase = null, changeBase = null, verifiedHead = null } = {}) {
   const resolve = (ref) => {
     const s = ref == null ? '' : String(ref).trim();
     if (!repoDir || !s || s.startsWith('-')) return null;
-    try {
-      return execFileSync('git', ['rev-parse', '--verify', '--quiet', '--end-of-options', `${s}^{commit}`], {
-        cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-      }).trim() || null;
-    } catch {
-      return null;
-    }
+    try { return gitExec(repoDir, ['rev-parse', '--verify', '--quiet', '--end-of-options', `${s}^{commit}`]).trim() || null; } catch { return null; }
   };
   if (explicitBase != null && String(explicitBase).trim() !== '') return resolve(explicitBase);
   const cand = resolve(candidateSha);
@@ -208,11 +172,8 @@ export function normalizeVendor(vendor) {
 export function isIndependentVendor(proberVendor, excludedVendors) {
   const prober = normalizeVendor(proberVendor);
   if (!prober || prober === 'unknown') return false;
-  const list = excludedVendors instanceof Set || Array.isArray(excludedVendors)
-    ? [...excludedVendors]
-    : [excludedVendors];
-  const excluded = new Set(list.map(normalizeVendor).filter((v) => v && v !== 'unknown'));
-  return !excluded.has(prober);
+  const list = excludedVendors instanceof Set || Array.isArray(excludedVendors) ? [...excludedVendors] : [excludedVendors];
+  return !new Set(list.map(normalizeVendor).filter((v) => v && v !== 'unknown')).has(prober);
 }
 
 /** The one commit a candidate lands as: what the claim is, then what it changed, deleted and retired. */
@@ -229,9 +190,8 @@ export function formatClaimCommitMessage({ claim, writes = [], deleted = [], tes
 /** A landed candidate is exactly one commit with a structured, non-procedural message. */
 export function validateCommitShape(repoDir, baseCommit, headCommit) {
   if ([baseCommit, headCommit].some((ref) => !ref || String(ref).startsWith('-'))) throw new RangeError('validateCommitShape requires two commits');
-  const git = args => execFileSync('git', args, { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
-  const commitCount = Number(git(['rev-list', '--count', `${baseCommit}..${headCommit}`]));
-  const message = git(['log', '-1', '--format=%B', headCommit]);
+  const commitCount = Number(gitExec(repoDir, ['rev-list', '--count', `${baseCommit}..${headCommit}`], { stderr: 'pipe' }).trim());
+  const message = gitExec(repoDir, ['log', '-1', '--format=%B', headCommit], { stderr: 'pipe' }).trim();
   const subject = message.split('\n')[0];
   const body = message.slice(subject.length);
   const reason = commitCount !== 1 ? `expected 1 commit, found ${commitCount}`
@@ -241,24 +201,21 @@ export function validateCommitShape(repoDir, baseCommit, headCommit) {
 }
 
 export function normalizeScopePath(raw) {
-  const s = String(raw ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const s = slashed(String(raw ?? '').trim());
   if (!s || s === '.' || s === '*' || s === '**' || s === '**/*') return '*';
   return s.replace(/\/+\*\*$/, '').replace(/\/+\*$/, '').replace(/\/+$/, '') || '*';
 }
 
 export function scopeCovers(pattern, targetPath) {
-  const rawPat = String(pattern ?? '').trim().replace(/\\/g, '/').replace(/^\.\//, '');
+  const rawPat = slashed(String(pattern ?? '').trim());
   const normPat = normalizeScopePath(rawPat);
   const normTarget = normalizeScopePath(targetPath);
   if (normPat === '*') return true;
   if (normTarget === '*') return false;
-  if (rawPat.includes('*')) {
-    const escaped = rawPat
-      .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*\*\//g, '(?:.+/)?')
-      .replace(/\*\*/g, '.*')
-      .replace(/\*/g, '[^/]*');
-    if (new RegExp(`^${escaped}$`).test(normTarget)) return true;
+  if (rawPat.includes('*') || rawPat.includes('?')) {
+    const escaped = rawPat.replace(/[.+^${}()|[\]\\]/g, '\\$&')
+      .replace(/\*\*\//g, '(?:.+/)?').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+    if (new RegExp(`^${escaped}(?:/.*)?$`).test(normTarget)) return true;
   }
   return normTarget === normPat || normTarget.startsWith(`${normPat}/`);
 }
@@ -266,13 +223,7 @@ export function scopeCovers(pattern, targetPath) {
 export function scopesIntersect(scopeA = [], scopeB = []) {
   const listA = Array.isArray(scopeA) ? scopeA : [scopeA];
   const listB = Array.isArray(scopeB) ? scopeB : [scopeB];
-  if (listA.length === 0 || listB.length === 0) return false;
-  for (const a of listA) {
-    for (const b of listB) {
-      if (scopeCovers(a, b) || scopeCovers(b, a)) return true;
-    }
-  }
-  return false;
+  return listA.some((a) => listB.some((b) => scopeCovers(a, b) || scopeCovers(b, a)));
 }
 
 export async function mapLimit(items, limit, workerFn) {
@@ -282,18 +233,13 @@ export async function mapLimit(items, limit, workerFn) {
   const results = new Array(list.length);
   let nextIdx = 0;
   let firstErr = null;
-  const workers = Array.from({ length: concurrency }, async () => {
+  await Promise.allSettled(Array.from({ length: concurrency }, async () => {
     while (firstErr === null) {
       const idx = nextIdx++;
       if (idx >= list.length) break;
-      try {
-        results[idx] = await workerFn(list[idx], idx);
-      } catch (err) {
-        if (firstErr === null) firstErr = err;
-      }
+      try { results[idx] = await workerFn(list[idx], idx); } catch (err) { if (firstErr === null) firstErr = err; }
     }
-  });
-  await Promise.allSettled(workers);
+  }));
   if (firstErr !== null) throw firstErr;
   return results;
 }
@@ -306,8 +252,7 @@ export function canonicalJson(value) {
 }
 
 export function sha256(input) {
-  const buf = typeof input === 'string' || Buffer.isBuffer(input) ? input : canonicalJson(input);
-  return crypto.createHash('sha256').update(buf).digest('hex');
+  return crypto.createHash('sha256').update(typeof input === 'string' || Buffer.isBuffer(input) ? input : canonicalJson(input)).digest('hex');
 }
 
 export function computeEvidenceKey({
@@ -316,17 +261,32 @@ export function computeEvidenceKey({
   assertNonEmpty(probeId, 'probeId');
   assertNonEmpty(command, 'command');
   assertNonEmpty(inputClosureHash, 'inputClosureHash');
-  return sha256({ v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash, cwd, timeoutMs, dependencyDigest,
-    ...(ratchet ? { ratchet } : {}) });
+  return sha256({
+    v: 3, probeId: String(probeId).trim(), command: String(command).trim(), inputClosureHash, envHash, cwd, timeoutMs, dependencyDigest,
+    ...(ratchet ? { ratchet } : {}),
+  });
 }
 
 function assertNonEmpty(val, name) {
-  if (typeof val !== 'string' || val.trim().length === 0) {
-    throw new TypeError(`Invalid ${name}: expected non-empty string`);
-  }
+  if (typeof val !== 'string' || val.trim().length === 0) throw new TypeError(`Invalid ${name}: expected non-empty string`);
   return val.trim();
 }
-
+const assertObj = (val, label) => { if (!val || typeof val !== 'object') throw new TypeError(`${label} must be an object`); };
+const assertEnum = (val, allowed, name, fallback) => {
+  const v = assertNonEmpty(val ?? fallback, name);
+  if (!allowed.has(v)) throw new RangeError(`Unsupported ${name}: ${v}`);
+  return v;
+};
+const optStr = (v, fallback = null) => (v ? String(v).trim() : fallback);
+const optTrimStr = (v, max = Infinity) => {
+  const s = typeof v === 'string' ? v.trim() : '';
+  return s ? s.slice(0, max) : null;
+};
+const posInt = (v, fallback) => (Number.isFinite(v) && v > 0 ? Math.floor(v) : fallback);
+const nonNegInt = (v, fallback = 0) => (Number.isFinite(v) && v >= 0 ? Math.floor(v) : fallback);
+const floorNonNeg = (v) => Math.max(0, Math.floor(v ?? 0));
+const clampUnit = (v, fallback) => (Number.isFinite(v) ? Math.min(1, Math.max(0, Number(v))) : fallback);
+const strCap = (v, max) => (typeof v === 'string' ? v.slice(0, max) : '');
 const finiteOrNull = (v) => {
   const n = typeof v === 'string' && v.trim() ? Number(v) : v;
   return typeof n === 'number' && Number.isFinite(n) ? n : null;
@@ -336,7 +296,7 @@ const finiteOrNull = (v) => {
 function normalizeRatchet(raw) {
   if (!raw) return null;
   if (raw === true) return { direction: 'down', target: null };
-  if (typeof raw !== 'object') throw new TypeError('probe.ratchet must be true or an object');
+  assertObj(raw, 'probe.ratchet');
   const direction = raw.direction ?? 'down';
   if (direction !== 'down' && direction !== 'up') throw new RangeError(`Unsupported probe.ratchet.direction: ${direction}`);
   return { direction, target: finiteOrNull(raw.target) };
@@ -349,266 +309,157 @@ function cleanArray(arr) {
 }
 
 export function normalizeDecision(input) {
-  if (!input || typeof input !== 'object') throw new TypeError('Decision must be an object');
+  assertObj(input, 'Decision');
   const id = assertNonEmpty(input.id, 'decision.id');
-  const kind = assertNonEmpty(input.kind ?? 'goal', 'decision.kind');
-  if (!DECISION_KINDS.has(kind)) throw new RangeError(`Unsupported decision.kind: ${kind}`);
-  const tier = assertNonEmpty(input.tier ?? 'derived_policy', 'decision.tier');
-  if (!DECISION_TIERS.has(tier)) throw new RangeError(`Unsupported decision.tier: ${tier}`);
-  const status = assertNonEmpty(input.status ?? 'live', 'decision.status');
-  if (!DECISION_STATUSES.has(status)) throw new RangeError(`Unsupported decision.status: ${status}`);
+  const kind = assertEnum(input.kind, DECISION_KINDS, 'decision.kind', 'goal');
+  const tier = assertEnum(input.tier, DECISION_TIERS, 'decision.tier', 'derived_policy');
+  const status = assertEnum(input.status, DECISION_STATUSES, 'decision.status', 'live');
   const text = assertNonEmpty(input.text, 'decision.text');
   if ((tier === 'owner_directive' || tier === 'approved_principle') && !input.sourceWordId) {
     throw new TypeError(`Decision tier ${tier} requires sourceWordId`);
   }
   return {
-    id,
-    kind,
-    tier,
-    text,
-    sourceWordId: input.sourceWordId ? String(input.sourceWordId).trim() : null,
-    sourceSha256: input.sourceSha256 ? String(input.sourceSha256).trim() : sha256(text),
-    scope: cleanArray(input.scope),
-    probeIds: cleanArray(input.probeIds),
-    // A boundary that is certain enough to be code: no admitted change may write these paths.
-    denyWrites: cleanArray(input.denyWrites),
-    supersedes: input.supersedes ? String(input.supersedes).trim() : null,
-    status,
-    createdAt: input.createdAt ?? new Date().toISOString(),
+    id, kind, tier, text, status,
+    sourceWordId: optStr(input.sourceWordId), sourceSha256: optStr(input.sourceSha256) ?? sha256(text),
+    scope: cleanArray(input.scope), probeIds: cleanArray(input.probeIds), denyWrites: cleanArray(input.denyWrites),
+    supersedes: optStr(input.supersedes), createdAt: input.createdAt ?? new Date().toISOString(),
   };
 }
 
 export function normalizeContract(input) {
-  if (!input || typeof input !== 'object') throw new TypeError('Contract must be an object');
+  assertObj(input, 'Contract');
   const id = assertNonEmpty(input.id, 'contract.id');
-  const owns = cleanArray(input.owns);
-  const exportsList = cleanArray(input.exports);
-  const depends = cleanArray(input.depends);
+  const [owns, exportsList, depends] = [cleanArray(input.owns), cleanArray(input.exports), cleanArray(input.depends)];
   const clauses = (input.clauses ?? []).map((c, idx) => ({
     id: assertNonEmpty(c.id ?? `${id}-clause-${idx + 1}`, 'clause.id'),
     text: assertNonEmpty(c.text, 'clause.text'),
     severity: c.severity === 'soft' ? 'soft' : 'hard',
   }));
-  const hash = input.hash ?? sha256({ id, owns, exports: exportsList, clauses, depends });
   return {
-    id, owns, exports: exportsList, clauses, depends, hash,
-    frozen: input.frozen !== false,
-    pinnedSha: input.pinnedSha ? String(input.pinnedSha).trim() : null,
+    id, owns, exports: exportsList, clauses, depends,
+    hash: input.hash ?? sha256({ id, owns, exports: exportsList, clauses, depends }),
+    frozen: input.frozen !== false, pinnedSha: optStr(input.pinnedSha),
     surfaceExports: input.surfaceExports && typeof input.surfaceExports === 'object' ? input.surfaceExports : null,
     ...(input.surfaceSignatures && typeof input.surfaceSignatures === 'object' ? { surfaceSignatures: input.surfaceSignatures } : {}),
   };
 }
 
 export function normalizeProbe(input) {
-  if (!input || typeof input !== 'object') throw new TypeError('Probe must be an object');
-  const id = assertNonEmpty(input.id, 'probe.id');
-  const surface = assertNonEmpty(input.surface ?? 'cli', 'probe.surface');
-  if (!PROBE_SURFACES.has(surface)) throw new RangeError(`Unsupported probe.surface: ${surface}`);
-  const command = assertNonEmpty(input.command, 'probe.command');
-  const timeoutMs = Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? Math.floor(input.timeoutMs) : 30_000;
+  assertObj(input, 'Probe');
   return {
-    id,
-    clauseId: input.clauseId ? String(input.clauseId).trim() : null,
-    decisionId: input.decisionId ? String(input.decisionId).trim() : null,
-    surface,
-    command,
-    cwd: input.cwd ? String(input.cwd).trim() : '.',
-    reads: cleanArray(input.reads),
-    pure: input.pure !== false,
-    shareable: Boolean(input.shareable),
-    exclusive: Boolean(input.exclusive),
-    holdout: Boolean(input.holdout),
-    flaky: Boolean(input.flaky),
+    id: assertNonEmpty(input.id, 'probe.id'),
+    surface: assertEnum(input.surface, PROBE_SURFACES, 'probe.surface', 'cli'),
+    command: assertNonEmpty(input.command, 'probe.command'),
+    clauseId: optStr(input.clauseId), decisionId: optStr(input.decisionId), cwd: optStr(input.cwd, '.'),
+    reads: cleanArray(input.reads), gitRefs: cleanArray(input.gitRefs), pinnedPaths: cleanArray(input.pinnedPaths),
+    pure: input.pure !== false, shareable: Boolean(input.shareable), exclusive: Boolean(input.exclusive),
+    holdout: Boolean(input.holdout), flaky: Boolean(input.flaky),
     tier: PROBE_TIERS.includes(input.tier) ? input.tier : 'active',
-    timeoutMs,
-    gitRefs: cleanArray(input.gitRefs),
-    twinCassette: input.twinCassette ? String(input.twinCassette).trim() : null,
-    pinnedOracleSha: input.pinnedOracleSha ? String(input.pinnedOracleSha).trim() : null,
-    pinnedPaths: cleanArray(input.pinnedPaths),
-    ratchet: normalizeRatchet(input.ratchet),
-    supersedes: input.supersedes ? String(input.supersedes).trim() : null,
-    supersededBy: input.supersededBy ? String(input.supersededBy).trim() : null,
-  };
-}
-
-/** A kernel-run build step whose declared outputs are cached by the commit content it reads. */
-export function normalizeSetup(input) {
-  if (!input || typeof input !== 'object') throw new TypeError('Setup must be an object');
-  const outputs = cleanArray(input.outputs).map(raw => {
-    const rel = raw.replaceAll('\\', '/');
-    const out = path.posix.normalize(rel).replace(/\/$/, '');
-    if (!out || out === '.' || path.win32.isAbsolute(rel) || rel.includes('\0')
-        || rel.split('/').some(part => part === '..' || part.toLowerCase() === '.git')) {
-      throw new RangeError(`Invalid setup output path: ${raw}`);
-    }
-    return out;
-  });
-  if (outputs.length === 0) throw new TypeError('setup.outputs must name at least one path');
-  return {
-    id: assertNonEmpty(input.id, 'setup.id'),
-    command: assertNonEmpty(input.command, 'setup.command'),
-    cwd: input.cwd ? String(input.cwd).trim() : '.',
-    reads: cleanArray(input.reads),
-    outputs,
-    allowTrackedOutputs: input.allowTrackedOutputs === true,
-    timeoutMs: Number.isFinite(input.timeoutMs) && input.timeoutMs > 0 ? Math.floor(input.timeoutMs) : 600_000,
+    timeoutMs: posInt(input.timeoutMs, 30_000),
+    pinnedOracleSha: optStr(input.pinnedOracleSha), ratchet: normalizeRatchet(input.ratchet),
+    supersedes: optStr(input.supersedes), supersededBy: optStr(input.supersededBy),
   };
 }
 
 export function normalizeClaim(input) {
-  if (!input || typeof input !== 'object') throw new TypeError('Claim must be an object');
+  assertObj(input, 'Claim');
   const id = assertNonEmpty(input.id, 'claim.id');
-  const title = assertNonEmpty(input.title ?? id, 'claim.title');
-  const state = assertNonEmpty(input.state ?? 'OPEN', 'claim.state');
-  if (!CLAIM_STATES.has(state)) throw new RangeError(`Unsupported claim.state: ${state}`);
   const repairBudget = input.repairBudgetRemaining ?? 1;
   if (!Number.isInteger(repairBudget) || repairBudget < 0 || repairBudget > 1) {
     throw new RangeError(`Monotonic repairBudgetRemaining must be 0 or 1, got ${repairBudget}`);
   }
-  const risk = Number.isFinite(input.risk) ? Math.min(1, Math.max(0, Number(input.risk))) : 0.2;
+  const risk = clampUnit(input.risk, 0.2);
   return {
-    id,
-    title,
-    goalDecisionIds: cleanArray(input.goalDecisionIds),
-    requiredProbeIds: cleanArray(input.requiredProbeIds),
-    scope: cleanArray(input.scope),
-    writeScope: cleanArray(input.writeScope),
-    after: cleanArray(input.after),
-    contracts: cleanArray(input.contracts),
-    allowContractUpdate: Boolean(input.allowContractUpdate),
-    consolidate: Boolean(input.consolidate),
-    // The subtraction contract (`subtract`, `retire`, `minTokens`), its red witness (`bad`), the mutation
-    // targets a consolidation is priced on (`mutate`) and the one exemption from the clone gate (`allowClone`).
-    subtract: Boolean(input.subtract),
+    id, title: assertNonEmpty(input.title ?? id, 'claim.title'),
+    state: assertEnum(input.state, CLAIM_STATES, 'claim.state', 'OPEN'),
+    risk, declaredRisk: clampUnit(input.declaredRisk, risk),
+    goalDecisionIds: cleanArray(input.goalDecisionIds), requiredProbeIds: cleanArray(input.requiredProbeIds),
+    scope: cleanArray(input.scope), writeScope: cleanArray(input.writeScope),
+    after: cleanArray(input.after), contracts: cleanArray(input.contracts), mutate: cleanArray(input.mutate),
     retire: cleanArray(input.retire ?? input.retires ?? input.retireTargets),
-    bad: input.bad ? String(input.bad).trim() : null,
-    minTokens: Number.isFinite(Number(input.minTokens)) && Number(input.minTokens) > 0 ? Math.floor(Number(input.minTokens)) : 1,
-    mutate: cleanArray(input.mutate),
-    allowClone: Boolean(input.allowClone),
-    testBudget: finiteOrNull(input.testBudget),
-    retireTests: input.retireTests === true,
-    risk,
-    declaredRisk: Number.isFinite(input.declaredRisk) ? Math.min(1, Math.max(0, Number(input.declaredRisk))) : risk,
-    lastWitnessPath: input.lastWitnessPath ? String(input.lastWitnessPath).trim() : null,
+    allowContractUpdate: Boolean(input.allowContractUpdate), consolidate: Boolean(input.consolidate),
+    subtract: Boolean(input.subtract),
+    retireTests: input.retireTests === true, allowOracleUpdate: Boolean(input.allowOracleUpdate),
+    bad: optStr(input.bad), minTokens: posInt(Number(input.minTokens), 1), testBudget: finiteOrNull(input.testBudget),
+    lastWitnessPath: optStr(input.lastWitnessPath),
     lastFailureSummary: typeof input.lastFailureSummary === 'string' ? input.lastFailureSummary.slice(0, 2000) : null,
-    riskBreakdown: input.riskBreakdown && typeof input.riskBreakdown === 'object' ? { ...input.riskBreakdown } : {},
-    state,
-    rootCauseCluster: input.rootCauseCluster ? String(input.rootCauseCluster).trim() : null,
-    provisionalAt: input.provisionalAt ? String(input.provisionalAt).trim() : null,
-    allowOracleUpdate: Boolean(input.allowOracleUpdate),
-    repairBudgetRemaining: repairBudget,
-    tokenBudget: Number.isFinite(input.tokenBudget) && input.tokenBudget > 0 ? Math.floor(input.tokenBudget) : 80_000,
-    tokensUsed: Number.isFinite(input.tokensUsed) && input.tokensUsed >= 0 ? Math.floor(input.tokensUsed) : 0,
-    handoffsUsed: Number.isFinite(input.handoffsUsed) && input.handoffsUsed >= 0 ? Math.floor(input.handoffsUsed) : 0,
+    rootCauseCluster: optStr(input.rootCauseCluster), provisionalAt: optStr(input.provisionalAt),
+    repairBudgetRemaining: repairBudget, tokenBudget: posInt(input.tokenBudget, 80_000),
+    tokensUsed: nonNegInt(input.tokensUsed), handoffsUsed: nonNegInt(input.handoffsUsed),
     createdAt: input.createdAt ?? new Date().toISOString(),
   };
 }
 
 export function normalizeChange(input) {
-  if (!input || typeof input !== 'object') throw new TypeError('Change must be an object');
-  const id = assertNonEmpty(input.id, 'change.id');
-  const claimId = assertNonEmpty(input.claimId, 'change.claimId');
-  const strategy = assertNonEmpty(input.strategy ?? 'direct', 'change.strategy');
-  if (!CHANGE_STRATEGIES.has(strategy)) throw new RangeError(`Unsupported change.strategy: ${strategy}`);
+  assertObj(input, 'Change');
   const baseCommit = assertNonEmpty(input.baseCommit, 'change.baseCommit');
   const headCommit = assertNonEmpty(input.headCommit, 'change.headCommit');
   return {
-    id,
-    claimId,
-    strategy,
-    baseCommit,
-    headCommit,
-    diffSha256: input.diffSha256 ? String(input.diffSha256).trim() : sha256(`${baseCommit}..${headCommit}`),
-    diffLinesAdded: Math.max(0, Math.floor(input.diffLinesAdded ?? 0)),
-    diffLinesDeleted: Math.max(0, Math.floor(input.diffLinesDeleted ?? 0)),
+    id: assertNonEmpty(input.id, 'change.id'), claimId: assertNonEmpty(input.claimId, 'change.claimId'),
+    strategy: assertEnum(input.strategy, CHANGE_STRATEGIES, 'change.strategy', 'direct'),
+    baseCommit, headCommit,
+    diffSha256: optStr(input.diffSha256) ?? sha256(`${baseCommit}..${headCommit}`),
+    diffLinesAdded: floorNonNeg(input.diffLinesAdded), diffLinesDeleted: floorNonNeg(input.diffLinesDeleted),
     publicSymbolsDelta: Math.floor(input.publicSymbolsDelta ?? 0),
-    reads: cleanArray(input.reads),
-    writes: cleanArray(input.writes),
+    reads: cleanArray(input.reads), writes: cleanArray(input.writes),
     contractHashes: input.contractHashes && typeof input.contractHashes === 'object' ? { ...input.contractHashes } : {},
-    model: input.model ? String(input.model).trim() : 'unknown',
-    vendor: input.vendor ? String(input.vendor).trim() : 'unknown',
-    tokensUsed: input.tokensUsed === null ? null : Math.max(0, Math.floor(input.tokensUsed ?? 0)),
-    durationMs: Math.max(0, Math.floor(input.durationMs ?? 0)),
-    createdAt: input.createdAt ?? new Date().toISOString(),
+    model: optStr(input.model, 'unknown'), vendor: optStr(input.vendor, 'unknown'),
+    tokensUsed: input.tokensUsed === null ? null : floorNonNeg(input.tokensUsed),
+    durationMs: floorNonNeg(input.durationMs), createdAt: input.createdAt ?? new Date().toISOString(),
   };
 }
 
 // What a package manager or script runner prints around a failure. Never the failure itself.
 export const NOISE = /^(?:(?:added|removed|changed|audited) \d+ packages?\b|up to date\b|found \d+ vulnerabilit|\d+ packages? are looking for funding|run `npm fund`|npm (?:warn|notice|info|http|error|ERR!)|> \S|\$ \S|yarn (?:run|install)\b|Done in \d|Progress: |Lockfile is up to date|\[kernel\] |\[setup std(?:out|err)\]|node:internal\/\S+:\d+$|\^+$|Node\.js v\d|triggerUncaughtException\()/i;
-// A line that states a failure, strongest reading first: an error class or compiler code, then any mention.
 export const DIAGNOSTICS = [
   /^(?:Uncaught )?(?:\w+\.)*\w*(?:Error|Exception)\b(?: \[\w+\])?:|\berror TS\d+|: error\b|^(?:FAIL|not ok|panic)\b|^thread '.*' panicked/,
   /\b\w*(?:Error|Exception)\b|\berror\b|\bFAIL(?:ED|URE)?\b|\bnot ok\b|\bpanic(?:ked)?\b|\bassert/i,
 ];
 /** 2: states a failure, 1: mentions one, 0: neither (or runner noise). */
-export function diagnosticRank(line) {
-  if (!line || NOISE.test(line)) return 0;
-  return DIAGNOSTICS[0].test(line) ? 2 : DIAGNOSTICS[1].test(line) ? 1 : 0;
-}
+export const diagnosticRank = (line) => (!line || NOISE.test(line) ? 0 : DIAGNOSTICS[0].test(line) ? 2 : DIAGNOSTICS[1].test(line) ? 1 : 0);
 
 export function normalizeReceipt(input, mintToken) {
   if (mintToken !== KERNEL_MINT) {
     throw new Error('Security invariant violation: only the deterministic Kernel may mint Receipt objects');
   }
-  const id = assertNonEmpty(input.id ?? `rcpt-${sha256(input).slice(0, 12)}`, 'receipt.id');
-  const evidenceKey = assertNonEmpty(input.evidenceKey, 'receipt.evidenceKey');
-  const commitSha = assertNonEmpty(input.commitSha, 'receipt.commitSha');
-  const probeId = assertNonEmpty(input.probeId, 'receipt.probeId');
   const exitCode = Number.isInteger(input.exitCode) ? input.exitCode : 1;
   const timedOut = Boolean(input.timedOut);
   const passed = !timedOut && exitCode === 0 && input.passed !== false;
-  const verdict = PROBE_VERDICTS.has(input.verdict)
-    ? input.verdict
-    : (timedOut ? 'UNKNOWN' : (passed ? 'PASS' : 'FAIL'));
   return {
-    id,
-    evidenceKey,
-    commitSha,
-    probeId,
-    exitCode,
-    timedOut,
+    id: assertNonEmpty(input.id ?? `rcpt-${sha256(input).slice(0, 12)}`, 'receipt.id'),
+    evidenceKey: assertNonEmpty(input.evidenceKey, 'receipt.evidenceKey'),
+    commitSha: assertNonEmpty(input.commitSha, 'receipt.commitSha'),
+    probeId: assertNonEmpty(input.probeId, 'receipt.probeId'),
+    exitCode, timedOut, passed,
+    verdict: PROBE_VERDICTS.has(input.verdict) ? input.verdict : (timedOut ? 'UNKNOWN' : (passed ? 'PASS' : 'FAIL')),
     ...(input.setupFailed === true ? { setupFailed: true } : {}),
-    passed,
-    verdict,
-    durationMs: Math.max(0, Math.floor(input.durationMs ?? 0)),
+    durationMs: floorNonNeg(input.durationMs),
     stdoutDigest: input.stdoutDigest ? String(input.stdoutDigest) : sha256(''),
-    stdoutPreview: typeof input.stdoutPreview === 'string' ? input.stdoutPreview.slice(0, 500) : '',
-    stderrPreview: typeof input.stderrPreview === 'string' ? input.stderrPreview.slice(0, 500) : '',
-    diagnostic: typeof input.diagnostic === 'string' ? input.diagnostic.slice(0, 500) : '',
+    stdoutPreview: strCap(input.stdoutPreview, 500), stderrPreview: strCap(input.stderrPreview, 500),
+    diagnostic: strCap(input.diagnostic, 500),
     inputClosureHash: assertNonEmpty(input.inputClosureHash ?? 'untracked', 'receipt.inputClosureHash'),
-    envHash: input.envHash ? String(input.envHash).trim() : 'default',
-    witnessPath: input.witnessPath ? String(input.witnessPath).trim() : null,
-    dependencyDigest: input.dependencyDigest ? String(input.dependencyDigest).trim() : 'none',
-    ratchetValue: finiteOrNull(input.ratchetValue),
-    observedAt: input.observedAt ?? new Date().toISOString(),
+    envHash: optStr(input.envHash, 'default'), witnessPath: optStr(input.witnessPath),
+    dependencyDigest: optStr(input.dependencyDigest, 'none'),
+    ratchetValue: finiteOrNull(input.ratchetValue), observedAt: input.observedAt ?? new Date().toISOString(),
   };
 }
 
 export const FOUR_PILLARS = new Set(['case-overfit', 'boundary-coupling', 'dual-truth', 'dual-control-plane', 'sham-verification']);
 
 export function normalizeChallenge(input) {
-  if (!input || typeof input !== 'object') throw new TypeError('Challenge must be an object');
-  // Constitutional Law: Nitpicking is unrepresentable. Any free-text blocker/verdict fields supplied by an LLM are stripped.
-  const id = assertNonEmpty(input.id, 'challenge.id');
-  const claimId = assertNonEmpty(input.claimId, 'challenge.claimId');
-  const proberVendor = assertNonEmpty(input.proberVendor ?? 'unknown', 'challenge.proberVendor');
-  const proberModel = assertNonEmpty(input.proberModel ?? 'unknown', 'challenge.proberModel');
-  let probe = null;
-  if (input.probe && typeof input.probe === 'object') {
-    probe = normalizeProbe(input.probe);
-  }
-  const pillar = typeof input.pillar === 'string' && FOUR_PILLARS.has(input.pillar.trim()) ? input.pillar.trim() : null;
-  const evidence = typeof input.evidence === 'string' && input.evidence.trim() ? input.evidence.trim().slice(0, 2000) : null;
-  const baseSha = typeof input.baseSha === 'string' && input.baseSha.trim() ? input.baseSha.trim() : null;
+  assertObj(input, 'Challenge');
+  // Constitutional Law: Nitpicking is unrepresentable. Free-text blocker/verdict fields are stripped.
+  const pillar = optTrimStr(input.pillar);
+  const evidence = optTrimStr(input.evidence, 2000);
+  const baseSha = optTrimStr(input.baseSha);
   return {
-    id,
-    claimId,
-    proberVendor,
-    proberModel,
+    id: assertNonEmpty(input.id, 'challenge.id'), claimId: assertNonEmpty(input.claimId, 'challenge.claimId'),
+    proberVendor: assertNonEmpty(input.proberVendor ?? 'unknown', 'challenge.proberVendor'),
+    proberModel: assertNonEmpty(input.proberModel ?? 'unknown', 'challenge.proberModel'),
+    probe: input.probe && typeof input.probe === 'object' ? normalizeProbe(input.probe) : null,
     candidateSha: input.candidateSha ?? null,
     ...(baseSha ? { baseSha } : {}),
-    probe,
-    ...(pillar ? { pillar } : {}),
+    ...(pillar && FOUR_PILLARS.has(pillar) ? { pillar } : {}),
     ...(evidence ? { evidence } : {}),
     notes: typeof input.notes === 'string' ? input.notes.trim().slice(0, 2000) : '',
     createdAt: input.createdAt ?? new Date().toISOString(),
@@ -619,11 +470,7 @@ export function normalizeChallenge(input) {
 
 export function readLinuxBootId() {
   if (process.platform !== 'linux') return null;
-  try {
-    return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null;
-  } catch {
-    return null;
-  }
+  try { return fs.readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim() || null; } catch { return null; }
 }
 
 export function readLinuxProcessInfo(pid) {
@@ -633,33 +480,21 @@ export function readLinuxProcessInfo(pid) {
   const state = fields[0] ?? '';
   const start = Number(fields[19]);
   if (!Number.isSafeInteger(start) || start < 0) throw new Error('Unreadable process start time');
-  const parent = Number(fields[1]);
-  const pgrp = Number(fields[2]);
   const session = Number(fields[3]);
-  const detached = session === pid && fields[4] === '0';
-  return { state, exited: state === 'Z' || state === 'X', parent, pgrp, session, start, detached };
+  return { state, exited: state === 'Z' || state === 'X', parent: Number(fields[1]), pgrp: Number(fields[2]), session, start, detached: session === pid && fields[4] === '0' };
 }
 
 export function isLinuxOwnerDead(pid, startTicks = null, bootId = null) {
-  if (process.platform !== 'linux') return false;
-  if (!Number.isSafeInteger(pid) || pid <= 0) return false;
+  if (process.platform !== 'linux' || !Number.isSafeInteger(pid) || pid <= 0) return false;
   const bootNow = readLinuxBootId();
   if (bootId && bootNow && bootId !== bootNow) return true;
   try {
     const info = readLinuxProcessInfo(pid);
-    if (info.exited) return true;
-    if (startTicks != null && info.start !== startTicks) return true;
-    return false;
+    return info.exited || (startTicks != null && info.start !== startTicks);
   } catch (err) {
     if (err?.code !== 'ENOENT') return false;
     try { process.kill(pid, 0); return false; } catch (kerr) { return kerr.code === 'ESRCH'; }
   }
-}
-
-function tmpdirRoots() {
-  const roots = new Set([path.resolve(os.tmpdir())]);
-  try { roots.add(fs.realpathSync(os.tmpdir())); } catch { /* ignore */ }
-  return [...roots];
 }
 
 export const FEEDBACK_KINDS = new Set(['bug', 'rigidity', 'missing-primitive', 'oracle-conflict', 'friction', 'integrity-violation']);
@@ -669,15 +504,15 @@ export function scrubFeedbackText(text) {
   let out = String(text ?? '');
   const home = os.homedir();
   if (home) out = out.replaceAll(home, '~');
-  for (const tmp of tmpdirRoots()) {
+  const roots = new Set([path.resolve(os.tmpdir())]);
+  try { roots.add(fs.realpathSync(os.tmpdir())); } catch { /* ignore */ }
+  for (const tmp of roots) {
     if (!tmp) continue;
     const prefix = tmp.endsWith(path.sep) ? tmp : tmp + path.sep;
-    let idx = out.indexOf(prefix);
-    while (idx !== -1) {
+    for (let idx = out.indexOf(prefix); idx !== -1; idx = out.indexOf(prefix, idx + 5)) {
       let end = idx + prefix.length;
       while (end < out.length && !/[\s'"`()[\]{},;:<>]/.test(out[end])) end++;
       out = out.slice(0, idx) + '<tmp>' + out.slice(end);
-      idx = out.indexOf(prefix, idx + 5);
     }
     out = out.replaceAll(tmp, '<tmp>');
   }
@@ -685,26 +520,240 @@ export function scrubFeedbackText(text) {
 }
 
 export const DEFAULT_STATE_DIR_NAME = '.warp';
-
-export function managedWorktreesDir(stateDir) {
-  return path.join(path.resolve(stateDir), 'worktrees');
-}
+export const managedWorktreesDir = (stateDir) => path.join(path.resolve(stateDir), 'worktrees');
 
 export function parseWorktreePorcelain(raw) {
   const entries = [];
   let cur = null;
+  const flush = () => { if (cur) { entries.push(cur); cur = null; } };
   for (const line of String(raw ?? '').split('\n')) {
-    if (!line.trim()) {
-      if (cur) { entries.push(cur); cur = null; }
-      continue;
+    if (!line.trim()) flush();
+    else if (line.startsWith('worktree ')) { flush(); cur = { path: line.slice(9).trim(), prunable: false }; }
+    else if (cur && line.startsWith('prunable')) cur.prunable = true;
+  }
+  flush();
+  return entries;
+}
+
+// ---- Single canonical multi-language code lexer (shared by graph & debt) ----
+
+const LEX_JS_EXT = new Set(['.js', '.mjs', '.cjs', '.jsx', '.ts', '.tsx', '.mts', '.cts']);
+const LEX_TS_EXT = new Set(['.ts', '.tsx', '.mts', '.cts']);
+const LEX_SLASH_EXT = new Set([...LEX_JS_EXT, '.go', '.rs', '.swift', '.java', '.kt', '.kts', '.c', '.h', '.cc', '.cpp', '.hpp', '.cs', '.scala',
+  '.php', '.dart', '.m', '.mm', '.proto', '.scss', '.less', '.groovy', '.gradle']);
+const LEX_HASH_EXT = new Set(['.py', '.rb', '.sh', '.bash', '.zsh', '.pl', '.r', '.ex', '.exs']);
+const LEX_OPS = new Set(['>>>=', '...', '===', '!==', '**=', '<<=', '>>=', '>>>', '&&=', '||=', '??=', '<=>', '=>', '==', '!=', '<=', '>=',
+  '&&', '||', '??', '?.', '++', '--', '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '**', '<<', '>>', '::', '->', ':=']);
+const LEX_REGEX_WORDS = new Set(['return', 'typeof', 'instanceof', 'in', 'of', 'new', 'delete', 'void', 'throw', 'case', 'do', 'else', 'yield', 'await']);
+export const LEX_KINDS = Object.freeze({ W: 1, N: 2, O: 3, D: 4, S: 5, R: 6 });
+const isLexWordCode = (c) => (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c === 95 || c === 36 || c > 127;
+
+export function langOfExt(ext, text = '') {
+  const e = String(ext ?? '').toLowerCase();
+  if (LEX_JS_EXT.has(e)) return { code: true, slash: true, js: true, ts: LEX_TS_EXT.has(e), ext: e };
+  if (LEX_SLASH_EXT.has(e)) return { code: true, slash: true, ...(e === '.go' ? { go: true } : e === '.rs' ? { rust: true } : {}), ext: e };
+  if (LEX_HASH_EXT.has(e)) return { code: true, hash: true, ...(e === '.py' ? { py: true } : {}), ext: e };
+  if (e === '.css' || e === '.sql') return { code: true, block: true, ...(e === '.sql' ? { dash: true } : {}), ext: e };
+  if (!e) {
+    const nl = text.indexOf('\n');
+    const first = text.slice(0, nl < 0 ? 200 : Math.min(nl, 200));
+    return first.startsWith('#!') && !/\b(?:node|deno|bun)\b/.test(first) ? { code: true, hash: true, ext: e } : { code: true, slash: true, js: true, ext: e };
+  }
+  return { code: false, ext: e };
+}
+
+function innerRuns(text, from, to) {
+  let runs = 0;
+  for (let j = from, run = 0; j < to; j++) {
+    const s = text.charCodeAt(j);
+    if (s === 92) { j++; run = 0; continue; }
+    const kind = s <= 32 ? 0 : isLexWordCode(s) ? 1 : 2;
+    if (kind && kind !== run) runs++;
+    run = kind;
+  }
+  return runs;
+}
+
+export function lexCode(text, langOrExt, opts = {}) {
+  const lang = typeof langOrExt === 'string' ? langOfExt(langOrExt, text) : langOrExt;
+  const { W, N, O, D, S, R } = LEX_KINDS;
+  const toks = [], kinds = [], wts = [], lines = [], starts = [];
+  const n = text.length;
+  let line = 1, regexes = 0, i = 0;
+  const push = (t, k, w, at) => { toks.push(t); kinds.push(k); wts.push(w); lines.push(line); starts.push(at); };
+  const eol = (from) => { const at = text.indexOf('\n', from); return at < 0 ? n : at; };
+  const advance = (from, to) => { for (let k = from; k < to; k++) if (text.charCodeAt(k) === 10) line++; return to; };
+  const simpleString = (at, q) => {
+    let j = at + 1;
+    while (j < n) {
+      const s = text.charCodeAt(j);
+      if (s === 92) { j += 2; continue; }
+      if (s === q) return j + 1;
+      if (s === 10 && !(lang.rust && q === 34)) return j;
+      j++;
     }
-    if (line.startsWith('worktree ')) {
-      if (cur) entries.push(cur);
-      cur = { path: line.slice('worktree '.length).trim(), prunable: false };
-    } else if (cur && line.startsWith('prunable')) {
-      cur.prunable = true;
+    return n;
+  };
+  const templateEnd = (at) => {
+    let j = at + 1;
+    while (j < n) {
+      const s = text.charCodeAt(j);
+      if (s === 92) { j += 2; continue; }
+      if (s === 96) return j + 1;
+      if (s === 36 && text.charCodeAt(j + 1) === 123) {
+        j += 2;
+        for (let depth = 1; j < n;) {
+          const e = text.charCodeAt(j);
+          if (e === 34 || e === 39) { j = simpleString(j, e); continue; }
+          if (e === 96) { j = templateEnd(j); continue; }
+          if (e === 47 && text.charCodeAt(j + 1) === 47) { j = eol(j); continue; }
+          if (e === 47 && text.charCodeAt(j + 1) === 42) { const end = text.indexOf('*/', j + 2); j = end < 0 ? n : end + 2; continue; }
+          if (e === 123) depth++;
+          else if (e === 125 && --depth === 0) { j++; break; }
+          j++;
+        }
+        continue;
+      }
+      j++;
+    }
+    return n;
+  };
+  const regexMayStart = () => {
+    if (!toks.length) return true;
+    const k = kinds.at(-1), t = toks.at(-1);
+    if (k === O) return t !== '++' && t !== '--';
+    if (k === D) return '([{,;}'.includes(t);
+    return k === W && LEX_REGEX_WORDS.has(t);
+  };
+  if (text.startsWith('#!')) i = eol(0);
+  function scan(interpolation = false) {
+    let depth = 0;
+    while (i < n) {
+      const c = text.charCodeAt(i);
+      if (c === 10) { line++; i++; continue; }
+      if (c <= 32) { i++; continue; }
+      const d = text.charCodeAt(i + 1);
+      if ((lang.slash || lang.block) && c === 47 && d === 42) {
+        let j = i + 2, nesting = 1;
+        while (j < n && nesting) {
+          if (text.charCodeAt(j) === 42 && text.charCodeAt(j + 1) === 47) { nesting--; j += 2; }
+          else if (lang.rust && text.charCodeAt(j) === 47 && text.charCodeAt(j + 1) === 42) { nesting++; j += 2; }
+          else j++;
+        }
+        i = advance(i, j);
+        continue;
+      }
+      if (lang.slash && c === 47 && d === 47) { i = eol(i); continue; }
+      if (lang.hash && c === 35 && (lang.py || i === 0 || text.charCodeAt(i - 1) <= 32)) { i = eol(i); continue; }
+      if (lang.dash && c === 45 && d === 45) { i = eol(i); continue; }
+      if (lang.js && c === 47 && regexMayStart()) {
+        let j = i + 1;
+        for (let cls = false; j < n && text.charCodeAt(j) !== 10; j++) {
+          const r = text.charCodeAt(j);
+          if (r === 92) j++;
+          else if (r === 91) cls = true;
+          else if (r === 93) cls = false;
+          else if (r === 47 && !cls) break;
+        }
+        if (j < n && text.charCodeAt(j) === 47 && j > i + 1) {
+          let end = j + 1;
+          while (end < n && /[a-z]/i.test(text[end])) end++;
+          push(opts.splitOps ? '/regex/' : text.slice(i, end), R, 1 + innerRuns(text, i + 1, j), i);
+          regexes++;
+          i = end;
+          continue;
+        }
+      }
+      if (lang.rust && (c === 114 || c === 98 || c === 99)) {
+        const p = i + ((c === 98 || c === 99) && d === 114 ? 2 : 1);
+        const isRaw = text.charCodeAt(p - 1) === 114;
+        let hashes = 0;
+        if (isRaw) while (p + hashes < n && text.charCodeAt(p + hashes) === 35) hashes++;
+        const qAt = p + hashes, q = text.charCodeAt(qAt);
+        if (q === 34 || (!isRaw && hashes === 0 && q === 39 && !(isLexWordCode(text.charCodeAt(qAt + 1)) && text.charCodeAt(qAt + 2) !== 39))) {
+          const closeSeq = isRaw ? '"' + '#'.repeat(hashes) : '';
+          const close = isRaw ? text.indexOf(closeSeq, qAt + 1) : -1;
+          const end = isRaw ? (close < 0 ? n : close + closeSeq.length) : simpleString(qAt, q);
+          const closeLen = isRaw ? 1 + hashes : 1;
+          const closed = end <= n && end - closeLen > qAt && text.charCodeAt(end - closeLen) === q;
+          push(text.slice(i, end), S, 1 + innerRuns(text, qAt + 1, closed ? end - closeLen : end), i);
+          i = advance(i, end);
+          continue;
+        }
+      }
+      if (c === 34 || c === 39 || c === 96) {
+        if (lang.rust && c === 39 && isLexWordCode(d) && text.charCodeAt(i + 2) !== 39) { i++; continue; }
+        if (c === 96 && lang.js && opts.expandTemplates) {
+          const start = i++;
+          let dynamic = false;
+          while (i < n && text.charCodeAt(i) !== 96) {
+            if (text.charCodeAt(i) === 36 && text.charCodeAt(i + 1) === 123) {
+              dynamic = true;
+              i += 2;
+              push('{', D, 0, i - 1);
+              scan(true);
+              push('}', D, 0, i - 1);
+            } else if (text.charCodeAt(i) === 92) {
+              if (text.charCodeAt(i + 1) === 10) line++;
+              i += 2;
+            } else {
+              if (text.charCodeAt(i) === 10) line++;
+              i++;
+            }
+          }
+          if (i < n) i++;
+          push(dynamic ? '<template>' : text.slice(start, i), S, 1, dynamic ? i - 1 : start);
+          continue;
+        }
+        let end, open = 1;
+        if (lang.py && d === c && text.charCodeAt(i + 2) === c) {
+          const close = text.indexOf(text.slice(i, i + 3), i + 3);
+          end = close < 0 ? n : close + 3;
+          open = 3;
+        } else if (c === 96 && lang.js) end = templateEnd(i);
+        else if (c === 96) { const close = text.indexOf('`', i + 1); end = close < 0 ? n : close + 1; } else end = simpleString(i, c);
+        const closed = end <= n && end - open > i && text.charCodeAt(end - 1) === c;
+        push(text.slice(i, end), S, 1 + innerRuns(text, i + open, closed ? end - open : end), i);
+        i = advance(i, end);
+        continue;
+      }
+      if (c >= 48 && c <= 57) {
+        let j = i + 1;
+        while (j < n) {
+          const s = text.charCodeAt(j);
+          if (isLexWordCode(s) || (s === 46 && text.charCodeAt(j + 1) >= 48 && text.charCodeAt(j + 1) <= 57)) j++;
+          else break;
+        }
+        push(text.slice(i, j), N, 1, i);
+        i = j;
+        continue;
+      }
+      if (isLexWordCode(c)) {
+        let j = i + 1;
+        while (j < n && isLexWordCode(text.charCodeAt(j))) j++;
+        push(text.slice(i, j), W, 1, i);
+        i = j;
+        continue;
+      }
+      if (c === 123) depth++;
+      if (c === 125 && --depth < 0 && interpolation) { i++; return; }
+      if (!opts.splitOps && c === 46 && d === 46 && text.charCodeAt(i + 2) === 46) { push('...', O, 1, i); i += 3; continue; }
+      if (c === 123 || c === 125 || c === 40 || c === 41 || c === 91 || c === 93 || c === 59 || c === 44 || c === 46) {
+        push(text[i], D, 0, i);
+        i++;
+        continue;
+      }
+      let tok = text[i];
+      if (!opts.splitOps) {
+        for (const len of [4, 3, 2]) {
+          const cand = text.slice(i, i + len);
+          if (LEX_OPS.has(cand) || (lang.py && cand === '//')) { tok = cand; break; }
+        }
+      }
+      push(tok, O, 1, i);
+      i += tok.length;
     }
   }
-  if (cur) entries.push(cur);
-  return entries;
+  scan(false);
+  return { toks, kinds, wts, lines, starts, regexes };
 }

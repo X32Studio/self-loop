@@ -1,40 +1,20 @@
-// Store obligation lifecycle, dispatch breaker, compaction, commit-pinned context pack & standing-claim scheduler guards.
+// Store obligation lifecycle, compaction & commit-pinned context pack guards.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
-import { execFileSync } from 'node:child_process';
 import { DatabaseSync } from 'node:sqlite';
-import { cleanGitEnv } from '../src/schema.mjs';
 import { compileContextPack } from '../src/pack.mjs';
-import { admitToCandidateTrain } from '../src/train.mjs';
-import { createWorktreePool, createAgentRunner } from '../src/runners.mjs';
-import { runKernelTick, runUntilIdle } from '../src/scheduler.mjs';
-import * as probeMod from '../src/probe.mjs';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
-import { scratch, sql, count, bytes, events, eventsOf, gunzipEvents, consecutive } from './helpers/store-fixture.mjs';
-import { checkDispatchBreaker, checkPromotions, checkFailedAttempts, checkPrefix } from './helpers/steady-state.mjs';
+import { scratch, sql, bytes, events, eventsOf, gunzipEvents, consecutive } from './helpers/store-fixture.mjs';
+import { checkPromotions, checkFailedAttempts, checkPrefix } from './helpers/steady-state.mjs';
 
 const N = 400;
-const SELF_LOOP_BIN = path.resolve(import.meta.dirname, '../bin/self-loop');
-const KERNEL_HOOKS = {
-  evaluateProbe: probeMod.evaluateProbe, evaluateClaimProbes: probeMod.evaluateClaimProbes,
-  adjudicateChallenge: probeMod.adjudicateChallenge, runShellCommand: probeMod.runShellCommand,
-};
 
 function repo(t, files) {
   const { open, stateDir } = scratch(t);
   return { ...createTempGitRepoFixture(t, files), open, stateDir };
 }
-
-function kernelFixture(t, files) {
-  const fx = repo(t, files);
-  const store = fx.open();
-  const workPool = createWorktreePool(fx.repoDir, path.join(fx.stateDir, 'wt'));
-  return { ...fx, store, workPool, run: (runner, config = {}, hooks = KERNEL_HOOKS, on = store) => ({ store: on, repoDir: fx.repoDir, runner, workPool, hooks, config }) };
-}
-
-const libProbe = (file, expr) => `node -e "import('./${file}').then(m => process.exit(${expr} ? 0 : 1))"`;
 
 // ---------------------------------------------------------------------------------------------
 // Layer 0 · store
@@ -99,12 +79,9 @@ test('store: putClaim is idempotent, and a LANDED, QUARANTINE or RETIRED claim i
   assert.equal(store.putClaim({ ...store.getClaim('CL-LANDED'), title: 'renamed' }).title, 'renamed');
   assert.deepEqual(eventsOf(store, 'claim.amended'), []);
 
-  // An amendment is explicit and recorded, and the breaker the old form tripped does not hold it back.
-  const slot = { claimId: 'CL-LANDED', role: 'builder', strategy: 'direct' };
-  assert.deepEqual([store.claimDispatchSlot(slot).allowed, store.claimDispatchSlot(slot).allowed], [true, false]);
+  // An amendment is explicit and recorded.
   const reopened = store.putClaim({ ...store.getClaim('CL-LANDED'), state: 'OPEN' }, { allowAmend: true });
   assert.equal(store.getClaim('CL-LANDED').state, 'OPEN');
-  assert.equal(store.claimDispatchSlot(slot).allowed, true);
   store.putClaim({ ...reopened, title: 'amended in place' }, { allowAmend: true });
   assert.deepEqual(eventsOf(store, 'claim.amended'), [
     { id: 'CL-LANDED', fromState: 'LANDED', toState: 'OPEN' },
@@ -180,32 +157,6 @@ test('store: a superseded decision retires exactly the standing claims left with
   assert.equal(store.markNorthStarClean(3), false);
   assert.equal(store.markNorthStarClean(4), true);
   assert.deepEqual(store.summary().northStarDirty, false);
-});
-
-test(`store: the dispatch breaker holds for ${N} attempts across restarts and an A/B oscillation`, t => checkDispatchBreaker(t, N));
-
-test('store: a blind prober answer is remembered per (claim, base, probes), across restarts, while the claim is worked on', (t) => {
-  const { open, stateDir } = scratch(t);
-  let store = open();
-  store.putClaim({ id: 'CL-1', state: 'ARMED' });
-  const key = { claimId: 'CL-1', baseSha: 'a'.repeat(40), probesDigest: 'digest-1' };
-  const result = { vendor: 'openai', model: 'scripted', challenges: [{ id: 'ch-1', probe: { id: 'p-edge', command: 'false' } }] };
-  assert.equal(store.getProberCache(key), null);
-  store.putProberCache({ ...key, result });
-  store.close();
-  store = open(stateDir);
-  assert.deepEqual(store.getProberCache(key), result);
-  assert.equal(store.getProberCache({ ...key, baseSha: 'b'.repeat(40) }), null, 'a new base is a new question');
-  assert.equal(store.getProberCache({ ...key, probesDigest: 'digest-2' }), null, 'so is a changed probe');
-
-  // Retention keeps the two newest answers of a claim in work, and none of a claim that is done.
-  store.putProberCache({ ...key, probesDigest: 'digest-2', result });
-  store.putProberCache({ ...key, probesDigest: 'digest-3', result });
-  assert.equal(store.compact().proberMemos, 1);
-  assert.deepEqual([store.getProberCache(key), store.getProberCache({ ...key, probesDigest: 'digest-3' })], [null, result]);
-  store.transitionClaim('CL-1', 'QUARANTINE');
-  assert.equal(store.compact().proberMemos, 2);
-  assert.equal(count(store, 'prober_memo'), 0);
 });
 
 test('store: an attempt is one ledger row however often it is reported, and the per-claim cost only counts what was measured', (t) => {
@@ -333,7 +284,7 @@ test('store: compact() keeps what the frontier, open work and flaky detection ne
   fs.writeFileSync(path.join(witnessDir, 'notes.txt'), 'not a receipt log');
   assert.throws(() => store.tx(() => store.compact()), /cannot run inside a transaction/);
 
-  assert.deepEqual(store.compact(), { admissions: 12, changes: 12, receipts: 5, proberMemos: 0, witnessFiles: 7, eventsRotated: false, walTruncated: true });
+  assert.deepEqual(store.compact(), { admissions: 12, changes: 12, receipts: 5, witnessFiles: 7, eventsRotated: false, walTruncated: true });
   assert.equal(bytes(`${store.dbPath}-wal`), 0);
   // Admissions: the 128 newest settled ones and everything pending.
   assert.deepEqual([store.listAdmissions().length, store.listAdmissions()[0].changeId], [130, 'chg-13']);
@@ -347,7 +298,7 @@ test('store: compact() keeps what the frontier, open work and flaky detection ne
   // Logs: those of surviving receipts and of open or quarantined claims. A fresh orphan may be
   // another process's next receipt, so it is given a minute.
   assert.deepEqual(logs(), ['notes.txt', 'rcpt-b4.log', 'rcpt-b5.log', 'rcpt-candidate.log', 'rcpt-open-last.log', 'rcpt-open.log', 'rcpt-quarantine-last.log', 'rcpt-verified.log', 'rcpt-young-orphan.log']);
-  assert.deepEqual(eventsOf(store, 'store.compacted'), [{ admissions: 12, changes: 12, receipts: 5, proberMemos: 0, witnessFiles: 7, eventsRotated: false }]);
+  assert.deepEqual(eventsOf(store, 'store.compacted'), [{ admissions: 12, changes: 12, receipts: 5, witnessFiles: 7, eventsRotated: false }]);
 
   // History logs share a byte budget, oldest out first; what a claim points at is not history.
   const tight = store.compact({ witnessGraceMs: 0, witnessByteBudget: 250 });
@@ -563,425 +514,3 @@ test('pack: a cone larger than the budget gets a line map, the frames both witne
   assert.ok(narrow.dynamicTask.includes(numbered(billingLines, 205, 219)));
 });
 
-// ---------------------------------------------------------------------------------------------
-// Layer 4 · scheduler
-// ---------------------------------------------------------------------------------------------
-
-test('scheduler: the dispatch breaker is in the store: an outage costs four calls, and 25 restarts cost none', async (t) => {
-  const fx = kernelFixture(t, { 'calc.mjs': 'export const add = (a, b) => a - b;\n' });
-  let store = fx.store;
-  store.putProbe({ id: 'p-add', surface: 'lib', command: libProbe('calc.mjs', 'm.add(2, 3) === 5') });
-  store.putClaim({ id: 'CL-add', requiredProbeIds: ['p-add'], scope: ['calc.mjs'], risk: 0.1 });
-  let calls = 0;
-  let down = true;
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ wtDir }) => {
-      calls++;
-      if (down) throw new Error('provider is down');
-      fs.writeFileSync(path.join(wtDir, 'calc.mjs'), 'export const add = (a, b) => a + b;\n');
-      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
-    },
-  });
-  const run = () => runUntilIdle(fx.run(runner, { maxFreeRetries: 3 }, KERNEL_HOOKS, store));
-
-  const first = await run();
-  assert.equal(calls, 4, 'one dispatch and three free retries');
-  assert.deepEqual(first.ticks.at(-1).parked, ['CL-add']);
-  for (let restart = 0; restart < 25; restart++) {
-    store.close();
-    store = fx.open();
-    const again = await run();
-    assert.deepEqual([again.ticks.length, again.ticks[0].executed, again.ticks[0].parked], [1, [], ['CL-add']]);
-  }
-  assert.equal(calls, 4, 'v3.1 kept the retry count in a Map: every restart bought four more calls');
-  const claim = store.getClaim('CL-add');
-  assert.deepEqual([claim.state, claim.repairBudgetRemaining], ['ARMED', 1], 'an outage is not the claim\'s fault');
-  assert.deepEqual([store.summary().agentCalls, store.summary().unmeasuredCalls], [4, 4], 'each call that died is one unmeasured ledger row');
-
-  // The adapter is back: the explicit reset is what lets the claim out, not the passage of time.
-  down = false;
-  store.advanceDispatchEpoch({ claimId: 'CL-add', milestone: null, reason: 'adapter-recovered' });
-  await run();
-  assert.deepEqual([calls, store.getClaim('CL-add').state], [5, 'LANDED']);
-});
-
-test('scheduler: builders are briefed from the candidate commit, never from the dirty working tree', async (t) => {
-  const fx = kernelFixture(t, { 'calc.mjs': 'export const add = (a, b) => a - b; // committed\n' });
-  const { store } = fx;
-  store.putProbe({ id: 'p-add', surface: 'lib', command: libProbe('calc.mjs', 'm.add(2, 3) === 5') });
-  store.putClaim({ id: 'CL-add', requiredProbeIds: ['p-add'], scope: ['calc.mjs', 'draft.mjs'], risk: 0.1 });
-  fs.writeFileSync(path.join(fx.repoDir, 'calc.mjs'), 'export const add = () => "UNCOMMITTED-EDIT";\n');
-  fs.writeFileSync(path.join(fx.repoDir, 'draft.mjs'), 'export const draft = "UNTRACKED-FILE";\n');
-  const briefs = [];
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ wtDir, contextPack }) => {
-      briefs.push(contextPack);
-      fs.writeFileSync(path.join(wtDir, 'calc.mjs'), 'export const add = (a, b) => a + b;\n');
-      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
-    },
-  });
-  await runUntilIdle(fx.run(runner));
-  assert.equal(store.getClaim('CL-add').state, 'LANDED');
-  assert.equal(briefs.length, 1);
-  assert.equal(briefs[0].snapshotSha, fx.baseSha);
-  assert.ok(briefs[0].fullPrompt.includes('a - b; // committed'), 'the code the builder is checked out at');
-  assert.ok(!briefs[0].fullPrompt.includes('UNCOMMITTED-EDIT') && !briefs[0].fullPrompt.includes('UNTRACKED-FILE'));
-});
-
-const calc = ({ add = 'a + b', sub = 'a - b', mul = 'a * b', neg = '-a' } = {}) => [
-  `export const add = (a, b) => ${add};`,
-  `export const sub = (a, b) => ${sub};`,
-  `export const mul = (a, b) => ${mul};`,
-  `export const neg = (a) => ${neg};`,
-  '',
-].join('\n');
-const CALC_PROBES = { add: 'm.add(2, 3) === 5', sub: 'm.sub(5, 3) === 2', mul: 'm.mul(2, 3) === 6', neg: 'm.neg(2) === -2' };
-const calcClaim = (store, name) => {
-  store.putProbe({ id: `p-${name}`, surface: 'lib', command: libProbe('calc.mjs', CALC_PROBES[name]) });
-  return store.putClaim({ id: `CL-${name}`, requiredProbeIds: [`p-${name}`], scope: ['calc.mjs'], risk: 0.1 });
-};
-
-test('scheduler: a change that is green for its own claim but breaks a standing one is never promoted', async (t) => {
-  const fx = kernelFixture(t, { 'calc.mjs': calc({ sub: 'a + b', mul: 'a + b', neg: 'a' }) });
-  const { store } = fx;
-  const briefs = { 'CL-sub': [], 'CL-mul': [], 'CL-neg': [] };
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ claim, wtDir, contextPack }) => {
-      const earlier = briefs[claim.id].push(contextPack.dynamicTask) - 1;
-      const next = {
-        'CL-sub': calc({ mul: 'a + b', neg: 'a' }),
-        // Fixes mul and, on the first attempt, quietly breaks sub, which landed long ago.
-        'CL-mul': calc({ sub: earlier === 0 ? 'b - a' : 'a - b', neg: 'a' }),
-        // Fixes neg and breaks add, every time.
-        'CL-neg': calc({ add: 'a - b' }),
-      }[claim.id];
-      fs.writeFileSync(path.join(wtDir, 'calc.mjs'), next);
-      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
-    },
-  });
-  const verifiedCalc = () => fx.git('show', `${store.getFrontier().verifiedHead}:calc.mjs`);
-  const states = () => ['add', 'sub', 'mul', 'neg'].map((name) => store.getClaim(`CL-${name}`)?.state);
-
-  // Two standing obligations: add was green all along (MOOT), sub is fixed and landed.
-  calcClaim(store, 'add');
-  calcClaim(store, 'sub');
-  await runUntilIdle(fx.run(runner));
-  assert.deepEqual(states().slice(0, 2), ['MOOT', 'LANDED']);
-  const v1 = store.getFrontier().verifiedHead;
-
-  // v3.1 verified a train against the claims of its own batch only: this change was promoted, and
-  // `run --target` published a branch on which the LANDED claim was red.
-  calcClaim(store, 'mul');
-  const tick = await runKernelTick(fx.run(runner));
-  assert.deepEqual([tick.proven, tick.promotedToVerified], [['CL-mul'], []], 'admitted on its own probes, refused by the standing ones');
-  assert.deepEqual(store.getFrontier(), { candidateHead: v1, verifiedHead: v1 }, 'and taken out of the candidate head again');
-  const rejected = store.getClaim('CL-mul');
-  assert.deepEqual([rejected.state, rejected.repairBudgetRemaining], ['REPAIR', 0]);
-  assert.match(rejected.lastFailureSummary, /claim CL-sub is red.*p-sub/s);
-
-  await runUntilIdle(fx.run(runner));
-  assert.deepEqual(states().slice(0, 3), ['MOOT', 'LANDED', 'LANDED']);
-  assert.ok(briefs['CL-mul'].length >= 2 && briefs['CL-mul'].slice(1).every((brief) => brief.includes('claim CL-sub is red')), 'the repair is told what it broke');
-  assert.equal(verifiedCalc(), calc({ neg: 'a' }).trimEnd());
-  const v2 = store.getFrontier().verifiedHead;
-
-  // A MOOT claim is an obligation too. This change never stops breaking it, so it ends in quarantine.
-  calcClaim(store, 'neg');
-  const report = await runUntilIdle(fx.run(runner));
-  assert.deepEqual(states(), ['MOOT', 'LANDED', 'LANDED', 'QUARANTINE']);
-  assert.match(store.getClaim('CL-neg').lastFailureSummary, /claim CL-add is red.*p-add/s, 'the quarantined claim says why');
-  assert.deepEqual(store.getFrontier(), { candidateHead: v2, verifiedHead: v2 });
-  assert.equal(verifiedCalc(), calc({ neg: 'a' }).trimEnd(), 'add still adds on the verified head');
-  assert.deepEqual([report.snapshot.verifiedCount, report.snapshot.mootCount, report.snapshot.quarantinedCount], [2, 1, 1]);
-});
-
-test('scheduler: an UNKNOWN standing verdict defers the promotion: nobody is blamed and no budget is spent', async (t) => {
-  const fx = kernelFixture(t, { 'calc.mjs': calc({ mul: 'a + b' }) });
-  const { store } = fx;
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ wtDir }) => {
-      fs.writeFileSync(path.join(wtDir, 'calc.mjs'), calc());
-      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
-    },
-  });
-  calcClaim(store, 'add');
-  await runUntilIdle(fx.run(runner));
-  assert.equal(store.getClaim('CL-add').state, 'MOOT');
-  const verified = store.getFrontier().verifiedHead;
-
-  // The standing claim's probe cannot be answered on any new commit (a timeout, a missing tool).
-  let outage = true;
-  const hooks = {
-    ...KERNEL_HOOKS,
-    evaluateClaimProbes: async (args) => (outage && args.claim.id === 'CL-add' && args.commitSha !== verified
-      ? { passed: false, outcome: 'UNKNOWN', receipts: [], failedProbeIds: [] }
-      : probeMod.evaluateClaimProbes(args)),
-  };
-  calcClaim(store, 'mul');
-  const report = await runUntilIdle(fx.run(runner, {}, hooks));
-  assert.match(report.ticks.at(-1).promotionError, /Promotion deferred \(infra\).*CL-add/);
-  const waiting = store.getClaim('CL-mul');
-  assert.deepEqual([waiting.state, waiting.repairBudgetRemaining], ['PROVEN', 1]);
-  assert.equal(store.getFrontier().verifiedHead, verified);
-  assert.equal(store.listAdmissions({ unpromotedOnly: true }).length, 1, 'the journal keeps the admission');
-  const deferred = eventsOf(store, 'promotion.deferred');
-  assert.ok(deferred.length >= 1);
-  assert.deepEqual([deferred[0].claimIds, deferred[0].cause, deferred[0].spendBudget], [['CL-add'], 'infra', false]);
-  assert.deepEqual(eventsOf(store, 'claim.transition').filter((p) => ['REPAIR', 'QUARANTINE'].includes(p.to)), []);
-
-  outage = false;
-  await runUntilIdle(fx.run(runner, {}, hooks));
-  assert.deepEqual([store.getClaim('CL-mul').state, store.getClaim('CL-mul').repairBudgetRemaining], ['LANDED', 1]);
-  assert.notEqual(store.getFrontier().verifiedHead, verified);
-});
-
-test('scheduler: promotion asks probe.certifyStanding when the kernel exports it', async (t) => {
-  const fx = kernelFixture(t, { 'calc.mjs': calc({ mul: 'a + b' }) });
-  const { store } = fx;
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ wtDir }) => {
-      fs.writeFileSync(path.join(wtDir, 'calc.mjs'), calc());
-      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
-    },
-  });
-  calcClaim(store, 'mul');
-  const asked = [];
-  const answers = [{ verdict: 'UNKNOWN', unknownClaimIds: ['CL-elsewhere'] }, true];
-  const hooks = { ...KERNEL_HOOKS, certifyStanding: async (args) => (asked.push(args), answers[Math.min(asked.length, answers.length) - 1]) };
-
-  const first = await runKernelTick(fx.run(runner, {}, hooks));
-  assert.match(first.promotionError, /Promotion deferred \(infra\).*CL-elsewhere/);
-  assert.deepEqual([store.getClaim('CL-mul').state, store.getClaim('CL-mul').repairBudgetRemaining], ['PROVEN', 1]);
-  const second = await runKernelTick(fx.run(runner, {}, hooks));
-  assert.equal(second.promotionError, undefined);
-  assert.equal(store.getClaim('CL-mul').state, 'LANDED');
-  assert.equal(asked.length, 2);
-  const [change] = store.listChangesForClaim('CL-mul');
-  assert.deepEqual([asked[1].commitSha, asked[1].changes.map((ch) => ch.id), asked[1].pendingChanges.map((ch) => ch.id)],
-    [store.getFrontier().verifiedHead, [change.id], [change.id]]);
-});
-
-test('scheduler: tip certification runs with failFast=false, excuses multiple baseline-red claims, and catches a broken third claim in one call', async (t) => {
-  const fx = kernelFixture(t, { 'a.mjs': 'export const a = 0;\n', 'b.mjs': 'export const b = 0;\n', 'c.mjs': 'export const c = 1;\n', 'd.mjs': 'export const d = 0;\n' });
-  const { store } = fx;
-  // A and B are pre-existing baseline-red LANDED claims; C is green on base and broken by candidate D.
-  store.putProbe({ id: 'p-a', surface: 'lib', command: libProbe('a.mjs', 'm.a === 1') });
-  store.putProbe({ id: 'p-b', surface: 'lib', command: libProbe('b.mjs', 'm.b === 1') });
-  store.putProbe({ id: 'p-c', surface: 'lib', command: libProbe('c.mjs', 'm.c === 1') });
-  store.putProbe({ id: 'p-d', surface: 'lib', command: libProbe('d.mjs', 'm.d === 1') });
-  store.putClaim({ id: 'CL-A', state: 'LANDED', requiredProbeIds: ['p-a'], scope: ['a.mjs'] });
-  store.putClaim({ id: 'CL-B', state: 'LANDED', requiredProbeIds: ['p-b'], scope: ['b.mjs'] });
-  store.putClaim({ id: 'CL-C', state: 'LANDED', requiredProbeIds: ['p-c'], scope: ['c.mjs'] });
-  store.putClaim({ id: 'CL-D', state: 'ARMED', requiredProbeIds: ['p-d'], scope: ['d.mjs'], risk: 0.1 });
-  store.setVerifiedHead(fx.baseSha);
-
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ wtDir }) => {
-      fs.writeFileSync(path.join(wtDir, 'd.mjs'), 'export const d = 1;\n');
-      fs.writeFileSync(path.join(wtDir, 'c.mjs'), 'export const c = 0;\n');
-      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
-    },
-  });
-  const calls = [];
-  const hooks = {
-    ...KERNEL_HOOKS,
-    certifyStanding: async ({ claims, failFast }) => {
-      const ids = claims.map((c) => c.id);
-      calls.push({ ids, failFast });
-      const failed = ['CL-A', 'CL-B', 'CL-C'].filter((id) => ids.includes(id));
-      if (!failed.length) return { verdict: 'PASS', passed: true, passedClaimIds: ids, failedClaimIds: [], unknownClaimIds: [], evaluatedClaimIds: ids, receiptsByClaim: {} };
-      return {
-        verdict: 'FAIL',
-        passed: false,
-        passedClaimIds: ids.filter((id) => !failed.includes(id)),
-        failedClaimIds: failed,
-        unknownClaimIds: [],
-        evaluatedClaimIds: ids,
-        receiptsByClaim: Object.fromEntries(failed.map((id) => [id, [{ probeId: `p-${id.slice(-1).toLowerCase()}`, passed: false, diagnostic: 'ASSERTION_FAIL' }]])),
-      };
-    },
-  };
-  const tick = await runKernelTick(fx.run(runner, {}, hooks));
-  assert.equal(calls.length, 1, 'tip certifies all claims once without an extra re-certification loop');
-  assert.equal(calls[0].failFast, false, 'single-change tip passes failFast: false');
-  assert.deepEqual(calls[0].ids, ['CL-A', 'CL-B', 'CL-C', 'CL-D']);
-  assert.equal(store.getFrontier().verifiedHead, fx.baseSha, 'candidate breaking C must NOT be promoted');
-  assert.deepEqual(tick.promotedToVerified, []);
-  assert.equal(store.getClaim('CL-D').state, 'REPAIR');
-  assert.match(store.getClaim('CL-D').lastFailureSummary, /CL-C/);
-});
-
-test('scheduler: the candidate head and PROVEN move together or not at all, and an isolated claim admits nothing', async (t) => {
-  const zero = 'export const value = () => 0;\n';
-  const fx = kernelFixture(t, { 'a.mjs': zero, 'q.mjs': zero, 'r.mjs': zero });
-  const { store } = fx;
-  for (const name of ['a', 'q', 'r']) {
-    store.putProbe({ id: `p-${name}`, surface: 'lib', command: libProbe(`${name}.mjs`, 'm.value() === 1') });
-    store.putClaim({ id: `CL-${name}`, requiredProbeIds: [`p-${name}`], scope: [`${name}.mjs`], risk: 0.1 });
-  }
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ claim, wtDir }) => {
-      const name = claim.id.slice(3);
-      // The owner isolates two of the claims while their builders are still running.
-      if (name === 'q') store.transitionClaim(claim.id, 'QUARANTINE', {}, { caller: 'owner' });
-      if (name === 'r') store.transitionClaim(claim.id, 'RETIRED', {}, { caller: 'owner' });
-      fs.writeFileSync(path.join(wtDir, `${name}.mjs`), 'export const value = () => 1;\n');
-      return { vendor: 'local', model: 'scripted', tokensUsed: 10 };
-    },
-  });
-  // The journal write of CL-a's admission fails once, after the head was moved in the same transaction.
-  let diskFull = true;
-  const hooks = {
-    ...KERNEL_HOOKS,
-    admitToCandidateTrain: (args) => admitToCandidateTrain({
-      ...args,
-      store: {
-        ...args.store,
-        recordAdmission: (row) => {
-          if (diskFull) throw new Error('disk full');
-          return args.store.recordAdmission(row);
-        },
-      },
-    }),
-  };
-  const states = () => ['a', 'q', 'r'].map((name) => store.getClaim(`CL-${name}`).state);
-
-  const tick = await runKernelTick(fx.run(runner, {}, hooks));
-  assert.deepEqual(tick.proven, []);
-  assert.match(tick.errors.join('\n'), /CL-a: disk full/);
-  assert.deepEqual(store.getFrontier(), { candidateHead: fx.baseSha, verifiedHead: fx.baseSha }, 'the head move was rolled back');
-  assert.deepEqual(states(), ['ARMED', 'QUARANTINE', 'RETIRED'], 'and so was PROVEN: the claim is simply retried');
-  assert.deepEqual(eventsOf(store, 'claim.transition').filter((p) => p.to === 'PROVEN'), []);
-  assert.deepEqual(store.listAdmissions(), [], 'neither isolated claim reached the train, although both candidates were green');
-  assert.deepEqual(store.listActiveLeases(), []);
-
-  diskFull = false;
-  await runUntilIdle(fx.run(runner, {}, hooks));
-  assert.deepEqual(states(), ['LANDED', 'QUARANTINE', 'RETIRED']);
-  assert.deepEqual(store.listAdmissions().map((row) => row.claimId), ['CL-a']);
-});
-
-test('scheduler: a blind prober is asked once per (claim, base, probes), across retries and a restart', async (t) => {
-  const fx = kernelFixture(t, { 'calc.mjs': 'export const add = (a, b) => a - b;\n' });
-  let store = fx.store;
-  store.putProbe({ id: 'p-add', surface: 'lib', command: libProbe('calc.mjs', 'm.add(2, 3) === 5') });
-  store.putClaim({ id: 'CL-add', requiredProbeIds: ['p-add'], scope: ['calc.mjs'], risk: 0.5 });
-  let builderDown = true;
-  let proberCalls = 0;
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ wtDir }) => {
-      if (builderDown) throw new Error('Agent timed out after 600000ms');
-      fs.writeFileSync(path.join(wtDir, 'calc.mjs'), 'export const add = (a, b) => a + b;\n');
-      return { vendor: 'local', model: 'scripted', tokensUsed: 100 };
-    },
-    scriptedProber: async () => {
-      proberCalls++;
-      return { challenges: [], tokensUsed: 40 };
-    },
-  });
-  const tick = () => runKernelTick(fx.run(runner, {}, KERNEL_HOOKS, store));
-
-  assert.deepEqual((await tick()).infraRetried, ['CL-add']);
-  assert.equal(proberCalls, 1);
-  store.close();
-  store = fx.open();
-  assert.deepEqual((await tick()).infraRetried, ['CL-add']);
-  builderDown = false;
-  assert.deepEqual((await tick()).proven, ['CL-add']);
-  assert.equal(proberCalls, 1, 'v3.1 bought the same answer again on every retry');
-  assert.equal(Number(sql(store, "SELECT COUNT(*) AS n FROM token_ledger WHERE role = 'prober'")[0].n), 1);
-});
-
-test('scheduler: a rebase onto a new candidate head is progress and opens a new dispatch epoch', async (t) => {
-  const fx = kernelFixture(t, { 'pair.mjs': 'export const pair = () => [0, 0];\n' });
-  const { store } = fx;
-  store.putProbe({ id: 'p-left', surface: 'lib', command: libProbe('pair.mjs', 'm.pair()[0] === 1') });
-  store.putProbe({ id: 'p-right', surface: 'lib', command: libProbe('pair.mjs', 'm.pair()[1] === 1') });
-  store.putClaim({ id: 'CL-left', requiredProbeIds: ['p-left'], scope: ['pair.mjs'], risk: 0.1 });
-  store.putClaim({ id: 'CL-right', requiredProbeIds: ['p-right'], scope: ['pair.mjs'], risk: 0.1 });
-  const calls = { 'CL-left': 0, 'CL-right': 0 };
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ claim, wtDir }) => {
-      calls[claim.id]++;
-      // Both builders rewrite the same line of the base they were given.
-      const file = path.join(wtDir, 'pair.mjs');
-      const [left, right] = JSON.parse(/\[.*\]/.exec(fs.readFileSync(file, 'utf8'))[0]);
-      fs.writeFileSync(file, `export const pair = () => [${claim.id === 'CL-left' ? 1 : left}, ${claim.id === 'CL-right' ? 1 : right}];\n`);
-      return { vendor: 'local', model: 'scripted', tokensUsed: 10 };
-    },
-  });
-  // One dispatch per epoch: without the new epoch the second claim would be parked for good.
-  const config = { maxFreeRetries: 0 };
-  const first = await runKernelTick(fx.run(runner, config));
-  assert.deepEqual([first.proven, first.rebaseRetried], [['CL-left'], ['CL-right']]);
-  const rebases = eventsOf(store, 'dispatch.epoch_advanced').filter((p) => p.reason === 'rebase');
-  assert.deepEqual(rebases.map((p) => [p.claimId, p.milestone]), [['CL-right', `base:${store.getFrontier().candidateHead}`]]);
-
-  await runUntilIdle(fx.run(runner, config));
-  assert.deepEqual(calls, { 'CL-left': 1, 'CL-right': 2 });
-  assert.deepEqual(['CL-left', 'CL-right'].map((id) => [store.getClaim(id).state, store.getClaim(id).repairBudgetRemaining]), [['LANDED', 1], ['LANDED', 1]]);
-  assert.equal(fx.git('show', `${store.getFrontier().verifiedHead}:pair.mjs`), 'export const pair = () => [1, 1];');
-});
-
-test('scheduler: a repair that turns a red probe green is recorded as progress, once per probe', async (t) => {
-  const fx = kernelFixture(t, { 'duo.mjs': 'export const one = () => 0;\nexport const two = () => 0;\n' });
-  const { store } = fx;
-  store.putProbe({ id: 'p-one', surface: 'lib', command: libProbe('duo.mjs', 'm.one() === 1') });
-  store.putProbe({ id: 'p-two', surface: 'lib', command: libProbe('duo.mjs', 'm.two() === 2') });
-  store.putClaim({ id: 'CL-duo', requiredProbeIds: ['p-one', 'p-two'], scope: ['duo.mjs'], risk: 0.1 });
-  let calls = 0;
-  const runner = createAgentRunner({
-    scriptedBuilder: async ({ wtDir }) => {
-      // The first attempt fixes nothing; the repair gets one() right and two() still wrong.
-      const one = ++calls === 1 ? 0 : 1;
-      fs.writeFileSync(path.join(wtDir, 'duo.mjs'), `export const one = () => ${one};\nexport const two = () => 0; // attempt ${calls}\n`);
-      return { vendor: 'local', model: 'scripted', tokensUsed: 10 };
-    },
-  });
-  await runUntilIdle(fx.run(runner));
-  assert.deepEqual([store.getClaim('CL-duo').state, store.getClaim('CL-duo').repairBudgetRemaining], ['QUARANTINE', 0]);
-  const progress = eventsOf(store, 'dispatch.epoch_advanced').filter((p) => p.reason === 'progress');
-  assert.deepEqual(progress.map((p) => [p.claimId, p.milestone]), [['CL-duo', 'green:p-one']]);
-});
-
-
-test('cli: `run --target` does not publish a change that breaks a standing claim', (t) => {
-  const { root, repoDir: proj, git } = createTempGitRepoFixture(t, { 'calc.mjs': calc({ mul: 'a + b' }) });
-  fs.mkdirSync(path.join(proj, '.warp'), { recursive: true });
-  const agentLog = path.join(root, 'agent.log');
-  const agent = path.join(root, 'agent.mjs');
-  fs.writeFileSync(agent, `
-    import fs from 'node:fs';
-    const prompt = fs.readFileSync(0, 'utf8');
-    if (prompt.includes('Blind Adversarial Prober')) {
-      console.log('{"challenges":[]}');
-      process.exit(0);
-    }
-    const log = ${JSON.stringify(agentLog)};
-    const earlier = fs.existsSync(log) ? fs.readFileSync(log, 'utf8').split('\\n').filter(Boolean).length : 0;
-    fs.appendFileSync(log, (prompt.includes('claim CL-ADD is red') ? 'told' : 'blind') + '\\n');
-    fs.writeFileSync('calc.mjs', ${JSON.stringify(calc({ add: 'a - b' }))}.replace('a - b;\\nexport const sub', (earlier === 0 ? 'a - b' : 'a + b') + ';\\nexport const sub'));
-  `);
-  const models = [{ tier: 'strong', vendor: 'custom', model: 'scripted', adapter: 'shell', command: `${JSON.stringify(process.execPath)} ${JSON.stringify(agent)}` }];
-  fs.writeFileSync(path.join(proj, '.warp', 'config.json'), JSON.stringify({ models, maxConcurrency: 2 }));
-  const env = cleanGitEnv({ NODE_TEST_CONTEXT: null, WARP_AGENT_CMD: null });
-  const selfLoop = (...args) => execFileSync(SELF_LOOP_BIN, args, { cwd: proj, encoding: 'utf8', env, stdio: ['ignore', 'pipe', 'pipe'] });
-
-  selfLoop('init', '--json');
-  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(proj, '.warp', 'config.json'), 'utf8')).models, models, 'init keeps the configured model');
-  for (const [id, name] of [['CL-ADD', 'add'], ['CL-MUL', 'mul']]) {
-    selfLoop('fix', '--id', id, '--title', `${name} is correct`, '--probe', libProbe('calc.mjs', CALC_PROBES[name]), '--scope', 'calc.mjs', '--risk', '0.1', '--json');
-  }
-  const snapshot = JSON.parse(selfLoop('run', '--target', 'main', '--max-ticks', '8'));
-
-  assert.deepEqual([snapshot.verifiedCount, snapshot.mootCount, snapshot.quarantinedCount], [1, 1, 0]);
-  assert.equal(snapshot.publication.published, true);
-  const builds = fs.readFileSync(agentLog, 'utf8').split('\n').filter(Boolean);
-  assert.ok(builds.length >= 2, 'the first build was refused');
-  assert.deepEqual([builds[0], ...new Set(builds.slice(1))], ['blind', 'told'], 'and the repair was told which standing claim it broke');
-  for (const sha of git('log', '--format=%H', 'main').split('\n')) {
-    assert.ok(git('show', `${sha}:calc.mjs`).includes('export const add = (a, b) => a + b;'), `add is broken in ${sha}`);
-  }
-  assert.equal(git('show', 'main:calc.mjs'), calc().trimEnd());
-  assert.equal(fs.readFileSync(path.join(proj, 'calc.mjs'), 'utf8'), calc(), 'the checked-out target follows');
-});

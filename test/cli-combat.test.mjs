@@ -8,6 +8,7 @@ import { once } from 'node:events';
 import { DatabaseSync } from 'node:sqlite';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 import { openStore } from '../src/store.mjs';
+import { evaluateProbe } from '../src/probe.mjs';
 
 const warpBin = path.resolve('bin/self-loop');
 
@@ -18,34 +19,45 @@ function warp(cwd, args) {
 const noProc = process.platform !== 'linux' || !fs.existsSync('/proc/self/environ');
 
 test('task sweep stops detached services on both success and failure, excluding concurrent work', { skip: noProc }, t => {
-  const { repoDir, write } = createTempGitRepoFixture(t);
-  write('leak.cjs', `
-    const { spawn, execFileSync } = require('node:child_process');
-    const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore', detached: true });
-    child.unref();
-    const peers = JSON.parse(execFileSync(process.env.TEST_BIN, ['sweep', '--json']));
-    require('node:fs').writeFileSync('child.json', JSON.stringify({ pid: child.pid, peers }));
-    console.log('ready');
-    process.exitCode = Number(process.argv[2]);
-  `);
+  const { repoDir } = createTempGitRepoFixture(t, {
+    'leak.cjs': `
+      const { spawn, execFileSync } = require('node:child_process');
+      const child = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 15000)'], { stdio: 'ignore', detached: true });
+      child.unref();
+      const peers = JSON.parse(execFileSync(process.env.TEST_BIN, ['sweep', '--json', '--repo', process.env.HOST_REPO]));
+      require('node:fs').writeFileSync(process.env.OUT_FILE, JSON.stringify({ pid: child.pid, peers }));
+      console.log('ready');
+      process.exitCode = Number(process.argv[2]);
+    `,
+  });
+  const outFile = path.join(repoDir, 'child.json');
+  warp(repoDir, ['init']);
   for (const code of [0, 1]) {
-    const run = spawnSync(warpBin, ['watch', '--json', '--max-gap-ms', '5000', '--min-events', '1', '--', 'node', 'leak.cjs', String(code)],
-      { cwd: repoDir, encoding: 'utf8', env: { ...process.env, TEST_BIN: warpBin } });
-    assert.equal(run.status, code, run.stderr);
-    assert.equal(JSON.parse(run.stdout).exitCode, code);
-    const { pid, peers } = JSON.parse(fs.readFileSync(path.join(repoDir, 'child.json')));
+    const id = `SWEEP-${code}`;
+    warp(repoDir, ['fix', '--id', id, '--probe', `node leak.cjs ${code}`]);
+    const run = spawnSync(warpBin, ['matrix', '--json'],
+      { cwd: repoDir, encoding: 'utf8', env: { ...process.env, TEST_BIN: warpBin, HOST_REPO: repoDir, OUT_FILE: outFile } });
+    assert.equal(run.status, 0, run.stderr);
+    const { pid, peers } = JSON.parse(fs.readFileSync(outFile, 'utf8'));
     assert.deepEqual(peers.candidates, [], 'a concurrent sweep preserves the live owner');
     assert.ok(run.stderr.includes('[sweep after] signaled=' + pid), run.stderr);
     assert.equal(fs.existsSync(`/proc/${pid}/exe`), false);
+    warp(repoDir, ['retire', '--id', `R-${id}`, '--claims', id]);
   }
 });
 
 test('task sweep previews abandoned tasks, preserves foreign and unmarked services, and reports survivors', { skip: noProc }, async t => {
-  const { repoDir, write } = createTempGitRepoFixture(t);
+  const { repoDir } = createTempGitRepoFixture(t, {
+    'save.cjs': "require('node:fs').writeFileSync(process.env.OUT_FILE, process.env.SELF_LOOP_TASK); console.log('ready')",
+  });
   const other = createTempGitRepoFixture(t).repoDir;
-  write('save.cjs', "require('node:fs').writeFileSync('owner', process.env.SELF_LOOP_TASK); console.log('ready')");
-  execFileSync(warpBin, ['watch', '--max-gap-ms', '5000', '--min-events', '1', '--', 'node', 'save.cjs'], { cwd: repoDir });
-  const marker = fs.readFileSync(path.join(repoDir, 'owner'), 'utf8');
+  const ownerFile = path.join(repoDir, 'owner');
+  warp(repoDir, ['init']);
+  warp(repoDir, ['fix', '--id', 'SAVE', '--probe', 'node save.cjs']);
+  const run = spawnSync(warpBin, ['matrix', '--json'],
+    { cwd: repoDir, encoding: 'utf8', env: { ...process.env, OUT_FILE: ownerFile } });
+  assert.equal(run.status, 0, run.stderr);
+  const marker = fs.readFileSync(ownerFile, 'utf8');
   // The caller's shell can itself lead a detached session, even with an inherited stale marker.
   for (const tag of [undefined, marker]) {
     const caller = spawnSync('sh', ['-c', `sh -c '"$TEST_BIN" sweep --json; exit'; exit`], {
@@ -92,78 +104,43 @@ test('task sweep previews abandoned tasks, preserves foreign and unmarked servic
   assert.ok(fs.existsSync(`/proc/${detached}/exe`));
 });
 
-test('Real-combat CLI workflow: init (.git/info/exclude), fix, matrix (MOOT + cluster), pack, subagent commit, challenge, admit (OCC + collateral sweep), and promote (--target dev)', () => {
-  const proj = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-combat-'));
-  try {
-    execFileSync('git', ['init', '-b', 'dev'], { cwd: proj });
-    fs.writeFileSync(path.join(proj, 'auth.mjs'), 'export const checkToken = (t) => { throw new Error("AUTH_CRASH"); };\n', 'utf8');
-    fs.writeFileSync(path.join(proj, 'ok.mjs'), 'export const healthy = () => 42;\n', 'utf8');
-    execFileSync('git', ['add', '-A'], { cwd: proj });
-    execFileSync('git', ['-c', 'user.name=Dev', '-c', 'user.email=d@local', 'commit', '-m', 'initial dev'], { cwd: proj });
-    const baseSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: proj, encoding: 'utf8' }).trim();
+test('Real-combat CLI workflow: init (.git/info/exclude), fix, matrix (MOOT + cluster), pack, subagent commit, challenge, admit (OCC + collateral sweep), and promote (--target dev)', (t) => {
+  const { repoDir: proj, git, baseSha, root } = createTempGitRepoFixture(t, {
+    'auth.mjs': 'export const checkToken = (t) => { throw new Error("AUTH_CRASH"); };\n',
+    'ok.mjs': 'export const healthy = () => 42;\n',
+  });
+  git('branch', '-M', 'dev');
+  assert.equal(warp(proj, ['init']).ok, true);
+  assert.equal(git('status', '--porcelain'), '');
 
-    // 1. warp init must keep git status 100% clean via .git/info/exclude!
-    const initRes = warp(proj, ['init']);
-    assert.equal(initRes.ok, true);
-    assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: proj, encoding: 'utf8' }).trim(), '');
+  warp(proj, ['fix', '--id', 'BUG-OK', '--title', 'Already green', '--probe', 'node -e "import(\'./ok.mjs\').then(m => process.exit(m.healthy()===42?0:1))"', '--scope', 'ok.mjs']);
+  warp(proj, ['fix', '--id', 'BUG-AUTH-1', '--title', 'Login token crash', '--probe', "node -e \"import('./auth.mjs').then(m => process.exit(m.checkToken('abc')===true?0:1))\"",
+    '--holdout-probe', "node -e \"import('./auth.mjs').then(m => process.exit(m.checkToken('')===false?0:1))\"", '--scope', 'auth.mjs']);
+  warp(proj, ['fix', '--id', 'BUG-AUTH-2', '--title', 'Refresh token crash', '--probe', "node -e \"import('./auth.mjs').then(m => process.exit(m.checkToken('xyz')===true?0:1))\"", '--scope', 'auth.mjs']);
 
-    // 2. Register 1 already-fixed bug + 2 symptoms of the same AUTH_CRASH root cause (1 with a holdout probe!)
-    warp(proj, ['fix', '--id', 'BUG-OK', '--title', 'Already green', '--probe', 'node -e "import(\'./ok.mjs\').then(m => process.exit(m.healthy()===42?0:1))"', '--scope', 'ok.mjs']);
-    warp(proj, [
-      'fix', '--id', 'BUG-AUTH-1', '--title', 'Login token crash',
-      '--probe', "node -e \"import('./auth.mjs').then(m => process.exit(m.checkToken('abc')===true?0:1))\"",
-      '--holdout-probe', "node -e \"import('./auth.mjs').then(m => process.exit(m.checkToken('')===false?0:1))\"",
-      '--scope', 'auth.mjs',
-    ]);
-    warp(proj, [
-      'fix', '--id', 'BUG-AUTH-2', '--title', 'Refresh token crash',
-      '--probe', "node -e \"import('./auth.mjs').then(m => process.exit(m.checkToken('xyz')===true?0:1))\"",
-      '--scope', 'auth.mjs',
-    ]);
+  const mat = warp(proj, ['matrix']);
+  assert.deepEqual(mat.alreadySatisfiedClaimIds, ['BUG-OK']);
+  assert.deepEqual([mat.clusters.length, mat.clusters[0].claimIds.length], [1, 2]);
 
-    // 3. warp matrix auto-MOOTs BUG-OK and clusters BUG-AUTH-1 + BUG-AUTH-2 into 1 root cause!
-    const mat = warp(proj, ['matrix']);
-    assert.deepEqual(mat.alreadySatisfiedClaimIds, ['BUG-OK']);
-    assert.equal(mat.clusters.length, 1);
-    assert.equal(mat.clusters[0].claimIds.length, 2);
+  const pack = warp(proj, ['pack', '--claim', 'BUG-AUTH-1', '--role', 'builder']);
+  assert.equal(pack.dynamicTask.includes('P-BUG-AUTH-1-holdout'), false);
+  assert.equal(pack.visibleProbes.some((p) => p.holdout), false);
 
-    // 4. warp pack hides the holdout probe from builder!
-    const pack = warp(proj, ['pack', '--claim', 'BUG-AUTH-1', '--role', 'builder']);
-    assert.equal(pack.dynamicTask.includes('P-BUG-AUTH-1-holdout'), false);
-    assert.equal(pack.visibleProbes.some((p) => p.holdout), false);
+  const wtDir = path.join(root, 'sub-wt');
+  git('worktree', 'add', '--detach', wtDir, baseSha);
+  fs.writeFileSync(path.join(wtDir, 'auth.mjs'), 'export const checkToken = (t) => Boolean(t && t.length > 0);\n');
+  execFileSync('git', ['add', '-A'], { cwd: wtDir });
+  execFileSync('git', ['-c', 'user.name=Sub', '-c', 'user.email=s@local', 'commit', '-qm', 'fix auth token check'], { cwd: wtDir });
+  const fixSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtDir, encoding: 'utf8' }).trim();
+  git('worktree', 'remove', '--force', wtDir);
 
-    // 5. Simulate subagent fixing auth.mjs in a detached worktree commit
-    const wtDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-sub-wt-'));
-    execFileSync('git', ['worktree', 'add', '--detach', wtDir, baseSha], { cwd: proj });
-    fs.writeFileSync(path.join(wtDir, 'auth.mjs'), 'export const checkToken = (t) => Boolean(t && t.length > 0);\n', 'utf8');
-    execFileSync('git', ['add', '-A'], { cwd: wtDir });
-    execFileSync('git', ['-c', 'user.name=Sub', '-c', 'user.email=s@local', 'commit', '-m', 'fix auth token check'], { cwd: wtDir });
-    const fixSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: wtDir, encoding: 'utf8' }).trim();
-    execFileSync('git', ['worktree', 'remove', '--force', wtDir], { cwd: proj });
-
-    // 6. Prose-only nitpick challenge is downgraded to NOTE
-    const chal = warp(proj, ['challenge', '--claim', 'BUG-AUTH-1', '--commit', fixSha, '--notes', 'Use strict typeof string check']);
-    assert.equal(chal.disposition, 'NOTE');
-
-    // 7. warp admit admits BUG-AUTH-1 AND sweeps collateral BUG-AUTH-2 automatically!
-    const adm = warp(proj, ['admit', '--claim', 'BUG-AUTH-1', '--commit', fixSha, '--tokens', '1500', '--cache-tokens', '1100']);
-    assert.equal(adm.admitted, true);
-    assert.deepEqual(adm.collateralSaved, ['BUG-AUTH-2']);
-
-    // 8. warp promote advances Verified Head AND updates checked-out `dev` branch!
-    const prom = warp(proj, ['promote', '--target', 'dev']);
-    assert.ok(prom.advancedTo);
-    const devHead = execFileSync('git', ['rev-parse', 'dev'], { cwd: proj, encoding: 'utf8' }).trim();
-    assert.equal(devHead, prom.advancedTo);
-
-    const status = warp(proj, ['status']);
-    assert.equal(status.verifiedCount, 2);
-    assert.equal(status.mootCount, 1);
-    assert.equal(status.duplicateWorkSavedCount, 1);
-    assert.equal(status.nitpickNotesIgnored, 1);
-  } finally {
-    fs.rmSync(proj, { recursive: true, force: true });
-  }
+  assert.equal(warp(proj, ['challenge', '--claim', 'BUG-AUTH-1', '--commit', fixSha, '--notes', 'Use strict typeof string check']).disposition, 'NOTE');
+  const adm = warp(proj, ['admit', '--claim', 'BUG-AUTH-1', '--commit', fixSha, '--tokens', '1500', '--cache-tokens', '1100']);
+  assert.deepEqual([adm.admitted, adm.collateralSaved], [true, ['BUG-AUTH-2']]);
+  const prom = warp(proj, ['promote', '--target', 'dev']);
+  assert.equal(git('rev-parse', 'dev'), prom.advancedTo);
+  const status = warp(proj, ['status']);
+  assert.deepEqual([status.verifiedCount, status.mootCount, status.duplicateWorkSavedCount, status.nitpickNotesIgnored], [2, 1, 1, 1]);
 });
 
 // The gates below run the CLI in a private repo whose HOME has no owner trust root (an unenrolled repo).
@@ -199,7 +176,7 @@ test('retire owes file deletions: new claims are refused until a claim executes 
     assert.equal(run(['fix', '--id', 'CLEAN-UP', '--title', title, '--probe', 'true', '--json'], 1).json.reason, 'procedural-title', title);
   }
   const rec = run(['retire', '--id', 'R-1', '--claims', 'OLD-*', '--files', 'legacy.mjs,lib/old,nothing/*.mjs', '--text', 'the legacy path is gone', '--json']).json;
-  assert.deepEqual([rec.claimIds, rec.files, rec.unsealed, rec.text], [['OLD-1'], ['legacy.mjs', 'lib/old/a.mjs'], true, 'the legacy path is gone']);
+  assert.deepEqual([rec.claimIds, rec.files, rec.text], [['OLD-1'], ['legacy.mjs', 'lib/old/a.mjs'], 'the legacy path is gone']);
   assert.equal(inStore((s) => s.getClaim('OLD-1').state), 'RETIRED');
 
   const locked = run(['fix', '--id', 'NEW', '--title', 'New behavior answers', '--probe', 'true', '--json'], 1).json;
@@ -214,12 +191,6 @@ test('retire owes file deletions: new claims are refused until a claim executes 
     '--retire', 'legacy.mjs,lib/old/a.mjs', '--scope', 'legacy.mjs,lib/old']);
   assert.equal(run(['admit', '--claim', 'DROP-LEGACY', '--commit', side('drop', {}, ['legacy.mjs', 'lib/old/a.mjs']), '--json']).json.admitted, true);
   run(['fix', '--id', 'NEW', '--title', 'New behavior answers', '--probe', 'true']);
-
-  // An enforced repo takes a retirement only on an owner word found in the ledger.
-  const cfgPath = path.join(stateDir, 'config.json');
-  fs.writeFileSync(cfgPath, JSON.stringify({ ...JSON.parse(fs.readFileSync(cfgPath, 'utf8')), intent: { gate: 'enforce' } }));
-  assert.equal(run(['retire', '--id', 'R-2', '--claims', 'NEW', '--word', 'OW-404', '--json'], 1).json.error, 'unverified-retire-word');
-  assert.equal(inStore((s) => s.getClaim('NEW').state), 'OPEN');
 });
 
 test('ratchet probes hold against the parent at admit and the watermark at promote; bound probes are append-only until superseded', (t) => {
@@ -504,6 +475,7 @@ test('authoritative worktree contest, dirty worktree preservation, repair claim 
   cliJson(['fix', '--id', 'WT-CONTEST', '--title', 'Change index', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(0)"']);
   const disp = cliJson(['dispatch', '--claim', 'WT-CONTEST']);
   const wtDir = disp.worktree;
+  const inStore = (fn) => { const s = openStore(path.join(repoDir, '.warp')); try { return fn(s); } finally { s.close(); } };
   // Make dirty unharvested edits in the worktree and run contest FROM <wtDir>/src without --repo!
   fs.writeFileSync(path.join(wtDir, 'src/index.mjs'), 'export const value = 42;\n');
   const contested = cliJson(['contest', '--claim', 'WT-CONTEST', '--probe', 'P-WT-CONTEST', '--reason', 'obsolete expectation'], 0, path.join(wtDir, 'src'));
@@ -524,29 +496,20 @@ test('authoritative worktree contest, dirty worktree preservation, repair claim 
 
   // claim add widening --write-scope on a REPAIR claim with repairBudgetRemaining: 0 succeeds without monotonic budget error.
   cliJson(['fix', '--id', 'REP-1', '--title', 'Repair claim', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(0)"']);
-  const st = openStore(path.join(repoDir, '.warp'));
-  try {
+  inStore((st) => {
     st.transitionClaim('REP-1', 'REPAIR', { lastFailureSummary: 'red' }, { spendBudget: true, cause: 'test' });
     assert.equal(st.getClaim('REP-1').repairBudgetRemaining, 0);
-  } finally {
-    st.close();
-  }
+  });
   const amended = cliJson(['claim', 'add', '--id', 'REP-1', '--probes', 'P-REP-1', '--scope', 'src/index.mjs,src/other.mjs', '--write-scope', 'src/index.mjs,src/other.mjs']);
-  assert.equal(amended.state, 'REPAIR');
-  assert.equal(amended.repairBudgetRemaining, 0);
-  assert.deepEqual(amended.writeScope, ['src/index.mjs', 'src/other.mjs']);
+  assert.deepEqual([amended.state, amended.repairBudgetRemaining, amended.writeScope], ['REPAIR', 0, ['src/index.mjs', 'src/other.mjs']]);
 
   // Supersede P-WT-CONTEST and verify old probe is marked supersededBy and never resurrected.
-  const sup = cliJson(['probe', 'add', '--id', 'P-WT-CONTEST-V2', '--supersedes', 'P-WT-CONTEST', '--cmd', 'node -e "process.exit(0)"']);
-  assert.equal(sup.supersedes, 'P-WT-CONTEST');
-  const st2 = openStore(path.join(repoDir, '.warp'));
-  try {
+  assert.equal(cliJson(['probe', 'add', '--id', 'P-WT-CONTEST-V2', '--supersedes', 'P-WT-CONTEST', '--cmd', 'node -e "process.exit(0)"']).supersedes, 'P-WT-CONTEST');
+  inStore((st2) => {
     assert.equal(st2.getProbe('P-WT-CONTEST').supersededBy, 'P-WT-CONTEST-V2');
     assert.deepEqual(st2.getClaim('WT-CONTEST').requiredProbeIds, ['P-WT-CONTEST-V2']);
     st2.transitionClaim('WT-CONTEST', 'QUARANTINE', {}, { spendBudget: false, cause: 'test-settle' });
-  } finally {
-    st2.close();
-  }
+  });
   // Dirty QUARANTINE worktree is still preserved by passive gc.
   cliJson(['gc']);
   assert.ok(fs.existsSync(wtDir), 'dirty QUARANTINE worktree preserved during passive gc');
@@ -587,7 +550,7 @@ test('authoritative worktree contest, dirty worktree preservation, repair claim 
   assert.ok(fs.existsSync(unmanagedWt), 'unmanaged worktree is reported, never auto-deleted');
   assert.ok(gc1.outcomes);
 
-  // Unsafe runtime base dir (mode 0o755) is NEVER chmodded, traversed, deleted, or thrown by status/metrics/consolidate/gc.
+  // Unsafe runtime base dir (mode 0o755) is NEVER chmodded, traversed, deleted, or thrown by status/gc.
   const unsafeTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'self-loop-unsafe-tmp-'));
   const unsafeRuntimeBase = path.join(unsafeTmp, `self-loop-runtime-${typeof process.getuid === 'function' ? process.getuid() : 'local'}`);
   const unsafeDeadChild = path.join(unsafeRuntimeBase, '99999999-unsafe');
@@ -596,7 +559,7 @@ test('authoritative worktree contest, dirty worktree preservation, repair claim 
   fs.writeFileSync(path.join(unsafeDeadChild, '.owner.json'), JSON.stringify({ pid: 99999999, startTicks: 1, bootId: 'stale-boot', createdAt: new Date().toISOString() }));
   fs.chmodSync(unsafeRuntimeBase, 0o755);
   const unsafeEnv = { ...env, TMPDIR: unsafeTmp };
-  for (const args of [['status', '--json'], ['metrics', '--json'], ['consolidate', '--apply', '--json'], ['gc', '--json']]) {
+  for (const args of [['status', '--json'], ['gc', '--json']]) {
     const r = spawnSync(warpBin, args, { cwd: repoDir, env: unsafeEnv, encoding: 'utf8' });
     assert.equal(r.status, 0, `${args.join(' ')} must not crash on unsafe runtime base: ${r.stderr || r.stdout}`);
     assert.equal(fs.lstatSync(unsafeRuntimeBase).mode & 0o777, 0o755, `${args.join(' ')} must not chmod unsafe runtime base`);
@@ -832,7 +795,7 @@ test('wave preflights the entire plan against declared ownership, including dire
   assert.deepEqual(register(0).levels, [['local'], ['wide']]);
 });
 
-test('impartial full-visibility reviewer pack, 2-strike sham-verification reprimand -> Host-Agent escalation, RETIRED admission eviction, and non-pure non-flaky probes', t => {
+test('impartial full-visibility reviewer pack, 2-strike sham-verification reprimand -> Host-Agent escalation, RETIRED admission eviction, and non-pure non-flaky probes', async t => {
   const { root, run, inStore } = gateRepo(t, {
     'src/agent.mjs': 'export const reply = () => "base";\n',
     'src/sibling.mjs': 'export const ok = 1;\n',
@@ -846,9 +809,14 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   cli(['probe', 'add', '--id', 'P-LIVE-LLM', '--pure', 'false', '--cmd',
     `node -e "const fs=require('node:fs'); const n=Number(fs.readFileSync('${flipFile}','utf8')); fs.writeFileSync('${flipFile}',String(n+1)); process.exit(n%2===0?0:1)"`]);
   cli(['claim', 'add', '--id', 'LIVE-CHECK', '--probes', 'P-LIVE-LLM', '--scope', 'src/agent.mjs']);
-  assert.equal(cli(['verify', '--claim', 'LIVE-CHECK'], 0).passed, true);
-  assert.equal(cli(['verify', '--claim', 'LIVE-CHECK'], 1).passed, false);
-  assert.equal(inStore(s => s.getProbe('P-LIVE-LLM').flaky), false, 'non-pure live probes must not be branded flaky');
+  const liveStore = openStore(path.join(root, 'repo', '.warp'));
+  try {
+    const commitSha = liveStore.getFrontier().verifiedHead;
+    const probe = liveStore.getProbe('P-LIVE-LLM');
+    assert.equal((await evaluateProbe({ store: liveStore, repoDir: path.join(root, 'repo'), commitSha, probe })).receipt.passed, true);
+    assert.equal((await evaluateProbe({ store: liveStore, repoDir: path.join(root, 'repo'), commitSha, probe })).receipt.passed, false);
+    assert.equal(liveStore.getProbe('P-LIVE-LLM').flaky, false, 'non-pure live probes must not be branded flaky');
+  } finally { liveStore.close(); }
 
   // 2. Full-visibility reviewer pack sorts UNCHECKED directives to the top (never dropped past 16 checked directives), exposes visible probe commands & observed receipts, while keeping holdout hidden.
   cli(['probe', 'add', '--id', 'P-CHK-OK', '--shareable', '--cmd', 'test -f src/agent.mjs']);

@@ -5,64 +5,9 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { openStore } from '../../src/store.mjs';
 import { compileContextPack } from '../../src/pack.mjs';
-import { evictSetupCache, publishSetupEntry } from '../../src/probe.mjs';
 import { scratch, sql, count, bytes, events, eventsOf, gunzipEvents, consecutive } from './store-fixture.mjs';
 
 const MiB = 1024 * 1024;
-
-export function checkDispatchBreaker(t, N) {
-  const { open, stateDir } = scratch(t);
-  let store = open();
-  const restartEvery100 = (i) => {
-    if (i % 100 !== 99) return;
-    store.close();
-    store = open(stateDir);
-  };
-  const slot = { claimId: 'CL-flaky', role: 'builder', strategy: 'direct', maxAttempts: 4 };
-  const granted = [];
-  let denied = null;
-  for (let i = 0; i < N; i++) {
-    const res = store.claimDispatchSlot({ ...slot, fingerprint: `fp-${i % 2}` });
-    if (res.allowed) granted.push(res);
-    else denied = res;
-    restartEvery100(i);
-  }
-  assert.deepEqual(granted, [1, 2, 3, 4].map((attempts) => ({ allowed: true, epoch: 0, attempts })), 'restarting must not replenish the dispatch budget');
-  assert.deepEqual(denied, { allowed: false, epoch: 0, attempts: 4, reason: 'epoch-exhausted' });
-  // Another strategy for the same claim has its own slot in the same epoch.
-  assert.deepEqual(store.claimDispatchSlot({ ...slot, strategy: 'repair', maxAttempts: 1 }), { allowed: true, epoch: 0, attempts: 1 });
-  assert.equal(store.claimDispatchSlot({ ...slot, strategy: 'repair', maxAttempts: 1 }).allowed, false);
-
-  // Progress opens a new epoch once per milestone: a base that flips A, B, A, B ... earns two epochs.
-  // One dispatch was made in the first before the second began, and four in the second.
-  let advanced = 0;
-  let allowed = 0;
-  for (let i = 0; i < N; i++) {
-    if (store.advanceDispatchEpoch({ claimId: 'CL-flaky', milestone: `base:${i % 2 === 0 ? 'A' : 'B'}`, reason: 'rebase' }).advanced) advanced++;
-    if (store.claimDispatchSlot(slot).allowed) allowed++;
-    restartEvery100(i);
-  }
-  assert.deepEqual([advanced, allowed], [2, 1 + 4]);
-  assert.deepEqual(store.advanceDispatchEpoch({ claimId: 'CL-flaky', milestone: 'base:A' }), { advanced: false, epoch: 2, reason: 'milestone-seen' });
-
-  // The explicit reset (owner retry, recovered adapter, changed requirement) always advances and forgets.
-  assert.deepEqual(store.advanceDispatchEpoch({ claimId: 'CL-flaky', milestone: null, reason: 'owner' }), { advanced: true, epoch: 3 });
-  assert.deepEqual(store.advanceDispatchEpoch({ claimId: 'CL-flaky', milestone: 'base:A' }), { advanced: true, epoch: 4 });
-  assert.deepEqual(store.claimDispatchSlot(slot), { allowed: true, epoch: 4, attempts: 1 });
-  assert.deepEqual(eventsOf(store, 'dispatch.epoch_advanced'), [
-    { claimId: 'CL-flaky', epoch: 1, milestone: 'base:A', reason: 'rebase' },
-    { claimId: 'CL-flaky', epoch: 2, milestone: 'base:B', reason: 'rebase' },
-    { claimId: 'CL-flaky', epoch: 3, milestone: null, reason: 'owner' },
-    { claimId: 'CL-flaky', epoch: 4, milestone: 'base:A', reason: 'progress' },
-  ]);
-
-  // The milestone memory is bounded as well.
-  store.tx(() => {
-    for (let i = 0; i < 600; i++) store.advanceDispatchEpoch({ claimId: 'CL-wide', milestone: `m-${i}` });
-  });
-  const [wide] = sql(store, "SELECT epoch, milestones_json FROM dispatch_epochs WHERE claim_id = 'CL-wide' AND role = '*'");
-  assert.deepEqual([Number(wide.epoch), JSON.parse(wide.milestones_json).length], [600, 256]);
-}
 
 export function checkPromotions(t, N) {
   const { open, stateDir } = scratch(t);
@@ -243,55 +188,6 @@ export function checkPrefix(t, N) {
   store.putDecision({ id: 'D-replacement', text: 'Replaces the first invariant.', supersedes: all[0], createdAt: card(N).createdAt });
   assert.equal(shown(pack())[0], all[1]);
   return 1 - changed / N;
-}
-
-export function checkSetupCache(t, N) {
-  const cacheDir = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-setup-cache-'));
-  t.after(() => fs.rmSync(cacheDir, { recursive: true, force: true }));
-  const limits = { maxBytes: 64 * 1024, maxEntries: 12 };
-  const payload = 'x'.repeat(8 * 1024);
-  const windows = [];
-  let peakEntries = 0;
-  let peakBytes = 0;
-  let started = process.hrtime.bigint();
-  for (let round = 0; round < N; round++) {
-    const key = 'k' + round.toString(16).padStart(8, '0');
-    const stage = path.join(cacheDir, `${key}.tmp-${process.pid}-${round}`);
-    fs.mkdirSync(path.join(stage, 'out', 'dist'), { recursive: true });
-    fs.writeFileSync(path.join(stage, 'out', 'dist', 'index.js'), payload);
-    const stats = publishSetupEntry(cacheDir, key, stage, { id: 'contracts' }, limits);
-    peakEntries = Math.max(peakEntries, stats.entries);
-    peakBytes = Math.max(peakBytes, stats.bytes);
-    if ((round + 1) % (N / 20) === 0) {
-      const now = process.hrtime.bigint();
-      windows.push(Number(now - started) / 1e6);
-      started = now;
-      assert.ok(fs.readdirSync(cacheDir).length <= limits.maxEntries, `round ${round}: ${fs.readdirSync(cacheDir).length} directories on disk`);
-    }
-  }
-  assert.ok(peakEntries <= limits.maxEntries && peakBytes <= limits.maxBytes, `peak ${peakEntries} entries / ${peakBytes} bytes`);
-  // 8 KiB payload + meta: the byte budget, not the entry cap, is what binds here.
-  assert.ok(peakEntries <= 8);
-  assert.equal(windows.length, 20);
-
-  // An entry a live process is linked into is never evicted; a dead owner's lease and staging dir are.
-  const [oldest] = fs.readdirSync(cacheDir).sort();
-  fs.writeFileSync(path.join(cacheDir, oldest, `lease-${process.pid}-1`), '');
-  fs.mkdirSync(path.join(cacheDir, 'dead.tmp-2147483646-1'));
-  for (let round = 0; round < 40; round++) {
-    const stage = path.join(cacheDir, `late${round}.tmp-${process.pid}-${round}`);
-    fs.mkdirSync(path.join(stage, 'out'), { recursive: true });
-    fs.writeFileSync(path.join(stage, 'out', 'f'), payload);
-    publishSetupEntry(cacheDir, 'late' + String(round).padStart(3, '0'), stage, { id: 'x' }, limits);
-  }
-  assert.ok(fs.existsSync(path.join(cacheDir, oldest, 'meta.json')), 'leased entry survived 40 evictions');
-  assert.ok(!fs.existsSync(path.join(cacheDir, 'dead.tmp-2147483646-1')), 'staging directory of a dead process is reaped');
-  fs.renameSync(path.join(cacheDir, oldest, `lease-${process.pid}-1`), path.join(cacheDir, oldest, 'lease-2147483646-1'));
-  const old = new Date(Date.now() - 3600_000);
-  fs.utimesSync(path.join(cacheDir, oldest), old, old);
-  evictSetupCache(cacheDir, limits);
-  assert.ok(!fs.existsSync(path.join(cacheDir, oldest)), 'a dead lease protects nothing');
-  return windows;
 }
 
 export function checkFixedHead(t, N) {

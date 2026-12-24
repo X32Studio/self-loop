@@ -12,7 +12,7 @@ for arg in "$@"; do
     --disable-v3-hooks) HOOK_MODE=disable ;;
     -h|--help)
       cat <<'EOF'
-Self-Loop v5 Installer
+Self-Loop v6 Installer
 
 Usage:
   ./install.sh [--local] [--migrate-v09] [--enable-v3-hooks|--disable-v3-hooks]
@@ -42,7 +42,7 @@ BRANCH="${SELF_LOOP_BRANCH:-${WARP_BRANCH:-main}}"
 INSTALL_DIR="${SELF_LOOP_HOME:-${WARP_HOME:-$HOME/.self-loop}}"
 BIN_DIR="${SELF_LOOP_BIN_DIR:-${WARP_BIN_DIR:-$HOME/.local/bin}}"
 
-echo "==> Installing Self-Loop v5 to $INSTALL_DIR ..."
+echo "==> Installing Self-Loop v6 to $INSTALL_DIR ..."
 mkdir -p "$BIN_DIR"
 
 if [ -n "$LOCAL_SRC" ]; then
@@ -160,22 +160,15 @@ fi
 # Install SKILL.md into existing agent skill directories as a regular file. A symlink into
 # $INSTALL_DIR is outside what an agent sandbox grants to its skills directory (Permission denied).
 # Re-running install.sh refreshes the copy; an older symlink is removed first, never written through.
-# Any retired `warp` skill directory is actively removed.
+# Any retired `warp` or `intent-negotiator` skill directory is actively removed.
 for base in "$HOME/.agents/skills" "$HOME/.claude/skills" "$HOME/.codex/skills" "$HOME/.gemini/config/skills" "$HOME/.pi/agent/skills"; do
   if [ -d "$(dirname "$base")" ]; then
-    if [ -f "$INSTALL_DIR/skills/intent-negotiator/SKILL.md" ]; then
-      if [ -L "$base/intent-negotiator" ]; then rm -f "$base/intent-negotiator"; fi
-      mkdir -p "$base/intent-negotiator"
-      tmp="$base/intent-negotiator/.SKILL.md.tmp.$$"
-      install -m 0644 "$INSTALL_DIR/skills/intent-negotiator/SKILL.md" "$tmp"
-      mv -f "$tmp" "$base/intent-negotiator/SKILL.md"
-    fi
     if [ -L "$base/self-loop" ]; then rm -f "$base/self-loop"; fi
     mkdir -p "$base/self-loop"
     tmp="$base/self-loop/.SKILL.md.tmp.$$"
     install -m 0644 "$INSTALL_DIR/SKILL.md" "$tmp"
     mv -f "$tmp" "$base/self-loop/SKILL.md"
-    rm -rf "$base/warp"
+    rm -rf "$base/warp" "$base/intent-negotiator"
   fi
 done
 
@@ -184,7 +177,7 @@ echo "==> Running self-verification suite on this host ($(node -v)) ..."
 (cd "$INSTALL_DIR" && npm test --silent && ./bin/self-loop check --repo .)
 
 echo ""
-echo "Self-Loop v5 installed and verified!"
+echo "Self-Loop v6 installed and verified!"
 echo "   Binary   : $BIN_DIR/self-loop"
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
   echo "   NOTE     : Add $BIN_DIR to PATH: export PATH=\"$BIN_DIR:\$PATH\""
