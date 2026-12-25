@@ -557,6 +557,15 @@ function checkSubtraction(ctx, delta, claim) {
   return violations;
 }
 
+function checkAgnosticism(ctx, policy) {
+  // Deleted sides count as base too, so a pure move or rename never reads as growth.
+  const files = policy ? ctx.touched.filter((t) => agnosticScanned(t.file, policy)) : [];
+  if (!files.some((t) => t.after?.rec.code)) return [];
+  const text = ctx.read(files.flatMap((t) => [t.before, t.after].filter((e) => e?.rec.code).map((e) => [t.file, e])));
+  const hits = (side) => files.flatMap((t) => (t[side]?.rec.code ? agnosticHits(t.file, text(t[side]), policy) : []));
+  return agnosticRegressions(hits('before'), hits('after')).map((r) => ({ reason: 'object-coupling', rule: 'object-coupling', code: 'object-coupling', detail: `object-coupling: ${r.kind} "${r.term}" grows ${r.base} -> ${r.head} at ${list(r.sites, 4)}; move it to config (agnosticPolicy.allowPaths) or read it from data`, ...r }));
+}
+
 function checkLifecycle(ctx, delta, claim) {
   const { base, head, touched } = ctx, violations = [], say = (rule, detail, extra = {}) => violations.push({ reason: rule, rule, code: rule, detail: `${rule}: ${detail}`, ...extra });
   const domainsAt = (tree) => {
@@ -624,10 +633,66 @@ function checkLifecycle(ctx, delta, claim) {
   return violations;
 }
 
+// ---- Object agnosticism: forbidden literals, key prefixes and role enums declared by the target repo itself.
+// Policy lives only in `<stateDir>/config.json` `agnosticPolicy`; no policy means zero hits. Comments never count;
+// identifiers and string literals do, matched on case-folded camel/snake/kebab segments so `ALICE`, `aliceId` and
+// `"alice-bot"` all hit `alice`. A literal matches anywhere in a token, a key prefix at its start, a role enum whole.
+const AGNOSTIC_ALLOW = ['**/config/**', '**/configs/**', '**/seed/**', '**/seeds/**', '**/fixtures/**'];
+const AGNOSTIC_KINDS = [['literal', 'forbiddenLiterals'], ['key-prefix', 'forbiddenKeyPrefixes'], ['role-enum', 'forbiddenRoleEnums']];
+const segmentsOf = (s) => String(s).replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
+function readAgnosticPolicy(stateDir) {
+  let raw;
+  try { raw = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'))?.agnosticPolicy; } catch { return null; }
+  const strings = (v) => [...new Set((Array.isArray(v) ? v : []).map((t) => String(t).trim()).filter(Boolean))];
+  const terms = AGNOSTIC_KINDS.flatMap(([kind, key]) => strings(raw?.[key]).map((term) => ({ kind, term, segs: segmentsOf(term) })).filter((t) => t.segs.length));
+  return terms.length ? { terms, allowPaths: Array.isArray(raw?.allowPaths) ? strings(raw.allowPaths) : AGNOSTIC_ALLOW } : null;
+}
+const agnosticScanned = (file, policy) => classifyPath(file) === 'src' && !policy.allowPaths.some((p) => scopeCovers(p, file));
+function agnosticHits(file, text, policy) {
+  const lang = langOfExt(extOf(file), text);
+  if (!lang.code || !agnosticScanned(file, policy)) return [];
+  const { toks, kinds, lines } = lexCode(text, lang), hits = [];
+  for (let i = 0; i < toks.length; i++) {
+    if (kinds[i] !== W && kinds[i] !== S) continue;
+    const segs = segmentsOf(kinds[i] === S ? unquote(toks[i]) : toks[i]), flat = ` ${segs.join(' ')} `;
+    for (const { kind, term, segs: t } of policy.terms) {
+      const want = ` ${t.join(' ')} `;
+      if (kind === 'literal' ? flat.includes(want) : kind === 'key-prefix' ? flat.startsWith(want) : flat === want) hits.push({ file, line: lines[i], kind, term });
+    }
+  }
+  return hits;
+}
+/** Per-(kind, term) count ratchet: every hit of a key whose count grew from `before` to `after` is a regression site. */
+function agnosticRegressions(before, after) {
+  const count = (hits) => hits.reduce((m, h) => m.set(`${h.kind}\0${h.term}`, (m.get(`${h.kind}\0${h.term}`) ?? 0) + 1), new Map()), was = count(before), now = count(after);
+  return [...now].filter(([k, n]) => n > (was.get(k) ?? 0)).map(([k, n]) => {
+    const [kind, term] = k.split('\0');
+    return { kind, term, base: was.get(k) ?? 0, head: n, sites: after.filter((h) => h.kind === kind && h.term === term).map((h) => `${h.file}:${h.line}`) };
+  });
+}
+function agnosticTreeHits(repoDir, commitSha, policy) {
+  const wanted = (file) => !SKIP_PATH.test(file) && agnosticScanned(file, policy);
+  if (commitSha) {
+    const entries = listCommitTree(repoDir, commitSha).filter((e) => e.mode.startsWith('100') && wanted(e.file)), texts = readBlobs(repoDir, [...new Set(entries.map((e) => e.sha))]);
+    return entries.flatMap((e) => (texts.has(e.sha) ? agnosticHits(e.file, texts.get(e.sha), policy) : []));
+  }
+  let listed;
+  try { listed = gitText(repoDir, ['ls-files', '-co', '--exclude-standard', '-z']).split('\0').filter(Boolean); } catch { listed = walkFiles(repoDir); }
+  return [...new Set(listed)].filter(wanted).flatMap((file) => {
+    try { const buf = fs.readFileSync(path.join(repoDir, file)); return buf.includes(0) ? [] : agnosticHits(file, buf.toString('utf8'), policy); } catch { return []; }
+  });
+}
+/** Whole-tree scan (`commitSha` or the worktree) ratcheted against `baseSha`; without a base every hit is a regression. */
+export function scanObjectAgnosticism(repoDir, { stateDir = path.join(repoDir, '.warp'), policy = readAgnosticPolicy(stateDir), commitSha = null, baseSha = null } = {}) {
+  if (!policy) return { configured: false, hits: [], baseHits: 0, regressions: [] };
+  const hits = agnosticTreeHits(repoDir, commitSha ? resolveCommit(repoDir, commitSha) : null, policy), base = baseSha ? agnosticTreeHits(repoDir, resolveCommit(repoDir, baseSha), policy) : [];
+  return { configured: true, hits, baseHits: base.length, regressions: agnosticRegressions(base, hits) };
+}
+
 export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = null, stateDir = null } = {}) {
   const ctx = openContext(repoDir, { baseSha, headSha, stateDir }), delta = computeDelta(ctx);
   const active = Boolean(claim?.subtract) || (claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).length > 0;
-  const sub = active ? checkSubtraction(ctx, delta, claim) : [], violations = [...sub, ...checkLifecycle(ctx, delta, claim)], alarms = [];
+  const sub = active ? checkSubtraction(ctx, delta, claim) : [], violations = [...sub, ...checkLifecycle(ctx, delta, claim), ...checkAgnosticism(ctx, readAgnosticPolicy(stateDir ?? path.join(repoDir, '.warp')))], alarms = [];
   const alarm = (kind, detail, extra = {}) => alarms.push({ kind, detail: `ENTROPY ${kind}: ${detail}`, summary: `ENTROPY ${kind}: ${detail}`, ...extra });
   if (delta.newWrappers.length) alarm('wrapper-added', `adds ${delta.newWrappers.length} re-export-only file(s) (${list(delta.newWrappers, 3)})`, { files: delta.newWrappers });
   if (delta.orphaned.length) alarm('orphaned-export', `${delta.orphaned.length} export(s) lost their last product user (${list(delta.orphaned.map((o) => `${o.file}:${o.symbol}`), 3)})`, { targets: delta.orphaned });

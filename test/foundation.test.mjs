@@ -339,6 +339,10 @@ test('v6.0.0: single-lexer lexCode & graph.lex parity (comments, strings, templa
   assert.equal(scopeCovers('src/a?.mjs', 'src/a/.mjs'), false);
   assert.equal(scopeCovers('pkg?', 'pkg1/sub/file.mjs'), true);
   assert.equal(scopeCovers('pkg?', 'pkg12/sub/file.mjs'), false);
+  // v6.1.0: `**` globs survive translation (a translated `**` was re-read as `*`/`?` and never matched).
+  for (const [pat, file, want] of [['**/config/**', 'config/a.ts', true], ['**/config/**', 'pkg/config/a.ts', true], ['**/config/**', 'pkg/configs/a.ts', false], ['src/**/*.ts', 'src/a/b.ts', true], ['src/**/*.ts', 'src/b.ts', true], ['a.b/*', 'axb/c', false]]) {
+    assert.equal(scopeCovers(pat, file), want, `${pat} ~ ${file}`);
+  }
 });
 
 test('repository contains zero tracked private codename references', () => {

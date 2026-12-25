@@ -1,12 +1,12 @@
 {
   "name": "self-loop",
-  "version": "6.0.2",
+  "version": "6.1.0",
   "license": "SEE LICENSE IN LICENSE",
   "repository": {
     "type": "git",
     "url": "https://github.com/X32Studio/self-loop.git"
   },
-  "description": "Self-Loop v6.0: Single-Control-Plane Deterministic Oracle, Four-Pillars & Impartial Anti-Sham Audit Kernel, OCC Merge Train & Closed-Loop Outcome Engine for Multi-Agent Software Engineering",
+  "description": "Self-Loop v6.1: Single-Control-Plane Deterministic Oracle, Four-Pillars & Impartial Anti-Sham Audit Kernel, OCC Merge Train & Closed-Loop Outcome Engine for Multi-Agent Software Engineering",
   "type": "module",
   "engines": {
     "node": ">=22.14.0"

@@ -380,10 +380,10 @@ test('C4 · status reports physical facts without magic scores, intent audit fla
   assert.ok(st.outcomes);
   const status = run(['status'], { expect: 0 }).stdout.trimEnd().split('\n');
   assert.deepEqual(status.map((l) => l.split(':')[0].trim()),
-    ['=== Self-Loop v6.0 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick']);
+    ['=== Self-Loop v6.1 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick']);
   assert.match(status[4], /^Receipts {8}: 0 \(0 pass \| 0 fail \| 0 unknown \| median 0ms\) \| OCC zero-retest 0\/0 \(0\.0%\)$/);
   const help = run(['help'], { expect: 0 }).stdout.split('\n');
-  assert.equal(help[0], 'Self-Loop v6.0 — Deterministic Oracle & Incremental Behavioral Claim Engine');
+  assert.equal(help[0], 'Self-Loop v6.1 — Deterministic Oracle & Incremental Behavioral Claim Engine');
   for (const dead of ['run', 'twin', 'audit', 'entropy', 'debt', 'strength', 'docs', 'where', 'watch', 'verify', 'consolidate', 'metrics']) {
     assert.ok(!help.some((l) => l.startsWith(`  self-loop ${dead} `)), dead);
   }
@@ -510,4 +510,19 @@ test('only a live owner directive permits growth to advance the anchor', (t) => 
   assert.ok(wave.entropy.delta.nonTest > wave.entropy.audit.budgetTokens);
   assert.equal(wave.entropy.audit.growthSinceAnchor, 0);
   assert.deepEqual(r.read((s) => [s.getEntropyAnchor().sha, s.getEntropyAnchor().decisionId]), [head, 'D-OK']);
+});
+
+test('promote reuses the admit PASS receipt; --full-sweep cold-runs it (ported from a retired v5 probe)', (t) => {
+  const { repoDir, root } = createTempGitRepoFixture(t, { 'a.txt': '1\n' });
+  const cli = (...args) => JSON.parse(execFileSync(process.execPath, ['--no-warnings', CLI, ...args, '--repo', repoDir, '--json'], { encoding: 'utf8', env }));
+  const counter = path.join(root, 'runs'), runs = () => fs.readFileSync(counter, 'utf8').trim().split('\n').length;
+  cli('init');
+  cli('fix', '--id', 'C1', '--title', 'two', '--probe', `echo run >> "${counter}" && grep -q 2 a.txt`, '--reads', 'a.txt');
+  fs.writeFileSync(path.join(cli('dispatch', '--claim', 'C1').worktree, 'a.txt'), '2\n');
+  cli('admit', '--claim', 'C1');
+  const afterAdmit = runs();
+  const routine = cli('promote', '--target', 'main');
+  assert.ok(routine.advancedTo);
+  assert.deepEqual([routine.certificationStats.probeRuns, runs()], [0, afterAdmit], 'routine promote must reuse the admit PASS receipt');
+  assert.deepEqual([cli('promote', '--full-sweep').certificationStats.probeRuns, runs()], [1, afterAdmit + 1], '--full-sweep must cold-run');
 });

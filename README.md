@@ -1,4 +1,4 @@
-# Self-Loop v6.0
+# Self-Loop v6.1
 
 **Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
@@ -13,7 +13,7 @@
 
 Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
 
-**Self-Loop v6.0** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
+**Self-Loop v6.1** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
 
 ---
 
@@ -69,11 +69,11 @@ self-loop push --dry-run main
 self-loop push --wait-ci main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v6.0.2` (add `--wait-ci` to gate release sign-off on green CI).
+The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v6.1.0` (add `--wait-ci` to gate release sign-off on green CI).
 
 ---
 
-## Self-Loop v6.0 · Four First-Principles Quantities & Verified Capabilities
+## Self-Loop v6.1 · Four First-Principles Quantities & Verified Capabilities
 
 Run these commands from the repository root. The first four rows use test fixtures so you can reproduce the behavior even with an empty local store.
 
@@ -83,10 +83,25 @@ Run these commands from the repository root. The first four rows use test fixtur
 | **2. Intent Integrity** | `self-loop intent audit --json` verifies decision ledger integrity and reports live decisions with no bound probes or write fences. | `node --test test/seams-contracts.test.mjs` |
 | **3. Contract Graph Width** | Frozen contract exports let consumers build alongside providers; `self-loop wave` reports parallel width and serial bottlenecks. | `node --test test/seams-contracts.test.mjs` |
 | **4. Subtraction & Hygiene** | Claims can enforce `--subtract` / `--retire`, and `check --strict --docs --context` blocks architecture, domain, doc and context drift. | `node --test test/entropy-lifecycle.test.mjs test/cli-lifecycle-court.test.mjs` |
+| Object agnosticism | `check --strict` and admission block growth of entity/actor/connector names your repo declares in `.warp/config.json` `agnosticPolicy` (see below). Lean 4 (`.lean`) is scanned as code. | `node --test test/object-agnosticism.test.mjs` |
 | Dependencies | Zero npm runtime dependencies. The kernel uses built-in `node:sqlite` and Git. | `cat package.json` |
 | Fast suite | Fast unit and combat test suites covering train isolation, contracts, intent, CLI combat and anti-rot. | `npm test` |
 | Soak suite | CI repeats the four steady-state checks at 20,000 rounds each to verify promotion history bounding, failed-attempt bounding, prefix stability and fixed-head evidence key retention. | `npm run test:soak` |
 | Architecture, domains & context | Check import layers, `domains.json` boundaries, generated docs and context hygiene. | `./bin/self-loop check --repo . --strict --docs --context` |
+
+### Object-agnostic gate (`agnosticPolicy`)
+
+Declare the names generic code must never hardcode in the target repo's `.warp/config.json`. Self-Loop ships no names of its own: no policy means zero hits.
+
+```json
+{ "agnosticPolicy": {
+    "forbiddenLiterals": ["alice", "connector_a"],
+    "forbiddenKeyPrefixes": ["svc.prefix"],
+    "forbiddenRoleEnums": ["ops_bot"],
+    "allowPaths": ["**/config/**", "**/seed/**"] } }
+```
+
+Identifiers and string literals in `src`-classified code (JS/TS, Rust, Go, Python, Lean 4, ...) are matched on case-folded camel/snake/kebab segments, so `ALICE`, `aliceId` and `"alice-bot"` all hit `alice`. Comments and test files never count. A literal matches anywhere in a token, a key prefix at its start, and a role enum only as the whole token. `allowPaths` replaces the default `config/`, `configs/`, `seed/`, `seeds/`, `fixtures/` directories. `check --strict` fails when a term's count grows past the `--base` commit (or Verified Head), so an existing repo adopts it without fixing every old hit first; `selfcheck`, `admit` and the train block any change that adds one. The reviewer pack adds a matching checklist (object agnosticism, config-bound capability predicates, opaque UUIDs) under the existing five pillars.
 
 ---
 

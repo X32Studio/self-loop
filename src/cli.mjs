@@ -9,7 +9,7 @@ import { DEFAULT_STATE_DIR_NAME, listCommitTree, PROBE_TIERS, SETTLED_CLAIM_STAT
 import { listFeedbackEvents, openStore, recordFeedbackEvent, updateFeedbackEvent } from './store.mjs';
 import { gitRaw as git, gitSha } from './runners.mjs';
 import { admitClaims, UNFINISHED, describeContractDrift, dispatchClaims, reapTickets, leadEdits, evaluateEntropyBreaker, promoteClaims, runSelfcheck, sweepTasks, taskScope } from './scheduler.mjs';
-import { discoverTestFixtures, scanContextHygiene } from './debt.mjs';
+import { discoverTestFixtures, scanContextHygiene, scanObjectAgnosticism } from './debt.mjs';
 import { adjudicateChallenge, evaluateProbe, reconcileWorkspaceResources } from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
 import * as trainMod from './train.mjs';
@@ -19,7 +19,7 @@ import * as graphMod from './graph.mjs';
 
 const hostHooks = hosts.hooks;
 const harnesses = Object.keys(hostHooks);
-const BANNER = 'Self-Loop v6.0';
+const BANNER = 'Self-Loop v6.1';
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
@@ -110,7 +110,7 @@ export const CLI_COMMANDS = [
     flags: { 'remote <name|url>': 'Git remote (default: origin)', 'dry-run': 'Check eligibility without pushing', 'wait-ci': 'Wait for GitHub Actions CI on Verified Head', 'ci-timeout-ms <n>': 'Max CI wait ms (default 600000)' } },
   { cmd: 'hook', usage: 'self-loop hook pre-tool [--harness auto|' + harnesses.join('|') + ']', summary: 'Guard direct pushes, host hook settings & active builder checkouts', flags: { 'harness <h>': 'auto (default) | ' + harnesses.join(' | ') } },
   { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--sync-docs] [--context] [--json]', summary: 'Architecture layer DAG, domain boundaries, SCC cycle ratchet, doc sync & context hygiene gate',
-    flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth', 'docs': 'Also check generated docs', 'sync-docs': 'Synchronize generated documentation blocks', 'context': 'Audit context files for dead paths, shadow briefs & conflicting rules' } },
+    flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth or agnosticPolicy object-coupling growth', 'docs': 'Also check generated docs', 'sync-docs': 'Synchronize generated documentation blocks', 'context': 'Audit context files for dead paths, shadow briefs & conflicting rules' } },
   { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
   { cmd: 'sweep', usage: 'self-loop sweep [--dry-run] [--json]', summary: 'Stop abandoned Linux task descendants and report ambiguous services', flags: { 'dry-run': 'List candidates without signaling' } },
   { cmd: 'status', usage: 'self-loop status [--json]', summary: 'Display live kernel frontier, claim states, receipts & outcome summary', flags: {} },
@@ -681,6 +681,8 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
     const scc = graphMod.findStronglyConnectedComponents(headGraph);
     const docsRes = flags.docs ? syncGeneratedDocs(repoDir, { checkOnly: true }) : null;
     const context = flags.context ? scanContextHygiene(repoDir) : null;
+    let agnostic;
+    try { agnostic = scanObjectAgnosticism(repoDir, { stateDir, commitSha: headCommitSha, baseSha }); } catch { agnostic = scanObjectAgnosticism(repoDir, { stateDir, commitSha: headCommitSha }); }
     const vacuous = Boolean(lv.vacuous || (Object.keys(layerRules).length > 0 && lv.coveredEdges === 0 && lv.totalEdges > 0));
     const findings = [
       ...lv.violations,
@@ -691,12 +693,14 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       ...(strict && ratchet ? ratchet.grownCycleModules.map((g) => ({ from: g.file, to: g.file, kind: 'cycle-growth', fixHint: `Cycle size for ${g.file} grew (${g.baseCycleSize} -> ${g.headCycleSize}); break the new cycle edge.` })) : []),
       ...(docsRes && !docsRes.ok ? docsRes.driftedFiles.map((f) => ({ from: f, to: f, kind: 'doc-drift', fixHint: `Run 'self-loop check --sync-docs' to update generated blocks in ${f}.` })) : []),
       ...(context && !context.ok ? context.issues.map((i) => ({ from: `${i.file}:${i.line}`, to: i.kind, kind: `context-${i.kind}`, fixHint: i.detail })) : []),
+      ...(strict ? agnostic.regressions.map((r) => ({ from: r.sites[0], to: `${r.kind}:${r.term}`, kind: 'object-coupling', fixHint: `${r.kind} "${r.term}" grew ${r.base} -> ${r.head} (${r.sites.slice(0, 4).join(', ')}${r.sites.length > 4 ? ` +${r.sites.length - 4}` : ''}); move it to config (agnosticPolicy.allowPaths) or read it from data.` })) : []),
     ];
     const ok = findings.length === 0 && (!context || context.ok);
     emit(flags, {
       ok, findings, coveredEdges: lv.coveredEdges, totalEdges: lv.totalEdges, cycles: scc.cycleComponents.length, domains,
       ...(ratchet ? { grownCycleModules: ratchet.grownCycleModules, newCycleEdges: ratchet.newCycleEdges, removedExports: ratchet.removedExports } : {}),
       ...(docsRes ? { docsInSync: docsRes.ok, driftedDocs: docsRes.driftedFiles } : {}), ...(context ? { context } : {}),
+      ...(agnostic.configured ? { agnostic: { hits: agnostic.hits.length, baseHits: agnostic.baseHits, regressions: agnostic.regressions } } : {}),
     }, ok ? 'WARP CHECK: CLEAN' : `WARP CHECK FAILED:\n${findings.map((f) => `  ${f.from} -> ${f.to}: ${f.fixHint}`).join('\n')}`);
     return ok ? 0 : 1;
   }

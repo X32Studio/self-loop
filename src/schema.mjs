@@ -42,7 +42,7 @@ export function cleanGitEnv(extraEnv = {}) {
 }
 
 // ---- What a path is, in any language. One answer for the entropy sensor, cleanliness, dominance and the train.
-export const CODE_FILE_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts|py|go|rs|swift|java|kt)$/i;
+export const CODE_FILE_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts|py|go|rs|swift|java|kt|lean)$/i;
 export const JS_TS_FILE_RE = /\.(?:mjs|cjs|js|jsx|ts|tsx|mts|cts)$/i;
 // A test directory anywhere, a `*.test.*` / `*.spec.*` / `*.probe.*` name, Go and Python test names,
 // a `probes/` directory or a `probe-*` script; `probe/` and `probe.<ext>` only at the root or in scripts/ (as in v3.5).
@@ -213,8 +213,8 @@ export function scopeCovers(pattern, targetPath) {
   if (normPat === '*') return true;
   if (normTarget === '*') return false;
   if (rawPat.includes('*') || rawPat.includes('?')) {
-    const escaped = rawPat.replace(/[.+^${}()|[\]\\]/g, '\\$&')
-      .replace(/\*\*\//g, '(?:.+/)?').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+    // One pass, so a translated `**` is never re-read as `*` or `?`.
+    const escaped = rawPat.replace(/\*\*\/|\*\*|\*|\?|[.+^${}()|[\]\\]/g, (m) => (m === '**/' ? '(?:.+/)?' : m === '**' ? '.*' : m === '*' ? '[^/]*' : m === '?' ? '[^/]' : `\\${m}`));
     if (new RegExp(`^${escaped}(?:/.*)?$`).test(normTarget)) return true;
   }
   return normTarget === normPat || normTarget.startsWith(`${normPat}/`);
@@ -554,6 +554,8 @@ export function langOfExt(ext, text = '') {
   if (LEX_SLASH_EXT.has(e)) return { code: true, slash: true, ...(e === '.go' ? { go: true } : e === '.rs' ? { rust: true } : {}), ext: e };
   if (LEX_HASH_EXT.has(e)) return { code: true, hash: true, ...(e === '.py' ? { py: true } : {}), ext: e };
   if (e === '.css' || e === '.sql') return { code: true, block: true, ...(e === '.sql' ? { dash: true } : {}), ext: e };
+  // Lean 4: `--` line comments, nested `/- -/` block comments, `"` strings, `'c'` chars, primes in names.
+  if (e === '.lean') return { code: true, dash: true, lean: true, ext: e };
   if (!e) {
     const nl = text.indexOf('\n');
     const first = text.slice(0, nl < 0 ? 200 : Math.min(nl, 200));
@@ -589,7 +591,7 @@ export function lexCode(text, langOrExt, opts = {}) {
       const s = text.charCodeAt(j);
       if (s === 92) { j += 2; continue; }
       if (s === q) return j + 1;
-      if (s === 10 && !(lang.rust && q === 34)) return j;
+      if (s === 10 && !((lang.rust || lang.lean) && q === 34)) return j;
       j++;
     }
     return n;
@@ -643,6 +645,15 @@ export function lexCode(text, langOrExt, opts = {}) {
         i = advance(i, j);
         continue;
       }
+      if (lang.lean && c === 47 && d === 45) {
+        let j = i + 2, nesting = 1;
+        while (j < n && nesting) {
+          const e = text.charCodeAt(j), f = text.charCodeAt(j + 1);
+          if (e === 45 && f === 47) { nesting--; j += 2; } else if (e === 47 && f === 45) { nesting++; j += 2; } else j++;
+        }
+        i = advance(i, j);
+        continue;
+      }
       if (lang.slash && c === 47 && d === 47) { i = eol(i); continue; }
       if (lang.hash && c === 35 && (lang.py || i === 0 || text.charCodeAt(i - 1) <= 32)) { i = eol(i); continue; }
       if (lang.dash && c === 45 && d === 45) { i = eol(i); continue; }
@@ -681,6 +692,7 @@ export function lexCode(text, langOrExt, opts = {}) {
           continue;
         }
       }
+      if (lang.lean && c === 96) { i++; continue; }
       if (c === 34 || c === 39 || c === 96) {
         if (lang.rust && c === 39 && isLexWordCode(d) && text.charCodeAt(i + 2) !== 39) { i++; continue; }
         if (c === 96 && lang.js && opts.expandTemplates) {
@@ -730,7 +742,7 @@ export function lexCode(text, langOrExt, opts = {}) {
       }
       if (isLexWordCode(c)) {
         let j = i + 1;
-        while (j < n && isLexWordCode(text.charCodeAt(j))) j++;
+        while (j < n && (isLexWordCode(text.charCodeAt(j)) || (lang.lean && text.charCodeAt(j) === 39))) j++;
         push(text.slice(i, j), W, 1, i);
         i = j;
         continue;

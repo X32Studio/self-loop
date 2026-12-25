@@ -26,6 +26,11 @@ const REVIEWER_PROTOCOL = [
   '- `boundary-coupling`: host/platform/framework coupling or cross-layer leakage violating module/`@DOMAINS` boundaries (`<file>:<line>`).',
   '- `dual-truth`: duplicate schemas, shadow regexes/classifiers, or divergent state projections (`<file>:<line>`).',
   '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or escalation duty (`<file>:<line>`).',
+  'Object-agnosticism checklist (file each finding under the pillar named; these are not extra categories):',
+  '- Object-agnosticism: generic runtime code and formal specs name no concrete entity, actor, tenant or connector (literal, enum variant, key prefix); such names live in config/seed data -> `case-overfit`, or `boundary-coupling` when a layer is welded to one deployment.',
+  '- Config-bound capability predicates: who may do what is a predicate over configured data (roles, grants, policy), never an inline allow/deny list of names or IDs -> `dual-truth`.',
+  '- Opaque UUID identifiers: IDs are opaque values loaded from data; no hardcoded UUID/connector-ID literal and no branching on an ID\'s spelling -> `case-overfit`.',
+  '`check --strict` and admission already block growth of names declared in `.warp/config.json` `agnosticPolicy`; hunt the disguised ones it cannot see (split strings, computed keys, aliases).',
   'Structural findings require a changed `<file>:<line>` in the diff; `sham-verification` may cite `<file>:<line>`, `probe:<probeId>`, or `decision:<decisionId>`.',
   'For implicit cross-boundary breakage static exports miss (wire/JSON/DB schema, async order), pass an executable repro via `--cmd` instead of prose.',
 ].join('\n');
