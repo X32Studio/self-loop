@@ -651,8 +651,8 @@ export function lexCode(text, langOrExt, opts = {}) {
           const e = text.charCodeAt(j), f = text.charCodeAt(j + 1);
           if (e === 45 && f === 47) { nesting--; j += 2; } else if (e === 47 && f === 45) { nesting++; j += 2; } else j++;
         }
-        i = advance(i, j);
-        continue;
+        // Unterminated `/-` is no comment (Lean rejects the file): lex on so it cannot blind the gates to the rest.
+        if (!nesting) { i = advance(i, j); continue; }
       }
       if (lang.slash && c === 47 && d === 47) { i = eol(i); continue; }
       if (lang.hash && c === 35 && (lang.py || i === 0 || text.charCodeAt(i - 1) <= 32)) { i = eol(i); continue; }

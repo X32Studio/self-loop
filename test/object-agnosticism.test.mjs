@@ -61,6 +61,10 @@ test('I1: .lean classifies as src; lexer drops -- and nested /- -/ comments, kee
   assert.equal(lines[toks.indexOf('def')], 3, 'nested block comment advances lines');
   assert.equal(lines[toks.lastIndexOf('after')], 7);
   assert.equal(kinds[toks.indexOf('succ')], W);
+  // v6.1.1: an unterminated `/-` fails closed instead of swallowing the rest of the file.
+  const open = lexCode('def a := 1\n/- never closed /- inner -/\ndef owner := "alice"\n', '.lean');
+  assert.equal(open.lines[open.toks.indexOf('owner')], 3);
+  assert.ok(open.toks.includes('"alice"') && open.toks.includes('never'));
 });
 
 test('I2: scanObjectAgnosticism is silent without policy and catches disguised names across TS, Rust and Lean', (t) => {
@@ -78,6 +82,9 @@ test('I2: scanObjectAgnosticism is silent without policy and catches disguised n
     'src/route.ts:2:literal', 'src/route.ts:3:literal',
   ], 'comments, `malice`, `ops_bot_v2`, config/ and test/ never hit');
   assert.equal(res.regressions.length, 3, 'without a base every hit is a regression');
+  fs.writeFileSync(path.join(repoDir, 'Spec/Unclosed.lean'), 'def ok := 1\n/- unterminated\ndef owner := "alice"\n');
+  assert.ok(where(scanObjectAgnosticism(repoDir).hits).includes('Spec/Unclosed.lean:3:literal'), 'a stray /- cannot hide hits');
+  fs.rmSync(path.join(repoDir, 'Spec/Unclosed.lean'));
 
   setPolicy(repoDir, { ...POLICY, allowPaths: ['Spec/**'] });
   const custom = where(scanObjectAgnosticism(repoDir).hits);
