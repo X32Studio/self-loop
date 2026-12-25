@@ -9,25 +9,26 @@ import { LEX_KINDS, classifyPath, cleanGitEnv, inferPackageRoot, isTestFilePath,
 
 const IGNORED_DIRS = new Set(['.git', '.warp', 'node_modules', 'dist', 'build', '.next', 'coverage']);
 const SKIP_PATH = /(?:^|\/)(?:\.git|\.warp|node_modules)\/|(?:^|\/)(?:package-lock\.json|npm-shrinkwrap\.json|pnpm-lock\.yaml|yarn\.lock|bun\.lockb?|Cargo\.lock|go\.sum|poetry\.lock|Package\.resolved|composer\.lock|Gemfile\.lock)$|\.(?:min\.[cm]?js|map|png|jpe?g|gif|webp|ico|icns|bmp|pdf|zip|gz|tgz|bz2|xz|7z|jar|war|woff2?|ttf|otf|eot|mp[34]|mov|wav|ogg|wasm|so|dylib|dll|exe|bin|sqlite|db|psd|ai|sketch|drawio|excalidraw|svg|lockb)$/i;
-const MAX_LEXED_BYTES = 2 * 1024 * 1024, MAX_ZOMBIE_CANDIDATES = 200, BODY_GRAM = 12, { W, D, S } = LEX_KINDS, EMPTY = new Uint32Array(0);
+const MAX_LEXED_BYTES = 2 * 1024 * 1024, MAX_ZOMBIE_CANDIDATES = 200, BODY_GRAM = 12, { W, N, D, S } = LEX_KINDS, EMPTY = new Uint32Array(0);
 const PROSE = /[぀-ヿ㐀-鿿]|[\p{L}\p{N}_]+|[^\s\p{L}\p{N}_]+/gu;
 const KEYWORDS = new Set(('break case catch class const continue debugger default delete do else export extends finally for function if import in instanceof new return super switch this throw try typeof var void while with yield let static async await of as interface type enum implements private protected public readonly declare namespace module abstract true false null undefined def elif lambda pass raise from not and or is None True False fn pub impl struct mut use match func go defer chan map package range select fun val when object except assert self nil').split(' '));
 const DECLARATORS = new Set(['function', 'class', 'const', 'let', 'var', 'interface', 'type', 'enum', 'namespace', 'fn', 'struct', 'trait', 'func', 'def', 'mod', 'static', 'protocol', 'actor', 'typealias', 'record', 'object', 'fun', 'val', 'union']);
 const SUPPORT_NAME = /^(?:create|make|build|setup|mock|fake|stub|with|scripted|spawn|start|open)[A-Z_$]/;
 const ESCAPE_RE = /@ts-(?:ignore|expect-error|nocheck)|eslint-disable|# type: ignore|# noqa|#\[allow\(|\/\/\s?nolint/g;
 const FOREIGN_EXPORT = {
-  '.rs': /^\s*pub(?:\([^)]*\))?\s+(?:(?:async|unsafe|const|extern\s+"[^"]*")\s+)*(?:fn|struct|enum|trait|type|const|static|mod)\s+([A-Za-z_]\w*)/gm,
   '.swift': /^\s*(?:public|open)\s+(?:(?:static|final|override|class(?=\s+func))\s+)*(?:func|class|struct|enum|protocol|var|let|typealias|actor)\s+([A-Za-z_]\w*)/gm,
   '.java': /^\s*public\s+(?:(?:static|final|abstract|sealed)\s+)*(?:class|interface|enum|record)\s+([A-Za-z_]\w*)/gm,
   '.kt': /^(?:public\s+|internal\s+)?(?:(?:data|sealed|abstract|open|inline|suspend)\s+)*(?:fun|class|object|interface|val|var)\s+([A-Za-z_]\w*)/gm,
 };
+const RUST_EXPORT_KINDS = new Set(['fn', 'struct', 'enum', 'trait', 'type', 'const', 'static', 'mod', 'union']);
+const CONTROL_KW = new Set(['if', 'while', 'for', 'switch', 'with', 'catch', 'return', 'new', 'throw', 'match']);
 const EXT_PROBES = ['', '.ts', '.tsx', '.mts', '.cts', '.js', '.mjs', '.cjs', '.jsx', '.py', '/index.ts', '/index.tsx', '/index.mts', '/index.js', '/index.mjs', '/index.cjs', '/__init__.py'];
 const CLASSES = ['src', 'test', 'data', 'doc', 'style', 'migration', 'generated', 'other'], NON_TEST = ['src', 'data', 'doc', 'generated'];
 const DEP_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'optionalDependencies'];
 const HELPER_NAME = /(?:helper|fixture|harness|smoke|support|mock|host|setup|builder|util|factory|fake|stub|scripted|driver|world)/i;
 const HELPER_DIR = /(?:^|\/)(?:test-support|test-utils|testing|helpers|fixtures|harness|smoke|drivers|support|__mocks__)\//i;
 const MANIFEST_RE = /(?:^|\/)(?:package\.json|package-lock\.json|Cargo\.toml|pyproject\.toml|go\.mod)$/i;
-const SCHEMA_META_RE = /(?:^|\/)(?:domains\.json|(?:ts|js)config(?:\.[^/]+)?\.json)$|\.schema\.(?:json|ya?ml)$/i;
+const NON_LIVE_DATA_RE = /(?:^|\/)(?:domains\.json|(?:ts|js)config(?:\.[^/]+)?\.json)$|\.schema\.(?:json|ya?ml)$|(?:^|\/)(?:fixtures|__fixtures__|test-fixtures|testdata|__mocks__|test-support|test-utils|testing)\//i;
 const SCHEMA_STRUCTURAL_KEYS = ['properties', '$defs', 'definitions', 'oneOf', 'anyOf', 'allOf', 'patternProperties'];
 function isDeclarativeSchemaDoc(file, body) {
   if (extOf(file) !== '.json' || !body.includes('"$schema"')) return false;
@@ -131,6 +132,15 @@ function extractSurface(lexed, lang, text) {
         const at = toks[j + 1] === '*' ? j + 2 : j + 1;
         if (DECLARATORS.has(toks[j]) && kinds[at] === W) addExp(toks[at], toks[j]);
       }
+    } else if (lang.rust && t === 'pub') {
+      let j = i + 1;
+      if (toks[j] === '(') { let p = 1; while (++j < toks.length && p) p += (toks[j] === '(') - (toks[j] === ')'); }
+      while (j < toks.length) {
+        if (toks[j] === 'async' || toks[j] === 'unsafe' || toks[j] === 'default' || (toks[j] === 'const' && ['fn', 'unsafe', 'extern'].includes(toks[j + 1]))) j++;
+        else if (toks[j] === 'extern') j += 1 + Number(kinds[j + 1] === S);
+        else break;
+      }
+      if (RUST_EXPORT_KINDS.has(toks[j]) && kinds[j + 1] === W && !toks[j + 1].startsWith('_')) addExp(toks[j + 1], toks[j]);
     }
     const at = toks[i + 1] === '*' ? i + 2 : i + 1;
     if (DECLARATORS.has(t) && !(t === 'type' && kinds[i + 1] !== W) && toks[i + 1] !== '=' && kinds[at] === W && !KEYWORDS.has(toks[at])) decls.add(toks[at]);
@@ -331,6 +341,145 @@ function declBodyTokens(text, file, symbol) {
   return bodyStart < 0 ? [] : normTokens(toks.slice(bodyStart, end), kinds.slice(bodyStart, end));
 }
 
+function targetModuleName(targetFile) {
+  const f = targetFile && slashed(targetFile), b = f && path.posix.basename(f, extOf(f)), d = f && path.posix.basename(path.posix.dirname(f));
+  return !f ? null : ['mod', 'lib', 'index'].includes(b) ? (!d || d === '.' || d === 'src' ? null : d) : (b || null);
+}
+
+function hasLiveSymbolRef(text, file, symbol, targetFile, reach = null) {
+  const lang = langOfExt(extOf(file), text), { toks, kinds, lines } = lexCode(text, lang), tf = targetFile && slashed(targetFile), targetMod = lang.go && tf ? path.posix.basename(path.posix.dirname(tf)) : targetModuleName(tf);
+  const scopes = [new Set()], exprScopes = [], sites = new Set(), skipBars = new Set(), pendingStmt = [], pendingBlock = [], modAliases = new Set(), otherAliases = new Set();
+  let paren = 0, bracket = 0;
+  const isUpper = (s) => s.charCodeAt(0) >= 65 && s.charCodeAt(0) <= 90;
+  const isLocal = (k) => kinds[k] === W && !KEYWORDS.has(toks[k]) && toks[k] !== '_' && !isUpper(toks[k]);
+  const matchesTarget = (spec) => {
+    if (!tf) return true;
+    if (spec.startsWith('.')) { const st = path.posix.normalize(path.posix.join(path.posix.dirname(file), spec)), e = extOf(st), b0 = ['.js', '.mjs', '.cjs', '.jsx'].includes(e) ? st.slice(0, -e.length) : st; return [st, b0].some((b) => EXT_PROBES.some((s) => (reach ? reach.has(b + s) : b + s === tf))); }
+    const norm = spec.replaceAll('.', '/'), dir = path.posix.dirname(tf), tfStem = tf.slice(0, tf.length - extOf(tf).length);
+    return lang.go ? (dir === '.' ? path.posix.basename(norm) === targetMod : norm.endsWith(dir) || dir.endsWith(norm)) : path.posix.basename(norm) === targetMod && (!norm.includes('/') || tf.endsWith(norm) || tfStem.endsWith(norm));
+  };
+  const rhsSpec = (k) => (toks[k] === 'require' && toks[k + 1] === '(' && kinds[k + 2] === S ? unquote(toks[k + 2]) : toks[k] === 'await' && toks[k + 1] === 'import' && toks[k + 2] === '(' && kinds[k + 3] === S ? unquote(toks[k + 3]) : null);
+  const drain = (arr, ok, use) => { for (let m = arr.length - 1; m >= 0; m--) if (ok(arr[m])) { use?.(arr[m]); arr.splice(m, 1); } };
+  const closeOf = (open, o = '(', c = ')') => {
+    for (let k = open + 1, n = 1; k < toks.length; k++) if (toks[k] === o) n++; else if (toks[k] === c && !--n) return k;
+    return -1;
+  };
+  const step = (tk, d, angle) => {
+    const slot = tk === '(' || tk === ')' || (angle && (tk === '<' || tk === '>')) ? 0 : tk === '[' || tk === ']' ? 1 : tk === '{' || tk === '}' ? 2 : -1;
+    if (slot < 0) return false;
+    const inc = tk === '(' || tk === '[' || tk === '{' || (angle && tk === '<') ? 1 : -1;
+    if (inc < 0 && !d[slot]) return angle && tk === '>' ? true : 'stop';
+    d[slot] += inc; return true;
+  };
+  const skip = (k, end, stop, angle = false) => {
+    for (const d = [0, 0, 0]; k < end; k++) { const r = step(toks[k], d, angle); if (r === 'stop' || (!r && !d[0] && !d[1] && !d[2] && stop(toks[k]))) return k; }
+    return end;
+  };
+  const collect = (from, end, stopAtEq = false) => {
+    const names = [], d = [0, 0, 0];
+    for (let k = from; k < end; k++) {
+      const tk = toks[k], r = step(tk, d, false);
+      if (r === 'stop') return names;
+      if (r) continue;
+      if (stopAtEq && !d[0] && !d[1] && !d[2] && (tk === '=' || tk === ';' || tk === 'in' || tk === 'of')) return names;
+      if (tk === ':' && kinds[k] !== S) { if (!d[2]) k = skip(k + 1, end, (s) => s === ',' || s === '=' || s === ';' || s === 'in' || s === 'of', true) - 1; continue; }
+      if (tk === '=') { k = skip(k + 1, end, (s) => s === ','); continue; }
+      if (!isLocal(k) || (d[2] && toks[k + 1] === ':' && (toks[k - 1] === '{' || toks[k - 1] === ',')) || toks[k + 1] === '::' || toks[k - 1] === '::') continue;
+      names.push(tk); sites.add(k);
+    }
+    return names;
+  };
+  const bindAt = (names, after, exprAfter = -1) => {
+    if (!names.length) return;
+    if (exprAfter >= 0 && toks[after] !== '{' && !(lang.rust && toks[after] === '->')) return void exprScopes.push({ depth: scopes.length - 1, paren, bracket, after: exprAfter, names: new Set(names) });
+    let k = after;
+    if (toks[k] === '->' || toks[k] === 'where' || (lang.js && toks[k] === ':')) while (++k < toks.length && toks[k] !== '{' && toks[k] !== ';' && toks[k] !== '=>');
+    if (toks[k] === '{') pendingBlock.push({ depth: scopes.length - 1, paren, names });
+  };
+  for (let i = 0; i < toks.length; i++) {
+    const t = toks[i], prev = toks[i - 1], next = toks[i + 1], depth = scopes.length - 1;
+    if (t === '(') {
+      const close = lang.js ? closeOf(i) : -1;
+      if (close > i && toks[close + 1] === '=>') bindAt(collect(i + 1, close), close + 2, close + 1);
+      else if (close > i && depth >= 1 && prev && kinds[i - 1] === W && !CONTROL_KW.has(prev) && (toks[close + 1] === '{' || toks[close + 1] === ':')) bindAt(collect(i + 1, close), close + 1);
+      paren++; continue;
+    }
+    if (t === ')') { paren = Math.max(0, paren - 1); drain(exprScopes, (s) => s.depth === depth && s.paren > paren); continue; }
+    if (t === '[' || t === ']') { bracket = Math.max(0, bracket + (t === '[' ? 1 : -1)); if (t === ']') drain(exprScopes, (s) => s.depth === depth && s.bracket > bracket); continue; }
+    if (t === '{') { const ns = new Set(); drain(pendingBlock, (b) => b.depth === depth && b.paren === paren, (b) => b.names.forEach((n) => ns.add(n))); scopes.push(ns); continue; }
+    if (t === '}') { drain(exprScopes, (s) => s.depth >= depth); drain(pendingStmt, (s) => s.depth >= depth); if (scopes.length > 1) scopes.pop(); continue; }
+    if (t === ';' || t === ',') {
+      if (t === ';') { drain(pendingStmt, (s) => s.depth === depth, (s) => s.names.forEach((n) => scopes[depth].add(n))); drain(pendingBlock, (b) => b.depth === depth && b.paren === paren); }
+      drain(exprScopes, (s) => s.depth === depth && s.paren === paren && s.bracket === bracket); continue;
+    }
+    if (lang.rust && t === '|') {
+      if (skipBars.has(i) || kinds[i - 1] === N || kinds[i - 1] === S || prev === ')' || prev === ']' || (kinds[i - 1] === W && !KEYWORDS.has(prev))) continue;
+      let close = -1;
+      for (let j = i + 1; j < toks.length && j < i + 200; j++) if (toks[j] === '|') { close = j; break; } else if (toks[j] === ';') break;
+      if (close > i) { skipBars.add(close); bindAt(collect(i + 1, close), close + 1, close); }
+      continue;
+    }
+    if ((lang.rust && t === 'fn') || (lang.js && t === 'function')) {
+      let j = i + 1 + Number(toks[i + 1] === '*');
+      if (kinds[j] === W) j++;
+      if (toks[j] === '<') { const g = closeOf(j, '<', '>'); if (g > j) j = g + 1; }
+      if (toks[j] === '(') { const close = closeOf(j); if (close > j) bindAt(collect(j + 1, close), close + 1); }
+      continue;
+    }
+    if (lang.js && next === '=>' && isLocal(i)) { sites.add(i); bindAt([t], i + 2, i + 1); continue; }
+    if (t === 'catch' && next === '(') { const close = closeOf(i + 1), names = close > i + 1 ? collect(i + 2, close) : []; if (names.length) pendingBlock.push({ depth, paren, names }); continue; }
+    if (t === 'for' && depth >= 1) {
+      const names = next === '(' && ['let', 'const', 'var'].includes(toks[i + 2]) ? collect(i + 3, closeOf(i + 1), true) : lang.rust ? collect(i + 1, toks.length, true) : [];
+      if (names.length) pendingBlock.push({ depth, paren, names });
+      continue;
+    }
+    if (lang.js && t === 'import' && prev !== '.' && prev !== '?.' && next !== '(') {
+      let j = next === '*' && toks[i + 2] === 'as' && kinds[i + 3] === W ? i + 4 : kinds[i + 1] === W && !(next === 'type' && toks[i + 2] !== 'from' && toks[i + 2] !== ',') && (toks[i + 2] === 'from' || toks[i + 2] === ',') ? i + 2 : -1;
+      while (j > 0 && j < toks.length && toks[j] !== ';' && !(toks[j] === 'from' && kinds[j + 1] === S)) j++;
+      if (j > 0 && toks[j] === 'from') (matchesTarget(unquote(toks[j + 1])) ? modAliases : otherAliases).add(next === '*' ? toks[i + 3] : next);
+      else if (next === '{') {
+        const cl = closeOf(i + 1, '{', '}');
+        if (cl > i + 1 && toks[cl + 1] === 'from' && kinds[cl + 2] === S) {
+          const tgt = matchesTarget(unquote(toks[cl + 2])) ? modAliases : otherAliases;
+          for (let k = i + 2; k < cl; k++) if (toks[k] === 'default' && toks[k + 1] === 'as' && kinds[k + 2] === W) tgt.add(toks[k + 2]);
+        }
+      }
+    } else if (lang.go && t === 'import') { for (let j = i + 1; j < toks.length && j < i + 400; j++) if (kinds[j] === S) { const sp = unquote(toks[j]), al = kinds[j - 1] === W ? toks[j - 1] : path.posix.basename(sp); if (al !== '_' && al !== '.') (matchesTarget(sp) ? modAliases : otherAliases).add(al); } else if (toks[j] === ')' || (next !== '(' && j >= i + 1 + Number(kinds[i + 1] === W))) break; }
+    else if (lang.py && (t === 'from' || (t === 'import' && (!i || lines[i] !== lines[i - 1] || prev === ';')))) {
+      let j = i + 1, pfx = '', dots = 0; const ln = lines[i]; if (t === 'from') { while (j < toks.length && lines[j] === ln && toks[j] !== 'import') pfx += toks[j++]; if (toks[j++] !== 'import') continue; while (pfx[dots] === '.') dots++; }
+      const base = t === 'from' ? (dots ? (dots === 1 ? './' : '../'.repeat(dots - 1)) : '') + pfx.slice(dots).replaceAll('.', '/') : '', open = toks[j] === '(';
+      for (j += Number(open); j < toks.length && (open ? toks[j] !== ')' : lines[j] === ln && toks[j] !== ';'); ) { if (toks[j] === ',') { j++; continue; } let nm = ''; while (j < toks.length && (open || lines[j] === ln) && toks[j] !== 'as' && (kinds[j] === W || toks[j] === '.')) nm += toks[j++]; if (t === 'from' && nm === symbol && (!tf || matchesTarget(base))) return true; const al = toks[j] === 'as' && kinds[j + 1] === W ? (j += 2, toks[j - 1]) : nm.split('.').at(-1), sp = t === 'from' ? (base ? `${base}${base.endsWith('/') ? '' : '/'}${nm}` : nm) : nm.replaceAll('.', '/'); if (al && al !== '*') (matchesTarget(sp) ? modAliases : otherAliases).add(al); if (!nm) j++; }
+      i = j - Number(!open); continue;
+    }
+    if (t === 'let' || t === 'const' || t === 'var') {
+      if (lang.js) {
+        const sp = kinds[i + 1] === W && toks[i + 2] === '=' ? rhsSpec(i + 3) : null, cl = next === '{' ? closeOf(i + 1, '{', '}') : -1;
+        const dsp = cl > i + 1 && toks[cl + 1] === '=' ? rhsSpec(cl + 2) : null, rhsId = cl > i + 1 && toks[cl + 1] === '=' && kinds[cl + 2] === W ? toks[cl + 2] : null;
+        if (sp) (matchesTarget(sp) ? modAliases : otherAliases).add(next);
+        else if ((dsp && matchesTarget(dsp)) || (rhsId && modAliases.has(rhsId))) for (let k = i + 2; k < cl; k++) if (kinds[k] === W && toks[k] === symbol && (toks[k - 1] === '{' || toks[k - 1] === ',')) return true;
+      }
+      if (depth >= 1 && !(prev === '(' && toks[i - 2] === 'for')) { const names = collect(i + 1, toks.length, true); if (names.length) (prev === 'if' || prev === 'while' ? pendingBlock : pendingStmt).push({ depth, paren, names }); }
+      continue;
+    }
+    if (kinds[i] !== W || t !== symbol || sites.has(i)) continue;
+    if (prev === '.' || prev === '?.') {
+      if (lang.rust) continue;
+      const o = toks[i - 2];
+      if (kinds[i - 2] === W && (o === 'this' || o === 'super' || o === 'self' || o === 'cls' || otherAliases.has(o) || (tf && file === tf && !modAliases.has(o)))) continue;
+      return true;
+    }
+    if (prev === '::') {
+      const owner = toks[i - 2], ownerKind = kinds[i - 2];
+      if (owner === '>' || (ownerKind === W && isUpper(owner)) || (targetMod && ownerKind === W && !['self', 'super', 'crate', targetMod].includes(owner))) continue;
+      return true;
+    }
+    if (next === ':' && (prev === '{' || prev === ',' || prev === ';' || prev === 'pub' || prev === 'readonly' || (lang.rust && prev === ')'))) continue;
+    if (scopes.slice(1).some((s) => s.has(symbol)) || exprScopes.some((s) => i > s.after && s.names.has(symbol))) continue;
+    return true;
+  }
+  return false;
+}
+
 function checkSubtraction(ctx, delta, claim) {
   const { base, head, touched } = ctx, violations = [], say = (rule, detail, extra = {}) => violations.push({ reason: 'subtraction-violated', rule, code: rule, detail: `${rule}: ${detail}`, ...extra });
   const targets = (claim.retire ?? claim.retires ?? claim.retireTargets ?? []).map(parseTarget).filter((t) => t.raw);
@@ -350,7 +499,9 @@ function checkSubtraction(ctx, delta, claim) {
     const h = fnv(t.symbol), reach = t.file ? new Set([t.file]) : null;
     if (reach) for (let grew = true, r = 0; grew && r < 6; r++) { grew = false; for (const [f, ts] of graph) if (!reach.has(f) && head.get(f)?.rec.wrapper && ts.some((x) => reach.has(x))) { reach.add(f); grew = true; } }
     const left = t.file ? (head.get(t.file) && declares(head.get(t.file).rec, t.symbol) ? [t.file] : []) : pHead.filter(([, e]) => declares(e.rec, t.symbol)).map(([f]) => f);
-    const users = reach ? [...graph].filter(([f, ts]) => (reach.has(f) || ts.some((x) => reach.has(x))) && head.get(f)?.rec.ids.includes(h)).map(([f]) => f) : pHead.filter(([f, e]) => e.rec.ids.includes(h) && !left.includes(f)).map(([f]) => f);
+    const candUsers = reach ? [...graph].filter(([f, ts]) => (reach.has(f) || ts.some((x) => reach.has(x)) || (['.py', '.go'].includes(extOf(t.file)) && f !== t.file && extOf(f) === extOf(t.file))) && head.get(f)?.rec.ids.includes(h)).map(([f]) => f) : pHead.filter(([f, e]) => e.rec.ids.includes(h) && !left.includes(f)).map(([f]) => f);
+    const headText = candUsers.length ? ctx.read(candUsers.map((f) => [f, head.get(f)])) : () => '';
+    const users = candUsers.filter((f) => hasLiveSymbolRef(headText(head.get(f)), f, t.symbol, t.file, reach));
     if (left.length) alive.push(`${t.raw} (still declared in ${list(left, 3)})`);
     if (users.length) referenced.push(`${t.raw} named by ${list(users, 3)}`);
   }
@@ -439,7 +590,7 @@ function checkLifecycle(ctx, delta, claim) {
   }
   if (candidates.size) {
     const names = [...candidates].sort().slice(0, MAX_ZOMBIE_CANDIDATES), hashes = new Set(names.map(fnv));
-    const pick = (tree, withData) => [...tree].filter(([f, e]) => (e.cls === 'src' && e.rec.code && e.rec.ids.some((h) => hashes.has(h))) || (withData && e.cls === 'data' && e.rec.lines < 5000 && !MANIFEST_RE.test(f) && !SCHEMA_META_RE.test(f)));
+    const pick = (tree, withData) => [...tree].filter(([f, e]) => (e.cls === 'src' && e.rec.code && e.rec.ids.some((h) => hashes.has(h))) || (withData && e.cls === 'data' && e.rec.lines < 5000 && !MANIFEST_RE.test(f) && !NON_LIVE_DATA_RE.test(f)));
     const baseFiles = pick(base, false), rawHeadFiles = pick(head, true), text = ctx.read([...baseFiles, ...rawHeadFiles]);
     const headFiles = rawHeadFiles.filter(([f, e]) => e.cls !== 'data' || !isDeclarativeSchemaDoc(f, text(e)));
     const retired = new Set((claim?.retire ?? claim?.retires ?? []).map((r) => parseTarget(r).symbol).filter(Boolean));

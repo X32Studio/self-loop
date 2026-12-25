@@ -907,3 +907,224 @@ test('v5.2.3 feedback · verifyCuts prices test-only --subtract claims by net te
   assert.equal(blocked.advancedTo, null);
   assert.equal(blocked.conflicts[0].reason, 'subtraction-violated');
 });
+
+test('zombie-declaration ignores fixture data directories while catching live data configs', () => {
+  const r = repo({
+    'contracts/fixtures/markov-envelope/valid-observation.json': JSON.stringify({ amount: 12 }, null, 2) + '\n',
+    'packages/app/__fixtures__/sample.json': JSON.stringify({ amount: 34 }, null, 2) + '\n',
+    'crates/core/testdata/case.json': JSON.stringify({ amount: 56 }, null, 2) + '\n',
+    '__mocks__/obs.json': JSON.stringify({ amount: 78 }, null, 2) + '\n',
+    'data/catalog.json': JSON.stringify({ liveAmount: 10 }, null, 2) + '\n',
+    'config/limits.json': JSON.stringify({ liveLimit: 20 }, null, 2) + '\n',
+    'support/tiers.json': JSON.stringify({ liveTier: 30 }, null, 2) + '\n',
+    'src/reader.mjs': [
+      'export const readObs = (o) => o.amount;',
+      'export const readLive = (c, l, t) => [c.liveAmount, l.liveLimit, t.liveTier];',
+    ].join('\n') + '\n',
+    'test/reader.test.mjs': 'export const check = (o) => o.amount;\n',
+  });
+
+  // Negative: deleting reader + witness test of fixture-only key must NOT trigger zombie-declaration or witness-codeleted.
+  const cleanHead = r.commit({
+    'src/reader.mjs': 'export const readLive = (c, l, t) => [c.liveAmount, l.liveLimit, t.liveTier];\n',
+    'test/reader.test.mjs': null,
+  });
+  const cleanGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: cleanHead, claim: { id: 'FIXTURE-CLEAN' } });
+  assert.equal(cleanGate.ok, true, JSON.stringify(cleanGate.violations));
+
+  // Positive ("able to fail"): deleting reader of keys in data/, config/, support/ STILL triggers zombie-declaration.
+  const zombieHead = r.commit({
+    'src/reader.mjs': 'export const readLive = () => [];\n',
+  });
+  const zombieGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: zombieHead, claim: { id: 'LIVE-DATA-ZOMBIE-DIRS' } });
+  assert.equal(zombieGate.ok, false);
+  assert.deepEqual(zombieGate.violations.map((v) => [v.rule, v.symbols]), [['zombie-declaration', ['liveAmount', 'liveLimit', 'liveTier']]]);
+});
+
+test('Rust inherent methods inside impl blocks are not module-level exports while depth-0 pub items are', () => {
+  const modelBase = [
+    'pub struct Work { pub kind: u8 }',
+    'impl Work {',
+    '  pub fn new(kind: u8) -> Self { Self { kind } }',
+    '}',
+    'pub fn top_helper() -> u8 { 1 }',
+    'pub(super) const LIMIT_BP: i64 = 10;',
+    'pub struct Report { pub count: usize }',
+    'pub const fn calc(x: i64) -> i64 { x + 1 }',
+    'pub fn keep_alive() -> usize { let v: Vec<u8> = Vec::new(); let _i = Id::new(); let _c = Cell::new(0); v.len() }',
+  ].join('\n') + '\n';
+  const taskBase = [
+    'pub struct Task;',
+    'impl Task {',
+    '  pub fn plan() -> usize { 1 }',
+    '}',
+    'pub fn run_task() -> usize {',
+    '  let mut plan = vec![1usize, 2];',
+    '  plan[0] = 3;',
+    '  plan.len()',
+    '}',
+  ].join('\n') + '\n';
+
+  // Negative 1: deleting impl Work::new and impl Task::plan WITHOUT listing them in retire does NOT trigger unlisted-removal.
+  const r1 = repo({ 'crates/core/src/model.rs': modelBase, 'crates/core/src/task.rs': taskBase });
+  const h1 = r1.commit({
+    'crates/core/src/model.rs': modelBase.replace('  pub fn new(kind: u8) -> Self { Self { kind } }\n', ''),
+    'crates/core/src/task.rs': taskBase.replace('  pub fn plan() -> usize { 1 }\n', ''),
+  });
+  const g1 = evaluateEntropyGate(r1.dir, {
+    baseSha: r1.base, headSha: h1,
+    claim: normalizeClaim({ id: 'RS-IMPL-UNLISTED', title: 'drop impl methods', subtract: true, retire: ['crates/core/src/model.rs#top_helper'] }),
+  });
+  // top_helper wasn't deleted so test with deleting a listed top-level item alongside unlisted impl methods:
+  const h1b = r1.commit({
+    'crates/core/src/model.rs': modelBase
+      .replace('  pub fn new(kind: u8) -> Self { Self { kind } }\n', '')
+      .replace('pub fn top_helper() -> u8 { 1 }\n', ''),
+    'crates/core/src/task.rs': taskBase.replace('  pub fn plan() -> usize { 1 }\n', ''),
+  });
+  const g1b = evaluateEntropyGate(r1.dir, {
+    baseSha: r1.base, headSha: h1b,
+    claim: normalizeClaim({ id: 'RS-IMPL-UNLISTED', title: 'drop impl methods', subtract: true, retire: ['crates/core/src/model.rs#top_helper'] }),
+  });
+  assert.equal(rulesOf(g1b).has('unlisted-removal'), false, JSON.stringify(g1b.violations));
+  assert.equal(g1b.ok, true, JSON.stringify(g1b.violations));
+  assert.equal(rulesOf(g1).has('unlisted-removal'), false, JSON.stringify(g1.violations));
+
+  // Negative 2: listing model.rs#new and task.rs#plan in retire while Vec::new()/Id::new()/Cell::new() and local `let mut plan` remain passes cleanly.
+  const g2 = evaluateEntropyGate(r1.dir, {
+    baseSha: r1.base, headSha: h1,
+    claim: normalizeClaim({ id: 'RS-IMPL-LISTED', title: 'retire impl methods', subtract: true, retire: ['crates/core/src/model.rs#new', 'crates/core/src/task.rs#plan'] }),
+  });
+  assert.equal(g2.ok, true, JSON.stringify(g2.violations));
+
+  // Positive ("able to fail"): deleting real depth-0 Rust exports without listing them triggers unlisted-removal.
+  for (const [sym, line] of [
+    ['top_helper', 'pub fn top_helper() -> u8 { 1 }\n'],
+    ['LIMIT_BP', 'pub(super) const LIMIT_BP: i64 = 10;\n'],
+    ['Report', 'pub struct Report { pub count: usize }\n'],
+    ['calc', 'pub const fn calc(x: i64) -> i64 { x + 1 }\n'],
+  ]) {
+    const r = repo({ 'crates/core/src/model.rs': modelBase });
+    const h = r.commit({
+      'crates/core/src/model.rs': modelBase.replace(line, '').replace('pub struct Work { pub kind: u8 }\n', 'pub struct Work { pub kind: u8 }\n').replace('  pub fn new(kind: u8) -> Self { Self { kind } }\n', ''),
+    });
+    const g = evaluateEntropyGate(r.dir, {
+      baseSha: r.base, headSha: h,
+      claim: normalizeClaim({ id: `RS-TOP-${sym}`, title: 'unlisted top-level removal', subtract: true, retire: ['crates/core/src/model.rs#new'] }),
+    });
+    assert.ok(rulesOf(g).has('unlisted-removal'), `${sym}: ${JSON.stringify(g.violations)}`);
+    assert.ok(g.violations.find((v) => v.rule === 'unlisted-removal').exports.some((e) => e.endsWith(`:${sym}`)), `${sym}: ${JSON.stringify(g.violations)}`);
+  }
+});
+
+test('retired-reference disambiguation skips local shadows, member access, field keys and unrelated Type::sym while catching real references', () => {
+  const rsBase = [
+    'pub fn plan() -> usize { 42 }',
+    'pub struct S { pub plan: usize }',
+    'pub fn safe_uses(obj: S) -> usize {',
+    '  let mut plan = vec![1usize];',
+    '  plan.push(2);',
+    '  let _ = plan;',
+    '  let _ = obj.plan;',
+    '  let _ = OtherType::plan();',
+    '  let _v = Vec::<u8>::new();',
+    '  let _ = other_mod::plan();',
+    '  let _f = |plan: usize| plan + 1;',
+    '  let _b = 1usize | 2;',
+    '  helper(3)',
+    '}',
+    'fn helper(plan: usize) -> usize { plan + 1 }',
+  ].join('\n') + '\n';
+  const rsClean = rsBase.replace('pub fn plan() -> usize { 42 }\n', '');
+  const claimRs = normalizeClaim({ id: 'RS-DISAMBIG', title: 'retire plan', subtract: true, retire: ['crates/core/src/task.rs#plan'] });
+
+  const rClean = repo({ 'crates/core/src/task.rs': rsBase });
+  const gClean = evaluateEntropyGate(rClean.dir, { baseSha: rClean.base, headSha: rClean.commit({ 'crates/core/src/task.rs': rsClean }), claim: claimRs });
+  assert.equal(gClean.ok, true, JSON.stringify(gClean.violations));
+
+  // Positive cases ("able to fail"): each real reference must trigger retired-reference.
+  const realRustRefs = [
+    ['rhs-before-shadow', 'pub fn caller() -> usize { let plan = plan(); plan }\n'],
+    ['self-qualified', 'pub fn caller() -> usize { self::plan() }\n'],
+    ['mod-qualified', 'pub fn caller() -> usize { task::plan() }\n'],
+    ['bare-call', 'pub fn caller() -> usize { plan() }\n'],
+    ['ternary', 'pub fn caller(cond: bool) -> usize { if cond { let _ = cond ? plan : 0; } 0 }\n'],
+  ];
+  for (const [label, snippet] of realRustRefs) {
+    const r = repo({ 'crates/core/src/task.rs': rsBase });
+    const h = r.commit({ 'crates/core/src/task.rs': rsClean.replace('fn helper(plan: usize) -> usize { plan + 1 }\n', snippet) });
+    const g = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: h, claim: claimRs });
+    assert.ok(rulesOf(g).has('retired-reference'), `${label}: ${JSON.stringify(g.violations)}`);
+  }
+
+  // Positive: type annotation after `:` is NOT shadowed when retiring a type (in fn params or Rust closures).
+  for (const [label, fnSrc] of [
+    ['fn-param', 'pub fn use_type(x: OldType) -> usize { 1 }\n'],
+    ['closure-param', 'pub fn use_closure() -> usize { let f = |x: OldType| x; 1 }\n'],
+  ]) {
+    const rType = repo({ 'crates/core/src/types.rs': `pub struct OldType;\n${fnSrc}` });
+    const gType = evaluateEntropyGate(rType.dir, {
+      baseSha: rType.base,
+      headSha: rType.commit({ 'crates/core/src/types.rs': fnSrc }),
+      claim: normalizeClaim({ id: `RS-TYPE-${label}`, title: 'retire OldType', subtract: true, retire: ['crates/core/src/types.rs#OldType'] }),
+    });
+    assert.ok(rulesOf(gType).has('retired-reference'), `${label}: ${JSON.stringify(gType.violations)}`);
+  }
+
+  // Positive: JS/TS re-export and import + call still trigger retired-reference.
+  const rReexp = repo({ ...FIXTURES.court.files });
+  const gReexp = evaluateEntropyGate(rReexp.dir, {
+    baseSha: rReexp.base,
+    headSha: rReexp.commit({ [F]: code, 'packages/cache/src/index.ts': "export { legacy } from './public.ts';\n" }),
+    claim: normalizeClaim({ id: 'JS-REEXP', title: 'retire legacy', subtract: true, retire: [`${F}#legacy`] }),
+  });
+  assert.ok(rulesOf(gReexp).has('retired-reference'), JSON.stringify(gReexp.violations));
+
+  const rImp = repo({ ...FIXTURES.court.files });
+  const gImp = evaluateEntropyGate(rImp.dir, {
+    baseSha: rImp.base,
+    headSha: rImp.commit({ [F]: code, 'packages/cache/src/use.ts': "import { legacy } from './public.ts';\nexport const f = () => legacy(1);\n" }),
+    claim: normalizeClaim({ id: 'JS-IMP', title: 'retire legacy', subtract: true, retire: [`${F}#legacy`] }),
+  });
+  assert.ok(rulesOf(gImp).has('retired-reference'), JSON.stringify(gImp.violations));
+
+  // Positive: module-qualified references in JS/TS (namespace, default), CommonJS (alias, destructured), Python, and Go.
+  const qualifiedCases = [
+    ['js-namespace', { 'src/task.mjs': 'export function keep() { return 1; }\nexport function plan() { return 2; }\n', 'src/use.mjs': "import * as task from './task.mjs';\nexport const run = () => task.plan();\n" }, { 'src/task.mjs': 'export function keep() { return 1; }\n' }, ['src/task.mjs#plan']],
+    ['js-default', { 'src/task.mjs': 'export function keep() { return 1; }\nexport function plan() { return 2; }\nexport default { keep, plan };\n', 'src/use.mjs': "import task from './task.mjs';\nexport const run = () => task.plan();\n" }, { 'src/task.mjs': 'export function keep() { return 1; }\nexport default { keep };\n' }, ['src/task.mjs#plan']],
+    ['js-default-as-alias', { 'src/task.mjs': 'export function keep() { return 1; }\nexport function plan() { return 2; }\nexport default { keep, plan };\n', 'src/use.mjs': "import { default as task } from './task.mjs';\nexport const run = () => task.plan();\n" }, { 'src/task.mjs': 'export function keep() { return 1; }\nexport default { keep };\n' }, ['src/task.mjs#plan']],
+    ['js-dynamic-import-then', { 'src/task.mjs': 'export function keep() { return 1; }\nexport function plan() { return 2; }\n', 'src/use.mjs': "export const run = () => import('./task.mjs').then((m) => m.plan());\n" }, { 'src/task.mjs': 'export function keep() { return 1; }\n' }, ['src/task.mjs#plan']],
+    ['js-ns-destructured-fn', { 'src/task.mjs': 'export function keep() { return 1; }\nexport function plan() { return 2; }\n', 'src/use.mjs': "import * as task from './task.mjs';\nexport function run() { const { plan } = task; return plan(); }\n" }, { 'src/task.mjs': 'export function keep() { return 1; }\n' }, ['src/task.mjs#plan']],
+    ['ts-import-equals-require', { 'src/task.ts': 'export function keep() { return 1; }\nexport function plan() { return 2; }\n', 'src/use.ts': "import task = require('./task');\nexport const run = () => task.plan();\n" }, { 'src/task.ts': 'export function keep() { return 1; }\n' }, ['src/task.ts#plan']],
+    ['cjs-require-alias', { 'src/task.cjs': 'exports.keep = () => 1;\nexports.plan = () => 2;\n', 'src/use.cjs': "const t = require('./task.cjs');\nmodule.exports = () => t.plan();\n" }, { 'src/task.cjs': 'exports.keep = () => 1;\n' }, ['src/task.cjs#plan']],
+    ['cjs-reassigned-require', { 'src/task.cjs': 'exports.keep = () => 1;\nexports.plan = () => 2;\n', 'src/use.cjs': "let t;\nt = require('./task.cjs');\nmodule.exports = () => t.plan();\n" }, { 'src/task.cjs': 'exports.keep = () => 1;\n' }, ['src/task.cjs#plan']],
+    ['cjs-require-destructured-fn', { 'src/task.cjs': 'exports.keep = () => 1;\nexports.plan = () => 2;\n', 'src/use.cjs': "module.exports = function run() { const { plan } = require('./task.cjs'); return plan(); };\n" }, { 'src/task.cjs': 'exports.keep = () => 1;\n' }, ['src/task.cjs#plan']],
+    ['py-init-from-import', { 'pkg/task.py': 'def keep():\n  return 1\ndef plan():\n  return 2\n', 'pkg/__init__.py': 'from .task import keep, plan\n' }, { 'pkg/task.py': 'def keep():\n  return 1\n' }, ['pkg/task.py#plan']],
+    ['py-from-import-symbol', { 'pkg/task.py': 'def keep():\n  return 1\ndef plan():\n  return 2\n', 'app.py': 'from pkg import task\ndef run(): return task.plan()\n' }, { 'pkg/task.py': 'def keep():\n  return 1\n' }, ['plan']],
+    ['py-from-import-file', { 'pkg/task.py': 'def keep():\n  return 1\ndef plan():\n  return 2\n', 'app.py': 'from pkg import task\ndef run(): return task.plan()\n' }, { 'pkg/task.py': 'def keep():\n  return 1\n' }, ['pkg/task.py#plan']],
+    ['go-no-import-symbol', { 'pkg/task/task.go': 'package task\nfunc Keep() int { return 1 }\nfunc Plan() int { return 2 }\n', 'main.go': 'package main\nfunc main() { task.Plan() }\n' }, { 'pkg/task/task.go': 'package task\nfunc Keep() int { return 1 }\n' }, ['Plan']],
+    ['go-import-file', { 'pkg/task/task.go': 'package task\nfunc Keep() int { return 1 }\nfunc Plan() int { return 2 }\n', 'main.go': 'package main\nimport "pkg/task"\nfunc main() { task.Plan() }\n' }, { 'pkg/task/task.go': 'package task\nfunc Keep() int { return 1 }\n' }, ['pkg/task/task.go#Plan']],
+  ];
+  for (const [label, baseFiles, edits, retire] of qualifiedCases) {
+    const r = repo(baseFiles);
+    const g = evaluateEntropyGate(r.dir, {
+      baseSha: r.base,
+      headSha: r.commit(edits),
+      claim: normalizeClaim({ id: `QUAL-${label}`, title: label, subtract: true, retire }),
+    });
+    assert.ok(rulesOf(g).has('retired-reference'), `${label}: ${JSON.stringify(g.violations)}`);
+  }
+
+  // Negative: same-file member access, `this.plan`, and unrelated namespace calls pass cleanly when retiring ./task.mjs#plan.
+  const rNeg = repo({
+    'src/task.mjs': 'export function keep(obj) { return obj.plan; }\nexport function plan() { return 2; }\n',
+    'src/other.mjs': 'export function plan() { return 3; }\n',
+    'src/use.mjs': "import { keep } from './task.mjs';\nimport * as other from './other.mjs';\nexport function run() { return keep({ plan: 1 }) + this.plan + other.plan(); }\n",
+  });
+  const gNeg = evaluateEntropyGate(rNeg.dir, {
+    baseSha: rNeg.base,
+    headSha: rNeg.commit({ 'src/task.mjs': 'export function keep(obj) { return obj.plan; }\n' }),
+    claim: normalizeClaim({ id: 'JS-NEG-QUAL', title: 'safe member & other ns', subtract: true, retire: ['src/task.mjs#plan'] }),
+  });
+  assert.equal(gNeg.ok, true, JSON.stringify(gNeg.violations));
+});
