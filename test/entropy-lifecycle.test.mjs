@@ -775,29 +775,30 @@ test('v5.2.2 feedback · Rust raw strings do not leak prose identifiers and cros
       '    Check "account" access and workspace_quota before answering.',
       '  "#',
       '}',
-      'pub fn check_token() -> Option<String> { std::env::var("ORGFLOW_CONTROL_TOKEN").ok() }',
+      'pub fn check_token() -> Option<String> { std::env::var("APP_CONTROL_TOKEN").ok() }',
     ].join('\n') + '\n',
-    'packages/launcher/src/read.mjs': 'export const readLegacy = () => process.env.ORGFLOW_CONTROL_TOKEN;\n',
-    'packages/launcher/src/spawn.mjs': 'export const buildEnv = (val) => ({ ORGFLOW_CONTROL_TOKEN: val });\n',
+    'packages/launcher/src/read.mjs': 'export const readLegacy = () => process.env.APP_CONTROL_TOKEN;\n',
+    'packages/launcher/src/spawn.mjs': 'export const buildEnv = (val) => ({ APP_CONTROL_TOKEN: val });\n',
     'contracts/schemas/account.schema.json': '{\n  "properties": {\n    "account": { "type": "string" },\n    "workspace_quota": { "type": "number" }\n  }\n}\n',
+    'config/account.json': '{\n  "account": "acct-1",\n  "workspace_quota": 100\n}\n',
   });
 
   // 1. FB-2db48d5c26 + FB-caca0ae5d8: delete multi-line Rust raw string containing "account" & "workspace_quota",
-  // and delete JS `process.env.ORGFLOW_CONTROL_TOKEN` reader while keeping `{ ORGFLOW_CONTROL_TOKEN: val }` consumed by Rust `env::var("ORGFLOW_CONTROL_TOKEN")`.
+  // and delete JS `process.env.APP_CONTROL_TOKEN` reader while keeping `{ APP_CONTROL_TOKEN: val }` consumed by Rust `env::var("APP_CONTROL_TOKEN")`.
   const cleanHead = r.commit({
-    'crates/edge/src/ask.rs': 'pub fn check_token() -> Option<String> { std::env::var("ORGFLOW_CONTROL_TOKEN").ok() }\n',
+    'crates/edge/src/ask.rs': 'pub fn check_token() -> Option<String> { std::env::var("APP_CONTROL_TOKEN").ok() }\n',
     'packages/launcher/src/read.mjs': 'export const readLegacy = () => null;\n',
   });
   const cleanGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: cleanHead, claim: { id: 'CLEAN-RUST-ENV' } });
   assert.equal(cleanGate.ok, true, JSON.stringify(cleanGate.violations));
 
-  // 2. Negative control ("able to fail"): once Rust ALSO drops `env::var("ORGFLOW_CONTROL_TOKEN")` while JS still declares `{ ORGFLOW_CONTROL_TOKEN: val }`, zombie-declaration fires.
+  // 2. Negative control ("able to fail"): once Rust ALSO drops `env::var("APP_CONTROL_TOKEN")` while JS still declares `{ APP_CONTROL_TOKEN: val }`, zombie-declaration fires.
   const zombieHead = r.commit({
     'crates/edge/src/ask.rs': 'pub fn check_token() -> Option<String> { None }\n',
   });
   const zombieGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: zombieHead, claim: { id: 'REAL-ZOMBIE-ENV' } });
   assert.equal(zombieGate.ok, false);
-  assert.deepEqual(zombieGate.violations.map((v) => [v.rule, v.symbols]), [['zombie-declaration', ['ORGFLOW_CONTROL_TOKEN']]]);
+  assert.deepEqual(zombieGate.violations.map((v) => [v.rule, v.symbols]), [['zombie-declaration', ['APP_CONTROL_TOKEN']]]);
 });
 
 test('zombie-declaration ignores package manifest metadata keys when last src read is deleted', () => {
@@ -815,6 +816,55 @@ test('zombie-declaration ignores package manifest metadata keys when last src re
   const zombieGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: zombieHead, claim: { id: 'APP-DATA-ZOMBIE' } });
   assert.equal(zombieGate.ok, false);
   assert.deepEqual(zombieGate.violations.map((v) => [v.rule, v.symbols]), [['zombie-declaration', ['staleField']]]);
+});
+
+test('zombie-declaration ignores declarative schema specs and repo meta-configs while catching live data configs', () => {
+  const r = repo({
+    'contracts/schemas/halt-lock-state.schema.json': JSON.stringify({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      type: 'object',
+      $defs: { approval: { type: 'string' } },
+      properties: { approvals: { type: 'array' } },
+    }, null, 2) + '\n',
+    'contracts/schemas/policy.schema.yaml': 'type: object\nproperties:\n  policyGate:\n    type: string\n',
+    'contracts/custom-contract.json': JSON.stringify({
+      $schema: 'https://json-schema.org/draft/2020-12/schema',
+      properties: { customContractKey: { type: 'boolean' } },
+    }, null, 2) + '\n',
+    'domains.json': JSON.stringify({
+      domains: { core: { home: 'src/', entry: ['src/reader.mjs'] } },
+    }, null, 2) + '\n',
+    'tsconfig.json': JSON.stringify({ compilerOptions: { strictMode: true } }, null, 2) + '\n',
+    'config/flags.json': JSON.stringify({ $schema: './flags.schema.json', staleFeature: true }, null, 2) + '\n',
+    'config/limits.json': JSON.stringify({ legacyLimit: 42 }, null, 2) + '\n',
+    'src/reader.mjs': [
+      'export const read = (x) => [x.approval, x.approvals, x.policyGate, x.customContractKey, x.strictMode, x.home];',
+      'export const readFlags = (cfg) => cfg.staleFeature;',
+      'export const readLimits = (cfg) => cfg.legacyLimit;',
+    ].join('\n') + '\n',
+    'test/reader.test.mjs': 'export const check = (x) => [x.approval, x.approvals, x.policyGate, x.customContractKey, x.strictMode, x.home];\n',
+  });
+
+  // 1. Negative (allowed): removing last src reader + its witness test must NOT trigger zombie-declaration or witness-codeleted.
+  const cleanHead = r.commit({
+    'src/reader.mjs': [
+      'export const read = () => [];',
+      'export const readFlags = (cfg) => cfg.staleFeature;',
+      'export const readLimits = (cfg) => cfg.legacyLimit;',
+    ].join('\n') + '\n',
+    'test/reader.test.mjs': null,
+  });
+  const cleanGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: cleanHead, claim: { id: 'SCHEMA-META-CLEAN' } });
+  assert.equal(cleanGate.ok, true, JSON.stringify(cleanGate.violations));
+
+  // 2. Positive (blocked): instance config pointing to a local $schema still catches staleFeature, and plain data catches legacyLimit.
+  const zombieHead = r.commit({
+    'src/reader.mjs': 'export const read = () => [];\nexport const readFlags = () => false;\nexport const readLimits = () => 0;\n',
+    'test/reader.test.mjs': null,
+  });
+  const zombieGate = evaluateEntropyGate(r.dir, { baseSha: r.base, headSha: zombieHead, claim: { id: 'LIVE-DATA-ZOMBIE' } });
+  assert.equal(zombieGate.ok, false);
+  assert.deepEqual(zombieGate.violations.map((v) => [v.rule, v.symbols]), [['zombie-declaration', ['legacyLimit', 'staleFeature']]]);
 });
 
 test('v5.2.3 feedback · verifyCuts prices test-only --subtract claims by net test tokens when a later commit edits the same test file', async (t) => {

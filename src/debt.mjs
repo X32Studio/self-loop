@@ -27,6 +27,15 @@ const DEP_SECTIONS = ['dependencies', 'devDependencies', 'peerDependencies', 'op
 const HELPER_NAME = /(?:helper|fixture|harness|smoke|support|mock|host|setup|builder|util|factory|fake|stub|scripted|driver|world)/i;
 const HELPER_DIR = /(?:^|\/)(?:test-support|test-utils|testing|helpers|fixtures|harness|smoke|drivers|support|__mocks__)\//i;
 const MANIFEST_RE = /(?:^|\/)(?:package\.json|package-lock\.json|Cargo\.toml|pyproject\.toml|go\.mod)$/i;
+const SCHEMA_META_RE = /(?:^|\/)(?:domains\.json|(?:ts|js)config(?:\.[^/]+)?\.json)$|\.schema\.(?:json|ya?ml)$/i;
+const SCHEMA_STRUCTURAL_KEYS = ['properties', '$defs', 'definitions', 'oneOf', 'anyOf', 'allOf', 'patternProperties'];
+function isDeclarativeSchemaDoc(file, body) {
+  if (extOf(file) !== '.json' || !body.includes('"$schema"')) return false;
+  try {
+    const doc = JSON.parse(body);
+    return Boolean(doc && typeof doc === 'object' && !Array.isArray(doc) && typeof doc.$schema === 'string' && (doc.$schema.toLowerCase().includes('json-schema.org') || SCHEMA_STRUCTURAL_KEYS.some((k) => k in doc)));
+  } catch { return false; }
+}
 
 const slashed = (file) => String(file ?? '').replaceAll('\\', '/').replace(/^\.\//, '');
 const extOf = (file) => path.posix.extname(file).toLowerCase();
@@ -430,8 +439,9 @@ function checkLifecycle(ctx, delta, claim) {
   }
   if (candidates.size) {
     const names = [...candidates].sort().slice(0, MAX_ZOMBIE_CANDIDATES), hashes = new Set(names.map(fnv));
-    const pick = (tree, withData) => [...tree].filter(([f, e]) => (e.cls === 'src' && e.rec.code && e.rec.ids.some((h) => hashes.has(h))) || (withData && e.cls === 'data' && e.rec.lines < 5000 && !MANIFEST_RE.test(f)));
-    const baseFiles = pick(base, false), headFiles = pick(head, true), text = ctx.read([...baseFiles, ...headFiles]);
+    const pick = (tree, withData) => [...tree].filter(([f, e]) => (e.cls === 'src' && e.rec.code && e.rec.ids.some((h) => hashes.has(h))) || (withData && e.cls === 'data' && e.rec.lines < 5000 && !MANIFEST_RE.test(f) && !SCHEMA_META_RE.test(f)));
+    const baseFiles = pick(base, false), rawHeadFiles = pick(head, true), text = ctx.read([...baseFiles, ...rawHeadFiles]);
+    const headFiles = rawHeadFiles.filter(([f, e]) => e.cls !== 'data' || !isDeclarativeSchemaDoc(f, text(e)));
     const retired = new Set((claim?.retire ?? claim?.retires ?? []).map((r) => parseTarget(r).symbol).filter(Boolean));
     let srcEntries, srcText;
     const hasStringRead = (sym) => {

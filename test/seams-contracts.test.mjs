@@ -575,7 +575,7 @@ pub(crate) fn internal_only() {}
 pub mod tests { pub fn test_helper() {} }
 `;
   const { repoDir, store, baseSha, commitUpdates } = repoWithStore(t, {
-    'crates/spi/Cargo.toml': '[package]\nname = "orgflow-spi"\nversion = "0.1.0"\n',
+    'crates/spi/Cargo.toml': '[package]\nname = "acme-spi"\nversion = "0.1.0"\n',
     'crates/spi/src/lib.rs': spiLib, 'crates/spi/src/sub.rs': 'pub struct Alpha;\npub struct Beta;\n',
     'wire.js': 'export function send(a, b) { return a + b; }\n',
   });

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import {
   ISOLATED_CLAIM_STATES,
   KERNEL_MINT,
@@ -212,19 +214,19 @@ test('graph · Cargo workspace manifest DAG, cross-crate & brace-group Rust use,
     },
   };
   const { repoDir, baseSha, commit } = createTempGitRepoFixture(t, {
-    'Cargo.toml': '[workspace]\nmembers = [\n  "crates/*",\n]\n[workspace.dependencies]\norgflow-spi = { path = "crates/spi" }\n',
+    'Cargo.toml': '[workspace]\nmembers = [\n  "crates/*",\n]\n[workspace.dependencies]\nacme-spi = { path = "crates/spi" }\n',
     'domains.json': JSON.stringify(domains),
-    'crates/spi/Cargo.toml': '[package]\nname = "orgflow-spi"\nversion = "0.1.0"\n',
+    'crates/spi/Cargo.toml': '[package]\nname = "acme-spi"\nversion = "0.1.0"\n',
     'crates/spi/src/lib.rs': 'pub mod alpha;\npub mod sub;\npub mod secret;\nuse crate::{alpha, sub::{self, beta}};\nmod inline { pub fn x() {} }\n',
     'crates/spi/src/alpha.rs': 'pub struct A;\n',
     'crates/spi/src/sub/mod.rs': 'pub mod beta;\n',
     'crates/spi/src/sub/beta.rs': 'pub struct B;\n',
     'crates/spi/src/secret.rs': 'pub fn hidden() {}\n',
-    'crates/kernel/Cargo.toml': '[package]\nname = "orgflow-kernel"\nversion = "0.1.0"\n[dependencies]\nspi = { package = "orgflow-spi", workspace = true }\n[dev-dependencies]\norgflow-mail = { path = "../mail" }\n',
+    'crates/kernel/Cargo.toml': '[package]\nname = "acme-kernel"\nversion = "0.1.0"\n[dependencies]\nspi = { package = "acme-spi", workspace = true }\n[dev-dependencies]\nacme-mail = { path = "../mail" }\n',
     'crates/kernel/src/lib.rs': 'use spi::alpha::A;\npub fn boot() {}\n',
-    'crates/mail/Cargo.toml': '[package]\nname = "orgflow-mail"\nversion = "0.1.0"\n[dependencies.orgflow-spi]\npath = "../spi"\n',
-    'crates/mail/src/lib.rs': 'use orgflow_spi::secret::hidden;\npub fn send() {}\n',
-    'crates/router/Cargo.toml': '[package]\nname = "orgflow-router"\nversion = "0.1.0"\n[dependencies]\norgflow-spi = { workspace = true }\norgflow-mail = { path = "../mail" }\n',
+    'crates/mail/Cargo.toml': '[package]\nname = "acme-mail"\nversion = "0.1.0"\n[dependencies.acme-spi]\npath = "../spi"\n',
+    'crates/mail/src/lib.rs': 'use acme_spi::secret::hidden;\npub fn send() {}\n',
+    'crates/router/Cargo.toml': '[package]\nname = "acme-router"\nversion = "0.1.0"\n[dependencies]\nacme-spi = { workspace = true }\nacme-mail = { path = "../mail" }\n',
     'crates/router/src/lib.rs': 'pub fn route() {}\n',
   });
 
@@ -259,7 +261,7 @@ test('graph · Cargo workspace manifest DAG, cross-crate & brace-group Rust use,
 
   // Manifest cycle in Cargo.toml is flagged even via CLI `self-loop check`.
   const cycleSha = commit('cycle', {
-    'crates/spi/Cargo.toml': '[package]\nname = "orgflow-spi"\nversion = "0.1.0"\n[dependencies]\norgflow-kernel = { path = "../kernel" }\n',
+    'crates/spi/Cargo.toml': '[package]\nname = "acme-spi"\nversion = "0.1.0"\n[dependencies]\nacme-kernel = { path = "../kernel" }\n',
   });
   const { spawnSync } = await import('node:child_process');
   const cliPath = path.resolve(import.meta.dirname, '../src/cli.mjs');
@@ -337,4 +339,19 @@ test('v6.0.0: single-lexer lexCode & graph.lex parity (comments, strings, templa
   assert.equal(scopeCovers('src/a?.mjs', 'src/a/.mjs'), false);
   assert.equal(scopeCovers('pkg?', 'pkg1/sub/file.mjs'), true);
   assert.equal(scopeCovers('pkg?', 'pkg12/sub/file.mjs'), false);
+});
+
+test('repository contains zero tracked private codename references', () => {
+  const root = path.resolve(import.meta.dirname, '..');
+  const enRe = new RegExp(['org', '-?', 'flow'].join(''), 'i');
+  const zh = String.fromCharCode(0x7ec4, 0x7ec7, 0x6d41);
+  const files = execFileSync('git', ['ls-files', '-z'], { cwd: root, encoding: 'utf8' }).split('\0').filter(Boolean);
+  const hits = [];
+  for (const file of files) {
+    const abs = path.join(root, file);
+    if (!fs.statSync(abs, { throwIfNoEntry: false })?.isFile()) continue;
+    const text = fs.readFileSync(abs, 'utf8');
+    if (enRe.test(text) || text.includes(zh)) hits.push(file);
+  }
+  assert.deepEqual(hits, []);
 });
