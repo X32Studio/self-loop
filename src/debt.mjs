@@ -559,7 +559,7 @@ function checkSubtraction(ctx, delta, claim) {
 
 function checkAgnosticism(ctx, policy) {
   // Deleted sides count as base too, so a pure move or rename never reads as growth.
-  const files = policy ? ctx.touched.filter((t) => agnosticScanned(t.file, policy)) : [];
+  const files = policy.state === 'configured' ? ctx.touched.filter((t) => agnosticScanned(t.file, policy)) : [];
   if (!files.some((t) => t.after?.rec.code)) return [];
   const text = ctx.read(files.flatMap((t) => [t.before, t.after].filter((e) => e?.rec.code).map((e) => [t.file, e])));
   const hits = (side) => files.flatMap((t) => (t[side]?.rec.code ? agnosticHits(t.file, text(t[side]), policy) : []));
@@ -634,18 +634,21 @@ function checkLifecycle(ctx, delta, claim) {
 }
 
 // ---- Object agnosticism: forbidden literals, key prefixes and role enums declared by the target repo itself.
-// Policy lives only in `<stateDir>/config.json` `agnosticPolicy`; no policy means zero hits. Comments never count;
+// Policy lives only in `<stateDir>/config.json` `agnosticPolicy`, in one of three states: `configured` (any term),
+// `exempt` (`"exempt": true`, for domain-free libraries) or `unconfigured`, which every surface reports. Comments never count;
 // identifiers and string literals do, matched on case-folded camel/snake/kebab segments so `ALICE`, `aliceId` and
 // `"alice-bot"` all hit `alice`. A literal matches anywhere in a token, a key prefix at its start, a role enum whole.
 const AGNOSTIC_ALLOW = ['**/config/**', '**/configs/**', '**/seed/**', '**/seeds/**', '**/fixtures/**'];
 const AGNOSTIC_KINDS = [['literal', 'forbiddenLiterals'], ['key-prefix', 'forbiddenKeyPrefixes'], ['role-enum', 'forbiddenRoleEnums']];
 const segmentsOf = (s) => String(s).replace(/([\p{Ll}\p{N}])(\p{Lu})/gu, '$1 $2').toLowerCase().split(/[^\p{L}\p{N}]+/u).filter(Boolean);
-function readAgnosticPolicy(stateDir) {
-  let raw;
-  try { raw = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'))?.agnosticPolicy; } catch { return null; }
+export function readAgnosticPolicy(stateDir) {
+  let raw = null;
+  try { raw = JSON.parse(fs.readFileSync(path.join(stateDir, 'config.json'), 'utf8'))?.agnosticPolicy ?? null; } catch { /* unconfigured */ }
   const strings = (v) => [...new Set((Array.isArray(v) ? v : []).map((t) => String(t).trim()).filter(Boolean))];
   const terms = AGNOSTIC_KINDS.flatMap(([kind, key]) => strings(raw?.[key]).map((term) => ({ kind, term, segs: segmentsOf(term) })).filter((t) => t.segs.length));
-  return terms.length ? { terms, allowPaths: Array.isArray(raw?.allowPaths) ? strings(raw.allowPaths) : AGNOSTIC_ALLOW } : null;
+  const state = terms.length ? 'configured' : raw?.exempt === true ? 'exempt' : 'unconfigured';
+  const notice = state === 'unconfigured' ? 'unconfigured: populate .warp/config.json agnosticPolicy terms or set "exempt": true for domain-free libraries' : null;
+  return { state, notice, terms, allowPaths: Array.isArray(raw?.allowPaths) ? strings(raw.allowPaths) : AGNOSTIC_ALLOW };
 }
 const agnosticScanned = (file, policy) => classifyPath(file) === 'src' && !policy.allowPaths.some((p) => scopeCovers(p, file));
 function agnosticHits(file, text, policy) {
@@ -684,9 +687,10 @@ function agnosticTreeHits(repoDir, commitSha, policy) {
 }
 /** Whole-tree scan (`commitSha` or the worktree) ratcheted against `baseSha`; without a base every hit is a regression. */
 export function scanObjectAgnosticism(repoDir, { stateDir = path.join(repoDir, '.warp'), policy = readAgnosticPolicy(stateDir), commitSha = null, baseSha = null } = {}) {
-  if (!policy) return { configured: false, hits: [], baseHits: 0, regressions: [] };
+  const status = { state: policy.state, configured: policy.state === 'configured', exempt: policy.state === 'exempt', notice: policy.notice };
+  if (!status.configured) return { ...status, hits: [], baseHits: 0, regressions: [] };
   const hits = agnosticTreeHits(repoDir, commitSha ? resolveCommit(repoDir, commitSha) : null, policy), base = baseSha ? agnosticTreeHits(repoDir, resolveCommit(repoDir, baseSha), policy) : [];
-  return { configured: true, hits, baseHits: base.length, regressions: agnosticRegressions(base, hits) };
+  return { ...status, hits, baseHits: base.length, regressions: agnosticRegressions(base, hits) };
 }
 
 export function evaluateEntropyGate(repoDir, { baseSha, headSha = null, claim = null, stateDir = null } = {}) {

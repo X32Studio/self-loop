@@ -191,13 +191,17 @@ export function dispatchClaims({ store, repoDir, stateDir, flags, claimIds, batc
   const latest = new Map(store.listReceiptsForCommit(baseSha).map(r => [r.probeId, r.verdict]));
   const workers = [];
   const pool = selected.size && createWorktreePool(repoDir, managedWorktreesDir(stateDir));
+  const agnostic = debtMod.readAgnosticPolicy(stateDir);
   for (const { claim, prior } of selected.values()) {
     const pack = compileContextPack({ store, repoDir, claim, role, baseSha, tokenBudget: Number(flags.budget ?? 3000),
       options: { seamLines: graphMod.compileSeamMap(cone(), claim.scope).lines,
         fixtureLines: debtMod.discoverTestFixtures(repoDir, claim.scope, { commitSha: baseSha, stateDir }) } });
     const visible = pack.visibleProbes;
     const green = role === 'builder' && !isCleanupClaim(claim) && visible.length && visible.every(p => !p.flaky && latest.get(p.id) === 'PASS');
-    const attention = green ? [`every visible probe of ${claim.id} already passes on ${baseSha.slice(0, 10)}: the builder has no red target (self-loop matrix would mark it MOOT)`] : [];
+    const attention = [
+      ...(green ? [`every visible probe of ${claim.id} already passes on ${baseSha.slice(0, 10)}: the builder has no red target (self-loop matrix would mark it MOOT)`] : []),
+      ...(agnostic.notice ? [`agnostic policy ${agnostic.notice}`] : []),
+    ];
     const file = ticketFile(stateDir, claim.id);
     const packFile = file.replace(/\.json$/, '.' + role + '.md');
     const { wtDir } = pool.acquire(claim.id, baseSha);

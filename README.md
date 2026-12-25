@@ -69,7 +69,7 @@ self-loop push --dry-run main
 self-loop push --wait-ci main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v6.1.1` (add `--wait-ci` to gate release sign-off on green CI).
+The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v6.1.2` (add `--wait-ci` to gate release sign-off on green CI).
 
 ---
 
@@ -91,7 +91,7 @@ Run these commands from the repository root. The first four rows use test fixtur
 
 ### Object-agnostic gate (`agnosticPolicy`)
 
-Declare the names generic code must never hardcode in the target repo's `.warp/config.json`. Self-Loop ships no names of its own: no policy means zero hits.
+Declare the names generic code must never hardcode in the target repo's `.warp/config.json`; `self-loop init` scaffolds the empty slot. Self-Loop ships no names of its own. The policy is `configured` (any term), `exempt` (`"exempt": true`, for domain-free libraries) or `unconfigured`; while unconfigured, `status`, `check`, `dispatch` and reviewer packs print an advisory (exit codes unchanged) instead of staying silent.
 
 ```json
 { "agnosticPolicy": {

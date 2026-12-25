@@ -380,7 +380,7 @@ test('C4 · status reports physical facts without magic scores, intent audit fla
   assert.ok(st.outcomes);
   const status = run(['status'], { expect: 0 }).stdout.trimEnd().split('\n');
   assert.deepEqual(status.map((l) => l.split(':')[0].trim()),
-    ['=== Self-Loop v6.1 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick']);
+    ['=== Self-Loop v6.1 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'AGNOSTIC POLICY']);
   assert.match(status[4], /^Receipts {8}: 0 \(0 pass \| 0 fail \| 0 unknown \| median 0ms\) \| OCC zero-retest 0\/0 \(0\.0%\)$/);
   const help = run(['help'], { expect: 0 }).stdout.split('\n');
   assert.equal(help[0], 'Self-Loop v6.1 — Deterministic Oracle & Incremental Behavioral Claim Engine');

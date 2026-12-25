@@ -931,7 +931,7 @@ test('v5.2.2 feedback · matrix protects active builder worktrees from MOOT dele
   const inStore = (fn) => { const s = openStore(path.join(repoDir, '.warp')); try { return fn(s); } finally { s.close(); } };
 
   cli(['init']);
-  // 1. FB-ef9f153b7b: active builder worktree with wildcard probe passing on baseline is never marked MOOT or purged.
+  // 1. active builder worktree with wildcard probe passing on baseline is never marked MOOT or purged.
   cli(['fix', '--id', 'ACTIVE-WT', '--title', 'Add new feature & test', '--scope', 'src/extra.mjs,tests', '--probe', 'node --no-warnings --test tests/*.test.mjs']);
   cli(['fix', '--id', 'IDLE-MOOT', '--title', 'Already green idle claim', '--scope', 'src/extra.mjs', '--probe', 'node --no-warnings --test tests/*.test.mjs']);
   const dispActive = cli(['dispatch', '--claim', 'ACTIVE-WT']);
@@ -953,7 +953,7 @@ test('v5.2.2 feedback · matrix protects active builder worktrees from MOOT dele
   cli(['gc']);
   assert.equal(fs.existsSync(dispDirty.worktree), true, 'dirty MOOT worktree is never deleted without forcePrune');
 
-  // 2. FB-fd55a906cd & FB-aaf69fc144: claim add --allow-amend --retire refreshes active worktree manifest & avoids witness-drift, and probe add --supersedes preserves cleanupSeal.
+  // 2. claim add --allow-amend --retire refreshes active worktree manifest & avoids witness-drift, and probe add --supersedes preserves cleanupSeal.
   cli(['fix', '--id', 'AMEND-CUT', '--probe-id', 'P-CUT-V1', '--title', 'Retire dead symbols', '--scope', 'src/app.mjs',
     '--subtract', '--retire', 'src/app.mjs#deadA', '--probe', 'grep -q "keep" src/app.mjs']);
   const dispCut1 = cli(['dispatch', '--claim', 'AMEND-CUT']);
@@ -974,7 +974,7 @@ test('v5.2.2 feedback · matrix protects active builder worktrees from MOOT dele
   // Supersede P-CUT-V1 -> P-CUT-V2 before promote: must not trigger witness-drift!
   cli(['probe', 'add', '--id', 'P-CUT-V2', '--supersedes', 'P-CUT-V1', '--cmd', 'grep -q "keep = () => 333" src/app.mjs']);
 
-  // 3. FB-50e5b3c967 & FB-c31c4d71f9: retired subtract sibling doesn't block admit/promote, and unchecked goal owner_directive warns & gates promote.
+  // 3. retired subtract sibling doesn't block admit/promote, and unchecked goal owner_directive warns & gates promote.
   cli(['fix', '--id', 'RET-SUB', '--title', 'Retired subtract', '--scope', 'src/extra.mjs', '--subtract', '--probe', 'grep -q "extra" src/extra.mjs']);
   const dispRet = cli(['dispatch', '--claim', 'RET-SUB']);
   fs.writeFileSync(path.join(dispRet.worktree, 'src/extra.mjs'), 'export const extra=99;\n');

@@ -350,7 +350,7 @@ test('context pack: holdout probes never reach a builder and the stable prefix i
   const claimA = store.putClaim({ id: 'C-login', title: 'Login rejects empty users', scope: ['src/auth'], requiredProbeIds: ['p-visible', 'p-holdout', 'p-quarantined'], goalDecisionIds: ['D-auth'] });
   const claimB = store.putClaim({ id: 'C-logout', title: 'Logout clears the session', scope: ['src/auth'], requiredProbeIds: ['p-visible'] });
 
-  const builder = compileContextPack({ store, repoDir, claim: claimA, role: 'builder', tokenBudget: 600 });
+  const builder = compileContextPack({ store, repoDir, claim: claimA, role: 'builder', tokenBudget: 700 });
   assert.deepEqual(builder.visibleProbes.map((p) => p.id), ['p-visible']);
   for (const leaked of ['p-holdout', 'holdout-secret-check', 'p-quarantined']) {
     assert.equal(builder.dynamicTask.includes(leaked), false, leaked);
@@ -360,7 +360,7 @@ test('context pack: holdout probes never reach a builder and the stable prefix i
   for (const s of ['[D-global]', '[D-auth]', '[D-assumed]', 'ASSUMED', '### auth @', 'exports: login, logout', '[auth-1] (hard) login(user) returns a boolean', '[W-f771d50ed6]']) assert.ok(builder.stablePrefix.includes(s), s);
   for (const s of ['D-billing', 'D-retired', '### billing', 'C-login']) assert.equal(builder.stablePrefix.includes(s), false, s);
   assert.deepEqual([builder.prefixHash, builder.totalEstimatedTokens], [sha256(builder.stablePrefix), Math.ceil(builder.stablePrefix.length / 4) + Math.ceil(builder.dynamicTask.length / 4)]);
-  assert.ok(builder.totalEstimatedTokens <= 600);
+  assert.ok(builder.totalEstimatedTokens <= 700);
   assert.ok(builder.dynamicTask.includes('### src/auth/login.mjs\n```\nexport function login(user) {\n  return Boolean(user);\n}\n```'));
   const session = builder.coneFiles.find((f) => f.path === 'src/auth/session.mjs');
   assert.ok(session.includedLines > 0 && session.includedLines < session.lines);

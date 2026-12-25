@@ -5,15 +5,15 @@ description: Turn owner intent into executable claims, coordinate isolated build
 
 # Self-Loop
 
-A claim binds one observable outcome to its owner decision, write fence and probes. Only clean-checkout kernel receipts establish green: Candidate Head holds admitted work; Verified Head advances after standing probes pass.
+A claim binds one observable outcome to its owner decision, write fence and probes. Only clean-checkout kernel receipts set green: Candidate Head holds admitted work; Verified Head advances after standing probes pass.
 
 ## Axioms
 
 - **Four Pillars** — First Principles · Modularity · Single Source of Truth · Single Control Plane. Start from the behavior, assign one owner per surface and run every transition through the kernel.
 - **Occam's Razor** — Do not multiply entities, flags, wrappers or branches beyond necessity. Prefer subtraction and unification (`k=1` is a batch of 1). No <500L file-size gates.
 - **4Q** — Verification Throughput · Intent Bitrate · Contract Graph Width · Cleanliness (`self-loop status`). Reuse receipts on identical inputs, ask only outcome-changing questions, parallelize disjoint scopes and delete dead code.
-- **Anti-Sham Deterrence** — Impartial cross-vendor audit (`pack --role reviewer` + `challenge --pillar sham-verification`) checks `NORTH_STAR` directives, probes, receipts and diff. Faking green (mocks, canned passphrases, vacuous probes, rigid shortcuts, unchecked directives) earns up to **2 reprimands, rectified in place** (worktree kept); failing twice escalates to the Host Agent with the dossier. Use `self-loop contest` (0 penalty) when live verification or a stale probe blocks you.
-- **Object agnosticism** — `src` (incl. Lean 4 `.lean`) never hardcodes entity, actor, role or connector names, key prefixes or IDs; they live in config/seed data; capability checks read config. List them in `.warp/config.json` `agnosticPolicy` (`forbiddenLiterals`, `forbiddenKeyPrefixes`, `forbiddenRoleEnums`, `allowPaths`); unset, the gate is silent.
+- **Anti-Sham Deterrence** — Cross-vendor audit (`pack --role reviewer` + `challenge --pillar sham-verification`) checks `NORTH_STAR` directives, probes, receipts and diff. Faking green (mocks, canned passphrases, vacuous probes, rigid shortcuts, unchecked directives) earns up to **2 reprimands, rectified in place** (worktree kept); failing twice escalates to the Host Agent with the dossier. Use `self-loop contest` (0 penalty) when live verification or a stale probe blocks you.
+- **Object agnosticism** — `src` (incl. Lean 4 `.lean`) never hardcodes entity, actor, role or connector names, key prefixes or IDs; capabilities read config over opaque IDs. `init` scaffolds `.warp/config.json` `agnosticPolicy` (`forbiddenLiterals`, `forbiddenKeyPrefixes`, `forbiddenRoleEnums`, `allowPaths`); `status`/`check`/`pack` warn while it is unconfigured (`"exempt": true` for domain-free libraries).
 - Fail closed on missing or invalid evidence; preserve raw data, owner words and worktrees. Encode recurring lessons as probes or checks, not prose. Only the host records owner replies.
 
 ## Lead workflow
@@ -25,7 +25,7 @@ Keep product edits out of the coordinator checkout in parallel work.
 3. **Triage.** Run `self-loop matrix`; skip MOOT claims, take one representative per shared failure, fix `UNKNOWN` infra before blaming a builder.
 4. **Dispatch.** Run `self-loop dispatch --ready --json` (or `--claims A,B`). Each worker gets an isolated worktree and a cached-hint pack; no probes run.
 5. **Harvest.** Run `self-loop admit --ready --json`. The train checks each diff, runs shared probes once on the combined tip, isolates culprits (`admittedClaimIds` = survivors on partial exit `1`); repair rejected work in place, rebase deferred work.
-6. **Certify.** Run `self-loop check --strict` (it, `selfcheck` and `admit` block new `object-coupling`), cross-vendor audit (`pack --claim <id> --role reviewer`) and `self-loop promote` (`--require-review` when mandated). Retired/quarantined admissions are evicted. Publish via `self-loop push --wait-ci`, then `self-loop gc` and `self-loop sweep`.
+6. **Certify.** Run `self-loop check --strict` (it, `selfcheck` and `admit` block new `object-coupling`), cross-vendor audit (`pack --claim <id> --role reviewer`) and `self-loop promote` (`--require-review` when mandated). Publish via `self-loop push --wait-ci`, then `self-loop gc` and `self-loop sweep`.
 
 ## Builder worktree rule
 

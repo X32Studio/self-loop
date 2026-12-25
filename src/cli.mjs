@@ -9,7 +9,7 @@ import { DEFAULT_STATE_DIR_NAME, listCommitTree, PROBE_TIERS, SETTLED_CLAIM_STAT
 import { listFeedbackEvents, openStore, recordFeedbackEvent, updateFeedbackEvent } from './store.mjs';
 import { gitRaw as git, gitSha } from './runners.mjs';
 import { admitClaims, UNFINISHED, describeContractDrift, dispatchClaims, reapTickets, leadEdits, evaluateEntropyBreaker, promoteClaims, runSelfcheck, sweepTasks, taskScope } from './scheduler.mjs';
-import { discoverTestFixtures, scanContextHygiene, scanObjectAgnosticism } from './debt.mjs';
+import { discoverTestFixtures, readAgnosticPolicy, scanContextHygiene, scanObjectAgnosticism } from './debt.mjs';
 import { adjudicateChallenge, evaluateProbe, reconcileWorkspaceResources } from './probe.mjs';
 import * as clusterMod from './cluster.mjs';
 import * as trainMod from './train.mjs';
@@ -695,13 +695,13 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       ...(context && !context.ok ? context.issues.map((i) => ({ from: `${i.file}:${i.line}`, to: i.kind, kind: `context-${i.kind}`, fixHint: i.detail })) : []),
       ...(strict ? agnostic.regressions.map((r) => ({ from: r.sites[0], to: `${r.kind}:${r.term}`, kind: 'object-coupling', fixHint: `${r.kind} "${r.term}" grew ${r.base} -> ${r.head} (${r.sites.slice(0, 4).join(', ')}${r.sites.length > 4 ? ` +${r.sites.length - 4}` : ''}); move it to config (agnosticPolicy.allowPaths) or read it from data.` })) : []),
     ];
-    const ok = findings.length === 0 && (!context || context.ok);
+    const ok = findings.length === 0 && (!context || context.ok), advisories = agnostic.notice ? [`AGNOSTIC POLICY: ${agnostic.notice}`] : [];
     emit(flags, {
       ok, findings, coveredEdges: lv.coveredEdges, totalEdges: lv.totalEdges, cycles: scc.cycleComponents.length, domains,
       ...(ratchet ? { grownCycleModules: ratchet.grownCycleModules, newCycleEdges: ratchet.newCycleEdges, removedExports: ratchet.removedExports } : {}),
       ...(docsRes ? { docsInSync: docsRes.ok, driftedDocs: docsRes.driftedFiles } : {}), ...(context ? { context } : {}),
-      ...(agnostic.configured ? { agnostic: { hits: agnostic.hits.length, baseHits: agnostic.baseHits, regressions: agnostic.regressions } } : {}),
-    }, ok ? 'WARP CHECK: CLEAN' : `WARP CHECK FAILED:\n${findings.map((f) => `  ${f.from} -> ${f.to}: ${f.fixHint}`).join('\n')}`);
+      agnosticPolicy: agnostic.state, advisories, ...(agnostic.configured ? { agnostic: { hits: agnostic.hits.length, baseHits: agnostic.baseHits, regressions: agnostic.regressions } } : {}),
+    }, [ok ? 'WARP CHECK: CLEAN' : `WARP CHECK FAILED:\n${findings.map((f) => `  ${f.from} -> ${f.to}: ${f.fixHint}`).join('\n')}`, ...advisories].join('\n'));
     return ok ? 0 : 1;
   }
   if (cmd === 'feedback' && sub !== 'promote-claim') {
@@ -790,7 +790,8 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const probeCfg = { gitRefs: ['refs/tags/*'], ...cfg.probe };
       if (flags['timeout-ms'] !== undefined) probeCfg.timeoutMs = msFlag(flags, 'timeout-ms');
       if (flags['git-refs'] !== undefined) probeCfg.gitRefs = listFlag(flags['git-refs']);
-      fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ ...cfg, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6), probe: probeCfg }, null, 2) + '\n', 'utf8');
+      const agnosticPolicy = cfg.agnosticPolicy ?? { forbiddenLiterals: [], forbiddenKeyPrefixes: [], forbiddenRoleEnums: [], allowPaths: readAgnosticPolicy(stateDir).allowPaths };
+      fs.writeFileSync(path.join(stateDir, 'config.json'), JSON.stringify({ ...cfg, maxConcurrency: Number(flags.concurrency ?? cfg.maxConcurrency ?? 6), probe: probeCfg, agnosticPolicy }, null, 2) + '\n', 'utf8');
       try { const head = gitSha(repoDir, 'HEAD'), front = store.getFrontier(); if (!front.verifiedHead) store.setVerifiedHead(head, null); if (!front.candidateHead) store.setCandidateHead(head, null); } catch {}
       emit(flags, { ok: true, repoDir, stateDir, frontier: store.statusSnapshot().frontier }, `Initialized ${BANNER} at ${stateDir}`);
       return 0;
@@ -912,7 +913,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         if (!baseSha) try { baseSha = gitSha(repoDir, 'HEAD'); } catch { baseSha = undefined; }
         commitSha = flags.worktree ? null : baseSha;
       }
-      const packOptions = { preferWorktree: Boolean(flags.worktree), decisionPage: flags.page ? Number(flags.page) : 0, ...(role === 'reviewer' ? { commitSha, diffBase: baseSha } : {}) };
+      const packOptions = { preferWorktree: Boolean(flags.worktree), decisionPage: flags.page ? Number(flags.page) : 0, ...(role === 'reviewer' ? { commitSha, diffBase: baseSha, agnosticNotice: readAgnosticPolicy(stateDir).notice } : {}) };
       const pack = packMod.compileContextPack({
         store, repoDir, claim, role, tokenBudget: flags.budget ? Number(flags.budget) : (role === 'reviewer' ? 8000 : 3000), baseSha,
         options: role === 'reviewer' ? packOptions : { ...packOptions, seamLines: seamLinesFor(repoDir, claim, commitSha), fixtureLines: discoverTestFixtures(repoDir, claim.scope ?? [], { commitSha, stateDir }) },
@@ -1062,14 +1063,14 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       return 0;
     }
     const snap = store.statusSnapshot(), om = store.oracleMetrics(), outcomes = computeOutcomes(store, repoDir, stateDir, null, cfg);
-    const breaker = evaluateEntropyBreaker({ store });
+    const breaker = evaluateEntropyBreaker({ store }), agnostic = readAgnosticPolicy(stateDir);
     const ratio = (n, d) => (d > 0 ? Number((n / d).toFixed(4)) : 0);
     const summary = {
       receipts: { total: om.totalReceipts, pass: om.passReceipts, fail: om.failReceipts, unknown: om.unknownReceipts, flakyProbes: om.flakyProbes, medianProbeMs: om.medianProbeMs },
       zeroRetestAdmissions: om.zeroRetestAdmissions, totalAdmissions: om.totalAdmissions, zeroRetestRate: ratio(om.zeroRetestAdmissions, om.totalAdmissions),
       openCount: store.listClaims({ states: UNFINISHED }).length, contestedCount: outcomes.contestedCount,
     };
-    if (flags.json) console.log(JSON.stringify({ ...snap, summary, ...(breaker.breaker ? { entropyBreaker: breaker } : {}), outcomes }, null, 2));
+    if (flags.json) console.log(JSON.stringify({ ...snap, summary, agnosticPolicy: agnostic.state, ...(breaker.breaker ? { entropyBreaker: breaker } : {}), outcomes }, null, 2));
     else {
       const tokLabel = (snap.measuredCalls ?? (snap.totalTokens > 0 ? 1 : 0)) > 0 ? `${snap.tokensPerMeasuredClaim ?? snap.tokensPerVerifiedClaim} tokens/claim` : 'n/a tokens/claim (unmeasured)';
       const dirty = leadEdits(store, repoDir);
@@ -1085,6 +1086,7 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         ...(breaker.breaker ? [`ENTROPY BREAKER : growth ${breaker.growthSinceAnchor} >= hardLimit ${breaker.hardLimit}`] : []),
         ...(dirty.length ? [`LEAD GUARD      : ${dirty.length} uncommitted tracked edit(s) in the orchestrator checkout while >1 claim is in flight: ${dirty.slice(0, 5).join(', ')}`] : []),
         ...(outcomes.unmanagedWorktreeCount > 0 || outcomes.shadowStateDirCount > 0 || outcomes.reclaimableScratchCount > 0 ? [`OUTCOME ALERT   : ${outcomes.unmanagedWorktreeCount} unmanaged worktree(s), ${outcomes.shadowStateDirCount} shadow state dir(s), ${outcomes.reclaimableScratchCount} reclaimable scratch dir(s)`] : []),
+        ...(agnostic.notice ? [`AGNOSTIC POLICY : ${agnostic.notice}`] : []),
         ...(outcomes.openFeedbackCount > 0 ? [`UPSTREAM ISSUES : ${outcomes.openFeedbackCount} open feedback issue(s) (run self-loop feedback list)`] : []),
       ].join('\n'));
     }

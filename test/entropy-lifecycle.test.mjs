@@ -783,7 +783,7 @@ test('v5.2.2 feedback · Rust raw strings do not leak prose identifiers and cros
     'config/account.json': '{\n  "account": "acct-1",\n  "workspace_quota": 100\n}\n',
   });
 
-  // 1. FB-2db48d5c26 + FB-caca0ae5d8: delete multi-line Rust raw string containing "account" & "workspace_quota",
+  // 1. delete multi-line Rust raw string containing "account" & "workspace_quota",
   // and delete JS `process.env.APP_CONTROL_TOKEN` reader while keeping `{ APP_CONTROL_TOKEN: val }` consumed by Rust `env::var("APP_CONTROL_TOKEN")`.
   const cleanHead = r.commit({
     'crates/edge/src/ask.rs': 'pub fn check_token() -> Option<String> { std::env::var("APP_CONTROL_TOKEN").ok() }\n',

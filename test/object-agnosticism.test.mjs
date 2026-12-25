@@ -6,6 +6,7 @@ import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { FOUR_PILLARS, LEX_KINDS, classifyPath, lexCode, normalizeChallenge } from '../src/schema.mjs';
 import { evaluateEntropyGate, scanObjectAgnosticism } from '../src/debt.mjs';
+import { compileContextPack } from '../src/pack.mjs';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 
 const BIN = path.resolve(import.meta.dirname, '../bin/self-loop');
@@ -69,11 +70,16 @@ test('I1: .lean classifies as src; lexer drops -- and nested /- -/ comments, kee
 
 test('I2: scanObjectAgnosticism is silent without policy and catches disguised names across TS, Rust and Lean', (t) => {
   const { repoDir } = createTempGitRepoFixture(t, FILES);
-  assert.deepEqual(scanObjectAgnosticism(repoDir), { configured: false, hits: [], baseHits: 0, regressions: [] });
+  const none = scanObjectAgnosticism(repoDir);
+  assert.deepEqual([none.state, none.configured, none.exempt, none.hits, none.regressions], ['unconfigured', false, false, [], []]);
+  assert.match(none.notice, /populate \.warp\/config\.json agnosticPolicy terms or set "exempt": true/);
   setPolicy(repoDir, null);
-  assert.equal(scanObjectAgnosticism(repoDir).configured, false, 'config without agnosticPolicy is no policy');
+  assert.equal(scanObjectAgnosticism(repoDir).state, 'unconfigured', 'config without agnosticPolicy is unconfigured');
   setPolicy(repoDir, { forbiddenLiterals: ['  ', '::'] });
-  assert.equal(scanObjectAgnosticism(repoDir).configured, false, 'terms without letters or digits are ignored');
+  assert.equal(scanObjectAgnosticism(repoDir).state, 'unconfigured', 'terms without letters or digits are ignored');
+  setPolicy(repoDir, { exempt: true });
+  const exempt = scanObjectAgnosticism(repoDir);
+  assert.deepEqual([exempt.state, exempt.configured, exempt.exempt, exempt.notice, exempt.hits], ['exempt', false, true, null, []]);
 
   setPolicy(repoDir, POLICY);
   const res = scanObjectAgnosticism(repoDir);
@@ -158,4 +164,50 @@ test('I3: reviewer pack carries the object-agnosticism checklist while FOUR_PILL
     assert.ok(dynamicTask.includes(item), item);
   }
   assert.match(dynamicTask, /--pillar <sham-verification\|case-overfit\|boundary-coupling\|dual-truth\|dual-control-plane>/);
+});
+
+test('v6.1.2: never silent while unconfigured — init scaffolds the slot; status, check and the reviewer pack say so until terms or exempt', (t) => {
+  const { repoDir, baseSha, commit } = createTempGitRepoFixture(t, { 'src/index.mjs': 'export const value = 1;\n' });
+  const run = (...args) => {
+    const res = spawnSync(BIN, [...args, '--repo', repoDir], { encoding: 'utf8' });
+    assert.equal(res.status, 0, res.stderr + res.stdout);
+    return res.stdout;
+  };
+  const json = (...args) => JSON.parse(run(...args, '--json'));
+  json('init');
+  const cfgFile = path.join(repoDir, '.warp', 'config.json'), cfg = () => JSON.parse(fs.readFileSync(cfgFile, 'utf8'));
+  assert.deepEqual(cfg().agnosticPolicy, { forbiddenLiterals: [], forbiddenKeyPrefixes: [], forbiddenRoleEnums: [], allowPaths: ['**/config/**', '**/configs/**', '**/seed/**', '**/seeds/**', '**/fixtures/**'] });
+  json('init');
+  assert.equal(cfg().agnosticPolicy.forbiddenLiterals.length, 0, 're-init keeps the existing slot');
+
+  json('fix', '--id', 'AG-2', '--title', 'value', '--scope', 'src/index.mjs', '--probe', 'node -e "process.exit(0)"');
+  const head = commit('rev', { 'src/index.mjs': 'export const value = 2;\n' });
+  const surfaces = () => ({
+    status: json('status').agnosticPolicy, statusText: run('status').includes('AGNOSTIC POLICY : unconfigured'),
+    check: json('check'), checkText: run('check').includes('AGNOSTIC POLICY: unconfigured'),
+    review: json('pack', '--claim', 'AG-2', '--role', 'reviewer', '--commit', head, '--base', baseSha).dynamicTask.includes('AGNOSTIC POLICY: unconfigured'),
+    dispatch: json('dispatch', '--claim', 'AG-2', '--reset').attention.some((a) => a.includes('agnostic policy unconfigured')),
+  });
+  const loud = surfaces();
+  assert.deepEqual([loud.status, loud.statusText, loud.check.ok, loud.check.agnosticPolicy, loud.checkText, loud.review, loud.dispatch], ['unconfigured', true, true, 'unconfigured', true, true, true]);
+  assert.equal(loud.check.advisories.length, 1, 'advisory only: exit stays 0');
+
+  for (const [policy, state] of [[{ exempt: true }, 'exempt'], [{ ...cfg().agnosticPolicy, forbiddenLiterals: ['connector_a'] }, 'configured']]) {
+    fs.writeFileSync(cfgFile, JSON.stringify({ ...cfg(), agnosticPolicy: policy }));
+    const quiet = surfaces();
+    assert.deepEqual([quiet.status, quiet.statusText, quiet.check.agnosticPolicy, quiet.check.advisories, quiet.checkText, quiet.review, quiet.dispatch], [state, false, state, [], false, false, false], state);
+  }
+});
+
+test('v6.1.2: builders learn object agnosticism; SKILL.md stays lean and teaches it; no feedback hashes are tracked', () => {
+  const ROOT = path.resolve(import.meta.dirname, '..');
+  const store = { listDecisions: () => [], listContracts: () => [], getProbe: () => null };
+  const pack = compileContextPack({ store, repoDir: ROOT, claim: { id: 'X', scope: ['src/schema.mjs'] }, role: 'builder', options: { preferWorktree: true } });
+  assert.match(pack.stablePrefix, /Object-agnostic: .*come from config, never src\/\.lean literals; IDs stay opaque/);
+  const skill = fs.readFileSync(path.join(ROOT, 'SKILL.md'), 'utf8');
+  assert.ok(Buffer.byteLength(skill) <= 4500, `SKILL.md is ${Buffer.byteLength(skill)} bytes`);
+  for (const k of ['agnosticPolicy', 'object-coupling', '.lean', '"exempt": true', 'unconfigured']) assert.ok(skill.includes(k), k);
+  assert.equal(skill.includes('gate is silent'), false);
+  const tracked = spawnSync('git', ['grep', '-n', '-E', 'FB-[0-9a-f]{6,}'], { cwd: ROOT, encoding: 'utf8' });
+  assert.equal(tracked.stdout, '', 'tracked tree carries feedback hashes');
 });

@@ -15,6 +15,7 @@ const MAX_PINNED_CONTRACTS = 8;
 const ROLE_RULES = [
   '# SELF-LOOP CONTEXT',
   "Kernel receipts define green. First principles, modularity, single truth, single control plane. Occam's Razor — subtract and unify. Fail closed. Sham/mock tests get 2 reprimands then Host takeover. Use contest for stale probes.",
+  'Object-agnostic: entity/actor/role/connector names, key prefixes and grants come from config, never src/.lean literals; IDs stay opaque.',
   '',
 ].join('\n');
 const REVIEWER_PROTOCOL = [
@@ -416,6 +417,7 @@ function buildReviewerTask({ store, repoDir, claim, active, allContracts, visibl
     `Claim: ${clip(oneLine(claim.title ?? claim.id), MAX_LINE_CHARS)}`,
     `Commit: ${commitSha ?? 'unknown'} | Base: ${diffBase ?? '(root)'}`,
     '', REVIEWER_PROTOCOL,
+    ...(options.agnosticNotice ? [`AGNOSTIC POLICY: ${options.agnosticNotice}; no names are gated, so check the diff for hardcoded entities by hand.`] : []),
     ...(directiveLines.length ? ['', '## Owner Directives & Intent Coverage (NORTH_STAR)', ...directiveLines] : []),
     '', '## Claim Probes & Observed Receipts',
     ...(reviewProbeLines.length ? reviewProbeLines : ['- _no visible probes bound to this claim_']),
