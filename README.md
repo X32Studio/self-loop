@@ -1,4 +1,4 @@
-# Self-Loop v6.1
+# Self-Loop v6.2
 
 **Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
@@ -13,7 +13,7 @@
 
 Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
 
-**Self-Loop v6.1** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
+**Self-Loop v6.2** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
 
 ---
 
@@ -69,11 +69,11 @@ self-loop push --dry-run main
 self-loop push --wait-ci main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v6.1.3` (add `--wait-ci` to gate release sign-off on green CI).
+The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v6.2.0` (add `--wait-ci` to gate release sign-off on green CI).
 
 ---
 
-## Self-Loop v6.1 · Four First-Principles Quantities & Verified Capabilities
+## Self-Loop v6.2 · Four First-Principles Quantities & Verified Capabilities
 
 Run these commands from the repository root. The first four rows use test fixtures so you can reproduce the behavior even with an empty local store.
 
@@ -208,7 +208,7 @@ For independent work, use `self-loop dispatch --ready --json` and give each work
 - `self-loop fix --id <id> --title "<t>" --probe "<cmd>" [--scope <f,..>] [--decisions <D,..>] [--timeout-ms <n>] [--pin-oracle] [--tier <t>] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>]` — Register bug/feature claim + probe in one step
 - `self-loop claim add --id <id> --probes <P,..> [--scope <f,..>] [--decisions <D,..>] [--allow-amend] [--subtract] [--retire <path[#sym],..>] [--bad <sha>] [--min-tokens <n>]` — Register or amend a behavioral claim
 - `self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]` — Register an executable probe
-- `self-loop retire --id <R> [--claims <id|prefix*,..>] [--probes <id,..>] [--files <glob,..>] [--word <W>] [--text "<t>"]` — Retire claims/probes and owe deletion of tracked files
+- `self-loop retire --id <R> [--claims <id|prefix*,..>] [--probes <id|prefix*,..>] [--files <glob,..>] [--word <W>] [--text "<t>"]` — Retire claims/probes and owe deletion of tracked files
 - `self-loop intent [add|show|audit] [--id <D>] [--word <W>] [--text "<t>"] [--kind <k>] [--scope <f,..>] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>]` — Record Owner directives, render NORTH_STAR.md & audit decision witnesses
 - `self-loop matrix [--base <sha>] [--json]` — Run Failure Matrix: moot fixed bugs & cluster root causes
 - `self-loop contract [freeze|verify|list] [--id <C>] [--owns <f,..>] [--depends <C,..>] [--commit <sha>] [--signatures|--no-signatures] [--unfrozen] [--json]` — Freeze, verify & list commit-pinned exported surfaces

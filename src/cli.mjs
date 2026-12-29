@@ -19,7 +19,7 @@ import * as graphMod from './graph.mjs';
 
 const hostHooks = hosts.hooks;
 const harnesses = Object.keys(hostHooks);
-const BANNER = 'Self-Loop v6.1';
+const BANNER = 'Self-Loop v6.2';
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
@@ -81,8 +81,8 @@ export const CLI_COMMANDS = [
     flags: { ...CLAIM_FLAGS, 'probes <P,..>': 'Required probe ids' } },
   { cmd: 'probe', usage: 'self-loop probe add --id <id> --cmd "<cmd>" [--reads <f,..>] [--timeout-ms <n>] [--git-refs <glob,..>] [--shareable] [--exclusive] [--holdout] [--tier <t>]', summary: 'Register an executable probe',
     flags: { 'id <id>': 'Probe id', 'cmd "<cmd>"': 'Shell command; exit 0 is green', 'holdout': 'Hide from builders', 'pure <bool>': 'false: never cache receipts', ...PROBE_FLAGS, 'supersedes <id>': 'Replace bound probe <id>', 'word <W>': 'Owner word authorizing --supersedes' } },
-  { cmd: 'retire', usage: 'self-loop retire --id <R> [--claims <id|prefix*,..>] [--probes <id,..>] [--files <glob,..>] [--word <W>] [--text "<t>"]', summary: 'Retire claims/probes and owe deletion of tracked files',
-    flags: { 'id <R>': 'Retirement id', 'claims <id|prefix*,..>': 'Claims to retire', 'probes <id,..>': 'Probes to unbind and demote', 'files <glob,..>': 'Tracked files whose deletion is owed', 'word <W>': 'Owner word authorizing it', 'text "<t>"': 'Why, in the owner\'s words' } },
+  { cmd: 'retire', usage: 'self-loop retire --id <R> [--claims <id|prefix*,..>] [--probes <id|prefix*,..>] [--files <glob,..>] [--word <W>] [--text "<t>"]', summary: 'Retire claims/probes and owe deletion of tracked files',
+    flags: { 'id <R>': 'Retirement id', 'claims <id|prefix*,..>': 'Claims to retire', 'probes <id|prefix*,..>': 'Probes to unbind and delete', 'files <glob,..>': 'Tracked files whose deletion is owed', 'word <W>': 'Owner word authorizing it', 'text "<t>"': 'Why, in the owner\'s words' } },
   { cmd: 'intent', usage: 'self-loop intent [add|show|audit] [--id <D>] [--word <W>] [--text "<t>"] [--kind <k>] [--scope <f,..>] [--probes <P,..>] [--deny-writes <glob,..>] [--supersedes <D>]', summary: 'Record Owner directives, render NORTH_STAR.md & audit decision witnesses',
     flags: { 'id <D>': 'Decision id', 'word <W>': 'Owner word id', 'text "<t>"': 'Owner words', 'kind <k>': 'goal | non-goal | invariant | journey | preference | threat',
       'scope <f,..>': 'Where the card applies (default *)', 'probes <P,..>': 'Bound probes', 'deny-writes <glob,..>': 'Write fence', 'supersedes <D>': 'Retire earlier card' } },
@@ -773,7 +773,9 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       requiredProbeIds.push(...decisionProbes(store, goalDecisionIds));
       if (isFix) {
         const pin = claimFlags['pin-oracle'] ? (claimFlags['pin-sha'] ? gitSha(repoDir, claimFlags['pin-sha']) : (store.getFrontier().verifiedHead ?? gitSha(repoDir))) : null;
-        const common = { surface: claimFlags.surface ?? 'cli', reads, shareable: Boolean(claimFlags.shareable), exclusive: Boolean(claimFlags.exclusive), tier: probeTier(claimFlags), ...probeEnv(claimFlags, cfg) };
+        const pure = claimFlags.pure !== 'false' && claimFlags.pure !== false;
+        const shareable = claimFlags.shareable !== undefined ? (claimFlags.shareable !== 'false' && Boolean(claimFlags.shareable)) : pure;
+        const common = { surface: claimFlags.surface ?? 'cli', reads, pure, shareable, exclusive: Boolean(claimFlags.exclusive), tier: probeTier(claimFlags), ...probeEnv(claimFlags, cfg) };
         store.putProbe({ ...common, id: probeId, command: claimFlags.probe, holdout: false, pinnedOracleSha: pin, pinnedPaths: claimFlags['pin-paths'] ? listFlag(claimFlags['pin-paths']) : (pin ? reads : []) });
         if (claimFlags['holdout-probe']) store.putProbe({ ...common, id: probeId + '-holdout', command: claimFlags['holdout-probe'], holdout: true });
       }
@@ -865,8 +867,10 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       return 0;
     }
     if (cmd === 'probe' && sub === 'add') {
+      const pure = flags.pure !== 'false' && flags.pure !== false;
+      const shareable = flags.shareable !== undefined ? (flags.shareable !== 'false' && Boolean(flags.shareable)) : pure;
       const next = { id: flags.id, surface: flags.surface ?? 'cli', command: flags.cmd, reads: flags.reads ? String(flags.reads).split(',') : [],
-        pure: flags.pure !== 'false' && flags.pure !== false, shareable: Boolean(flags.shareable), exclusive: Boolean(flags.exclusive), holdout: Boolean(flags.holdout),
+        pure, shareable, exclusive: Boolean(flags.exclusive), holdout: Boolean(flags.holdout),
         pinnedOracleSha: flags['pin-sha'] ? gitSha(repoDir, flags['pin-sha']) : null, pinnedPaths: flags['pin-paths'] ? String(flags['pin-paths']).split(',') : [], tier: probeTier(flags), ...probeEnv(flags, cfg) };
       if (flags.supersedes) {
         const res = store.supersedeProbe({ oldId: String(flags.supersedes), newProbe: next, wordId: flags.word ?? null });

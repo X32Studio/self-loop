@@ -458,7 +458,7 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
 
   function rewriteDecisionProbes(map, cause) {
     const updated = [];
-    for (const d of listDecisions({ statuses: ['live'] })) {
+    for (const d of listDecisions({ statuses: ['live', 'assumed'] })) {
       const probeIds = [...new Set(d.probeIds.flatMap(map))];
       if (canonicalJson(probeIds) === canonicalJson(d.probeIds)) continue;
       db.prepare('UPDATE decisions SET json = ? WHERE id = ?').run(JSON.stringify({ ...d, probeIds }), d.id);
@@ -497,13 +497,61 @@ export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } =
   const listRetirements = () => getMetaJson('sealed_retirements', '[]');
   function retireClaimsAndProbes({ id, wordId = null, claimIds = [], probeIds = [], files = [], sealed = false } = {}) {
     return tx(() => {
-      const match = (cid) => claimIds.some((pat) => (pat.endsWith('*') ? cid.startsWith(pat.slice(0, -1)) : cid === pat));
-      const matched = listClaims().filter((c) => match(c.id));
+      const match = (pats, target) => pats.some((pat) => (pat.endsWith('*') ? target.startsWith(pat.slice(0, -1)) : target === pat));
+      const matched = listClaims().filter((c) => match(claimIds, c.id));
       for (const c of matched) if (c.state !== 'RETIRED') transitionClaim(c.id, 'RETIRED', {}, { caller: 'owner', spendBudget: false, cause: 'retired' });
-      const drop = new Set(probeIds);
-      rewriteDecisionProbes((pid) => (drop.has(pid) ? [] : [pid]), 'probe-retired');
-      for (const pid of drop) if (getProbe(pid)) stmts.setProbeTier.run('demoted', pid);
-      const record = { id: id || `RET-${Date.now()}`, wordId, claimIds: matched.map((c) => c.id), probeIds: [...probeIds], files: [...files], sealed: Boolean(sealed), createdAt: new Date().toISOString() };
+      const allProbes = probeIds.length ? selectJson('probes') : [];
+      const drop = new Set(allProbes.filter((p) => match(probeIds, p.id)).map((p) => p.id));
+      const dropAny = (pid) => drop.has(pid) || match(probeIds, pid);
+      if (probeIds.length) {
+        const ancestorChain = (pid) => {
+          const chain = [];
+          let cur = getProbe(pid);
+          const seen = new Set();
+          while (cur && !seen.has(cur.id)) {
+            seen.add(cur.id);
+            chain.push(cur.id);
+            const prev = cur.supersedes ? getProbe(cur.supersedes) : null;
+            if (!prev || prev.supersededBy !== cur.id) break;
+            cur = prev;
+          }
+          return chain;
+        };
+        for (const c of listClaims()) {
+          if (c.state === 'RETIRED') continue;
+          if (!SETTLED_CLAIM_STATES.has(c.state) && c.state !== 'QUARANTINE') {
+            const held = c.requiredProbeIds.flatMap(ancestorChain).find(dropAny);
+            if (held) throw new Error(`probe-bound: cannot retire probe ${held} while active claim ${c.id} (${c.state}) requires it; retire or amend ${c.id} first`);
+            continue;
+          }
+          if (!c.requiredProbeIds.some(dropAny)) continue;
+          const nextIds = [...new Set(c.requiredProbeIds.flatMap((pid) => {
+            if (!dropAny(pid)) return [pid];
+            let cur = getProbe(pid)?.supersededBy ?? null;
+            const seen = new Set([pid]);
+            while (cur && !seen.has(cur) && dropAny(cur)) { seen.add(cur); cur = getProbe(cur)?.supersededBy ?? null; }
+            return cur && !dropAny(cur) && getProbe(cur) ? [cur] : [];
+          }))];
+          if (nextIds.length || c.state === 'QUARANTINE') putClaim({ ...c, requiredProbeIds: nextIds }, { allowAmend: true });
+          else transitionClaim(c.id, 'RETIRED', {}, { caller: 'owner', spendBudget: false, cause: 'probe-retired' });
+        }
+        rewriteDecisionProbes((pid) => (dropAny(pid) ? [] : [pid]), 'probe-retired');
+        const updProbe = db.prepare('UPDATE probes SET json = ? WHERE id = ?');
+        for (const p of allProbes) {
+          if (!drop.has(p.id) && p.supersedes && dropAny(p.supersedes)) updProbe.run(JSON.stringify({ ...p, supersedes: null }), p.id);
+        }
+        const marks = { ...probeWatermarks() };
+        let marksChanged = false;
+        const delReceipts = db.prepare('DELETE FROM receipts WHERE probe_id = ?');
+        const delProbe = db.prepare('DELETE FROM probes WHERE id = ?');
+        for (const pid of drop) {
+          delReceipts.run(pid);
+          delProbe.run(pid);
+          if (Object.hasOwn(marks, pid)) { delete marks[pid]; marksChanged = true; }
+        }
+        if (marksChanged) setMetaJson('probe_watermarks', marks);
+      }
+      const record = { id: id || `RET-${Date.now()}`, wordId, claimIds: matched.map((c) => c.id), probeIds: [...drop], files: [...files], sealed: Boolean(sealed), createdAt: new Date().toISOString() };
       setMetaJson('sealed_retirements', [...listRetirements(), record]);
       appendEvent('retirement.recorded', { id: record.id, wordId, claimIds: record.claimIds, probeIds: record.probeIds });
       return record;

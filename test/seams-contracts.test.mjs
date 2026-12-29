@@ -80,19 +80,22 @@ test('bisect promotion runs only changed closures through the survivor check', a
   assert.deepEqual([session.verifiedEvidence.size, session.inflightEvidence.size], [session.stats.probeRuns, 0]);
 });
 
-test('private subscribers, impure/global non-caching and shareable flight coalescing', async t => {
+test('private impure subscribers, pure referential sharing, impure/global non-caching and flight coalescing', async t => {
   const fx2 = q1Fixture(t);
-  fx2.store.putProbe({ id: 'private', command: 'true' });
+  fx2.store.putProbe({ id: 'pure-default', shareable: false, command: 'true' });
+  fx2.store.putProbe({ id: 'private-impure', pure: false, shareable: false, command: 'true' });
   fx2.store.putProbe({ id: 'impure', pure: false, shareable: true, command: 'true' });
   const s2 = createCertificationSession();
-  const pClaims = ['one', 'two'].map(id => ({ id, requiredProbeIds: ['private', 'impure'] }));
+  const pClaims = ['one', 'two'].map(id => ({ id, requiredProbeIds: ['pure-default', 'private-impure', 'impure'] }));
   const first = await fx2.certify({ session: s2, claims: pClaims, verifyCmd: 'true', jobs: 1 });
   const second = await fx2.certify({ session: s2, claims: pClaims, verifyCmd: 'true', jobs: 1 });
-  assert.deepEqual([first.probeRuns, second.probeRuns, second.sessionCacheHits, s2.verifiedEvidence.size], [4, 3, 1, 1]);
+  assert.deepEqual([first.probeRuns, first.sessionCacheHits, second.probeRuns, second.sessionCacheHits, s2.verifiedEvidence.size], [5, 1, 4, 2, 1]);
+  assert.equal(first.receiptsByClaim.one[0].id, first.receiptsByClaim.two[0].id, 'pure probe is shared across claims even when stored with shareable=false');
+  assert.notEqual(first.receiptsByClaim.one[1].id, first.receiptsByClaim.two[1].id, 'pure=false shareable=false runs privately per claim');
   assert.notEqual(first.globalReceipt.id, second.globalReceipt.id);
 
   const fx3 = q1Fixture(t);
-  fx3.store.putProbe({ id: 'shared', shareable: true, command: `echo x >> "${fx3.root}/runs"; sleep 0.1` });
+  fx3.store.putProbe({ id: 'shared', command: `echo x >> "${fx3.root}/runs"; sleep 0.1` });
   const s3 = createCertificationSession();
   const shClaims = [{ id: 'claim', requiredProbeIds: ['shared'] }];
   const [a, b] = await Promise.all([fx3.certify({ session: s3, claims: shClaims }), fx3.certify({ session: s3, claims: shClaims })]);

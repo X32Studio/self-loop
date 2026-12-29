@@ -426,23 +426,32 @@ test('probe watermarks persist per probe and only take numbers', (t) => {
   assert.deepEqual([store.getProbeWatermark('p-cov'), store.getProbeWatermark('p-size'), store.getProbeWatermark('p-none')], [81.5, 12, null]);
 });
 
-test('retirement retires matched claims even with no goal, unbinds and demotes probes, and is recorded', (t) => {
+test('retirement retires matched claims even with no goal, unbinds and physically deletes retired probes (including prefix*), and is recorded', (t) => {
   const store = makeStore(t);
   for (const id of ['T-v31-a', 'T-v31-b', 'T-v32-a', 'T-keep']) store.putClaim({ id, state: 'OPEN', requiredProbeIds: [] });
   store.putClaim({ id: 'T-v31-landed', state: 'LANDED', requiredProbeIds: ['p-wave'] });
+  store.putClaim({ id: 'T-keep-landed', state: 'LANDED', requiredProbeIds: ['p-wave-old', 'p-core'] });
   store.putProbe({ id: 'p-wave', command: 'node --test test/v31.test.mjs' });
-  ingestOwnerDirective(store, { id: 'D-w', wordId: 'W-w', rawText: 'Waves stay green', probeIds: ['p-wave', 'p-core'] });
+  store.putProbe({ id: 'p-wave-old', tier: 'demoted', command: 'node --test test/v30.test.mjs' });
+  store.putProbe({ id: 'p-core', command: 'node --test test/core.test.mjs' });
+  ingestOwnerDirective(store, { id: 'D-w', wordId: 'W-w', rawText: 'Waves stay green', probeIds: ['p-wave', 'p-wave-old', 'p-core'] });
   assert.deepEqual(store.listRetirements(), []);
 
-  const rec = store.retireClaimsAndProbes({ id: 'RET-1', wordId: 'W-ret', claimIds: ['T-v31-*', 'T-v32-a', 'T-missing'], probeIds: ['p-wave'], files: ['test/v31.test.mjs'], sealed: 1 });
-  assert.deepEqual([rec.claimIds, rec.sealed, rec.id, rec.wordId, rec.probeIds, rec.files],
-    [['T-v31-a', 'T-v31-b', 'T-v32-a', 'T-v31-landed'], true, 'RET-1', 'W-ret', ['p-wave'], ['test/v31.test.mjs']]);
+  const rec = store.retireClaimsAndProbes({ id: 'RET-1', wordId: 'W-ret', claimIds: ['T-v31-*', 'T-v32-a', 'T-missing'], probeIds: ['p-wave*'], files: ['test/v31.test.mjs'], sealed: 1 });
+  assert.deepEqual([rec.claimIds, rec.sealed, rec.id, rec.wordId, rec.probeIds.sort(), rec.files],
+    [['T-v31-a', 'T-v31-b', 'T-v32-a', 'T-v31-landed'], true, 'RET-1', 'W-ret', ['p-wave', 'p-wave-old'], ['test/v31.test.mjs']]);
   for (const id of rec.claimIds) assert.equal(store.getClaim(id).state, 'RETIRED', id);
-  assert.deepEqual([store.getClaim('T-keep').state, store.getDecision('D-w').probeIds, store.getProbe('p-wave').tier], ['OPEN', ['p-core'], 'demoted']);
+  assert.deepEqual([
+    store.getClaim('T-keep').state,
+    store.getClaim('T-keep-landed').requiredProbeIds,
+    store.getDecision('D-w').probeIds,
+    store.getProbe('p-wave'),
+    store.getProbe('p-wave-old'),
+  ], ['OPEN', ['p-core'], ['p-core'], null, null]);
 
-  const second = store.retireClaimsAndProbes({ claimIds: ['T-v31-*'] });
+  const second = store.retireClaimsAndProbes({ claimIds: ['T-v31-*'], probeIds: ['p-wave*'] });
   assert.match(second.id, /^RET-\d+$/);
-  assert.deepEqual([second.claimIds, store.listRetirements().map((r) => r.id)], [['T-v31-a', 'T-v31-b', 'T-v31-landed'], ['RET-1', second.id]]);
+  assert.deepEqual([second.claimIds, second.probeIds, store.listRetirements().map((r) => r.id)], [['T-v31-a', 'T-v31-b', 'T-v31-landed'], [], ['RET-1', second.id]]);
 });
 
 test('v5.2.2 feedback · cross-commit flip under narrow --reads widens to full-tree closure (never fail-open cache hit or false flaky), while same-commit flip still quarantines', async (t) => {

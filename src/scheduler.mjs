@@ -7,7 +7,7 @@ import * as debtMod from './debt.mjs';
 import { isCleanupClaim, sweepCollateralFixes } from './cluster.mjs';
 import { SELFCHECK_MANIFEST_FILENAME as manifestName, writeSelfcheckManifest, compileContextPack } from './pack.mjs';
 import * as graphMod from './graph.mjs';
-import { certifyStanding, createCertificationSession, evaluateProbe, evaluateClaimProbes } from './probe.mjs';
+import { certifyStanding, createCertificationSession, evaluateProbe, evaluateClaimProbes, isProbeOffDuty } from './probe.mjs';
 import { checkWriteFences, classifyWitnesses, describeFenceViolation } from './intent.mjs';
 import { admitBatch, advanceVerifiedTrain, checkContractSurfaces, partitionContestedChanges, settleProvisionalClaims, validateCommitShape } from './train.mjs';
 import { gitRaw as git, gitSha, snapshotWorktree, updateGitRef, createWorktreePool, inspectCommitDiff } from './runners.mjs';
@@ -545,6 +545,7 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
   const tip = candidateHead ?? verifiedHead;
   if (!tip) throw new Error('Initialize the train before promotion');
   const expected = flags.target ? branchTip(repoDir, flags.target) : null;
+  const includeDemoted = Boolean(flags['full-sweep']);
   const standing = store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] });
   const liveDecisions = store.listDecisions({ statuses: ['live'] });
   const witnesses = classifyWitnesses(liveDecisions, (id) => store.getProbe(id));
@@ -552,8 +553,8 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
   const unmet = [], uncheckedDirectives = [], uncheckedHardDirectives = [], decisionProbes = new Map(), uniqueHeld = new Map();
   for (const d of liveDecisions) {
     const w = witnesses.get(d.id) ?? { probes: [], fences: [] };
-    const probes = w.probes.map((id) => store.getProbe(id)).filter(Boolean);
-    if (!probes.length) {
+    const allProbes = w.probes.map((id) => store.getProbe(id)).filter(Boolean);
+    if (!allProbes.length) {
       if (!w.fences.length) {
         const isHard = ['invariant', 'non-goal'].includes(d.kind);
         if (isHard) uncheckedHardDirectives.push(d.id);
@@ -561,14 +562,10 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
       }
       continue;
     }
+    const probes = allProbes.filter((p) => !isProbeOffDuty(p, { includeDemoted }));
+    if (!probes.length) continue;
     decisionProbes.set(d, probes);
     if (verifiedHead) for (const p of probes) uniqueHeld.set(p.id, p);
-  }
-  const heldByProbe = new Map(verifiedHead && uniqueHeld.size ? await mapLimit([...uniqueHeld.values()], jobs, async (probe) => [probe.id, (await evaluateProbe({ store, repoDir, commitSha: verifiedHead, probe })).receipt.passed === true]) : []);
-  for (const [d, probes] of decisionProbes) {
-    const held = Boolean(verifiedHead) && probes.every((p) => heldByProbe.get(p.id) === true);
-    if (held) standing.push({ id: 'decision:' + d.id, state: 'LANDED', requiredProbeIds: probes.map((p) => p.id) });
-    else if (!store.listClaims({ states: UNFINISHED }).some((c) => c.requiredProbeIds.some((id) => d.probeIds.includes(id)))) unmet.push(d.id);
   }
   const pendingChanges = store.listAdmissions({ unpromotedOnly: true }).map((row) => {
     const change = store.getChange(row.changeId);
@@ -602,15 +599,48 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
         `${breaker.detail} (wave adds +${pendingDelta.nonTest} non-test token(s))`);
     }
   }
+  const session = createCertificationSession(), tipFailures = [];
+  const preCertifySha = evictableIsolatedChanges.length === 0 ? tip : (eligibleChanges.length === 0 ? (verifiedHead ?? pendingChanges[0]?.baseCommit ?? null) : null);
+  const heldByProbe = new Map(), lazyVerifiedProbes = new Map();
+  if (verifiedHead && uniqueHeld.size) {
+    await mapLimit([...uniqueHeld.values()], jobs, async (probe) => {
+      if (!includeDemoted && preCertifySha === tip && verifiedHead !== tip && !probe.ratchet) {
+        const onTip = await evaluateProbe({ store, repoDir, commitSha: tip, probe, session });
+        if (!onTip.cacheHit) session.stats.probeRuns++;
+        if (onTip.receipt.passed === true) {
+          heldByProbe.set(probe.id, true);
+          lazyVerifiedProbes.set(probe.id, probe);
+          return;
+        }
+      }
+      const useSession = verifiedHead === tip;
+      const onVerified = await evaluateProbe({
+        store, repoDir, commitSha: verifiedHead, probe,
+        ...(useSession ? { session, forceRun: includeDemoted } : {}),
+      });
+      if (useSession && !onVerified.cacheHit) session.stats.probeRuns++;
+      heldByProbe.set(probe.id, onVerified.receipt.passed === true);
+    });
+  }
+  const unfinished = store.listClaims({ states: UNFINISHED });
+  const syncDecisionStanding = () => {
+    unmet.length = 0;
+    for (let i = standing.length - 1; i >= 0; i--) if (standing[i].id.startsWith('decision:')) standing.splice(i, 1);
+    for (const [d, probes] of decisionProbes) {
+      const held = Boolean(verifiedHead) && probes.every((p) => heldByProbe.get(p.id) === true);
+      if (held) standing.push({ id: 'decision:' + d.id, state: 'LANDED', requiredProbeIds: probes.map((p) => p.id) });
+      else if (!unfinished.some((c) => c.requiredProbeIds.some((id) => d.probeIds.includes(id)))) unmet.push(d.id);
+    }
+  };
+  syncDecisionStanding();
   const ratchets = [];
-  for (const probe of [...new Set(standing.flatMap((c) => c.requiredProbeIds))].map((id) => store.getProbe(id)).filter((p) => p?.ratchet)) {
+  for (const probe of [...new Set(standing.flatMap((c) => c.requiredProbeIds))].map((id) => store.getProbe(id)).filter((p) => p?.ratchet && !isProbeOffDuty(p, { includeDemoted }))) {
     const value = async (commitSha, ratchetBound) => (await evaluateProbe({ store, repoDir, commitSha, probe, ratchetBound })).receipt;
     const bound = store.getProbeWatermark(probe.id) ?? (verifiedHead ? (await value(verifiedHead, null)).ratchetValue : null);
     const at = await value(tip, bound);
     if (!at.passed && Number.isFinite(bound)) return refused('ratchet-regressed', { probeId: probe.id, bound, value: at.ratchetValue }, `${probe.id} ${at.ratchetValue ?? '?'} regressed past ${bound}`);
     ratchets.push({ probe, value, tipVal: at.ratchetValue });
   }
-  const session = createCertificationSession(), tipFailures = [];
   const tipFailLine = (f) => `  TIP FAIL [${f.claimId}/${f.probeId}]: ${f.diagnostic || f.summary} (${f.witnessPath ?? 'no witness'})`;
   const recordTipFailure = (failure) => {
     if (tipFailures.some((f) => f.claimId === failure.claimId && f.probeId === failure.probeId && f.witnessPath === failure.witnessPath)) return;
@@ -624,11 +654,10 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
       includedChangeIds: isPrefix ? new Set(batch.map((ch) => ch.id)) : null,
       verifyCmd: flags['verify-cmd'] || null, verifyTimeoutMs,
       jobs, phase: ctx.phase ?? null, failFast: Boolean(ctx.failFast ?? isPrefix), preferClaimIds: ctx.preferClaimIds ?? null,
-      onlyClaimIds: ctx.onlyClaimIds ?? null, includeDemoted: Boolean(flags['full-sweep']),
+      onlyClaimIds: ctx.onlyClaimIds ?? null, includeDemoted,
       onFailure: ctx.phase === 'tip' ? recordTipFailure : null,
     });
   };
-  const preCertifySha = evictableIsolatedChanges.length === 0 ? tip : (eligibleChanges.length === 0 ? (verifiedHead ?? pendingChanges[0]?.baseCommit ?? null) : null);
   const tipEval = preCertifySha ? await runCertify(trainChanges, preCertifySha, { phase: 'tip', failFast: false }) : null;
   if (tipEval?.verdict === 'UNKNOWN') {
     return {
@@ -641,6 +670,12 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
   const recordWaveEntropy = (wave) => { delta = recordPromotionEntropy(store, repoDir, wave, flags['budget-decision']); };
   if (pendingChanges.length) {
     if (store.getFrontier().candidateHead !== candidateHead) throw new Error('Candidate changed during promotion');
+    if (tipEval && !tipEval.passed && lazyVerifiedProbes.size) {
+      await mapLimit([...lazyVerifiedProbes.values()], jobs, async (probe) => {
+        heldByProbe.set(probe.id, (await evaluateProbe({ store, repoDir, commitSha: verifiedHead, probe })).receipt.passed === true);
+      });
+      syncDecisionStanding();
+    }
     result = await advanceVerifiedTrain({
       store: { ...store, recordWaveEntropy }, repoDir, pendingChanges, syncCandidate: true,
       batchVerifierFn: async (batch, sha, ctx = {}) => {
@@ -669,7 +704,7 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
   reapTickets(store, repoDir, stateDir);
   const effectiveTipEval = tipEval ?? promotedEval;
   if (result.advancedTo) {
-    await settleProvisionalClaims({ store, repoDir, advancedTo: result.advancedTo, jobs });
+    await settleProvisionalClaims({ store, repoDir, advancedTo: result.advancedTo, jobs, session, forceRun: false });
     store.compact?.();
     updateGitRef(repoDir, 'refs/warp/verified', result.advancedTo);
     updateGitRef(repoDir, 'refs/warp/candidate', store.getFrontier().candidateHead);

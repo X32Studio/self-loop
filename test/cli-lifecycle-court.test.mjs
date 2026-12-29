@@ -380,10 +380,10 @@ test('C4 · status reports physical facts without magic scores, intent audit fla
   assert.ok(st.outcomes);
   const status = run(['status'], { expect: 0 }).stdout.trimEnd().split('\n');
   assert.deepEqual(status.map((l) => l.split(':')[0].trim()),
-    ['=== Self-Loop v6.1 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'AGNOSTIC POLICY']);
+    ['=== Self-Loop v6.2 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'AGNOSTIC POLICY']);
   assert.match(status[4], /^Receipts {8}: 0 \(0 pass \| 0 fail \| 0 unknown \| median 0ms\) \| OCC zero-retest 0\/0 \(0\.0%\)$/);
   const help = run(['help'], { expect: 0 }).stdout.split('\n');
-  assert.equal(help[0], 'Self-Loop v6.1 — Deterministic Oracle & Incremental Behavioral Claim Engine');
+  assert.equal(help[0], 'Self-Loop v6.2 — Deterministic Oracle & Incremental Behavioral Claim Engine');
   for (const dead of ['run', 'twin', 'audit', 'entropy', 'debt', 'strength', 'docs', 'where', 'watch', 'verify', 'consolidate', 'metrics']) {
     assert.ok(!help.some((l) => l.startsWith(`  self-loop ${dead} `)), dead);
   }
@@ -512,17 +512,32 @@ test('only a live owner directive permits growth to advance the anchor', (t) => 
   assert.deepEqual(r.read((s) => [s.getEntropyAnchor().sha, s.getEntropyAnchor().decisionId]), [head, 'D-OK']);
 });
 
-test('promote reuses the admit PASS receipt; --full-sweep cold-runs it (ported from a retired v5 probe)', (t) => {
-  const { repoDir, root } = createTempGitRepoFixture(t, { 'a.txt': '1\n' });
+test('promote reuses the admit PASS receipt across multiple decisions & --subtract cuts, skips soak/demoted probes unless --full-sweep, and physically deletes retired probes', (t) => {
+  const { repoDir, root } = createTempGitRepoFixture(t, { 'src/a.mjs': 'export const keep = 1;\nexport const dead = 9;\n' });
   const cli = (...args) => JSON.parse(execFileSync(process.execPath, ['--no-warnings', CLI, ...args, '--repo', repoDir, '--json'], { encoding: 'utf8', env }));
-  const counter = path.join(root, 'runs'), runs = () => fs.readFileSync(counter, 'utf8').trim().split('\n').length;
+  const countLines = (f) => fs.existsSync(f) ? fs.readFileSync(f, 'utf8').trim().split('\n').filter(Boolean).length : 0;
+  const counter = path.join(root, 'runs'), soakCounter = path.join(root, 'soak-runs'), demCounter = path.join(root, 'dem-runs');
+  const runs = () => countLines(counter);
   cli('init');
-  cli('fix', '--id', 'C1', '--title', 'two', '--probe', `echo run >> "${counter}" && grep -q 2 a.txt`, '--reads', 'a.txt');
-  fs.writeFileSync(path.join(cli('dispatch', '--claim', 'C1').worktree, 'a.txt'), '2\n');
+  cli('probe', 'add', '--id', 'P-SHARED', '--cmd', `echo run >> "${counter}" && grep -q "keep = 2" src/a.mjs`, '--reads', 'src/a.mjs');
+  cli('probe', 'add', '--id', 'P-SOAK-1', '--tier', 'soak', '--cmd', `echo soak >> "${soakCounter}" && grep -q "keep" src/a.mjs`);
+  cli('probe', 'add', '--id', 'P-DEM-1', '--tier', 'demoted', '--cmd', `echo dem >> "${demCounter}" && grep -q "keep" src/a.mjs`);
+  cli('intent', 'add', '--id', 'D-ONE', '--word', 'W-1', '--kind', 'invariant', '--probes', 'P-SHARED,P-SOAK-1,P-DEM-1', '--text', 'keep stays exported in src/a.mjs');
+  cli('intent', 'add', '--id', 'D-TWO', '--word', 'W-2', '--kind', 'invariant', '--probes', 'P-SHARED,P-SOAK-1', '--text', 'src/a.mjs keep export holds');
+  cli('claim', 'add', '--id', 'C1', '--title', 'Retire dead export and set keep = 2', '--probes', 'P-SHARED', '--scope', 'src/a.mjs', '--subtract', '--retire', 'src/a.mjs#dead');
+  fs.writeFileSync(path.join(cli('dispatch', '--claim', 'C1').worktree, 'src/a.mjs'), 'export const keep = 2;\n');
   cli('admit', '--claim', 'C1');
   const afterAdmit = runs();
+  assert.equal(afterAdmit, 1, '--subtract admit runs P-SHARED once on candidate');
   const routine = cli('promote', '--target', 'main');
   assert.ok(routine.advancedTo);
-  assert.deepEqual([routine.certificationStats.probeRuns, runs()], [0, afterAdmit], 'routine promote must reuse the admit PASS receipt');
-  assert.deepEqual([cli('promote', '--full-sweep').certificationStats.probeRuns, runs()], [1, afterAdmit + 1], '--full-sweep must cold-run');
+  assert.deepEqual([routine.certificationStats.probeRuns, runs(), countLines(soakCounter), countLines(demCounter)], [0, afterAdmit, 0, 0],
+    'routine promote must reuse admit PASS receipt across C1 + D-ONE + D-TWO + verifyCuts and skip soak/demoted probes');
+  const sweep = cli('promote', '--full-sweep');
+  assert.deepEqual([sweep.certificationStats.probeRuns, runs(), countLines(soakCounter), countLines(demCounter)], [3, afterAdmit + 1, 1, 1],
+    '--full-sweep cold-runs P-SHARED once (shared across C1 + D-ONE + D-TWO) plus soak and demoted once each');
+  const retired = cli('retire', '--id', 'R-CLEAN', '--probes', 'P-DEM*');
+  assert.deepEqual(retired.probeIds, ['P-DEM-1']);
+  const sweep2 = cli('promote', '--full-sweep');
+  assert.deepEqual([sweep2.certificationStats.probeRuns, countLines(demCounter)], [2, 1], 'physically deleted retired probe never runs again even under --full-sweep');
 });

@@ -602,12 +602,13 @@ async function observeProbe({
 
     const knownFlaky = p.flaky || storedProbe?.flaky === true;
     const cacheable = p.pure !== false && !knownFlaky;
+    const shareableInTrial = p.pure !== false || Boolean(p.shareable);
     const reuse = session && cacheable && !leak;
     const hit = receipt => ({ receipt, cacheHit: true, flakyQuarantined: false, consumerExecuted: false });
     if (reuse) {
       const verified = session.verifiedEvidence.get(evidenceKey);
       if (verified && (!forceRun || !verified.imported)) return hit(verified.receipt);
-      if (p.shareable && session.inflightEvidence.has(evidenceKey)) {
+      if (shareableInTrial && session.inflightEvidence.has(evidenceKey)) {
         return { ...await session.inflightEvidence.get(evidenceKey), cacheHit: true, consumerExecuted: false };
       }
     }
@@ -701,7 +702,7 @@ async function observeProbe({
     })();
 
     if (cacheable && !forceRun) inflight.set(flightKey, execution);
-    if (reuse && p.shareable) session.inflightEvidence.set(evidenceKey, execution);
+    if (reuse && shareableInTrial) session.inflightEvidence.set(evidenceKey, execution);
     try {
       const { readsWidened, ...result } = await execution;
       if (readsWidened && session) {
@@ -715,7 +716,7 @@ async function observeProbe({
       return result;
     } finally {
       if (inflight.get(flightKey) === execution) inflight.delete(flightKey);
-      if (reuse && p.shareable) session.inflightEvidence.delete(evidenceKey);
+      if (reuse && shareableInTrial) session.inflightEvidence.delete(evidenceKey);
     }
   } finally {
     if (checkout) await fs.promises.rm(checkout.root, { recursive: true, force: true });
@@ -791,7 +792,10 @@ function trialClaims(store, claims, pendingChanges, includedChangeIds) {
   });
 }
 
-const offDuty = p => p?.tier === 'demoted' || p?.tier === 'soak' || Boolean(p?.supersededBy);
+export const isProbeOffDuty = (p, { includeDemoted = false } = {}) =>
+  !p || Boolean(p.supersededBy) || (!includeDemoted && (p.tier === 'demoted' || p.tier === 'soak'));
+
+const offDuty = p => isProbeOffDuty(p, { includeDemoted: false });
 
 export async function certifyStanding(options) {
   const startedAt = performance.now();
@@ -863,9 +867,9 @@ async function certifyTrial({
     onFailure?.(failure);
   };
   const observe = (probe, allowOracleUpdate) => {
-    const key = JSON.stringify([probe, allowOracleUpdate]);
+    const key = JSON.stringify([probe.id, probe.command, probe.cwd, probe.reads, probe.pinnedOracleSha, probe.pinnedPaths, probe.ratchet, Boolean(allowOracleUpdate)]);
     const prior = observations.get(key);
-    if (prior && probe.shareable) {
+    if (prior && (probe.pure !== false || probe.shareable)) {
       if (!session || probe.pure === false) return prior;
       sessionCacheHits++;
       return prior.then(result => ({ ...result, cacheHit: true, consumerExecuted: false }));

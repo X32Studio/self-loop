@@ -12,7 +12,7 @@ Regenerate this export map with `self-loop check --repo . --sync-docs`.
 - `src/intent.mjs` (L1): `ENVELOPE_RULES`, `buildStandingDecisionClaims`, `checkWriteFences`, `classifyWitnesses`, `describeFenceViolation`, `ingestOwnerDirective`, `isAuthenticOwnerInput`, `renderNorthStar`, `syncNorthStarFile`, `verifyDecisionLedgerIntegrity`
 - `src/pack.mjs` (L1): `SELFCHECK_MANIFEST_FILENAME`, `compileContextPack`, `estimateTokens`, `writeSelfcheckManifest`
 - `src/cluster.mjs` (L2): `buildFailureMatrix`, `isCleanupClaim`, `sweepCollateralFixes`
-- `src/probe.mjs` (L2): `FLAKY_REASON`, `adjudicateChallenge`, `certifyStanding`, `createCertificationSession`, `ensureSafeRuntimeBaseDir`, `evaluateClaimProbes`, `evaluateProbe`, `reconcileWorkspaceResources`
+- `src/probe.mjs` (L2): `FLAKY_REASON`, `adjudicateChallenge`, `certifyStanding`, `createCertificationSession`, `ensureSafeRuntimeBaseDir`, `evaluateClaimProbes`, `evaluateProbe`, `isProbeOffDuty`, `reconcileWorkspaceResources`
 - `src/runners.mjs` (L3): `collectChangedFiles`, `createWorktreePool`, `formatClaimCommitMessage`, `gitRaw`, `gitSha`, `inspectCommitDiff`, `snapshotWorktree`, `updateGitRef`, `validateCommitShape`
 - `src/train.mjs` (L3): `admitBatch`, `admitToCandidateTrain`, `advanceVerifiedTrain`, `checkContractSurfaces`, `checkOccCompatibility`, `contractDrift`, `ddminFaults`, `formatClaimCommitMessage`, `isContestedChange`, `partitionContestedChanges`, `settleProvisionalClaims`, `validateCommitShape`
 - `src/scheduler.mjs` (L4): `UNFINISHED`, `admitClaims`, `describeContractDrift`, `dispatchClaims`, `evaluateEntropyBreaker`, `leadEdits`, `promoteClaims`, `reapTickets`, `runSelfcheck`, `sweepTasks`, `taskScope`

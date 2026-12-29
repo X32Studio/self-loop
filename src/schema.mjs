@@ -346,13 +346,14 @@ export function normalizeContract(input) {
 
 export function normalizeProbe(input) {
   assertObj(input, 'Probe');
+  const pure = input.pure !== false;
   return {
     id: assertNonEmpty(input.id, 'probe.id'),
     surface: assertEnum(input.surface, PROBE_SURFACES, 'probe.surface', 'cli'),
     command: assertNonEmpty(input.command, 'probe.command'),
     clauseId: optStr(input.clauseId), decisionId: optStr(input.decisionId), cwd: optStr(input.cwd, '.'),
     reads: cleanArray(input.reads), gitRefs: cleanArray(input.gitRefs), pinnedPaths: cleanArray(input.pinnedPaths),
-    pure: input.pure !== false, shareable: Boolean(input.shareable), exclusive: Boolean(input.exclusive),
+    pure, shareable: input.shareable !== undefined ? Boolean(input.shareable) : pure, exclusive: Boolean(input.exclusive),
     holdout: Boolean(input.holdout), flaky: Boolean(input.flaky),
     tier: PROBE_TIERS.includes(input.tier) ? input.tier : 'active',
     timeoutMs: posInt(input.timeoutMs, 30_000),

@@ -226,6 +226,12 @@ function retiredLeak(changes, retired, requireRemoval = false) {
 }
 
 async function probeVerdict(store, repoDir, probe, commitSha) {
+  if (probe.reads?.length && probe.pure !== false && !probe.flaky) {
+    const direct = await evaluateProbe({ store, repoDir, commitSha, probe });
+    if (!direct.cacheHit || direct.receipt?.commitSha === commitSha) {
+      return direct.flakyQuarantined || direct.receipt.setupFailed ? 'UNKNOWN' : direct.receipt.verdict;
+    }
+  }
   const { receipt, flakyQuarantined } = await evaluateProbe({ store, repoDir, commitSha, probe: { ...probe, reads: [] } });
   return flakyQuarantined || receipt.setupFailed ? 'UNKNOWN' : receipt.verdict;
 }
@@ -693,12 +699,16 @@ export async function advanceVerifiedTrain({
   }
 }
 
-export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs = 4 }) {
+export async function settleProvisionalClaims({ store, repoDir, advancedTo, jobs = 4, session = null, forceRun }) {
   const pendingIds = () => new Set(store.listAdmissions({ unpromotedOnly: true }).map(row => row.claimId));
   const pending = pendingIds();
   const claims = advancedTo ? store.listClaims().filter(c =>
     !isCleanupClaim(c) && ((c.state === 'PROVEN' && !pending.has(c.id)) || (c.state === 'MOOT' && c.provisionalAt))) : [];
-  const { passedClaimIds = [], failedClaimIds, unknownClaimIds } = await certifyStanding({ store, repoDir, commitSha: advancedTo, claims, jobs, includeDemoted: true });
+  if (!claims.length) return { landedClaimIds: [], retainedMootClaimIds: [], evictedClaimIds: [], unknownClaimIds: [] };
+  const { passedClaimIds = [], failedClaimIds, unknownClaimIds } = await certifyStanding({
+    store, repoDir, commitSha: advancedTo, claims, jobs, session, includeDemoted: true,
+    ...(forceRun !== undefined ? { forceRun } : {}),
+  });
   const passedSet = new Set(passedClaimIds), failedSet = new Set(failedClaimIds);
   const deferredUnknown = [...unknownClaimIds];
   for (const claim of claims) {

@@ -701,10 +701,10 @@ test('approved oracle overrides edited tests and partitions evidence, custom clo
   assert.deepEqual([result.probeRuns, result.failedClaimIds], [2, ['protected']]);
 });
 
-test('standing certification shares only opted-in probes within a trial and filters provisional obligations', async t => {
+test('standing certification shares pure and opted-in impure probes within a trial, keeps private impure probes unshared, and filters provisional obligations', async t => {
   const { store, claim, certify, base } = trackAFixture(t);
   store.putProbe({ id: 'shared', shareable: true, pure: false, command: 'true' });
-  store.putProbe({ id: 'private', command: 'true' });
+  store.putProbe({ id: 'private', shareable: false, pure: false, command: 'true' });
   const probes = ['shared', 'private'];
   claim('standing', probes); claim('first', probes, 'PROVEN'); claim('second', probes, 'PROVEN');
   claim('old', probes, 'RETIRED'); claim('collateral', probes, 'PROVEN', { provisionalAt: base });
