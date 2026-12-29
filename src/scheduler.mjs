@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
-import { managedWorktreesDir, SETTLED_CLAIM_STATES, ISOLATED_CLAIM_STATES, sha256, cleanGitEnv, isCodeFilePath, isLinuxOwnerDead, readLinuxProcessInfo, DEFAULT_STATE_DIR_NAME } from './schema.mjs';
+import { managedWorktreesDir, SETTLED_CLAIM_STATES, ISOLATED_CLAIM_STATES, sha256, cleanGitEnv, isCodeFilePath, isLinuxOwnerDead, mapLimit, readLinuxProcessInfo, DEFAULT_STATE_DIR_NAME } from './schema.mjs';
 import * as debtMod from './debt.mjs';
 import { isCleanupClaim, sweepCollateralFixes } from './cluster.mjs';
 import { SELFCHECK_MANIFEST_FILENAME as manifestName, writeSelfcheckManifest, compileContextPack } from './pack.mjs';
@@ -275,14 +275,11 @@ async function harvest({ store, repoDir, stateDir, flags, cfg }, workPool, item)
   if (!gate.ok) return refuse(gate.reason, { violations: gate.violations, hint: gate.detail || gate.violations.map(v => v.detail).join('\n') });
   const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
   const change = store.putChange({
-    ...diff,
-    id: flags['change-id'] ?? `chg-${claim.id}-${Date.now()}`,
-    claimId: claim.id,
+    ...diff, id: flags['change-id'] ?? `chg-${claim.id}-${Date.now()}`, claimId: claim.id,
     strategy: flags.strategy ?? 'direct',
     reads: flags.reads ? String(flags.reads).split(',') : (claim.scope.length ? claim.scope : diff.writes),
     vendor: flags.vendor ?? (flags.solo || onLeadHead ? 'lead' : 'subagent'),
-    model: flags.model ?? 'default',
-    tokensUsed: measuredTokens,
+    model: flags.model ?? 'default', tokensUsed: measuredTokens,
   });
   store.recordTokenUsage({ claimId: claim.id, role: 'builder', vendor: change.vendor, model: change.model,
     tokens: measuredTokens, cacheHitTokens: flags['cache-tokens'] ? Number(flags['cache-tokens']) : 0 });
@@ -295,11 +292,8 @@ async function finishAdmission({ store, repoDir, flags, stateDir }, item, workPo
   const sweep = !flags.sweep && !claim.rootCauseCluster
     ? { canceledCount: 0, satisfiedClaimIds: [] }
     : await sweepCollateralFixes({
-      store, repoDir, sameClusterOnly: !flags.sweep, jobs: flags.jobs,
-      candidateSha: newCandidateHead,
-      primaryClaimId: claim.id,
-      changeId: change.id,
-      evaluateProbeFn: observe,
+      store, repoDir, sameClusterOnly: !flags.sweep, jobs: flags.jobs, candidateSha: newCandidateHead,
+      primaryClaimId: claim.id, changeId: change.id, evaluateProbeFn: observe,
       protectedClaimIds: reapTickets(store, repoDir, stateDir).protectedClaimIds,
     });
   const clusterRefuted = sweep.refutedClaimIds ?? [];
@@ -554,7 +548,8 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
   const standing = store.listClaims({ states: ['MOOT', 'LANDED', 'PROVEN'] });
   const liveDecisions = store.listDecisions({ statuses: ['live'] });
   const witnesses = classifyWitnesses(liveDecisions, (id) => store.getProbe(id));
-  const unmet = [], uncheckedDirectives = [], uncheckedHardDirectives = [];
+  const jobs = flags.jobs ? Number(flags.jobs) : Math.max(1, Math.min(os.cpus().length, 8));
+  const unmet = [], uncheckedDirectives = [], uncheckedHardDirectives = [], decisionProbes = new Map(), uniqueHeld = new Map();
   for (const d of liveDecisions) {
     const w = witnesses.get(d.id) ?? { probes: [], fences: [] };
     const probes = w.probes.map((id) => store.getProbe(id)).filter(Boolean);
@@ -566,7 +561,12 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
       }
       continue;
     }
-    const held = verifiedHead && (await Promise.all(probes.map((probe) => evaluateProbe({ store, repoDir, commitSha: verifiedHead, probe })))).every(({ receipt }) => receipt.passed === true);
+    decisionProbes.set(d, probes);
+    if (verifiedHead) for (const p of probes) uniqueHeld.set(p.id, p);
+  }
+  const heldByProbe = new Map(verifiedHead && uniqueHeld.size ? await mapLimit([...uniqueHeld.values()], jobs, async (probe) => [probe.id, (await evaluateProbe({ store, repoDir, commitSha: verifiedHead, probe })).receipt.passed === true]) : []);
+  for (const [d, probes] of decisionProbes) {
+    const held = Boolean(verifiedHead) && probes.every((p) => heldByProbe.get(p.id) === true);
     if (held) standing.push({ id: 'decision:' + d.id, state: 'LANDED', requiredProbeIds: probes.map((p) => p.id) });
     else if (!store.listClaims({ states: UNFINISHED }).some((c) => c.requiredProbeIds.some((id) => d.probeIds.includes(id)))) unmet.push(d.id);
   }
@@ -576,7 +576,7 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
     return change;
   });
   const refused = (reason, detail, line) => ({ code: 1, payload: { advancedTo: null, refused: true, reason, ...detail }, text: `PROMOTION REFUSED (${reason}): ${line}` });
-  const { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, unresolvedChallenges: unresolved, unreviewedChanges: unreviewed } =
+  const { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, evictableIsolatedChanges, trainChanges, unresolvedChallenges: unresolved, unreviewedChanges: unreviewed } =
     partitionContestedChanges(store, pendingChanges, { requireReview: Boolean(flags['require-review'] || cfg.review?.requireCrossVendor) });
   if (contestedChanges.length) {
     const contested = [...new Map(contestedChanges.map((ch) => [ch.claimId, ch])).values()].map((ch) => {
@@ -610,9 +610,7 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
     if (!at.passed && Number.isFinite(bound)) return refused('ratchet-regressed', { probeId: probe.id, bound, value: at.ratchetValue }, `${probe.id} ${at.ratchetValue ?? '?'} regressed past ${bound}`);
     ratchets.push({ probe, value, tipVal: at.ratchetValue });
   }
-  const session = createCertificationSession();
-  const jobs = flags.jobs ? Number(flags.jobs) : Math.max(1, Math.min(os.cpus().length, 8));
-  const tipFailures = [];
+  const session = createCertificationSession(), tipFailures = [];
   const tipFailLine = (f) => `  TIP FAIL [${f.claimId}/${f.probeId}]: ${f.diagnostic || f.summary} (${f.witnessPath ?? 'no witness'})`;
   const recordTipFailure = (failure) => {
     if (tipFailures.some((f) => f.claimId === failure.claimId && f.probeId === failure.probeId && f.witnessPath === failure.witnessPath)) return;
@@ -620,9 +618,9 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
     onTipFailure?.(tipFailLine(failure));
   };
   const runCertify = (batch, commitSha, ctx = {}) => {
-    const isPrefix = batch.length < eligibleChanges.length;
+    const isPrefix = batch.length < trainChanges.length;
     return certifyStanding({
-      session, store, repoDir, commitSha, claims: standing, pendingChanges: eligibleChanges,
+      session, store, repoDir, commitSha, claims: standing, pendingChanges: trainChanges,
       includedChangeIds: isPrefix ? new Set(batch.map((ch) => ch.id)) : null,
       verifyCmd: flags['verify-cmd'] || null, verifyTimeoutMs,
       jobs, phase: ctx.phase ?? null, failFast: Boolean(ctx.failFast ?? isPrefix), preferClaimIds: ctx.preferClaimIds ?? null,
@@ -630,8 +628,8 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
       onFailure: ctx.phase === 'tip' ? recordTipFailure : null,
     });
   };
-  const preCertifySha = isolatedChanges.length === 0 ? tip : (eligibleChanges.length === 0 ? (verifiedHead ?? pendingChanges[0]?.baseCommit ?? null) : null);
-  const tipEval = preCertifySha ? await runCertify(eligibleChanges, preCertifySha, { phase: 'tip', failFast: false }) : null;
+  const preCertifySha = evictableIsolatedChanges.length === 0 ? tip : (eligibleChanges.length === 0 ? (verifiedHead ?? pendingChanges[0]?.baseCommit ?? null) : null);
+  const tipEval = preCertifySha ? await runCertify(trainChanges, preCertifySha, { phase: 'tip', failFast: false }) : null;
   if (tipEval?.verdict === 'UNKNOWN') {
     return {
       code: 1, infraBlocked: true, tipFailures, unknownClaimIds: tipEval.unknownClaimIds,

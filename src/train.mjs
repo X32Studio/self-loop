@@ -12,10 +12,8 @@ import { evaluateProbe, certifyStanding } from './probe.mjs';
 export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
 
 const KERNEL_IDENTITY = {
-  GIT_AUTHOR_NAME: 'Self-Loop Kernel',
-  GIT_AUTHOR_EMAIL: 'self-loop@local',
-  GIT_COMMITTER_NAME: 'Self-Loop Kernel',
-  GIT_COMMITTER_EMAIL: 'self-loop@local',
+  GIT_AUTHOR_NAME: 'Self-Loop Kernel', GIT_AUTHOR_EMAIL: 'self-loop@local',
+  GIT_COMMITTER_NAME: 'Self-Loop Kernel', GIT_COMMITTER_EMAIL: 'self-loop@local',
 };
 const resolved = new Map();
 const VERIFICATION_UNKNOWN = new Error('verification-unknown');
@@ -25,9 +23,7 @@ const isBlocking = (x) => x.disposition === 'BLOCK' || x.disposition === 'CONTES
 const targets = (claim) => [].concat(claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).filter(Boolean);
 const probesFor = (store, claim) => claim.requiredProbeIds.map(id => store.getProbe(id));
 const defaultGate = debtMod.evaluateEntropyGate;
-const emptyTrain = (extra = {}) => ({
-  advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [], conflicts: [], ...extra,
-});
+const emptyTrain = (extra = {}) => ({ advancedTo: null, promotedIds: [], quarantinedIds: [], deferredRebaseIds: [], conflicts: [], ...extra });
 
 export function isContestedChange(store, change) {
   if (!change || isIsolated(store, change.claimId)) return false;
@@ -46,16 +42,23 @@ export function partitionContestedChanges(store, pendingChanges, { requireReview
   const isolatedChanges = pendingChanges.filter(ch => isolatedClaimIds.has(ch.claimId));
   const contestedChanges = pendingChanges.filter(ch => contestedClaimIds.has(ch.claimId));
   const eligibleChanges = pendingChanges.filter(ch => !isolatedClaimIds.has(ch.claimId) && !contestedClaimIds.has(ch.claimId));
+  const substrateIds = new Set();
+  for (let i = 0; i < pendingChanges.length; i++) {
+    const ch = pendingChanges[i];
+    if (!isolatedClaimIds.has(ch.claimId) || store.getClaim?.(ch.claimId)?.state !== 'RETIRED') continue;
+    if ((store.listChallenges?.(ch.claimId) ?? []).some(x => x.pillar === 'sham-verification' && x.disposition !== 'NOTE')) continue;
+    const writes = ch.writes ?? [];
+    if (writes.length && pendingChanges.slice(i + 1).some(later => !isolatedClaimIds.has(later.claimId) && !contestedClaimIds.has(later.claimId) && scopesIntersect(writes, [...(later.writes ?? []), ...(later.reads ?? [])]))) substrateIds.add(ch.id);
+  }
+  const evictableIsolatedChanges = isolatedChanges.filter(ch => !substrateIds.has(ch.id));
+  const trainChanges = pendingChanges.filter(ch => (!isolatedClaimIds.has(ch.claimId) || substrateIds.has(ch.id)) && !contestedClaimIds.has(ch.claimId));
   const latestChanges = eligibleChanges.filter(ch => latestByClaim.get(ch.claimId)?.id === ch.id);
   const unresolvedChallenges = [], unreviewedChanges = [];
   for (const ch of latestChanges) {
     const challenges = store.listChallenges?.(ch.claimId) ?? [];
     for (const x of challenges) {
       if (x.candidateSha === ch.headCommit && isBlocking(x) && (requireReview || x.pillar === 'sham-verification')) {
-        unresolvedChallenges.push({
-          changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition,
-          pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '',
-        });
+        unresolvedChallenges.push({ changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition, pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '' });
       }
     }
     if ((requireReview || challenges.some(x => x.pillar === 'sham-verification' && isBlocking(x)))
@@ -64,7 +67,7 @@ export function partitionContestedChanges(store, pendingChanges, { requireReview
       unreviewedChanges.push({ changeId: ch.id, claimId: ch.claimId });
     }
   }
-  return { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, isolatedClaimIds, latestChanges, unresolvedChallenges, unreviewedChanges };
+  return { eligibleChanges, contestedChanges, contestedClaimIds, isolatedChanges, isolatedClaimIds, evictableIsolatedChanges, trainChanges, latestChanges, unresolvedChallenges, unreviewedChanges };
 }
 
 export function checkOccCompatibility({ trunkChanges, candidateChange }) {
@@ -374,9 +377,7 @@ async function prepareAdmission({
         store.putChange({ ...stored, contractHashes: { ...stored.contractHashes, ...live.contractHashes } });
       }
     }
-    const admission = journal && store.recordAdmission({
-      changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha, cleanupSeal: seal,
-    });
+    const admission = journal && store.recordAdmission({ changeId: change.id, claimId: change.claimId, baseSha, parentSha, integratedSha: commitSha, treeSha, cleanupSeal: seal });
     const result = onAdmitTx?.({ integratedSha: commitSha, seq: admission?.seq ?? null });
     if (result?.then) throw new TypeError('onAdmitTx must be synchronous');
     return { admitted: true, newCandidateHead: commitSha, zeroRetest: !mustVerify };
@@ -439,7 +440,7 @@ class CleanupRefusal extends Error {
 async function verifyCuts(store, repoDir, chain, advancedTo, journal) {
   const latestByClaim = new Map(chain.map(entry => [entry.change.claimId, entry]));
   for (const { change, parentSha, sha } of chain) {
-    if (latestByClaim.get(change.claimId)?.change.id !== change.id) continue;
+    if (latestByClaim.get(change.claimId)?.change.id !== change.id || isIsolated(store, change.claimId)) continue;
     const row = journal.get(change.id);
     const claim = store.getClaim(change.claimId);
     const seal = cleanupSeal(store, claim);
@@ -484,10 +485,8 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
     if (!upToDate) {
       const trees = treesOf(repoDir, chain.map(entry => entry.sha));
       survivors = chain.map((entry, index) => ({
-        changeId: entry.change.id, claimId: entry.change.claimId,
-        baseSha: resolveChange(repoDir, entry.change).baseSha,
-        parentSha: entry.parentSha, integratedSha: entry.sha, treeSha: trees[index],
-        cleanupSeal: journal.get(entry.change.id)?.cleanupSeal,
+        changeId: entry.change.id, claimId: entry.change.claimId, baseSha: resolveChange(repoDir, entry.change).baseSha,
+        parentSha: entry.parentSha, integratedSha: entry.sha, treeSha: trees[index], cleanupSeal: journal.get(entry.change.id)?.cleanupSeal,
       }));
     }
   }
@@ -495,6 +494,7 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
   const latestInChain = new Map(chain.map(entry => [entry.change.claimId, entry.change]));
   store.tx(() => {
     for (const change of latestInChain.values()) {
+      if (isIsolated(store, change.claimId)) continue;
       if ((journal.get(change.id)?.cleanupSeal ?? null) !== cleanupSeal(store, store.getClaim(change.claimId))) {
         throw new CleanupRefusal(change, 'witness-drift');
       }
@@ -504,7 +504,7 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
     else if (store.getFrontier().verifiedHead !== frontier.verifiedHead) throw new Error('Stale verified head');
     for (const change of culprits) {
       const claim = store.getClaim(change.claimId);
-      if (!claim) continue;
+      if (!claim || claim.state === 'RETIRED') continue;
       const state = claim.repairBudgetRemaining > 0 ? 'REPAIR' : 'QUARANTINE';
       store.transitionClaim(claim.id, state);
       if (state === 'QUARANTINE') quarantinedIds.push(change.id);
@@ -518,11 +518,7 @@ async function settle({ store, repoDir, frontier, base, advancedTo, chain, culpr
       if (unsettled.has(change.claimId) || isContestedChange(store, change) || isIsolated(store, change.claimId)) continue;
       store.transitionClaim(change.claimId, 'LANDED', { provisionalAt: null });
     }
-    if (survivors) {
-      store.replaceAdmissionsAfter({
-        verifiedHead: frontier.verifiedHead, survivors, newCandidateHead: candidateHead, expectedCandidateHead: frontier.candidateHead,
-      });
-    }
+    if (survivors) store.replaceAdmissionsAfter({ verifiedHead: frontier.verifiedHead, survivors, newCandidateHead: candidateHead, expectedCandidateHead: frontier.candidateHead });
   });
   return quarantinedIds;
 }
@@ -640,7 +636,7 @@ async function advanceByBisection({
 
   const advancedTo = chain.length ? chain.at(-1).sha : null;
   const quarantinedIds = await settle({ store, repoDir, frontier, base, advancedTo, chain, culprits, deferred, sync: syncCandidate && pendingChanges.length > 0 });
-  return { advancedTo, promotedIds: chain.map(e => e.change.id), quarantinedIds, deferredRebaseIds: deferred.map(c => c.id), conflicts };
+  return { advancedTo, promotedIds: chain.filter(e => !isIsolated(store, e.change.claimId)).map(e => e.change.id), quarantinedIds, deferredRebaseIds: deferred.map(c => c.id), conflicts };
 }
 
 function verdictOf(result) {
@@ -664,42 +660,32 @@ export async function advanceVerifiedTrain({
     if (typeof result === 'boolean') return result;
     const verdict = verdictOf(result);
     if (verdict === 'UNKNOWN') {
-      store.appendEvent?.('train.verification_unknown', {
-        phase, sha, unknownClaimIds: result?.unknownClaimIds ?? [], spendBudget: false, cause: 'infra',
-      });
+      store.appendEvent?.('train.verification_unknown', { phase, sha, unknownClaimIds: result?.unknownClaimIds ?? [], spendBudget: false, cause: 'infra' });
       throw VERIFICATION_UNKNOWN;
     }
     if (phase === 'tip') { tip.claimIds = result.failedClaimIds ?? []; tip.failures = result.failures ?? []; }
     return verdict === 'PASS';
   };
   const finish = result => (tip.failures.length ? { ...result, tipFailures: tip.failures } : result);
-  const { eligibleChanges, contestedChanges, isolatedChanges, unresolvedChallenges, unreviewedChanges } = partitionContestedChanges(store, pendingChanges);
-  const gateConflict = contestedChanges.length
-    ? { changeIds: contestedChanges.map(c => c.id), reason: 'contested-claim' }
-    : unresolvedChallenges.length
-      ? { changeIds: [...new Set(unresolvedChallenges.map(u => u.changeId))], reason: 'unresolved-challenge' }
-      : unreviewedChanges.length
-        ? { changeIds: unreviewedChanges.map(u => u.changeId), reason: 'missing-independent-review' }
-        : null;
+  const { eligibleChanges, contestedChanges, isolatedChanges, evictableIsolatedChanges, trainChanges, unresolvedChallenges, unreviewedChanges } = partitionContestedChanges(store, pendingChanges);
+  const gateConflict = contestedChanges.length ? { changeIds: contestedChanges.map(c => c.id), reason: 'contested-claim' }
+    : unresolvedChallenges.length ? { changeIds: [...new Set(unresolvedChallenges.map(u => u.changeId))], reason: 'unresolved-challenge' }
+    : unreviewedChanges.length ? { changeIds: unreviewedChanges.map(u => u.changeId), reason: 'missing-independent-review' } : null;
   if (gateConflict) return finish(emptyTrain({ conflicts: [gateConflict] }));
   if (isolatedChanges.length && !eligibleChanges.length) {
     const frontier = store.getFrontier?.() ?? {};
     const base = frontier.verifiedHead ?? (pendingChanges.length ? resolveChange(repoDir, pendingChanges[0]).baseSha : null);
     if (syncCandidate && base && typeof store.replaceAdmissionsAfter === 'function') {
-      store.tx(() => store.replaceAdmissionsAfter({
-        verifiedHead: frontier.verifiedHead, survivors: [], newCandidateHead: base, expectedCandidateHead: frontier.candidateHead,
-      }));
+      store.tx(() => store.replaceAdmissionsAfter({ verifiedHead: frontier.verifiedHead, survivors: [], newCandidateHead: base, expectedCandidateHead: frontier.candidateHead }));
     }
     return finish(emptyTrain({ evictedIsolatedIds: isolatedChanges.map(c => c.id) }));
   }
   try {
     for (const [claimId, row] of activeSealedRows(store)) {
-      if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, store.getClaim(claimId))) {
-        throw new CleanupRefusal({ id: row.changeId }, 'witness-drift');
-      }
+      if (row.cleanupSeal && row.cleanupSeal !== cleanupSeal(store, store.getClaim(claimId))) throw new CleanupRefusal({ id: row.changeId }, 'witness-drift');
     }
-    const res = await advanceByBisection({ store, repoDir, pendingChanges: eligibleChanges, batchVerifierFn: verify, syncCandidate, redTip: tip });
-    return finish(isolatedChanges.length ? { ...res, evictedIsolatedIds: isolatedChanges.map(c => c.id) } : res);
+    const res = await advanceByBisection({ store, repoDir, pendingChanges: trainChanges, batchVerifierFn: verify, syncCandidate, redTip: tip });
+    return finish(evictableIsolatedChanges.length ? { ...res, evictedIsolatedIds: evictableIsolatedChanges.map(c => c.id) } : res);
   } catch (err) {
     if (err instanceof CleanupRefusal) return finish(emptyTrain({ conflicts: [{ changeIds: [err.changeId], reason: err.message }] }));
     if (err !== VERIFICATION_UNKNOWN) throw err;

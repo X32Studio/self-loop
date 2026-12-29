@@ -914,6 +914,27 @@ test('impartial full-visibility reviewer pack, 2-strike sham-verification reprim
   assert.equal(rewound.advancedTo, promoted.advancedTo);
   assert.equal(inStore(s => s.getFrontier().candidateHead), promoted.advancedTo);
   assert.equal(inStore(s => s.listAdmissions({ unpromotedOnly: true }).length), 0);
+
+  // 5. v6.1.3: Intermediate unpromoted wave commit retired after a later PROVEN wave commit overwrote/cleaned its files:
+  //    promote preserves the linear causal substrate commit without cherry-pick breakage while keeping the retired claim RETIRED.
+  cli(['fix', '--id', 'WAVE1-SUB', '--title', 'Export baseWave constant', '--scope', 'src/wave.mjs', '--probe', 'grep -q "baseWave = 1" src/wave.mjs']);
+  const dispW1 = cli(['dispatch', '--claim', 'WAVE1-SUB']);
+  fs.writeFileSync(path.join(dispW1.worktree, 'src/wave.mjs'), 'export const baseWave = 1;\nexport const mailTmp = 9;\n');
+  assert.equal(cli(['admit', '--claim', 'WAVE1-SUB', '--vendor', 'alpha']).admitted, true);
+
+  cli(['fix', '--id', 'WAVE2-CLEAN', '--title', 'Purge mailTmp while preserving baseWave', '--scope', 'src/wave.mjs', '--probe', 'grep -q "baseWave = 1" src/wave.mjs && ! grep -q "mailTmp" src/wave.mjs']);
+  const dispW2 = cli(['dispatch', '--claim', 'WAVE2-CLEAN']);
+  fs.writeFileSync(path.join(dispW2.worktree, 'src/wave.mjs'), 'export const baseWave = 1;\nexport const cleanWave = 2;\n');
+  const admW2 = cli(['admit', '--claim', 'WAVE2-CLEAN', '--vendor', 'alpha']);
+  assert.equal(admW2.admitted, true);
+
+  cli(['retire', '--claims', 'WAVE1-SUB', '--probes', 'P-WAVE1-SUB']);
+  const promWave = cli(['promote']);
+  assert.equal(promWave.advancedTo, admW2.newCandidateHead, 'linear candidate tip must promote directly without cherry-pick excision breakage');
+  assert.equal(promWave.evictedIsolatedIds, undefined);
+  assert.equal(promWave.promotedIds.length, 1, 'only active PROVEN claim is counted in promotedIds');
+  assert.equal(inStore(s => s.getClaim('WAVE1-SUB').state), 'RETIRED');
+  assert.equal(inStore(s => s.getClaim('WAVE2-CLEAN').state), 'LANDED');
 });
 
 test('v5.2.2 feedback · matrix protects active builder worktrees from MOOT deletion, cleanupSeal survives --supersedes & --allow-amend, and promote gates unchecked owner_directive cards', t => {
