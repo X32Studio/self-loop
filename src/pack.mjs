@@ -14,7 +14,7 @@ const BLOCK_LINES = 12;
 const MAX_PINNED_CONTRACTS = 8;
 const ROLE_RULES = [
   '# SELF-LOOP CONTEXT',
-  "Kernel receipts define green. First principles, modularity, single truth, single control plane. Occam's Razor — subtract and unify. Fail closed. Sham/mock tests get 2 reprimands then Host takeover. Use contest for stale probes.",
+  "Kernel receipts define green. First principles, single-home modularity, single truth, single control plane. Occam's Razor — subtract and unify; no scattered homonyms. Fail closed. Sham/mock: 2 strikes -> Host. Contest stale probes.",
   'Object-agnostic: entity/actor/role/connector names, key prefixes and grants come from config, never src/.lean literals; IDs stay opaque.',
   '',
 ].join('\n');
@@ -24,9 +24,9 @@ const REVIEWER_PROTOCOL = [
   'Block ONLY on substantive violations in these 5 categories (style, naming, formatting, comment, or line-count nitpicks are forbidden):',
   '- `sham-verification`: fake/mocked verification masquerading as real behavior, feeding canned passphrases, vacuous/hollow probes, rigid hardcoded shortcuts replacing genuine logic, or leaving an active Owner NORTH_STAR directive unverified/betrayed. Anchor `--evidence` to `<file>:<line>`, `probe:<probeId>`, or `decision:<decisionId>`.',
   '- `case-overfit`: hardcoded test samples, literal special-casing, or ad-hoc heuristics for a specific case (`<file>:<line>`).',
-  '- `boundary-coupling`: host/platform/framework coupling or cross-layer leakage violating module/`@DOMAINS` boundaries (`<file>:<line>`).',
+  '- `boundary-coupling`: host/platform/framework coupling, cross-layer leakage violating module/`@DOMAINS` boundaries, or scattering one functional domain across multiple directories (`<file>:<line>`).',
   '- `dual-truth`: duplicate schemas, shadow regexes/classifiers, or divergent state projections (`<file>:<line>`).',
-  '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or escalation duty (`<file>:<line>`).',
+  '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or execution duty, or duplicating control-plane logic inside thin route/UI handlers instead of calling the single owning module (`<file>:<line>`).',
   'Object-agnosticism checklist (file each finding under the pillar named; these are not extra categories):',
   '- Object-agnosticism: generic runtime code and formal specs name no concrete entity, actor, tenant or connector (literal, enum variant, key prefix); such names live in config/seed data -> `case-overfit`, or `boundary-coupling` when a layer is welded to one deployment.',
   '- Config-bound capability predicates: who may do what is a predicate over configured data (roles, grants, policy), never an inline allow/deny list of names or IDs -> `dual-truth`.',
@@ -45,7 +45,7 @@ const CONTROL = /^\s*(?:if|for|while|switch|catch|return|else|do|try|with|functi
 const STOP_WORDS = new Set(('the and for with that this from not are was has have will should must can its but out all any when then than into '
   + 'true false null undefined none return const let var function class export import default async await new def self '
   + 'error failed expected actual assert test probe exit node file line').split(' '));
-const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'cli', 'types']);
+const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'lib', 'cli', 'types']);
 
 export const SELFCHECK_MANIFEST_FILENAME = '.warp-selfcheck.json';
 export const estimateTokens = (text) => Math.ceil(String(text).length / 4);
@@ -150,17 +150,27 @@ function domainLines(source, claimScope) {
   const touched = Object.entries(doc.domains)
     .filter(([, d]) => claimScope.length === 0 || scopesIntersect([d?.home, ...asList(d?.owns)].filter(Boolean), claimScope));
   if (!touched.length) return [];
-  const dirs = new Map();
-  for (const file of source.list('src')) {
-    const name = path.posix.basename(file).replace(/\.[^.]+$/, '');
-    if (HOMONYM_SKIP.has(name) || isTestFilePath(file) || !CODE_FILE_RE.test(file)) continue;
-    dirs.set(name, new Set([...(dirs.get(name) ?? []), path.posix.dirname(file)]));
+  const bases = [...new Set(['src', ...Object.values(doc.domains).flatMap((d) => [d?.home, ...asList(d?.owns)]), ...asList(doc.adapters)]
+    .filter(Boolean).map((entry) => {
+      const parts = normalizeScopePath(entry).split('/');
+      const glob = parts.findIndex((p) => p.includes('*'));
+      return (glob < 0 ? parts : parts.slice(0, glob)).join('/');
+    }).filter(Boolean))];
+  const dirs = new Map(), seenFiles = new Set();
+  for (const base of bases) {
+    for (const file of source.list(base)) {
+      if (seenFiles.has(file)) continue;
+      seenFiles.add(file);
+      const name = path.posix.basename(file).replace(/\.[^.]+$/, '');
+      if (HOMONYM_SKIP.has(name) || isTestFilePath(file) || !CODE_FILE_RE.test(file)) continue;
+      dirs.set(name, new Set([...(dirs.get(name) ?? []), path.posix.dirname(file)]));
+    }
   }
   const homonyms = [...dirs].filter(([, d]) => d.size > 1).map(([name]) => name).sort(byCodeUnit);
   const lines = touched.slice(0, 8).map(([name, d]) =>
     clip(`- ${name}: home ${d.home}${asList(d.entry).length ? ` · entry ${asList(d.entry).join(', ')}` : ''} (import other domains only through their entry)`, MAX_LINE_CHARS));
   if (asList(doc.adapters).length) lines.push(clip(`adapters: ${asList(doc.adapters).join(', ')}`, MAX_LINE_CHARS));
-  if (homonyms.length) lines.push(clip(`homonyms (same name, several dirs; do not add more): ${homonyms.join(', ')}`, MAX_LINE_CHARS));
+  if (homonyms.length) lines.push(clip(`homonyms (same name, several dirs; consolidate into one module home, do not add more): ${homonyms.join(', ')}`, MAX_LINE_CHARS));
   return ['', '## @DOMAINS', ...lines];
 }
 

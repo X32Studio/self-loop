@@ -14,36 +14,17 @@ import {
 } from './schema.mjs';
 
 export const FLAKY_REASON = 'Non-deterministic outcome on identical input closure';
-const TIMEOUT_EXIT_CODE = 124;
+const TIMEOUT_EXIT_CODE = 124, MEMO_LIMIT = 4096, TREE_MEMO_LIMIT = 8, GLOBAL_VERIFY_CLAIM = 'global:verify-cmd';
 const FULL_SHA = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
-const MEMO_LIMIT = 4096;
-const TREE_MEMO_LIMIT = 8;
-const GLOBAL_VERIFY_CLAIM = 'global:verify-cmd';
 const REDIRECT_GIT_ENV_RE = /^GIT_(DIR|WORK_TREE|COMMON_DIR|INDEX_FILE|OBJECT_DIRECTORY|ALTERNATE_OBJECT_DIRECTORIES|NAMESPACE|PREFIX|SUPER_PREFIX|SHALLOW_FILE)$/;
 
-const commitMemo = new Map();
-const treeMemo = new Map();
-const closureMemo = new Map();
-const homesMemo = new Map();
-const commonDirs = new Map();
-const requiresMemo = new Map();
-const dependencyPaths = new WeakMap();
-const closureFnIds = new WeakMap();
-const inflight = new Map();
-const refSnapshots = new Map();
-const readers = new Set();
-let closureFnSeq = 0;
-let exclusiveTail = Promise.resolve();
-let currentScratchRoot = null;
-let scratchExitHookRegistered = false;
-
-// ---- Small filesystem, path & git helpers ----
+const commitMemo = new Map(), treeMemo = new Map(), closureMemo = new Map(), homesMemo = new Map(), commonDirs = new Map();
+const requiresMemo = new Map(), dependencyPaths = new WeakMap(), closureFnIds = new WeakMap(), inflight = new Map(), refSnapshots = new Map(), readers = new Set();
+let closureFnSeq = 0, exclusiveTail = Promise.resolve(), currentScratchRoot = null, scratchExitHookRegistered = false;
 
 const isDir = dir => Boolean(fs.statSync(dir, { throwIfNoEntry: false })?.isDirectory());
 const isFile = file => Boolean(fs.statSync(file, { throwIfNoEntry: false })?.isFile());
-const readDirSafe = (dir, withFileTypes = true) => {
-  try { return fs.readdirSync(dir, withFileTypes ? { withFileTypes: true } : undefined); } catch { return []; }
-};
+const readDirSafe = (dir, withFileTypes = true) => { try { return fs.readdirSync(dir, withFileTypes ? { withFileTypes: true } : undefined); } catch { return []; } };
 const lstatSafe = target => { try { return fs.lstatSync(target); } catch { return null; } };
 const rmSafe = target => { try { fs.rmSync(target, { recursive: true, force: true }); } catch { /* best-effort */ } };
 
@@ -54,9 +35,7 @@ function isInside(root, target, allowEqual = true) {
 
 function normalizeRead(read) {
   const rel = path.posix.normalize(String(read).replaceAll('\\', '/')).replace(/^\.\//, '').replace(/\/+$/, '');
-  if (rel === '..' || rel.startsWith('../') || path.posix.isAbsolute(rel)) {
-    throw new RangeError(`probe.reads entry escapes the checkout: ${read}`);
-  }
+  if (rel === '..' || rel.startsWith('../') || path.posix.isAbsolute(rel)) throw new RangeError(`probe.reads entry escapes the checkout: ${read}`);
   return rel === '' ? '.' : rel;
 }
 
@@ -68,53 +47,33 @@ function resolveInside(rootDir, rel) {
 
 function memoSet(map, key, value, limit = MEMO_LIMIT) {
   if (map.size >= limit) map.delete(map.keys().next().value);
-  map.set(key, value);
-  return value;
+  return map.set(key, value), value;
 }
 
 function memoLookup(map, key, load, limit) {
   if (map.has(key)) return map.get(key);
-  const pending = load().catch(err => {
-    if (map.get(key) === pending) map.delete(key);
-    throw err;
-  });
+  const pending = load().catch(err => { if (map.get(key) === pending) map.delete(key); throw err; });
   return memoSet(map, key, pending, limit);
 }
 
-function git(repoDir, args, extraEnv) {
-  return new Promise((resolve, reject) => {
-    execFile(
-      'git',
-      ['-C', repoDir, ...args],
-      { env: cleanGitEnv(extraEnv), encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 },
-      (err, stdout, stderr) => {
-        if (err) reject(new Error(`git ${args[0]} failed in ${repoDir}: ${String(stderr || err.message).trim()}`));
-        else resolve(stdout);
-      },
-    );
-  });
-}
+const git = (repoDir, args, extraEnv) => new Promise((resolve, reject) => execFile(
+  'git', ['-C', repoDir, ...args], { env: cleanGitEnv(extraEnv), encoding: 'utf8', maxBuffer: 512 * 1024 * 1024 },
+  (err, stdout, stderr) => (err ? reject(new Error(`git ${args[0]} failed in ${repoDir}: ${String(stderr || err.message).trim()}`)) : resolve(stdout)),
+));
 
-function gitSync(repoDir, args, opts = {}) {
-  return execFileSync('git', ['-C', repoDir, ...args], {
-    env: cleanGitEnv(), encoding: 'utf8', stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'ignore'],
-    maxBuffer: 512 * 1024 * 1024, ...opts,
-  });
-}
+const gitSync = (repoDir, args, opts = {}) => execFileSync('git', ['-C', repoDir, ...args], {
+  env: cleanGitEnv(), encoding: 'utf8', stdio: [opts.input !== undefined ? 'pipe' : 'ignore', 'pipe', 'ignore'], maxBuffer: 512 * 1024 * 1024, ...opts,
+});
 
 function dirSizeBytes(dir, { skipSymlinks = false } = {}) {
   let total = 0;
-  const stack = [dir];
-  while (stack.length) {
+  for (const stack = [dir]; stack.length;) {
     const cur = stack.pop();
     for (const ent of readDirSafe(cur)) {
       const full = path.join(cur, ent.name);
       if (skipSymlinks && ent.isSymbolicLink()) continue;
       if (ent.isDirectory()) stack.push(full);
-      else {
-        const st = skipSymlinks ? fs.statSync(full, { throwIfNoEntry: false }) : lstatSafe(full);
-        if (st) total += st.size;
-      }
+      else total += (skipSymlinks ? fs.statSync(full, { throwIfNoEntry: false }) : lstatSafe(full))?.size ?? 0;
     }
   }
   return total;
@@ -130,35 +89,23 @@ async function resolveCommit(repo, commitSha, batch = null) {
     return { sha, tree };
   };
   if (FULL_SHA.test(rev)) return memoLookup(commitMemo, `${repo}\0${rev}`, lookup);
-  // Never retain a branch, HEAD or abbreviated revision across calls.
   const commit = await lookup();
   return memoSet(commitMemo, `${repo}\0${commit.sha}`, commit);
 }
 
-async function listTree(repo, sha) {
-  return memoLookup(treeMemo, `${repo}\0${sha}`, async () =>
-    listCommitTree(repo, sha).map(({ mode, sha: oid, file }) => ({ path: file, mode, oid })), TREE_MEMO_LIMIT);
-}
+const listTree = (repo, sha) => memoLookup(treeMemo, `${repo}\0${sha}`, async () =>
+  listCommitTree(repo, sha).map(({ mode, sha: oid, file }) => ({ path: file, mode, oid })), TREE_MEMO_LIMIT);
 
 async function gitClosureHash(repo, commit, reads) {
   if (reads.includes('.')) return commit.tree;
-  const entries = await listTree(repo, commit.sha);
-  const files = new Map();
-  const missing = [];
+  const entries = await listTree(repo, commit.sha), files = new Map(), missing = [];
   for (const read of reads) {
     let hits = 0;
-    for (const entry of entries) {
-      if (scopeCovers(read, entry.path)) {
-        files.set(entry.path, `${entry.mode}:${entry.oid}`);
-        hits++;
-      }
-    }
-    if (hits === 0) missing.push(read);
+    for (const entry of entries) if (scopeCovers(read, entry.path)) { files.set(entry.path, `${entry.mode}:${entry.oid}`); hits++; }
+    if (!hits) missing.push(read);
   }
   return sha256({ v: 1, files: [...files].sort((a, b) => (a[0] < b[0] ? -1 : 1)), missing });
 }
-
-// ---- Host dependencies & private clean checkouts ----
 
 async function dependencyHomes(repo) {
   return memoLookup(homesMemo, repo, async () => {
@@ -168,25 +115,14 @@ async function dependencyHomes(repo) {
     return [...new Set([top, primary])];
   });
 }
-
-async function gitCommonDir(repo) {
-  return commonDirs.get(repo) ?? (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
-}
-
-function shallowBoundary(common) {
-  try { return fs.readFileSync(path.join(common, 'shallow'), 'utf8'); }
-  catch (err) {
-    if (err.code !== 'ENOENT') throw err;
-    return null;
-  }
-}
+const gitCommonDir = async (repo) => commonDirs.get(repo) ?? (await git(repo, ['rev-parse', '--path-format=absolute', '--git-common-dir'])).trim();
+const shallowBoundary = (common) => { try { return fs.readFileSync(path.join(common, 'shallow'), 'utf8'); } catch (err) { if (err.code !== 'ENOENT') throw err; return null; } };
 
 async function dependencies(repo, sha) {
   const tree = await listTree(repo, sha);
   let paths = dependencyPaths.get(tree);
   if (!paths) {
-    const candidates = new Set(['node_modules', '.venv']);
-    const tracked = new Set();
+    const candidates = new Set(['node_modules', '.venv']), tracked = new Set();
     for (const entry of tree) {
       const parts = entry.path.split('/', 4);
       for (let i = 0; i < Math.min(3, parts.length); i++) {
@@ -196,29 +132,22 @@ async function dependencies(repo, sha) {
       }
       if (entry.path.endsWith('/package.json')) candidates.add(entry.path.slice(0, -'package.json'.length) + 'node_modules');
     }
-    paths = [...candidates].filter(rel => !tracked.has(rel)).sort();
-    dependencyPaths.set(tree, paths);
+    dependencyPaths.set(tree, paths = [...candidates].filter(rel => !tracked.has(rel)).sort());
   }
-  const homes = await dependencyHomes(repo);
-  const roots = [];
-  const links = [];
+  const homes = await dependencyHomes(repo), roots = [], links = [];
   for (const rel of paths) {
     const home = homes.find(dir => isDir(path.join(dir, rel)));
     if (!home) continue;
-    const absRoot = path.join(home, rel);
-    const stat = fs.statSync(absRoot);
+    const absRoot = path.join(home, rel), stat = fs.statSync(absRoot);
     links.push([rel, home]);
     let fileCount = 0, totalSize = 0, maxMtime = stat.mtimeMs, maxCtime = stat.ctimeMs;
-    const stack = [absRoot];
-    while (stack.length > 0 && fileCount < 8192) {
+    for (const stack = [absRoot]; stack.length > 0 && fileCount < 8192;) {
       const cur = stack.pop();
       for (const ent of readDirSafe(cur)) {
         if (ent.name === '.cache') continue;
-        const full = path.join(cur, ent.name);
-        const st = fs.lstatSync(full, { throwIfNoEntry: false });
+        const full = path.join(cur, ent.name), st = fs.lstatSync(full, { throwIfNoEntry: false });
         if (!st) continue;
-        fileCount++;
-        totalSize += st.size;
+        fileCount++; totalSize += st.size;
         if (st.mtimeMs > maxMtime) maxMtime = st.mtimeMs;
         if (st.ctimeMs > maxCtime) maxCtime = st.ctimeMs;
         if (st.isDirectory() && !st.isSymbolicLink() && fileCount < 8192) stack.push(full);
@@ -232,23 +161,17 @@ async function dependencies(repo, sha) {
 function inspectVenv(root, repo) {
   const names = dir => (isDir(dir) ? fs.readdirSync(dir) : []);
   const sites = [path.join(root, 'Lib/site-packages'), ...names(path.join(root, 'lib')).map(name => path.join(root, 'lib', name, 'site-packages'))];
-  for (const site of sites) {
-    for (const name of names(site)) {
-      if (!/\.(pth|egg-link)$/i.test(name)) continue;
-      const file = path.join(site, name);
-      if (!isFile(file)) return `cannot verify ${file}`;
-      const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
-      for (const raw of name.toLowerCase().endsWith('.egg-link') ? lines.slice(0, 1) : lines) {
-        const line = raw.trim();
-        if (!line || line.startsWith('#')) continue;
-        if (/^import\s/.test(line)) {
-          if (line.includes('__editable__') || line.includes(repo)) return `${file} installs an editable import hook`;
-          continue;
-        }
-        const dest = path.resolve(site, line);
-        const real = fs.existsSync(dest) ? fs.realpathSync(dest) : dest;
-        if (isInside(repo, real) && !isInside(root, real)) return `${file} points into the working tree`;
-      }
+  for (const site of sites) for (const name of names(site)) {
+    if (!/\.(pth|egg-link)$/i.test(name)) continue;
+    const file = path.join(site, name);
+    if (!isFile(file)) return `cannot verify ${file}`;
+    const lines = fs.readFileSync(file, 'utf8').split(/\r?\n/);
+    for (const raw of name.toLowerCase().endsWith('.egg-link') ? lines.slice(0, 1) : lines) {
+      const line = raw.trim();
+      if (!line || line.startsWith('#')) continue;
+      if (/^import\s/.test(line)) { if (line.includes('__editable__') || line.includes(repo)) return `${file} installs an editable import hook`; continue; }
+      const dest = path.resolve(site, line), real = fs.existsSync(dest) ? fs.realpathSync(dest) : dest;
+      if (isInside(repo, real) && !isInside(root, real)) return `${file} points into the working tree`;
     }
   }
   return null;
@@ -257,12 +180,8 @@ function inspectVenv(root, repo) {
 function venvLeak(links) {
   for (const [rel, home] of links) {
     if (path.basename(rel) !== '.venv') continue;
-    try {
-      const leak = inspectVenv(fs.realpathSync(path.join(home, rel)), fs.realpathSync(home));
-      if (leak) return leak;
-    } catch (err) {
-      return `cannot verify editable installs in ${rel} (${err.code ?? err.message})`;
-    }
+    try { const leak = inspectVenv(fs.realpathSync(path.join(home, rel)), fs.realpathSync(home)); if (leak) return leak; }
+    catch (err) { return `cannot verify editable installs in ${rel} (${err.code ?? err.message})`; }
   }
   return null;
 }
@@ -414,8 +333,6 @@ async function snapshotRefs(repo, patterns, sha, batch) {
   return snapshot;
 }
 
-// ---- Certification session ----
-
 function initCertificationSession(session) {
   session.verifiedEvidence ??= new Map();
   session.inflightEvidence ??= new Map();
@@ -423,29 +340,22 @@ function initCertificationSession(session) {
   for (const k of ['trials', 'probeRuns', 'sessionCacheHits', 'totalDurationMs']) s[k] ??= 0;
   return session;
 }
-
-export function createCertificationSession() {
-  return initCertificationSession({ id: crypto.randomUUID() });
-}
-
-// ---- Process execution & witness capture ----
+export function createCertificationSession() { return initCertificationSession({ id: crypto.randomUUID() }); }
 
 function killGroup(child) {
   if (!child.pid) return;
-  try { process.kill(-child.pid, 'SIGKILL'); }
-  catch { try { child.kill('SIGKILL'); } catch { /* already gone */ } }
+  try { process.kill(-child.pid, 'SIGKILL'); } catch { try { child.kill('SIGKILL'); } catch { /* gone */ } }
 }
 
 function witnessStream() {
   const limit = 4096;
-  let head = Buffer.alloc(0), tail = Buffer.alloc(0), size = 0, partial = '';
-  let best = { rank: 0, line: '' };
+  let head = Buffer.alloc(0), tail = Buffer.alloc(0), size = 0, partial = '', best = { rank: 0, line: '' };
   const consider = (line) => {
     const rank = best.rank < 2 && line.length <= 2048 ? diagnosticRank(line.trim()) : 0;
     if (rank > best.rank) best = { rank, line: line.trim().slice(0, 500) };
   };
   return {
-    diagnostic() { consider(partial); return best; },
+    diagnostic: () => (consider(partial), best),
     write(data) {
       const chunk = Buffer.isBuffer(data) ? data : Buffer.from(data);
       size += chunk.length;
@@ -458,31 +368,21 @@ function witnessStream() {
       if (n) head = Buffer.concat([head, chunk.subarray(0, n)]);
       if (n < chunk.length) tail = Buffer.concat([tail, chunk.subarray(n)]).subarray(-limit);
     },
-    text() {
-      return size <= 2 * limit ? Buffer.concat([head, tail]).toString() : head.toString() + '\n…[truncated]…\n' + tail.toString();
-    },
+    text: () => (size <= 2 * limit ? Buffer.concat([head, tail]).toString() : `${head}\n…[truncated]…\n${tail}`),
   };
 }
 
 function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) {
   return new Promise((resolve) => {
-    const startedAt = performance.now();
-    const digest = crypto.createHash('sha256');
-    const stdout = witnessStream();
-    const stderr = witnessStream();
+    const startedAt = performance.now(), digest = crypto.createHash('sha256'), stdout = witnessStream(), stderr = witnessStream();
     let timedOut = false, settled = false, timer = null, graceTimer = null, exitCode = null;
     const finish = (code, spawnError = false) => {
       if (settled) return;
-      settled = true;
-      clearTimeout(timer);
-      clearTimeout(graceTimer);
+      settled = true; clearTimeout(timer); clearTimeout(graceTimer);
       resolve({
-        exitCode: timedOut ? TIMEOUT_EXIT_CODE : code,
-        timedOut, spawnError,
-        durationMs: Math.round(performance.now() - startedAt),
-        stdoutDigest: digest.digest('hex'),
-        stdout: stdout.text(),
-        stderr: stderr.text(),
+        exitCode: timedOut ? TIMEOUT_EXIT_CODE : code, timedOut, spawnError,
+        durationMs: Math.round(performance.now() - startedAt), stdoutDigest: digest.digest('hex'),
+        stdout: stdout.text(), stderr: stderr.text(),
         diagnostic: [stderr.diagnostic(), stdout.diagnostic()].sort((a, b) => b.rank - a.rank)[0].line,
       });
     };
@@ -491,11 +391,7 @@ function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) {
       const extra = { ...env, NODE_TEST_CONTEXT: null };
       for (const key of Object.keys(extra)) if (REDIRECT_GIT_ENV_RE.test(key)) delete extra[key];
       child = spawn(command, { cwd, env: cleanGitEnv(extra), shell: true, detached: true, stdio: ['ignore', 'pipe', 'pipe'] });
-    } catch (err) {
-      stderr.write(`spawn failed: ${err.message}`);
-      finish(127, true);
-      return;
-    }
+    } catch (err) { return stderr.write(`spawn failed: ${err.message}`), finish(127, true); }
     const exitCodeOf = (code, signal) => (Number.isInteger(code) ? code : 128 + (os.constants.signals[signal] ?? 0));
     child.stdout.on('data', chunk => { digest.update(chunk); stdout.write(chunk); });
     child.stderr.on('data', stderr.write);
@@ -509,33 +405,19 @@ function runShellCommand({ command, cwd, timeoutMs = 30_000, env = {} }) {
   });
 }
 
-function preview(stream) {
-  const text = stream.trim();
-  return text.length > 500 ? text.slice(0, 249) + '…' + text.slice(-250) : text;
-}
+const preview = (stream) => { const t = stream.trim(); return t.length > 500 ? `${t.slice(0, 249)}…${t.slice(-250)}` : t; };
+const closureFnId = (fn) => (!fn ? 'git' : closureFnIds.get(fn) ?? closureFnIds.set(fn, `fn${++closureFnSeq}`).get(fn));
 
 function inProbeLane(exclusive, run) {
   if (exclusive) {
     const result = Promise.allSettled([exclusiveTail, ...readers]).then(run);
-    exclusiveTail = result.then(() => {}, () => {});
-    return result;
+    return (exclusiveTail = result.then(() => {}, () => {})), result;
   }
   const result = exclusiveTail.then(run);
-  readers.add(result);
-  return result.finally(() => readers.delete(result));
+  return readers.add(result), result.finally(() => readers.delete(result));
 }
 
-function closureFnId(fn) {
-  if (!fn) return 'git';
-  if (!closureFnIds.has(fn)) closureFnIds.set(fn, `fn${++closureFnSeq}`);
-  return closureFnIds.get(fn);
-}
-
-// ---- Probe & claim observation ----
-
-export async function evaluateProbe(options) {
-  return observeProbe(options, null, options.session);
-}
+export async function evaluateProbe(options) { return observeProbe(options, null, options.session); }
 
 async function observeProbe({
   store, repoDir, commitSha, probe, computeClosureHashFn, env = {}, forceRun = false,
@@ -1118,30 +1000,20 @@ export async function adjudicateChallenge({
   return verdict;
 }
 
-// ---- Managed PID-stamped scratch root & physical resource reconciliation ----
-
 function managedRuntimeBaseDir() {
-  if (process.env.SELF_LOOP_RUNTIME_DIR) return path.resolve(process.env.SELF_LOOP_RUNTIME_DIR);
-  const uid = typeof process.getuid === 'function' ? process.getuid() : 'local';
-  return path.join(os.tmpdir(), `self-loop-runtime-${uid}`);
+  return process.env.SELF_LOOP_RUNTIME_DIR ? path.resolve(process.env.SELF_LOOP_RUNTIME_DIR)
+    : path.join(os.tmpdir(), `self-loop-runtime-${typeof process.getuid === 'function' ? process.getuid() : 'local'}`);
 }
-
-function isOwnedDir(st, myUid) {
-  return Boolean(st && !st.isSymbolicLink() && st.isDirectory() && (myUid === null || st.uid === myUid));
-}
+const isOwnedDir = (st, myUid) => Boolean(st && !st.isSymbolicLink() && st.isDirectory() && (myUid === null || st.uid === myUid));
 
 function assertOwnedRuntimeBase(base) {
-  const st = fs.lstatSync(base);
-  const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
+  const st = fs.lstatSync(base), myUid = typeof process.getuid === 'function' ? process.getuid() : null;
   if (!isOwnedDir(st, myUid)) throw new Error('Unsafe shared runtime directory ownership: ' + base);
   return st;
 }
 
 export function ensureSafeRuntimeBaseDir(base = managedRuntimeBaseDir()) {
-  if (!lstatSafe(base)) {
-    try { fs.mkdirSync(base, { recursive: true, mode: 0o700 }); }
-    catch (err) { if (err.code !== 'EEXIST') throw err; }
-  }
+  if (!lstatSafe(base)) try { fs.mkdirSync(base, { recursive: true, mode: 0o700 }); } catch (err) { if (err.code !== 'EEXIST') throw err; }
   let st = assertOwnedRuntimeBase(base);
   if ((st.mode & 0o077) !== 0) {
     fs.chmodSync(base, 0o700);
@@ -1159,46 +1031,33 @@ function getManagedScratchRoot() {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   const ownerFile = path.join(dir, '.owner.json');
   if (!fs.existsSync(ownerFile)) {
-    fs.writeFileSync(ownerFile, JSON.stringify({
-      pid: process.pid, startTicks, bootId: readLinuxBootId(), cwd: process.cwd(), createdAt: new Date().toISOString(),
-    }) + '\n', { mode: 0o600 });
+    fs.writeFileSync(ownerFile, JSON.stringify({ pid: process.pid, startTicks, bootId: readLinuxBootId(), cwd: process.cwd(), createdAt: new Date().toISOString() }) + '\n', { mode: 0o600 });
   }
   currentScratchRoot = dir;
-  if (!scratchExitHookRegistered) {
-    scratchExitHookRegistered = true;
-    process.once('exit', () => { if (currentScratchRoot) rmSafe(currentScratchRoot); });
-  }
+  if (!scratchExitHookRegistered) { scratchExitHookRegistered = true; process.once('exit', () => { if (currentScratchRoot) rmSafe(currentScratchRoot); }); }
   return dir;
 }
 
 function pruneMissingManagedWorktrees(repoDir, managedRoot) {
   let pruned = 0, commonGitDir;
-  try {
-    const raw = gitSync(repoDir, ['rev-parse', '--git-common-dir']).trim();
-    if (!raw) return 0;
-    commonGitDir = path.resolve(repoDir, raw);
-  } catch { return 0; }
+  try { const raw = gitSync(repoDir, ['rev-parse', '--git-common-dir']).trim(); if (!raw) return 0; commonGitDir = path.resolve(repoDir, raw); } catch { return 0; }
   const wtAdminDir = path.join(commonGitDir, 'worktrees');
   for (const ent of readDirSafe(wtAdminDir)) {
     if (!ent.isDirectory()) continue;
     const entryDir = path.join(wtAdminDir, ent.name);
     let locked = false;
-    try { fs.lstatSync(path.join(entryDir, 'locked')); locked = true; }
-    catch (err) { if (err?.code !== 'ENOENT') locked = true; }
+    try { fs.lstatSync(path.join(entryDir, 'locked')); locked = true; } catch (err) { if (err?.code !== 'ENOENT') locked = true; }
     if (locked) continue;
     let wtGitFile;
     try { wtGitFile = fs.readFileSync(path.join(entryDir, 'gitdir'), 'utf8').trim(); } catch { continue; }
     const wtRoot = wtGitFile && path.dirname(path.resolve(entryDir, wtGitFile));
-    if (!wtRoot || !isInside(managedRoot, wtRoot, false) || fs.existsSync(wtRoot)) continue;
-    try { fs.rmSync(entryDir, { recursive: true, force: true }); pruned++; } catch { /* best-effort */ }
+    if (wtRoot && isInside(managedRoot, wtRoot, false) && !fs.existsSync(wtRoot)) try { fs.rmSync(entryDir, { recursive: true, force: true }); pruned++; } catch { /* best-effort */ }
   }
   return pruned;
 }
 
 export function reconcileWorkspaceResources(repoDir, stateDir = path.join(repoDir, DEFAULT_STATE_DIR_NAME), { reclaim = false } = {}) {
-  const resolvedRepo = path.resolve(repoDir);
-  const resolvedState = path.resolve(stateDir);
-  const managedRoot = managedWorktreesDir(resolvedState);
+  const resolvedRepo = path.resolve(repoDir), resolvedState = path.resolve(stateDir), managedRoot = managedWorktreesDir(resolvedState);
   const managedWorktrees = [], unmanagedWorktrees = [], prunableWorktrees = [];
   let prunableManagedCount = 0;
   try {
@@ -1208,19 +1067,13 @@ export function reconcileWorkspaceResources(repoDir, stateDir = path.join(repoDi
       const wtPath = path.resolve(entry.path);
       if (wtPath === mainPath) continue;
       const isManaged = isInside(managedRoot, wtPath, false);
-      if (entry.prunable) {
-        prunableWorktrees.push(wtPath);
-        if (isManaged) prunableManagedCount++;
-      } else (isManaged ? managedWorktrees : unmanagedWorktrees).push(wtPath);
+      if (entry.prunable) { prunableWorktrees.push(wtPath); if (isManaged) prunableManagedCount++; }
+      else (isManaged ? managedWorktrees : unmanagedWorktrees).push(wtPath);
     }
-  } catch { /* not a git repo or git unavailable */ }
+  } catch { /* not a git repo */ }
   const prunedManagedRegistrations = reclaim ? pruneMissingManagedWorktrees(resolvedRepo, managedRoot) : 0;
-
-  const shadowDirs = new Set();
-  const activeSqlite = path.resolve(resolvedState, 'warp.sqlite');
-  const recordShadow = (sqlitePath) => {
-    if (lstatSafe(sqlitePath)?.isFile() && path.resolve(sqlitePath) !== activeSqlite) shadowDirs.add(path.resolve(path.dirname(sqlitePath)));
-  };
+  const shadowDirs = new Set(), activeSqlite = path.resolve(resolvedState, 'warp.sqlite');
+  const recordShadow = (p) => { if (lstatSafe(p)?.isFile() && path.resolve(p) !== activeSqlite) shadowDirs.add(path.resolve(path.dirname(p))); };
   const scanShadow = (dir, depth) => {
     if (depth > 2) return;
     for (const ent of readDirSafe(dir)) {
@@ -1230,22 +1083,15 @@ export function reconcileWorkspaceResources(repoDir, stateDir = path.join(repoDi
     }
   };
   scanShadow(path.resolve(resolvedRepo, DEFAULT_STATE_DIR_NAME), 0);
-  for (const wt of readDirSafe(managedRoot)) {
-    if (wt.isDirectory()) recordShadow(path.join(managedRoot, wt.name, DEFAULT_STATE_DIR_NAME, 'warp.sqlite'));
-  }
-
+  for (const wt of readDirSafe(managedRoot)) if (wt.isDirectory()) recordShadow(path.join(managedRoot, wt.name, DEFAULT_STATE_DIR_NAME, 'warp.sqlite'));
   const reclaimableScratchDirs = [];
-  let reclaimedScratchDirs = 0, reclaimedBytes = 0, unsafeRuntimeBase = false;
-  const runtimeBase = managedRuntimeBaseDir();
-  const myUid = typeof process.getuid === 'function' ? process.getuid() : null;
-  let safeRuntimeBase = null;
+  let reclaimedScratchDirs = 0, reclaimedBytes = 0, unsafeRuntimeBase = false, safeRuntimeBase = null;
+  const runtimeBase = managedRuntimeBaseDir(), myUid = typeof process.getuid === 'function' ? process.getuid() : null;
   try {
     const st = fs.lstatSync(runtimeBase);
     if (!isOwnedDir(st, myUid) || (st.mode & 0o077) !== 0) unsafeRuntimeBase = true;
     else safeRuntimeBase = runtimeBase;
-  } catch (err) {
-    if (err?.code !== 'ENOENT') unsafeRuntimeBase = true;
-  }
+  } catch (err) { if (err?.code !== 'ENOENT') unsafeRuntimeBase = true; }
   for (const ent of safeRuntimeBase ? readDirSafe(safeRuntimeBase) : []) {
     const allocDir = path.join(safeRuntimeBase, ent.name);
     if (!isOwnedDir(lstatSafe(allocDir), myUid)) continue;
@@ -1263,10 +1109,8 @@ export function reconcileWorkspaceResources(repoDir, stateDir = path.join(repoDi
   }
   const shadowStateDirs = [...shadowDirs];
   return {
-    managedWorktrees, unmanagedWorktrees, unmanagedWorktreeCount: unmanagedWorktrees.length,
-    prunableWorktrees, prunableManagedCount, prunedManagedRegistrations,
-    shadowStateDirs, shadowStateDirCount: shadowStateDirs.length,
-    reclaimableScratchDirs, reclaimableScratchCount: reclaimableScratchDirs.length,
-    reclaimedScratchDirs, reclaimedBytes, unsafeRuntimeBase,
+    managedWorktrees, unmanagedWorktrees, unmanagedWorktreeCount: unmanagedWorktrees.length, prunableWorktrees, prunableManagedCount,
+    prunedManagedRegistrations, shadowStateDirs, shadowStateDirCount: shadowStateDirs.length, reclaimableScratchDirs,
+    reclaimableScratchCount: reclaimableScratchDirs.length, reclaimedScratchDirs, reclaimedBytes, unsafeRuntimeBase,
   };
 }

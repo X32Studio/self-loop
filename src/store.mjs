@@ -9,57 +9,37 @@ import {
 } from './schema.mjs';
 
 const PROTECTED_TIERS = new Set(['owner_directive', 'approved_principle']);
-const REWIND_GUARDED = new Set(['LANDED', 'QUARANTINE', 'RETIRED']);
-const REWIND_TARGETS = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR']);
-const STANDING_STATES = ['LANDED', 'MOOT', 'PROVEN'];
-const ACTIVE_STATES = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'CONTESTED'];
+const REWIND_GUARDED = new Set(['LANDED', 'QUARANTINE', 'RETIRED']), REWIND_TARGETS = new Set(['OPEN', 'ARMED', 'RACING', 'REPAIR']);
+const STANDING_STATES = ['LANDED', 'MOOT', 'PROVEN'], ACTIVE_STATES = ['OPEN', 'ARMED', 'RACING', 'REPAIR', 'PROVEN', 'CONTESTED'];
 const CHALLENGE_DISPOSITIONS = new Set(['BLOCK', 'NOTE', 'DEDUP', 'CONTESTED']);
 const ADMISSION_FIELDS = ['changeId', 'claimId', 'baseSha', 'parentSha', 'integratedSha', 'treeSha'];
 const ORACLE_FIELDS = ['command', 'cwd', 'reads', 'pinnedOracleSha', 'pinnedPaths', 'ratchet', 'holdout', 'surface'];
-const DEFAULT_BUSY_TIMEOUT_MS = 5000;
-const COMPACT_EVERY_WRITES = 256;
-const RECEIPT_SWEEP_INTERVAL = 32;
-const RECEIPTS_PER_COMMIT_PROBE = 4;
-const COMPACT_MIN_WRITES = 32;
-const HISTORY_WINDOW = 128;
-const AUTO_WAL_TRUNCATE_BYTES = 8 * 1024 * 1024;
-const TOKEN_LEDGER_COLUMNS = `id INTEGER PRIMARY KEY AUTOINCREMENT, claim_id TEXT, role TEXT NOT NULL, vendor TEXT NOT NULL,
-  model TEXT NOT NULL, tokens INTEGER, cache_hit_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0,
-  recorded_at TEXT NOT NULL, attempt_id TEXT`;
+const DEFAULT_BUSY_TIMEOUT_MS = 5000, COMPACT_EVERY_WRITES = 256, RECEIPT_SWEEP_INTERVAL = 32, RECEIPTS_PER_COMMIT_PROBE = 4;
+const COMPACT_MIN_WRITES = 32, HISTORY_WINDOW = 128, AUTO_WAL_TRUNCATE_BYTES = 8 * 1024 * 1024;
+const TOKEN_LEDGER_COLUMNS = 'id INTEGER PRIMARY KEY AUTOINCREMENT, claim_id TEXT, role TEXT NOT NULL, vendor TEXT NOT NULL, model TEXT NOT NULL, tokens INTEGER, cache_hit_tokens INTEGER NOT NULL DEFAULT 0, duration_ms INTEGER NOT NULL DEFAULT 0, recorded_at TEXT NOT NULL, attempt_id TEXT';
 
-const marks = (list) => list.map(() => '?').join(',');
-const parseRow = (row) => JSON.parse(row.json);
+const marks = (list) => list.map(() => '?').join(','), parseRow = (row) => JSON.parse(row.json);
 const normalizeBusyMs = (ms) => Math.max(0, Math.floor(Number(ms) || 0));
 const isBusyError = (err) => (Number(err?.errcode) & 0xff) === 5 || /database is locked|SQLITE_BUSY/i.test(String(err?.message ?? ''));
 const sleepSync = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 const wholeNonNeg = (n) => (Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0);
 const oracleOf = (p) => canonicalJson(Object.fromEntries(ORACLE_FIELDS.map((k) => [k, p?.[k] ?? null])));
 const definitions = (probes) => canonicalJson(Object.fromEntries(probes.map((p) => [p.id, p])));
-const probeOf = (input) => normalizeProbe(
-  typeof input?.ratchet === 'number' && Number.isFinite(input.ratchet)
-    ? { ...input, ratchet: { direction: 'down', target: input.ratchet } }
-    : input,
-);
+const probeOf = (input) => normalizeProbe(typeof input?.ratchet === 'number' && Number.isFinite(input.ratchet) ? { ...input, ratchet: { direction: 'down', target: input.ratchet } } : input);
 
-// SQLite returns BUSY immediately during WAL mode switches or recovery; retry within the busy window.
 function retryBusyWithTimeout(fn, busyMs) {
   const deadline = Date.now() + busyMs;
   for (let attempt = 0; ; attempt++) {
     try { return fn(); }
-    catch (err) {
-      if (!isBusyError(err) || Date.now() >= deadline) throw err;
-      sleepSync(Math.min(40, 2 + attempt * 2));
-    }
+    catch (err) { if (!isBusyError(err) || Date.now() >= deadline) throw err; sleepSync(Math.min(40, 2 + attempt * 2)); }
   }
 }
 
-function runImmediateTx(db, busyMs, fn) {
-  return retryBusyWithTimeout(() => {
-    db.exec('BEGIN IMMEDIATE');
-    try { const result = fn(); db.exec('COMMIT'); return result; }
-    catch (err) { try { db.exec('ROLLBACK'); } catch { /* already rolled back */ } throw err; }
-  }, busyMs);
-}
+const runImmediateTx = (db, busyMs, fn) => retryBusyWithTimeout(() => {
+  db.exec('BEGIN IMMEDIATE');
+  try { const result = fn(); db.exec('COMMIT'); return result; }
+  catch (err) { try { db.exec('ROLLBACK'); } catch { /* rolled back */ } throw err; }
+}, busyMs);
 
 function openWalDb(file, busyMs, ddl = '', { write = true, foreignKeys = false } = {}) {
   if (write) fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -68,10 +48,7 @@ function openWalDb(file, busyMs, ddl = '', { write = true, foreignKeys = false }
     db.exec(`PRAGMA busy_timeout = ${busyMs};`);
     if (write) retryBusyWithTimeout(() => db.exec(`PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; ${foreignKeys ? 'PRAGMA foreign_keys = ON;' : ''} ${ddl}`), busyMs);
     return db;
-  } catch (err) {
-    try { db.close(); } catch { /* preserve original error */ }
-    throw err;
-  }
+  } catch (err) { try { db.close(); } catch { /* keep error */ } throw err; }
 }
 
 function selectJsonRows(db, table, filters = {}) {
@@ -79,21 +56,13 @@ function selectJsonRows(db, table, filters = {}) {
   for (const [col, val] of Object.entries(filters)) {
     if (val === undefined || val === null || val === '') continue;
     const list = Array.isArray(val) ? val : [val];
-    where.push(`${col} IN (${marks(list)})`);
-    args.push(...list);
+    where.push(`${col} IN (${marks(list)})`); args.push(...list);
   }
   return db.prepare(`SELECT json FROM ${table}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY rowid ASC`).all(...args).map(parseRow);
 }
 
-function requireText(value, name) {
-  if (typeof value !== 'string' || value.trim() === '') throw new TypeError(`Invalid admission.${name}: expected non-empty string`);
-  return value.trim();
-}
-
-function checkRowSize(row, maxBytes = 8192, message = 'Entropy record too large') {
-  if (Buffer.byteLength(JSON.stringify(row)) > maxBytes) throw new RangeError(message);
-  return row;
-}
+const requireText = (v, name) => { if (typeof v !== 'string' || !v.trim()) throw new TypeError(`Invalid admission.${name}: expected non-empty string`); return v.trim(); };
+const checkRowSize = (row, maxBytes = 8192, msg = 'Entropy record too large') => { if (Buffer.byteLength(JSON.stringify(row)) > maxBytes) throw new RangeError(msg); return row; };
 
 const SCHEMA_DDL = `
   CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -114,15 +83,10 @@ const SCHEMA_DDL = `
   CREATE INDEX IF NOT EXISTS idx_claims_state ON claims(state);
   CREATE INDEX IF NOT EXISTS idx_decisions_status ON decisions(status);
   CREATE TRIGGER IF NOT EXISTS receipts_minted AFTER INSERT ON receipts BEGIN
-    UPDATE oracle_telemetry SET
-      receipts = receipts + 1,
-      pass = pass + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'PASS'),
-      fail = fail + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'FAIL'),
-      unknown = unknown + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'UNKNOWN'),
-      probe_ms = probe_ms + IFNULL(json_extract(NEW.json, '$.durationMs'), 0)
-    WHERE id = 1;
-  END;
-`;
+    UPDATE oracle_telemetry SET receipts = receipts + 1, pass = pass + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'PASS'),
+      fail = fail + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'FAIL'), unknown = unknown + (IFNULL(json_extract(NEW.json, '$.verdict'), '') = 'UNKNOWN'),
+      probe_ms = probe_ms + IFNULL(json_extract(NEW.json, '$.durationMs'), 0) WHERE id = 1;
+  END;`;
 
 export function openStore(rootDir, { busyTimeoutMs = DEFAULT_BUSY_TIMEOUT_MS } = {}) {
   const dbPath = path.join(rootDir, 'warp.sqlite');

@@ -345,6 +345,34 @@ test('v6.0.0: single-lexer lexCode & graph.lex parity (comments, strings, templa
   }
 });
 
+test('graph · nested cohesive subdomains resolve to most-specific home and multi-root crates skip lib.rs homonyms', t => {
+  const domains = {
+    domains: {
+      spi: { home: 'crates/spi', owns: ['crates/spi/**'], entry: ['crates/spi/src/lib.rs'], allowDeps: [] },
+      edge: { home: 'crates/edge', owns: ['crates/edge/**'], entry: ['crates/edge/src/lib.rs'], allowDeps: ['spi', 'edge-plane', 'edge-connectors'] },
+      'edge-plane': { home: 'crates/edge/src/plane', owns: ['crates/edge/src/plane/**'], entry: ['crates/edge/src/plane/mod.rs'], allowDeps: ['spi'] },
+      'edge-connectors': { home: 'crates/edge/src/connectors', owns: ['crates/edge/src/connectors/**'], entry: ['crates/edge/src/connectors/mod.rs'], allowDeps: ['spi', 'edge-plane'] },
+    },
+  };
+  const { repoDir, baseSha } = createTempGitRepoFixture(t, {
+    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+    'domains.json': JSON.stringify(domains),
+    'crates/spi/Cargo.toml': '[package]\nname = "acme-spi"\nversion = "0.1.0"\n',
+    'crates/spi/src/lib.rs': 'pub struct Id;\n',
+    'crates/edge/Cargo.toml': '[package]\nname = "acme-edge"\nversion = "0.1.0"\n[dependencies]\nacme-spi = { path = "../spi" }\n',
+    'crates/edge/src/lib.rs': 'pub mod plane;\npub mod connectors;\n',
+    'crates/edge/src/plane/mod.rs': 'pub mod secret;\npub fn boot() {}\n',
+    'crates/edge/src/plane/secret.rs': 'pub fn internal_bus() {}\n',
+    'crates/edge/src/connectors/mod.rs': 'use crate::plane::secret::internal_bus;\npub fn run() { internal_bus(); }\n',
+  });
+  const arch = analyzeDomainArchitecture(repoDir, { commitSha: baseSha });
+  assert.equal(arch.homonyms, 0, 'two Cargo crates each with src/lib.rs and nested mod.rs produce zero false homonyms');
+  assert.equal(arch.unownedFiles, 0);
+  assert.deepEqual(arch.deepImportEdges, [
+    { from: 'crates/edge/src/connectors/mod.rs', to: 'crates/edge/src/plane/secret.rs', domain: 'edge-plane' },
+  ]);
+});
+
 test('repository contains zero tracked private codename references', () => {
   const root = path.resolve(import.meta.dirname, '..');
   const enRe = new RegExp(['org', '-?', 'flow'].join(''), 'i');

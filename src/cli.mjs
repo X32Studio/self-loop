@@ -19,7 +19,7 @@ import * as graphMod from './graph.mjs';
 
 const hostHooks = hosts.hooks;
 const harnesses = Object.keys(hostHooks);
-const BANNER = 'Self-Loop v6.2';
+const BANNER = 'Self-Loop v6.3';
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
@@ -667,30 +667,17 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
       const roStore = openStore(stateDir);
       try { baseSha = roStore.getFrontier().verifiedHead; } finally { roStore.close(); }
     }
-    let ratchet = null, baseDomains = null, lv;
-    if (baseSha) {
-      try {
-        const baseGraph = graphMod.scanCommitGraph(repoDir, baseSha);
-        ratchet = graphMod.diffArchitectureRatchet(baseGraph, headGraph, { renames: graphMod.detectGitRenames(repoDir, baseSha, headCommitSha ?? gitSha(repoDir, 'HEAD')), layerRules, strict });
-        lv = { ok: !ratchet.violations.length, violations: ratchet.violations, coveredEdges: ratchet.coveredEdges, totalEdges: ratchet.totalEdges };
-        const bd = graphMod.analyzeDomainArchitecture(repoDir, { graph: baseGraph, commitSha: baseSha });
-        if (bd.configured) baseDomains = bd;
-      } catch { lv = graphMod.checkLayerViolations(headGraph, layerRules); }
-    } else lv = graphMod.checkLayerViolations(headGraph, layerRules);
-    const domains = graphMod.analyzeDomainArchitecture(repoDir, { graph: headGraph, commitSha: headCommitSha });
+    const arch = graphMod.evaluateArchitectureCohesion(repoDir, {
+      baseSha, headSha: headCommitSha, headGraph, layerRules, strict, deltaOnly: false,
+    });
+    const { lv, domains, ratchet } = arch;
     const scc = graphMod.findStronglyConnectedComponents(headGraph);
     const docsRes = flags.docs ? syncGeneratedDocs(repoDir, { checkOnly: true }) : null;
     const context = flags.context ? scanContextHygiene(repoDir) : null;
     let agnostic;
     try { agnostic = scanObjectAgnosticism(repoDir, { stateDir, commitSha: headCommitSha, baseSha }); } catch { agnostic = scanObjectAgnosticism(repoDir, { stateDir, commitSha: headCommitSha }); }
-    const vacuous = Boolean(lv.vacuous || (Object.keys(layerRules).length > 0 && lv.coveredEdges === 0 && lv.totalEdges > 0));
     const findings = [
-      ...lv.violations,
-      ...(strict && vacuous && Object.keys(layerRules).length > 0 ? [{ from: '.', to: '.', kind: 'vacuous-layer-check', fixHint: 'Layer rules matched zero edges; check layer rules in .warp/config.json.' }] : []),
-      ...(strict && domains.configured && domains.deepImports > (baseDomains?.deepImports ?? Infinity) ? domains.deepImportEdges.map((e) => ({ from: e.from, to: e.to, kind: 'domain-deep-import-growth', fixHint: `Domain ${e.domain} deep imports grew (${baseDomains.deepImports} -> ${domains.deepImports}); import via domain entry.` })) : []),
-      ...(domains.forbiddenDepEdges ?? []).map((e) => ({ from: e.from, to: e.to, kind: 'domain-dep-violation', fixHint: `Domain ${e.fromDomain} may not depend on ${e.toDomain} (${e.kind} edge); update domains.json allowDeps or invert the dependency.` })),
-      ...(domains.manifestCycles ?? []).map((cycle) => ({ from: cycle[0], to: cycle.at(-1), kind: 'manifest-cycle', fixHint: `Workspace crate cycle detected in Cargo.toml: ${cycle.join(' -> ')} -> ${cycle[0]}.` })),
-      ...(strict && ratchet ? ratchet.grownCycleModules.map((g) => ({ from: g.file, to: g.file, kind: 'cycle-growth', fixHint: `Cycle size for ${g.file} grew (${g.baseCycleSize} -> ${g.headCycleSize}); break the new cycle edge.` })) : []),
+      ...arch.findings,
       ...(docsRes && !docsRes.ok ? docsRes.driftedFiles.map((f) => ({ from: f, to: f, kind: 'doc-drift', fixHint: `Run 'self-loop check --sync-docs' to update generated blocks in ${f}.` })) : []),
       ...(context && !context.ok ? context.issues.map((i) => ({ from: `${i.file}:${i.line}`, to: i.kind, kind: `context-${i.kind}`, fixHint: i.detail })) : []),
       ...(strict ? agnostic.regressions.map((r) => ({ from: r.sites[0], to: `${r.kind}:${r.term}`, kind: 'object-coupling', fixHint: `${r.kind} "${r.term}" grew ${r.base} -> ${r.head} (${r.sites.slice(0, 4).join(', ')}${r.sites.length > 4 ? ` +${r.sites.length - 4}` : ''}); move it to config (agnosticPolicy.allowPaths) or read it from data.` })) : []),

@@ -13,6 +13,11 @@ import { admitBatch, advanceVerifiedTrain, checkContractSurfaces, partitionConte
 import { gitRaw as git, gitSha, snapshotWorktree, updateGitRef, createWorktreePool, inspectCommitDiff } from './runners.mjs';
 
 const ADMITTED_STATES = new Set(['MOOT', 'LANDED', 'PROVEN']); // a prerequisite in one of these is in the candidate head
+function checkCohesion(repoDir, baseSha, headSha, writes, cfg = {}, evaluate = graphMod.evaluateArchitectureCohesion) {
+  const layerRules = cfg.layerRules ?? cfg.architecture?.layers ?? cfg.layers ?? {};
+  const arch = evaluate(repoDir, { baseSha, headSha, layerRules, strict: true, deltaOnly: true, writes });
+  return arch.ok ? null : arch;
+}
 
 export function evaluateEntropyBreaker({ store, currentNonTestTokens = null, budgetDecisionId = null, exempt = false, thresholds = {} } = {}) {
   const anchor = store?.getEntropyAnchor?.();
@@ -273,6 +278,8 @@ async function harvest({ store, repoDir, stateDir, flags, cfg }, workPool, item)
   item.entropy = gate.delta;
   item.alarms = gate.alarms;
   if (!gate.ok) return refuse(gate.reason, { violations: gate.violations, hint: gate.detail || gate.violations.map(v => v.detail).join('\n') });
+  const arch = checkCohesion(repoDir, baseSha, headSha, diff.writes, cfg);
+  if (arch) return refuse('architecture-cohesion', { violations: arch.findings, hint: arch.findings.map((f) => `${f.from} -> ${f.to} [${f.kind}]: ${f.fixHint}`).join('\n') });
   const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
   const change = store.putChange({
     ...diff, id: flags['change-id'] ?? `chg-${claim.id}-${Date.now()}`, claimId: claim.id,
@@ -511,7 +518,7 @@ export async function runSelfcheck({ repoDir, stateDir, flags, openStore, loadCo
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'warp-selfcheck-'));
   const store = openStore(tmp);
   try {
-    const profile = loadConfig(home).probe;
+    const homeCfg = loadConfig(home), profile = homeCfg.probe;
     if (profile) fs.writeFileSync(path.join(tmp, 'config.json'), JSON.stringify({ probe: profile }));
     const commitSha = snapshotWorktree(repoDir, tmp, [tmp, stateDir, file, path.join(repoDir, '.warp'), path.join(repoDir, manifestName)]);
     const baseSha = commitSha + '^1';
@@ -532,6 +539,11 @@ export async function runSelfcheck({ repoDir, stateDir, flags, openStore, loadCo
     const { ok, reason, detail, alarms, delta, violations } = debtMod.evaluateEntropyGate(repoDir, { baseSha, headSha: commitSha, claim: claimMeta, stateDir: home });
     if (!ok) {
       return { code: 1, payload: { commitSha, passed: false, outcome: reason, violations, alarms, delta }, text: [`SELFCHECK ${id} ${reason.toUpperCase()}`, detail, ...alarms.map((a) => '  ATTENTION: ' + a.detail)].join('\n') };
+    }
+    const arch = checkCohesion(repoDir, baseSha, commitSha, writes, homeCfg);
+    if (arch) {
+      const archText = arch.findings.map((f) => `  ${f.from} -> ${f.to} [${f.kind}]: ${f.fixHint}`).join('\n');
+      return { code: 1, payload: { commitSha, passed: false, outcome: 'architecture-cohesion', violations: arch.findings, alarms, delta }, text: [`SELFCHECK ${id} ARCHITECTURE-COHESION`, archText, ...alarms.map((a) => '  ATTENTION: ' + a.detail)].join('\n') };
     }
     const requiredProbeIds = probes.filter((p) => p && !p.holdout).map((p) => store.putProbe(p).id);
     const res = await evaluateClaimProbes({ store, repoDir, commitSha, claim: { id, requiredProbeIds }, includeHoldout: false, jobs: flags.jobs });

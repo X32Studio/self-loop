@@ -1012,3 +1012,76 @@ test('v5.2.2 feedback · matrix protects active builder worktrees from MOOT dele
   assert.deepEqual(promoted.uncheckedDirectives, ['D-GOAL-UNCHECKED']);
   assert.ok(promoted.attention.some((a) => a.includes('D-GOAL-UNCHECKED') && a.includes('UNCHECKED owner directive')));
 });
+
+test('v6.3.0 single-home cohesion · multi-root pack @DOMAINS homonyms and strict/selfcheck/admit enforcement of homonym-growth, unlayered-source, domain-unowned-file and subdomain boundaries', t => {
+  const domains = {
+    domains: {
+      core: { home: 'packages/core', owns: ['packages/core/**'], entry: ['packages/core/index.mjs'], allowDeps: [] },
+      edge: { home: 'packages/edge', owns: ['packages/edge/**'], entry: ['packages/edge/index.mjs'], allowDeps: ['core', 'edge-plane', 'edge-pages'] },
+      'edge-plane': { home: 'packages/edge/plane', owns: ['packages/edge/plane/**'], entry: ['packages/edge/plane/index.mjs'], allowDeps: ['core'] },
+      'edge-pages': { home: 'packages/edge/pages', owns: ['packages/edge/pages/**'], entry: ['packages/edge/pages/index.mjs'], allowDeps: ['core', 'edge-plane'] },
+    },
+  };
+  const { repoDir, run, write } = gateRepo(t, {
+    'AGENTS.md': '# Agents\nConcentrate each capability in one module home.\n',
+    'domains.json': JSON.stringify(domains, null, 2) + '\n',
+    'packages/core/index.mjs': 'export const CORE = 1;\n',
+    'packages/core/legacy.mjs': 'export const LEGACY_A = 1;\n',
+    'packages/edge/index.mjs': "export { plane } from './plane/index.mjs';\nexport { page } from './pages/index.mjs';\n",
+    'packages/edge/legacy.mjs': 'export const LEGACY_B = 2;\n',
+    'packages/edge/plane/index.mjs': "import { CORE } from '../../core/index.mjs';\nexport { runner } from './runner.mjs';\nexport const plane = () => CORE;\n",
+    'packages/edge/plane/runner.mjs': 'export const runner = () => 42;\n',
+    'packages/edge/pages/index.mjs': "import { plane } from '../plane/index.mjs';\nexport const page = () => plane();\n",
+  });
+  run(['init']);
+  const cfgPath = path.join(repoDir, '.warp', 'config.json');
+  const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+  cfg.layerRules = { 'packages/core': 0, 'packages/edge/plane': 1, 'packages/edge/pages': 2, 'packages/edge': 3 };
+  cfg.agnosticPolicy = { exempt: true };
+  fs.writeFileSync(cfgPath, JSON.stringify(cfg, null, 2) + '\n');
+
+  // Baseline passes check --strict even with 1 pre-existing legacy homonym ('legacy' in 2 dirs).
+  const baseCheck = run(['check', '--strict', '--json']).json;
+  assert.equal(baseCheck.ok, true);
+  assert.equal(baseCheck.domains.homonyms, 1);
+
+  // Pack renders multi-root @DOMAINS homonyms even without a top-level src/ folder.
+  // Broad umbrella scope spanning parent + child subdomains is refused as cross-domain-monolith; single subdomain scope passes!
+  assert.match(run(['fix', '--id', 'COHESION-MONO', '--title', 'Monolith', '--scope', 'packages/edge/**', '--probe', 'true'], 1).stderr, /cross-domain-monolith/);
+  run(['fix', '--id', 'COHESION-01', '--title', 'Extend pages view', '--scope', 'packages/edge/pages/**', '--probe', 'node -e "process.exit(0)"']);
+  const disp = run(['dispatch', '--claim', 'COHESION-01', '--json']).json;
+  const packText = fs.readFileSync(disp.packFile, 'utf8');
+  assert.match(packText, /homonyms \(same name, several dirs; consolidate into one module home, do not add more\): legacy/);
+
+  // 1. Scattering a new homonym ('runner.mjs' inside pages/) or spreading an existing homonym ('legacy.mjs' to a 3rd dir) fails selfcheck & admit.
+  fs.writeFileSync(path.join(disp.worktree, 'packages/edge/pages/runner.mjs'), 'export const shadowRunner = () => 0;\n');
+  fs.writeFileSync(path.join(disp.worktree, 'packages/edge/pages/legacy.mjs'), 'export const LEGACY_C = 3;\n');
+  const scHomonym = spawnSync(warpBin, ['selfcheck', '--repo', disp.worktree, '--claim', 'COHESION-01', '--json'], { encoding: 'utf8' });
+  assert.equal(scHomonym.status, 1);
+  const scHomonymJson = JSON.parse(scHomonym.stdout);
+  assert.equal(scHomonymJson.outcome, 'architecture-cohesion');
+  assert.deepEqual(scHomonymJson.violations.filter((v) => v.kind === 'homonym-growth').length, 2, 'catches both 1->2 new homonym and 2->3 spread');
+  const admHomonym = run(['admit', '--claim', 'COHESION-01', '--json'], 1).json;
+  assert.equal(admHomonym.reason, 'architecture-cohesion');
+
+  // 2. Deep-importing a nested subdomain's private file ('plane/runner.mjs' instead of 'plane/index.mjs') fails selfcheck & admit.
+  fs.unlinkSync(path.join(disp.worktree, 'packages/edge/pages/runner.mjs'));
+  fs.unlinkSync(path.join(disp.worktree, 'packages/edge/pages/legacy.mjs'));
+  fs.writeFileSync(path.join(disp.worktree, 'packages/edge/pages/index.mjs'), "import { runner } from '../plane/runner.mjs';\nexport const page = () => runner();\n");
+  const scDeep = spawnSync(warpBin, ['selfcheck', '--repo', disp.worktree, '--claim', 'COHESION-01', '--json'], { encoding: 'utf8' });
+  assert.equal(scDeep.status, 1);
+  assert.ok(JSON.parse(scDeep.stdout).violations.some((v) => v.kind === 'domain-deep-import-growth' && v.to === 'packages/edge/plane/runner.mjs'));
+
+  // 3. Unlayered / unowned source file outside domains.json & layerRules fails check --strict.
+  write('packages/rogue/orphan.mjs', 'export const rogue = 1;\n');
+  const strictRogue = run(['check', '--strict', '--json'], 1).json;
+  assert.ok(strictRogue.findings.some((f) => f.kind === 'unlayered-source' && f.from === 'packages/rogue/orphan.mjs'));
+  assert.ok(strictRogue.findings.some((f) => f.kind === 'domain-unowned-file' && f.from === 'packages/rogue/orphan.mjs'));
+  fs.rmSync(path.join(repoDir, 'packages/rogue'), { recursive: true, force: true });
+
+  // 4. Clean single-home module extension using declared subdomain entry passes selfcheck and admit!
+  fs.writeFileSync(path.join(disp.worktree, 'packages/edge/pages/index.mjs'), "import { plane } from '../plane/index.mjs';\nexport const page = () => plane() + 1;\n");
+  const scClean = spawnSync(warpBin, ['selfcheck', '--repo', disp.worktree, '--claim', 'COHESION-01', '--json'], { encoding: 'utf8' });
+  assert.equal(scClean.status, 0, scClean.stderr);
+  assert.equal(run(['admit', '--claim', 'COHESION-01', '--allow-green-base', '--json']).json.admitted, true);
+});

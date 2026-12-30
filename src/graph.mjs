@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { classifyPath, cleanGitEnv, isTestFilePath, lexCode, listCommitTree, readBlobs, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
+import { classifyPath, cleanGitEnv, isCodeFilePath, isTestFilePath, lexCode, listCommitTree, readBlobs, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
 
 const jsExtensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
 const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
@@ -22,7 +22,7 @@ const BUILTINS = new Set(('Array ArrayBuffer BigInt Boolean Buffer Date Error Fu
   + 'Proxy Reflect RegExp Set String Symbol TypeError URL WeakMap WeakSet console globalThis process require module exports '
   + 'undefined constructor prototype toString valueOf hasOwnProperty').split(' '));
 const RUST_KINDS = new Set(['fn', 'trait', 'struct', 'enum', 'type', 'const', 'static', 'mod']);
-const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'cli', 'types']);
+const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'lib', 'cli', 'types']);
 
 const sorted = (values) => [...new Set(values)].sort();
 const pushMap = (map, key, value) => (map.get(key) ?? map.set(key, []).get(key)).push(value);
@@ -780,13 +780,36 @@ export function checkLayerViolations(graph, layerRules = {}) {
       `Remove workspace dependency ${e.toCrate} from ${e.from} and invert via a lower-layer trait/SPI crate.`);
   }
   const vacuous = rules.length === 0 && ![...graph.nodes.values()].some((n) => n.layer >= 0);
-  return { ok: violations.length === 0, violations, coveredEdges, totalEdges, vacuous };
+  const unlayeredFiles = rules.length ? [...graph.nodes.keys()].filter((f) => classifyPath(f) === 'src' && classify(f).layer < 0).sort() : [];
+  return Object.defineProperty({ ok: violations.length === 0, violations, coveredEdges, totalEdges, vacuous }, 'unlayeredFiles', { value: unlayeredFiles });
 }
 
 function readDomainsDoc(repoDir, commitSha) {
   try {
     return JSON.parse(commitSha ? gitOut(repoDir, ['show', `${commitSha}:domains.json`]) : fs.readFileSync(path.join(repoDir, 'domains.json'), 'utf8'));
   } catch { return null; }
+}
+
+function stripScopeTail(raw) {
+  let p = String(raw ?? '').replaceAll('\\', '/');
+  if (p.startsWith('./')) p = p.slice(2);
+  while (p.endsWith('/**') || p.endsWith('/*') || p.endsWith('/')) p = p.slice(0, Math.max(0, p.lastIndexOf('/')));
+  return p;
+}
+
+const areaSpecificity = (pattern, file) => {
+  const p = String(pattern ?? '').replaceAll('\\', '/');
+  const norm = p.startsWith('./') ? p.slice(2) : p;
+  return !scopeCovers(norm, file) ? -1 : norm === file ? 1e6 + norm.length : stripScopeTail(norm).length;
+};
+
+function mostSpecificDomain(domains, file) {
+  let best = null, bestScore = -1;
+  for (const d of domains) {
+    const score = Math.max(-1, ...d.areas.map((a) => areaSpecificity(a, file)));
+    if (score > bestScore) { best = d; bestScore = score; }
+  }
+  return best;
 }
 
 export function claimDomains(repoDir, claim) {
@@ -797,7 +820,17 @@ export function claimDomains(repoDir, claim) {
   const scope = paths.filter(product);
   if (!scope.length) return [];
   const declared = Object.entries(doc?.domains ?? {});
-  if (declared.length >= 2) return declared.filter(([, d]) => scopesIntersect(scope, [...asList(d?.home), ...asList(d?.owns)].filter(product))).map(([n]) => n).sort();
+  if (declared.length >= 2) {
+    const domains = declared.map(([name, d]) => ({ name, areas: [...asList(d?.home), ...asList(d?.owns)].filter(product) })).filter((d) => d.areas.length);
+    const hit = new Set();
+    for (const s of scope) {
+      const clean = stripScopeTail(s);
+      for (const d of domains) for (const a of d.areas) { const ca = stripScopeTail(a); if (ca && (scopeCovers(s, ca) || scopeCovers(s, `${ca}/_`))) hit.add(d.name); }
+      const specific = mostSpecificDomain(domains, clean) ?? (clean ? mostSpecificDomain(domains, `${clean}/_`) : null);
+      if (specific) hit.add(specific.name);
+    }
+    return [...hit].sort();
+  }
   const manifests = new Set(['package.json', 'Cargo.toml', 'pyproject.toml', 'go.mod']), packages = [];
   const visit = (dir) => {
     for (const e of fs.readdirSync(path.join(repoDir, dir), { withFileTypes: true })) {
@@ -816,7 +849,7 @@ export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = n
     name, areas: [d.home, ...asList(d.owns)], entries: asList(d.entry).flatMap((e) => [e, path.posix.join(d.home, e)]),
     allowDeps: Array.isArray(d.allowDeps) ? new Set(d.allowDeps.map(String)) : null,
   }));
-  const adapters = asList(doc?.adapters), domainOf = (f) => domains.find((d) => d.areas.some((a) => scopeCovers(a, f))) ?? null;
+  const adapters = asList(doc?.adapters), domainOf = (f) => mostSpecificDomain(domains, f);
   const deepImportEdges = [], forbiddenDepEdges = [];
   const checkEdge = (from, to, kind) => {
     const own = domainOf(from), target = domainOf(to);
@@ -828,15 +861,17 @@ export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = n
   const normalEdges = (g.cargoWorkspace?.manifestEdges ?? []).filter((e) => e.kind === 'normal');
   for (const e of normalEdges) checkEdge(e.from, e.to, 'manifest');
   const manifestCycles = normalEdges.length ? findManifestCycles(normalEdges) : [];
-  const srcFiles = [...g.nodes.keys()].filter((f) => classifyPath(f) === 'src'), dirsByName = new Map();
-  for (const f of srcFiles) { const n = path.posix.basename(f).replace(/\.[^.]+$/, ''); if (!HOMONYM_SKIP.has(n)) pushMap(dirsByName, n, path.posix.dirname(f)); }
-  return {
-    configured: Boolean(doc), deepImports: deepImportEdges.length, deepImportEdges,
-    unownedFiles: doc ? srcFiles.filter((f) => !domainOf(f) && !adapters.some((a) => scopeCovers(a, f))).length : 0,
-    homonyms: [...dirsByName.values()].filter((d) => new Set(d).size > 1).length, unresolvedSpecifiers: (g.unresolvedSpecifiers ?? []).length,
+  const srcFiles = [...g.nodes.keys()].filter((f) => classifyPath(f) === 'src').sort(), filesByName = new Map();
+  for (const f of srcFiles) { const n = path.posix.basename(f).replace(/\.[^.]+$/, ''); if (!HOMONYM_SKIP.has(n)) pushMap(filesByName, n, f); }
+  const homonymGroups = [...filesByName.entries()].map(([name, files]) => ({ name, dirs: sorted(files.map((f) => path.posix.dirname(f))), files }))
+    .filter((h) => h.dirs.length > 1).sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const unownedFilePaths = doc ? srcFiles.filter((f) => !domainOf(f) && !adapters.some((a) => scopeCovers(a, f))) : [];
+  return Object.defineProperties({
+    configured: Boolean(doc), deepImports: deepImportEdges.length, deepImportEdges, unownedFiles: unownedFilePaths.length,
+    homonyms: homonymGroups.length, unresolvedSpecifiers: (g.unresolvedSpecifiers ?? []).length,
     ...(domains.some((d) => d.allowDeps) || forbiddenDepEdges.length ? { forbiddenDeps: forbiddenDepEdges.length, forbiddenDepEdges } : {}),
     ...(manifestCycles.length ? { manifestCycles } : {}),
-  };
+  }, { homonymGroups: { value: homonymGroups }, unownedFilePaths: { value: unownedFilePaths } });
 }
 
 function findManifestCycles(edges) {
@@ -959,4 +994,50 @@ export function diffArchitectureRatchet(baseGraph, headGraph, { renames = new Ma
     baseCycles: baseScc.cycleComponents.length, headCycles: headScc.cycleComponents.length,
     grownCycleModules, newCycleEdges, removedExports,
   };
+}
+
+export function evaluateArchitectureCohesion(repoDir, {
+  baseSha = null, headSha = null, headGraph = null, baseGraph = null, layerRules = {}, strict = true, deltaOnly = false, writes = null,
+} = {}) {
+  if (Array.isArray(writes) && !writes.some((f) => isCodeFilePath(f) || f === 'domains.json' || f === 'Cargo.toml' || f.endsWith('/Cargo.toml') || JS_CONFIGS.includes(f))) {
+    return { ok: true, findings: [], lv: null, domains: null, ratchet: null };
+  }
+  const hg = headGraph ?? (headSha ? scanCommitGraph(repoDir, headSha) : scanModuleGraph(repoDir)), hasLayers = Object.keys(layerRules ?? {}).length > 0;
+  let bg = baseGraph, ratchet = null, baseDomains = null, baseLv = null;
+  const renames = baseSha ? detectGitRenames(repoDir, baseSha, headSha ?? (() => { try { return gitOut(repoDir, ['rev-parse', 'HEAD']).trim(); } catch { return null; } })()) : new Map();
+  const mapToBase = (f) => renames.get(f) ?? f;
+  if (bg || baseSha) {
+    try {
+      bg = bg ?? scanCommitGraph(repoDir, baseSha);
+      ratchet = diffArchitectureRatchet(bg, hg, { renames, layerRules, strict });
+      baseLv = checkLayerViolations(bg, layerRules);
+      baseDomains = analyzeDomainArchitecture(repoDir, { graph: bg, commitSha: baseSha });
+    } catch { bg = null; }
+  }
+  const lv = checkLayerViolations(hg, layerRules), domains = analyzeDomainArchitecture(repoDir, { graph: hg, commitSha: headSha });
+  const vacuous = Boolean(lv.vacuous || (hasLayers && lv.coveredEdges === 0 && lv.totalEdges > 0));
+  const baseViolSet = deltaOnly && baseLv ? new Set(baseLv.violations.map((v) => `${v.from}\0${v.to}\0${v.kind ?? ''}`)) : null;
+  const baseUnlayered = deltaOnly && baseLv ? new Set(baseLv.unlayeredFiles) : null;
+  const baseForbidden = deltaOnly && baseDomains ? new Set((baseDomains.forbiddenDepEdges ?? []).map((e) => `${e.from}\0${e.to}\0${e.kind}`)) : null;
+  const baseUnowned = deltaOnly && baseDomains?.configured ? new Set(baseDomains.unownedFilePaths) : null;
+  const baseHomonymDirs = baseDomains ? new Map(baseDomains.homonymGroups.map((h) => [h.name, h.dirs])) : null;
+  const baseCycles = deltaOnly && baseDomains ? new Set((baseDomains.manifestCycles ?? []).map((c) => c.join('\0'))) : null;
+  let deepFindings = [];
+  if (strict && domains.configured && baseDomains?.configured && domains.deepImports > baseDomains.deepImports) {
+    const baseDeep = new Set(baseDomains.deepImportEdges.map((e) => `${e.from}\0${e.to}`));
+    const added = domains.deepImportEdges.filter((e) => !baseDeep.has(`${mapToBase(e.from)}\0${mapToBase(e.to)}`));
+    deepFindings = (added.length ? added : domains.deepImportEdges).map((e) => ({ from: e.from, to: e.to, kind: 'domain-deep-import-growth', fixHint: `Domain ${e.domain} deep imports grew (${baseDomains.deepImports} -> ${domains.deepImports}); import via domain entry.` }));
+  }
+  const findings = [
+    ...(baseViolSet ? lv.violations.filter((v) => !baseViolSet.has(`${mapToBase(v.from)}\0${mapToBase(v.to)}\0${v.kind ?? ''}`)) : lv.violations),
+    ...(strict && !deltaOnly && vacuous && hasLayers ? [{ from: '.', to: '.', kind: 'vacuous-layer-check', fixHint: 'Layer rules matched zero edges; check layer rules in .warp/config.json.' }] : []),
+    ...(strict && hasLayers && !vacuous ? lv.unlayeredFiles.filter((f) => !baseUnlayered || !baseUnlayered.has(mapToBase(f))).map((f) => ({ from: f, to: '.', kind: 'unlayered-source', fixHint: `Source file ${f} matches no rule in layerRules; assign its module layer in .warp/config.json.` })) : []),
+    ...deepFindings,
+    ...(domains.forbiddenDepEdges ?? []).filter((e) => !baseForbidden || !baseForbidden.has(`${mapToBase(e.from)}\0${mapToBase(e.to)}\0${e.kind}`)).map((e) => ({ from: e.from, to: e.to, kind: 'domain-dep-violation', fixHint: `Domain ${e.fromDomain} may not depend on ${e.toDomain} (${e.kind} edge); update domains.json allowDeps or invert the dependency.` })),
+    ...(strict && domains.configured ? domains.unownedFilePaths.filter((f) => !baseUnowned || !baseUnowned.has(mapToBase(f))).map((f) => ({ from: f, to: 'domains.json', kind: 'domain-unowned-file', fixHint: `Source file ${f} belongs to no domain or adapter in domains.json; place it inside its cohesive owning module home or declare its domain.` })) : []),
+    ...(strict && baseHomonymDirs ? domains.homonymGroups.filter((h) => h.dirs.length > (baseHomonymDirs.get(h.name)?.length ?? 1)).map((h) => ({ from: h.files.find((f) => !bg?.nodes.has(mapToBase(f))) ?? h.files[0], to: h.dirs.join(', '), kind: 'homonym-growth', fixHint: `Scattered homonym module "${h.name}" spans ${h.dirs.length} directories (${h.dirs.join(', ')}); consolidate related functionality into one cohesive module home instead of scattering across directories.` })) : []),
+    ...(domains.manifestCycles ?? []).filter((cycle) => !baseCycles || !baseCycles.has(cycle.join('\0'))).map((cycle) => ({ from: cycle[0], to: cycle.at(-1), kind: 'manifest-cycle', fixHint: `Workspace crate cycle detected in Cargo.toml: ${cycle.join(' -> ')} -> ${cycle[0]}.` })),
+    ...(strict && ratchet ? ratchet.grownCycleModules.map((g) => ({ from: g.file, to: g.file, kind: 'cycle-growth', fixHint: `Cycle size for ${g.file} grew (${g.baseCycleSize} -> ${g.headCycleSize}); break the new cycle edge.` })) : []),
+  ];
+  return { ok: findings.length === 0, findings, lv, domains, ratchet };
 }
