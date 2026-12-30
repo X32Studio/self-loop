@@ -7,26 +7,22 @@ import { execFileSync } from 'node:child_process';
 import { CODE_FILE_RE, sha256, cleanGitEnv, isHoldoutClearedRole, isTestFilePath, normalizeScopePath, readBlobs, resolveReviewBase, scopeCovers, scopesIntersect } from './schema.mjs';
 
 const SKIP_DIRS = new Set(['.git', 'node_modules']);
-const MAX_CONE_FILES = 200;
-const MAX_FILE_BYTES = 1024 * 1024;
-const MAX_LINE_CHARS = 320;
-const BLOCK_LINES = 12;
-const MAX_PINNED_CONTRACTS = 8;
+const MAX_CONE_FILES = 200, MAX_FILE_BYTES = 1024 * 1024, MAX_LINE_CHARS = 320, BLOCK_LINES = 12, MAX_PINNED_CONTRACTS = 8;
 const ROLE_RULES = [
   '# SELF-LOOP CONTEXT',
-  "Kernel receipts define green. First principles, single-home modularity, single truth, single control plane. Occam's Razor — subtract and unify; no scattered homonyms. Fail closed. Sham/mock: 2 strikes -> Host. Contest stale probes.",
-  'Object-agnostic: entity/actor/role/connector names, key prefixes and grants come from config, never src/.lean literals; IDs stay opaque.',
+  'Receipts define green; fail closed; contest stale probes. Four Pillars + Occam (k=1): no k>1 planes or logic in route/UI, deep/upward imports, split homes, rename/alias/UFCS gate evasion, dup schemas, overfit or sham/mock (2 strikes -> keep worktree + Host).',
+  'Object-agnostic: entity/role/connector names & prefixes come from config, never src/.lean literals; IDs stay opaque.',
   '',
 ].join('\n');
 const REVIEWER_PROTOCOL = [
   '## Four-Pillars Blind White-Box Diff Review Protocol',
   'You are an impartial cross-vendor auditor with full visibility into NORTH_STAR directives, probe commands, receipts, and diff.',
-  'Block ONLY on substantive violations in these 5 categories (style, naming, formatting, comment, or line-count nitpicks are forbidden):',
+  'Block ONLY on substantive wrong-design violations in these 5 categories (style, naming, formatting, comment, or line-count nitpicks are forbidden; any Four-Pillars or sham conviction records a formal Strike: 2 strikes -> worktree preserved + Host-Agent escalation):',
   '- `sham-verification`: fake/mocked verification masquerading as real behavior, feeding canned passphrases, vacuous/hollow probes, rigid hardcoded shortcuts replacing genuine logic, or leaving an active Owner NORTH_STAR directive unverified/betrayed. Anchor `--evidence` to `<file>:<line>`, `probe:<probeId>`, or `decision:<decisionId>`.',
-  '- `case-overfit`: hardcoded test samples, literal special-casing, or ad-hoc heuristics for a specific case (`<file>:<line>`).',
-  '- `boundary-coupling`: host/platform/framework coupling, cross-layer leakage violating module/`@DOMAINS` boundaries, or scattering one functional domain across multiple directories (`<file>:<line>`).',
-  '- `dual-truth`: duplicate schemas, shadow regexes/classifiers, or divergent state projections (`<file>:<line>`).',
-  '- `dual-control-plane`: multiple entrypoints/channels performing the same authority or execution duty, or duplicating control-plane logic inside thin route/UI handlers instead of calling the single owning module (`<file>:<line>`).',
+  '- `case-overfit`: hardcoded test samples, literal special-casing, keyword/enum patch tables, or ad-hoc heuristics for a specific case (`<file>:<line>`).',
+  '- `boundary-coupling`: host/platform/framework coupling, piercing non-entry domain internals, lower->upper layer imports, splitting one capability across dirs/crates, prefix/suffix-renaming files to dodge homonym gates, or alias/UFCS gate evasion (`<file>:<line>`).',
+  '- `dual-truth`: duplicate schemas/tables, shadow regexes/classifiers, or divergent state projections (`<file>:<line>`).',
+  '- `dual-control-plane`: `k>1` parallel routers/gates/pipelines performing the same authority or execution duty, or embedding domain/crypto/orchestration logic inside thin route/UI files instead of calling the single owning module (`<file>:<line>`).',
   'Object-agnosticism checklist (file each finding under the pillar named; these are not extra categories):',
   '- Object-agnosticism: generic runtime code and formal specs name no concrete entity, actor, tenant or connector (literal, enum variant, key prefix); such names live in config/seed data -> `case-overfit`, or `boundary-coupling` when a layer is welded to one deployment.',
   '- Config-bound capability predicates: who may do what is a predicate over configured data (roles, grants, policy), never an inline allow/deny list of names or IDs -> `dual-truth`.',
@@ -35,39 +31,24 @@ const REVIEWER_PROTOCOL = [
   'Structural findings require a changed `<file>:<line>` in the diff; `sham-verification` may cite `<file>:<line>`, `probe:<probeId>`, or `decision:<decisionId>`.',
   'For implicit cross-boundary breakage static exports miss (wire/JSON/DB schema, async order), pass an executable repro via `--cmd` instead of prose.',
 ].join('\n');
-const HOLDOUT_WITNESS_NOTICE = 'A hidden holdout probe of this behavior is red while the visible probes are green. '
-  + 'Its output is withheld: implement the behavior, not the visible cases.';
+const HOLDOUT_WITNESS_NOTICE = 'A hidden holdout probe of this behavior is red while the visible probes are green. Its output is withheld: implement the behavior, not the visible cases.';
 const HOLDOUT_VERDICT = /^\s*(?:OVERFIT_DETECTED\b|Holdout failed\b)/i;
 const LOCATION = /([\w./@+~-]+\.[A-Za-z]\w*):(\d+)|File "([^"]+)", line (\d+)/g;
 const DECLARATION = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\b|class\b|interface\b|enum\b|namespace\b|type\s+\w|(?:const|let|var|static)\s+[\w$]|def\s|fn\s|func\s|struct\s|trait\s|impl\b|mod\s|module\.exports\b|exports\.\w)/;
 const MEMBER = /^(?: {2,4}|\t)(?:(?:static|async|public|private|protected|readonly|get|set|pub)\s+)*(?:(?:def|fn|func)\s+\w+|#?[\w$]+\s*\([^)]*\)\s*(?::[^={]+)?\{)/;
 const CONTROL = /^\s*(?:if|for|while|switch|catch|return|else|do|try|with|function)\b/;
-const STOP_WORDS = new Set(('the and for with that this from not are was has have will should must can its but out all any when then than into '
-  + 'true false null undefined none return const let var function class export import default async await new def self '
-  + 'error failed expected actual assert test probe exit node file line').split(' '));
+const STOP_WORDS = new Set('the and for with that this from not are was has have will should must can its but out all any when then than into true false null undefined none return const let var function class export import default async await new def self error failed expected actual assert test probe exit node file line'.split(' '));
 const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'lib', 'cli', 'types']);
-
 export const SELFCHECK_MANIFEST_FILENAME = '.warp-selfcheck.json';
 export const estimateTokens = (text) => Math.ceil(String(text).length / 4);
-
 const blobCache = new Map(), treeCache = new Map();
-const remember = (cache, key, value, max) => {
-  if (cache.size >= max) cache.delete(cache.keys().next().value);
-  return cache.set(key, value), value;
-};
-const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0);
-const oneLine = (text) => String(text).replace(/\s+/g, ' ').trim();
+const remember = (cache, key, value, max) => (cache.size >= max && cache.delete(cache.keys().next().value), cache.set(key, value), value);
+const byCodeUnit = (a, b) => (a < b ? -1 : a > b ? 1 : 0), oneLine = (text) => String(text).replace(/\s+/g, ' ').trim();
 const clip = (text, max) => (text.length <= max ? text : `${text.slice(0, Math.max(0, max - 1))}…`);
-const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(String);
-const retireOf = (claim) => asList(claim.retire ?? claim.retires ?? claim.retireTargets);
+const asList = (v) => (Array.isArray(v) ? v : v ? [v] : []).map(String), retireOf = (claim) => asList(claim.retire ?? claim.retires ?? claim.retireTargets);
 const minTokensOf = (claim) => (Number.isFinite(Number(claim.minTokens)) && Number(claim.minTokens) > 0 ? Math.floor(Number(claim.minTokens)) : 1);
-const gitExec = (repoDir, args, maxBuffer = 2 ** 26) => execFileSync('git', args, {
-  cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer,
-});
-const resolveCommit = (repoDir, ref) => {
-  if (!ref || String(ref).startsWith('-')) return null;
-  try { return gitExec(repoDir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).trim() || null; } catch { return null; }
-};
+const gitExec = (repoDir, args, maxBuffer = 2 ** 26) => execFileSync('git', args, { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer });
+const resolveCommit = (repoDir, ref) => { if (!ref || String(ref).startsWith('-')) return null; try { return gitExec(repoDir, ['rev-parse', '--verify', '--quiet', `${ref}^{commit}`]).trim() || null; } catch { return null; } };
 
 function snapshotSource(repoDir, ref) {
   const sha = resolveCommit(repoDir, ref);
@@ -75,15 +56,13 @@ function snapshotSource(repoDir, ref) {
   const repoKey = path.resolve(repoDir), key = `${repoKey}\0${sha}`;
   const tree = treeCache.get(key) ?? remember(treeCache, key, new Map(
     gitExec(repoDir, ['ls-tree', '-r', '-z', '-l', sha], 2 ** 28).split('\0')
-      .map((e) => /^100\d{3} blob ([0-9a-f]+) +(\d+)\t([\s\S]+)$/.exec(e))
-      .filter(Boolean).map((m) => [m[3], { blob: m[1], size: Number(m[2]) }]),
+      .map((e) => /^100\d{3} blob ([0-9a-f]+) +(\d+)\t([\s\S]+)$/.exec(e)).filter(Boolean).map((m) => [m[3], { blob: m[1], size: Number(m[2]) }]),
   ), 8);
   return {
     sha, has: (f) => tree.has(f),
     list: (base) => [...tree.keys()].filter((f) => (f === base || f.startsWith(`${base}/`)) && !f.split('/').some((p) => SKIP_DIRS.has(p))),
     prefetch(files) {
-      const blobs = [...new Set(files.map((f) => tree.get(f)).filter((e) => e && e.size <= MAX_FILE_BYTES).map((e) => e.blob))]
-        .filter((b) => !blobCache.has(`${repoKey}\0${b}`));
+      const blobs = [...new Set(files.map((f) => tree.get(f)).filter((e) => e && e.size <= MAX_FILE_BYTES).map((e) => e.blob))].filter((b) => !blobCache.has(`${repoKey}\0${b}`));
       if (!blobs.length) return;
       const loaded = readBlobs(repoDir, blobs);
       for (const b of blobs) remember(blobCache, `${repoKey}\0${b}`, loaded.get(b) ?? '\0', 4096);
@@ -99,14 +78,11 @@ function worktreeSource(repoDir) {
   return {
     sha: null, has: (f) => statOf(resolve(f))?.isFile() === true, prefetch() {},
     list(base) {
-      const files = [];
-      const visit = (abs) => {
+      const files = [], visit = (abs) => {
         if (files.length >= MAX_CONE_FILES) return;
         const stat = statOf(abs);
         if (stat?.isFile()) files.push(path.relative(root, abs).split(path.sep).join('/'));
-        else if (stat?.isDirectory() && !SKIP_DIRS.has(path.basename(abs))) {
-          for (const name of fs.readdirSync(abs).sort(byCodeUnit)) visit(path.join(abs, name));
-        }
+        else if (stat?.isDirectory() && !SKIP_DIRS.has(path.basename(abs))) for (const name of fs.readdirSync(abs).sort(byCodeUnit)) visit(path.join(abs, name));
       };
       return visit(resolve(base)), files;
     },
@@ -117,14 +93,9 @@ function worktreeSource(repoDir) {
 function resolveConeFiles(source, entries) {
   const files = new Set();
   for (const entry of entries) {
-    const parts = normalizeScopePath(entry).split('/');
-    const glob = parts.findIndex((p) => p.includes('*'));
+    const parts = normalizeScopePath(entry).split('/'), glob = parts.findIndex((p) => p.includes('*'));
     const base = (glob < 0 ? parts : parts.slice(0, glob)).join('/');
-    if (!base) continue;
-    for (const file of source.list(base)) {
-      if (files.size >= MAX_CONE_FILES) break;
-      if (scopeCovers(entry, file)) files.add(file);
-    }
+    if (base) for (const file of source.list(base)) { if (files.size >= MAX_CONE_FILES) break; if (scopeCovers(entry, file)) files.add(file); }
   }
   return [...files].sort(byCodeUnit);
 }
@@ -147,23 +118,17 @@ function domainLines(source, claimScope) {
   let doc;
   try { doc = JSON.parse(source.read('domains.json') ?? 'null'); } catch { return []; }
   if (!doc?.domains || typeof doc.domains !== 'object') return [];
-  const touched = Object.entries(doc.domains)
-    .filter(([, d]) => claimScope.length === 0 || scopesIntersect([d?.home, ...asList(d?.owns)].filter(Boolean), claimScope));
+  const touched = Object.entries(doc.domains).filter(([, d]) => claimScope.length === 0 || scopesIntersect([d?.home, ...asList(d?.owns)].filter(Boolean), claimScope));
   if (!touched.length) return [];
   const bases = [...new Set(['src', ...Object.values(doc.domains).flatMap((d) => [d?.home, ...asList(d?.owns)]), ...asList(doc.adapters)]
-    .filter(Boolean).map((entry) => {
-      const parts = normalizeScopePath(entry).split('/');
-      const glob = parts.findIndex((p) => p.includes('*'));
-      return (glob < 0 ? parts : parts.slice(0, glob)).join('/');
-    }).filter(Boolean))];
+    .filter(Boolean).map((entry) => { const parts = normalizeScopePath(entry).split('/'), g = parts.findIndex((p) => p.includes('*')); return (g < 0 ? parts : parts.slice(0, g)).join('/'); }).filter(Boolean))];
   const dirs = new Map(), seenFiles = new Set();
   for (const base of bases) {
     for (const file of source.list(base)) {
       if (seenFiles.has(file)) continue;
       seenFiles.add(file);
       const name = path.posix.basename(file).replace(/\.[^.]+$/, '');
-      if (HOMONYM_SKIP.has(name) || isTestFilePath(file) || !CODE_FILE_RE.test(file)) continue;
-      dirs.set(name, new Set([...(dirs.get(name) ?? []), path.posix.dirname(file)]));
+      if (!HOMONYM_SKIP.has(name) && !isTestFilePath(file) && CODE_FILE_RE.test(file)) dirs.set(name, new Set([...(dirs.get(name) ?? []), path.posix.dirname(file)]));
     }
   }
   const homonyms = [...dirs].filter(([, d]) => d.size > 1).map(([name]) => name).sort(byCodeUnit);
@@ -179,20 +144,14 @@ const renderContract = (c) => [`### ${c.id} @${String(c.hash).slice(0, 12)}`, `o
 const formatContractSummary = (c, tag = '', prefix = 'CONTRACT ') => clip(`${prefix}[${c.id}] (${String(c.hash).slice(0, 10)}${tag}): owns ${(c.owns ?? []).join(', ')}${(c.exports ?? []).length ? ` · exports ${c.exports.slice(0, 12).join(', ')}` : ''}`, MAX_LINE_CHARS);
 
 function renderStablePrefix(decisions, contracts, prefixChars, page) {
-  const frame = [ROLE_RULES, '## Decisions in scope', '', '## Contract surfaces in scope', ''];
-  const none = '- _none_';
-  const capChars = Math.max(0, prefixChars - frame.join('\n').length - 2 * (none.length + 1));
-  const contractCap = Math.floor(capChars / 3);
-  let room = contractCap;
+  const frame = [ROLE_RULES, '## Decisions in scope', '', '## Contract surfaces in scope', ''], none = '- _none_';
+  const maxBody = Math.max(0, prefixChars - frame.join('\n').length), contractCap = Math.floor(maxBody * 0.4);
+  let room = contractCap, start = 0, end = 0;
   const surfaces = contracts.map(renderContract).filter((b) => b.length + 1 <= room && ((room -= b.length + 1), true));
-  const cardRoom = capChars - (contractCap - room);
-  let start = 0, end = 0;
+  const cardRoom = Math.max(0, maxBody - (surfaces.length ? contractCap - room : none.length + 1));
   for (let p = 0; p <= page && end < decisions.length; p++) {
     start = end;
-    for (let used = 0; end < decisions.length; end++) {
-      used += renderDecision(decisions[end]).length + 1;
-      if (used > cardRoom && end > start) break;
-    }
+    for (let used = 0; end < decisions.length; end++) { used += renderDecision(decisions[end]).length + 1; if (used > cardRoom && end > start) break; }
     if (p < page && end === decisions.length) start = end;
   }
   const shown = decisions.slice(start, end);
@@ -202,12 +161,9 @@ function renderStablePrefix(decisions, contracts, prefixChars, page) {
 }
 
 function clipWitness(text, cap) {
-  const body = String(text).replace(/\r\n/g, '\n').trim();
-  if (body.length <= cap) return body;
-  const head = Math.floor(cap / 3);
-  return `${body.slice(0, head)}\n... [${body.length - cap} characters omitted] ...\n${body.slice(-(cap - head))}`;
+  const body = String(text).replace(/\r\n/g, '\n').trim(), head = Math.floor(cap / 3);
+  return body.length <= cap ? body : `${body.slice(0, head)}\n... [${body.length - cap} characters omitted] ...\n${body.slice(-(cap - head))}`;
 }
-
 function readWitnessFile(store, repoDir, witnessPath) {
   const root = store?.rootDir ? path.resolve(store.rootDir) : null;
   if (!root || !witnessPath) return '';
@@ -233,17 +189,14 @@ function witnessFrames(source, witness, cone) {
   const frames = new Map();
   for (const m of witness.matchAll(LOCATION)) {
     const parts = (m[1] ?? m[3]).split('/').filter((p) => p && p !== '.');
-    const file = parts.map((_, i) => parts.slice(i).join('/')).find((c) => source.has(c));
-    const line = Number(m[2] ?? m[4]);
+    const file = parts.map((_, i) => parts.slice(i).join('/')).find((c) => source.has(c)), line = Number(m[2] ?? m[4]);
     if (file && line > 0) frames.set(`${file}:${line}`, { file, line });
   }
   return [...frames.values()].sort((a, b) => Number(!cone.has(a.file)) - Number(!cone.has(b.file))).slice(0, 8);
 }
 
-function termsOf(text) {
-  return (String(text).match(/[A-Za-z_$][\w$]*/g) ?? []).flatMap((w) =>
-    [...new Set([w, ...w.split(/[_$]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Za-z])(?=\d)/)].map((f) => f.toLowerCase()))].filter((t) => t.length >= 3 && !STOP_WORDS.has(t)));
-}
+const termsOf = (text) => (String(text).match(/[A-Za-z_$][\w$]*/g) ?? []).flatMap((w) =>
+  [...new Set([w, ...w.split(/[_$]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Za-z])(?=\d)/)].map((f) => f.toLowerCase()))].filter((t) => t.length >= 3 && !STOP_WORDS.has(t)));
 
 function declarationsOf(lines) {
   return lines.flatMap((line, i) => {
@@ -286,14 +239,10 @@ function renderFile(entry) {
     else ranges.push([i + 1, i + 1]);
   }
   if (!ranges.length) return null;
-  const included = ranges.reduce((s, [a, b]) => s + b - a + 1, 0);
-  const fence = (note, body) => `### ${entry.file}${note}\n\`\`\`\n${body}\n\`\`\``;
-  if (ranges.length === 1 && ranges[0][0] === 1) {
-    return { text: fence(included < total ? ` (first ${included} of ${total} lines)` : '', entry.lines.slice(0, included).join('\n')), included, ranges };
-  }
-  const width = String(ranges.at(-1)[1]).length;
+  const included = ranges.reduce((s, [a, b]) => s + b - a + 1, 0), fence = (note, body) => `### ${entry.file}${note}\n\`\`\`\n${body}\n\`\`\``;
+  if (ranges.length === 1 && ranges[0][0] === 1) return { text: fence(included < total ? ` (first ${included} of ${total} lines)` : '', entry.lines.slice(0, included).join('\n')), included, ranges };
+  const width = String(ranges.at(-1)[1]).length, spans = ranges.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(', ');
   const body = ranges.map(([a, b]) => entry.lines.slice(a - 1, b).map((l, k) => `${String(a + k).padStart(width)}| ${l}`).join('\n')).join(`\n${' '.repeat(width)}⋮\n`);
-  const spans = ranges.map(([a, b]) => (a === b ? `${a}` : `${a}-${b}`)).join(', ');
   return { text: fence(` (lines ${spans} of ${total})`, body), included, ranges };
 }
 
@@ -301,10 +250,8 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
   const all = loadFiles(source, cone), isDoc = (e) => /\.(?:md|markdown)$/i.test(e.file);
   const code = all.filter((e) => !isDoc(e)), docs = code.length ? all.filter(isDoc) : [], loaded = code.length ? code : all;
   for (const e of all) e.shown = new Uint8Array(e.lines.length);
-  let docRoom = Math.min(Math.floor(charBudget * 0.1), docs.reduce((n, e) => n + e.content.length + e.overhead, 0));
-  let pool = charBudget - docRoom;
-  const partial = [];
-  const bySize = [...loaded].sort((a, b) => a.content.length - b.content.length || byCodeUnit(a.file, b.file));
+  let docRoom = Math.min(Math.floor(charBudget * 0.1), docs.reduce((n, e) => n + e.content.length + e.overhead, 0)), pool = charBudget - docRoom;
+  const partial = [], bySize = [...loaded].sort((a, b) => a.content.length - b.content.length || byCodeUnit(a.file, b.file));
   bySize.forEach((e, idx) => {
     e.whole = !partial.length && e.content.length <= Math.floor(pool / (bySize.length - idx)) - e.overhead;
     if (e.whole) pool -= e.content.length + e.overhead; else partial.push(e);
@@ -312,19 +259,14 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
   partial.sort((a, b) => byCodeUnit(a.file, b.file));
   let outlineRoom = Math.floor(pool * 0.3);
   partial.forEach((e, idx) => {
-    e.declarations = declarationsOf(e.lines);
-    e.outlineBudget = Math.floor(outlineRoom / (partial.length - idx));
+    e.declarations = declarationsOf(e.lines); e.outlineBudget = Math.floor(outlineRoom / (partial.length - idx));
     const reserved = (renderOutline(e)?.length || -1) + 1;
     outlineRoom -= reserved; pool -= reserved;
   });
   const byPath = new Map(all.map((e) => [e.file, e]));
   let frameRoom = Math.floor(pool * 0.4);
   for (const { file, line } of witnessFrames(source, witness, byPath)) {
-    if (!byPath.has(file)) {
-      const [out] = loadFiles(source, [file]);
-      if (!out) continue;
-      byPath.set(file, Object.assign(out, { shown: new Uint8Array(out.lines.length), outside: true }));
-    }
+    if (!byPath.has(file)) { const [out] = loadFiles(source, [file]); if (!out) continue; byPath.set(file, Object.assign(out, { shown: new Uint8Array(out.lines.length), outside: true })); }
     const e = byPath.get(file);
     if (e.whole || line > e.lines.length) continue;
     if (docs.length && isDoc(e)) docRoom -= take(e, line - 8, line + 7, docRoom);
@@ -348,15 +290,8 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
       if (pending.has(entry)) { pool -= take(entry, start, start + BLOCK_LINES, Math.floor(pool / pending.size)); if (entry.opened) pending.delete(entry); }
     }
   }
-  for (const { entry, start } of blocks) {
-    const end = Math.min(entry.lines.length, start + BLOCK_LINES);
-    pool -= take(entry, start, end, pool);
-    if (!entry.shown[end - 1]) break;
-  }
-  for (const doc of docs) {
-    const cost = doc.content.length + doc.overhead;
-    if (!doc.opened && cost <= docRoom) { doc.whole = true; docRoom -= cost; } else docRoom -= take(doc, 0, doc.lines.length, docRoom);
-  }
+  for (const { entry, start } of blocks) { const end = Math.min(entry.lines.length, start + BLOCK_LINES); pool -= take(entry, start, end, pool); if (!entry.shown[end - 1]) break; }
+  for (const doc of docs) { const cost = doc.content.length + doc.overhead; if (!doc.opened && cost <= docRoom) { doc.whole = true; docRoom -= cost; } else docRoom -= take(doc, 0, doc.lines.length, docRoom); }
   const outline = partial.map(renderOutline).filter(Boolean), sections = [], included = [], omitted = [];
   for (const e of [...loaded, ...docs, ...[...byPath.values()].filter((x) => x.outside)].sort((a, b) => Number(isDoc(a)) - Number(isDoc(b)))) {
     const rendered = renderFile(e);
@@ -380,8 +315,7 @@ export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], filen
     visibleProbes: probes, stateDir, ...(repoDir ? { repoDir } : {}),
   };
   const file = path.resolve(wtDir, filename);
-  fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
-  return file;
+  return fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8'), file;
 }
 
 function finalizePack({ roleName, claim, prefixHash, stablePrefix, dynamicTask, tokenBudget, visibleProbes = [], included = [], omitted = [], failureWitness = '', snapshotSha = null, page = 0, moreDecisions = 0, extra = {} }) {
@@ -474,8 +408,7 @@ export function compileContextPack({
     `Scope: ${clip(claimScope.join(', '), MAX_LINE_CHARS) || '(unscoped)'}`,
     ...(source.sha ? [`Snapshot: ${source.sha}`] : []),
   ];
-  const add = (line, mult = 1) => head.push(clip(line, mult * MAX_LINE_CHARS));
-  const goalIds = claim.goalDecisionIds ?? [];
+  const add = (line, mult = 1) => head.push(clip(line, mult * MAX_LINE_CHARS)), goalIds = claim.goalDecisionIds ?? [];
   if (goalIds.length) add(`Serves decisions: ${goalIds.join(', ')}`);
   for (const d of active.filter((d) => d.status === 'live' && (d.denyWrites ?? []).length).slice(0, 8)) add(`FENCE [${d.id}]: do not write ${d.denyWrites.join(', ')} (a change that does is refused, green or not)`);
   if ((claim.writeScope ?? []).length) add(`WRITE-SCOPE: write only ${claim.writeScope.join(', ')}`);
@@ -506,11 +439,8 @@ export function compileContextPack({
   if (witness) head.push('', '## Latest Failure Witness', 'The last attempt at this claim was rejected with:', '```', witness, '```');
   head.push(...domainLines(source, claimScope));
   if (options.seamLines?.length) head.push('', '## Architecture Seams (@SEAMS)', ...options.seamLines);
-  if (options.fixtureLines?.length) {
-    head.push('', '## Shared Test Harnesses (@FIXTURES)', 'Import these in a new test instead of copying them:',
-      ...options.fixtureLines.map((line) => clip(oneLine(line), MAX_LINE_CHARS)));
-  }
-  const foot = ['', '## Self-check', `Run \`self-loop selfcheck --claim ${claim.id}\` before reporting done (clean-checkout Kernel receipts only; cross-vendor audit checks NORTH_STAR, probes & receipts: 2 sham reprimands -> Host-Agent escalation).`, ''];
+  if (options.fixtureLines?.length) head.push('', '## Shared Test Harnesses (@FIXTURES)', 'Import these in a new test instead of copying them:', ...options.fixtureLines.map((line) => clip(oneLine(line), MAX_LINE_CHARS)));
+  const foot = ['', '## Self-check', `Run \`self-loop selfcheck --claim ${claim.id}\` before reporting done (clean-checkout Kernel receipts only; cross-vendor audit checks NORTH_STAR, probes, receipts & Four-Pillars wrong-design rules — worktree preserved: 2 Four-Pillars or 2 sham reprimands -> Host-Agent escalation).`, ''];
   const cone = resolveConeFiles(source, coneFiles ?? [...claimScope, ...visibleProbes.flatMap((p) => p.reads ?? [])]);
   let { outline, sections, included, omitted } = renderCode({
     source, cone, charBudget: Math.max(0, budgetChars - (stablePrefix.length + head.join('\n').length + foot.join('\n').length + 160)),

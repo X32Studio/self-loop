@@ -21,8 +21,17 @@ import {
 } from '../src/schema.mjs';
 import { createTempGitRepoFixture } from './helpers/repo-fixture.mjs';
 import { scratch } from './helpers/store-fixture.mjs';
-import { analyzeDomainArchitecture, checkLayerViolations, lex as graphLex, scanCommitGraph, scanModuleGraph } from '../src/graph.mjs';
+import {
+  analyzeDomainArchitecture,
+  checkLayerViolations,
+  diffArchitectureRatchet,
+  evaluateArchitectureCohesion,
+  lex as graphLex,
+  scanCommitGraph,
+  scanModuleGraph,
+} from '../src/graph.mjs';
 import { evaluateEntropyGate, scanContextHygiene } from '../src/debt.mjs';
+import { compileContextPack } from '../src/pack.mjs';
 
 test('repository fixture starts clean and keeps the baseline pinned across commits', t => {
   const { git, baseSha, commit } = createTempGitRepoFixture(t);
@@ -371,6 +380,253 @@ test('graph · nested cohesive subdomains resolve to most-specific home and mult
   assert.deepEqual(arch.deepImportEdges, [
     { from: 'crates/edge/src/connectors/mod.rs', to: 'crates/edge/src/plane/secret.rs', domain: 'edge-plane' },
   ]);
+});
+
+test('v7.0.0 · Cargo dotted-key .workspace = true, target cfg dependencies, compiler-grade Rust super/path/include/cfg(test)/aliases & inline qualified calls', t => {
+  const { repoDir, baseSha } = createTempGitRepoFixture(t, {
+    'Cargo.toml': [
+      '[workspace]',
+      'members = ["crates/*"]',
+      '[workspace.dependencies]',
+      'acme-spi.path = "crates/spi"',
+      'acme-pod = { path = "crates/pod" }',
+    ].join('\n') + '\n',
+    'crates/spi/Cargo.toml': '[package]\nname = "acme-spi"\nversion = "0.1.0"\n',
+    'crates/spi/src/lib.rs': 'pub mod vault;\npub trait Store { fn append(); }\n',
+    'crates/spi/src/vault.rs': 'pub fn seal() {}\n',
+    'crates/pod/Cargo.toml': '[package]\nname = "acme-pod"\nversion = "0.1.0"\n',
+    'crates/pod/src/lib.rs': 'pub mod unix_sock;\npub fn boot() {}\n',
+    'crates/pod/src/unix_sock.rs': 'pub fn bind() {}\n',
+    'crates/core/Cargo.toml': [
+      '[package]',
+      'name = "acme-core"',
+      'version = "0.1.0"',
+      '[dependencies]',
+      'acme-spi.workspace = true',
+      '[target.\'cfg(unix)\'.dependencies]',
+      'pod_dep = { package = "acme-pod", workspace = true }',
+    ].join('\n') + '\n',
+    'crates/core/src/lib.rs': [
+      'pub mod a;',
+      'pub mod sub;',
+      '#[path = "custom/alt.rs"]',
+      'pub mod custom_mod;',
+      'include!("gen/snippet.rs");',
+      '#[cfg(test)]',
+      'mod unit_tests {',
+      '  use acme_spi::vault::seal;',
+      '  fn t() { crate::sub::internal::run(); }',
+      '}',
+      '#[cfg(all(unix, not(windows), test))]',
+      'use pod_dep::unix_sock::bind;',
+      'pub fn entry() {',
+      '  crate::sub::internal::run();',
+      '  <::acme_spi::Store>::append();',
+      '}',
+    ].join('\n') + '\n',
+    'crates/core/src/custom/alt.rs': 'pub fn alt() {}\n',
+    'crates/core/src/gen/snippet.rs': 'pub const GEN: u8 = 1;\n',
+    'crates/core/src/sub/mod.rs': 'pub mod internal;\n',
+    'crates/core/src/sub/internal.rs': 'pub fn run() {}\n',
+    'crates/core/src/a/mod.rs': [
+      'pub mod foo;',
+      'pub mod sib;',
+      'use super::sub::internal;',
+      'pub fn from_mod() { internal::run(); }',
+    ].join('\n') + '\n',
+    'crates/core/src/a/sib.rs': 'pub fn help() {}\n',
+    'crates/core/src/a/foo.rs': [
+      'mod leaf_child;',
+      'use super::sib;',
+      'use super::super::custom_mod as cm;',
+      'use pod_dep as pod_alias;',
+      '#[cfg(test)]',
+      'fn only_test() { acme_spi::vault::seal(); }',
+      'pub fn work() {',
+      '  sib::help();',
+      '  cm::alt();',
+      '  pod_alias::unix_sock::bind();',
+      '}',
+    ].join('\n') + '\n',
+    'crates/core/src/a/foo/leaf_child.rs': 'pub fn leaf() {}\n',
+    'crates/core/src/foo_tests.rs': [
+      '#[cfg(test)]',
+      'use acme_spi::vault::seal;',
+    ].join('\n') + '\n',
+  });
+
+  for (const graph of [scanModuleGraph(repoDir), scanCommitGraph(repoDir, baseSha)]) {
+    const ws = graph.cargoWorkspace;
+    assert.ok(ws);
+    const coreCrate = ws.crates.get('acme-core');
+    assert.equal(coreCrate.depAliases.get('acme_spi')?.name, 'acme-spi');
+    assert.equal(coreCrate.depAliases.get('pod_dep')?.name, 'acme-pod');
+    assert.deepEqual(
+      ws.manifestEdges.map((e) => [e.fromCrate, e.toCrate, e.kind]).sort(),
+      [['acme-core', 'acme-pod', 'normal'], ['acme-core', 'acme-spi', 'normal']],
+    );
+    // Prod lib.rs resolves #[path], include!(), inline crate::sub::internal::run() & <::acme_spi::Store>::append,
+    // while stripping #[cfg(test)] and #[cfg(all(unix, not(windows), test))] edges (vault.rs & unix_sock.rs absent!).
+    assert.deepEqual(graph.nodes.get('crates/core/src/lib.rs').imports, [
+      'crates/core/src/a/mod.rs',
+      'crates/core/src/custom/alt.rs',
+      'crates/core/src/gen/snippet.rs',
+      'crates/core/src/sub/internal.rs',
+      'crates/core/src/sub/mod.rs',
+      'crates/spi/src/lib.rs',
+    ]);
+    // src/a/mod.rs: 1st super is src/, resolving src/sub/internal.rs.
+    assert.deepEqual(graph.nodes.get('crates/core/src/a/mod.rs').imports, [
+      'crates/core/src/a/foo.rs',
+      'crates/core/src/a/sib.rs',
+      'crates/core/src/sub/internal.rs',
+      'crates/core/src/sub/mod.rs',
+    ]);
+    // Leaf src/a/foo.rs: mod leaf_child -> src/a/foo/leaf_child.rs; 1st super -> src/a/sib.rs;
+    // 2nd super -> src/ (custom_mod doesn't match custom_mod.rs, only its real path); alias pod_alias::unix_sock::bind() -> pod lib + unix_sock;
+    // #[cfg(test)] fn only_test() stripped so acme_spi/src/vault.rs is NOT imported!
+    assert.deepEqual(graph.nodes.get('crates/core/src/a/foo.rs').imports, [
+      'crates/core/src/a/foo/leaf_child.rs',
+      'crates/core/src/a/sib.rs',
+      'crates/pod/src/lib.rs',
+      'crates/pod/src/unix_sock.rs',
+    ]);
+    // Explicit test file foo_tests.rs retains #[cfg(test)] imports.
+    assert.deepEqual(graph.nodes.get('crates/core/src/foo_tests.rs').imports, [
+      'crates/spi/src/lib.rs',
+      'crates/spi/src/vault.rs',
+    ]);
+  }
+});
+
+test('v7.0.0 · nearest-ancestor web/tsconfig.json + NodeNext .[cm]?jsx? -> .[cm]?tsx?, Lean 4 .lean imports, and Python subpackage __init__.py', t => {
+  const { repoDir, baseSha } = createTempGitRepoFixture(t, {
+    'tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['server/*'] } } }),
+    'server/entry.ts': "import { db } from '@/db.js';\nimport { cfg } from './cfg.mjs';\nexport const run = () => [db, cfg];\n",
+    'server/db.ts': 'export const db = 1;\n',
+    'server/cfg.mts': 'export const cfg = 2;\n',
+    'web/tsconfig.json': JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@/*': ['src/*'] } } }),
+    'web/src/app.tsx': "import { card } from '@/ui/Card.jsx';\nimport { util } from './util.js';\nimport { cjs } from './legacy.cjs';\nexport const App = () => [card, util, cjs];\n",
+    'web/src/ui/Card.tsx': 'export const card = "c";\n',
+    'web/src/util.ts': 'export const util = "u";\n',
+    'web/src/legacy.cts': 'export const cjs = "l";\n',
+    'formal/Acme/Core/Base.lean': 'def baseVal : Nat := 1\n',
+    'formal/Acme/Plane/Policy.lean': '-- import Fake.Ignored\nimport Acme.Core.Base\ndef ok : Nat := baseVal\n',
+    'src/py_acme/__init__.py': 'X = 1\n',
+    'src/py_acme/subpkg/__init__.py': 'Y = 2\n',
+    'src/py_acme/runner.py': 'from py_acme import subpkg\n',
+  });
+
+  for (const graph of [scanModuleGraph(repoDir), scanCommitGraph(repoDir, baseSha)]) {
+    assert.deepEqual(graph.unresolvedSpecifiers, []);
+    assert.deepEqual(graph.nodes.get('server/entry.ts').imports, ['server/cfg.mts', 'server/db.ts']);
+    assert.deepEqual(graph.nodes.get('web/src/app.tsx').imports, ['web/src/legacy.cts', 'web/src/ui/Card.tsx', 'web/src/util.ts']);
+    assert.deepEqual(graph.nodes.get('formal/Acme/Plane/Policy.lean').imports, ['formal/Acme/Core/Base.lean']);
+    assert.deepEqual(graph.nodes.get('src/py_acme/runner.py').imports, ['src/py_acme/__init__.py', 'src/py_acme/subpkg/__init__.py']);
+  }
+});
+
+test('v7.0.0 · strict stateless domains.json verifier and delta ratchets block credit-swapping, intra-SCC back-edges, fan-out, tier inversion & homonym dir-swaps', t => {
+  const strictDomains = {
+    strict: true,
+    strictEntries: true,
+    noCycles: true,
+    maxHomonyms: 0,
+    maxFanOut: 1,
+    domains: {
+      'acme-core': { tier: 0, home: 'src/core/', entry: ['src/core/index.ts'] }, // omitted allowDeps -> fail-closed []
+      'acme-pod': { tier: 1, home: 'src/pod/', entry: ['src/pod/index.ts'], allowDeps: ['acme-core'] },
+      'acme-plane': { tier: 1, home: 'src/plane/', entry: ['src/plane/index.ts'], allowDeps: ['acme-core'] },
+      'acme-edge': { tier: 2, home: 'src/edge/', entry: ['src/edge/index.ts'], allowDeps: ['acme-core', 'acme-pod', 'acme-plane'] }, // inherits maxFanOut: 1
+    },
+    adapters: ['src/cli/'],
+  };
+  const { repoDir } = createTempGitRepoFixture(t, {
+    'domains.json': JSON.stringify(strictDomains),
+    'src/core/index.ts': "import { pod } from '../pod/index.ts';\nexport const core = pod;\n", // tier 0 -> tier 1 inversion + fail-closed allowDeps violation!
+    'src/pod/index.ts': "import './cycle_b.ts';\nexport const pod = 1;\n",
+    'src/pod/cycle_b.ts': "import './index.ts';\nexport const b = 2;\n", // prod module-cycle
+    'src/pod/secret.ts': 'export const hiddenPod = 9;\n',
+    'src/pod/twin.ts': 'export const t1 = 1;\n',
+    'src/plane/index.ts': 'export const plane = 1;\n',
+    'src/plane/twin.ts': 'export const t2 = 2;\n', // homonym > maxHomonyms: 0
+    'src/edge/index.ts': "import { hiddenPod } from '../pod/secret.ts';\nimport { plane } from '../plane/index.ts';\nexport const edge = [hiddenPod, plane];\n", // deep import + fanOut 2 > 1
+    'src/cli/main.ts': "import { edge } from '../edge/index.ts';\nexport const cli = edge;\n",
+  });
+
+  const stateless = evaluateArchitectureCohesion(repoDir, { strict: true, deltaOnly: false });
+  assert.equal(stateless.ok, false);
+  const kinds = new Set(stateless.findings.map((f) => f.kind));
+  assert.ok(kinds.has('domain-deep-import'), 'catches stateless deep import');
+  assert.ok(kinds.has('domain-dep-violation'), 'fail-closed omitted allowDeps on acme-core');
+  assert.ok(kinds.has('module-cycle'), 'catches stateless prod module cycle');
+  assert.ok(kinds.has('domain-fanout-exceeded'), 'catches acme-edge fanOut 2 > maxFanOut 1');
+  assert.ok(kinds.has('homonym-growth'), 'catches stateless homonyms > maxHomonyms 0');
+  assert.ok(stateless.lv.violations.some((v) => v.from === 'src/core/index.ts' && v.to === 'src/pod/index.ts' && v.fromLayer === 0 && v.toLayer === 1), 'domains.json tier enforces layer DAG without config layerRules');
+
+  // Delta-mode anti-gaming ratchets:
+  // 1) Deep-import credit-swapping (delete 1 old deep import, add 1 new deep import -> total stays 1, MUST fail!)
+  // 2) Intra-SCC new back-edge (existing 3-node cycle a->b->c->a gets c->b added -> node count stays 3, MUST fail!)
+  // 3) Homonym directory-swapping (delete twin.ts in dir B, create twin.ts in dir C -> dir count stays 2, MUST fail!)
+  const deltaDomains = {
+    domains: {
+      'acme-core': { tier: 0, home: 'src/core/', entry: ['src/core/index.ts'], allowDeps: [] },
+      'acme-pod': { tier: 1, home: 'src/pod/', entry: ['src/pod/index.ts'], allowDeps: ['acme-core'] },
+      'acme-edge': { tier: 2, home: 'src/edge/', entry: ['src/edge/index.ts'], allowDeps: ['acme-core', 'acme-pod'] },
+    },
+  };
+  const deltaRepo = createTempGitRepoFixture(t, {
+    'domains.json': JSON.stringify(deltaDomains),
+    'src/core/index.ts': 'export const core = 1;\n',
+    'src/core/secret_old.ts': 'export const oldSec = 1;\n',
+    'src/core/secret_new.ts': 'export const newSec = 2;\n',
+    'src/core/dup.ts': 'export const d1 = 1;\n',
+    'src/pod/index.ts': "import { oldSec } from '../core/secret_old.ts';\nimport './b.ts';\nexport const pod = oldSec;\n",
+    'src/pod/b.ts': "import './c.ts';\nexport const b = 1;\n",
+    'src/pod/c.ts': "import './index.ts';\nexport const c = 1;\n",
+    'src/pod/dup.ts': 'export const d2 = 2;\n',
+    'src/edge/index.ts': "import { pod } from '../pod/index.ts';\nexport const edge = pod;\n",
+  });
+  fs.unlinkSync(path.join(deltaRepo.repoDir, 'src/pod/dup.ts'));
+  const gamedSha = deltaRepo.commit('credit-swap + back-edge + homonym-swap', {
+    // Swap oldSec deep import in pod for newSec deep import in edge (global deepImports stays 1 -> 1!)
+    'src/pod/index.ts': "import { core } from '../core/index.ts';\nimport './b.ts';\nexport const pod = core;\n",
+    'src/edge/index.ts': "import { newSec } from '../core/secret_new.ts';\nexport const edge = newSec;\n",
+    // Add back-edge c.ts -> b.ts inside existing 3-node SCC (index -> b -> c -> index, cycle size stays 3 -> 3!)
+    'src/pod/c.ts': "import './index.ts';\nimport './b.ts';\nexport const c = 1;\n",
+    // Add src/edge/dup.ts after unlinking src/pod/dup.ts (homonym dirs stay 2 -> 2!)
+    'src/edge/dup.ts': 'export const d3 = 3;\n',
+  });
+
+  const baseG = scanCommitGraph(deltaRepo.repoDir, deltaRepo.baseSha);
+  const headG = scanCommitGraph(deltaRepo.repoDir, gamedSha);
+  const ratchet = diffArchitectureRatchet(baseG, headG, { strict: true });
+  assert.equal(ratchet.grownCycleModules.length, 0, 'SCC node count stayed 3');
+  assert.deepEqual(ratchet.newCycleEdges, [{ from: 'src/pod/c.ts', to: 'src/pod/b.ts' }]);
+  assert.equal(ratchet.ok, false, 'new intra-SCC back-edge fails strict ratchet');
+
+  const deltaEval = evaluateArchitectureCohesion(deltaRepo.repoDir, {
+    baseSha: deltaRepo.baseSha,
+    headSha: gamedSha,
+    strict: true,
+    deltaOnly: true,
+  });
+  assert.equal(deltaEval.ok, false);
+  assert.ok(deltaEval.findings.some((f) => f.kind === 'domain-deep-import-growth' && f.from === 'src/edge/index.ts' && f.to === 'src/core/secret_new.ts'), 'blocks deep-import credit-swapping');
+  assert.ok(deltaEval.findings.some((f) => f.kind === 'cycle-growth' && f.from === 'src/pod/c.ts' && f.to === 'src/pod/b.ts'), 'blocks intra-SCC newCycleEdges');
+  assert.ok(deltaEval.findings.some((f) => f.kind === 'homonym-growth' && f.from === 'src/edge/dup.ts'), 'blocks homonym directory-swapping');
+
+  // Builder & reviewer context packs teach Wrong-Design recognition and unified 2-strike escalation.
+  const mockStore = { listDecisions: () => [], listContracts: () => [], getProbe: () => null };
+  const builderPack = compileContextPack({ store: mockStore, repoDir: deltaRepo.repoDir, claim: { id: 'C-PACK', scope: ['src/edge/index.ts'] }, role: 'builder' });
+  assert.ok(builderPack.stablePrefix.startsWith('# SELF-LOOP CONTEXT\n'));
+  assert.ok(builderPack.stablePrefix.length <= 540, `ROLE_RULES prefix stays compact (${builderPack.stablePrefix.length})`);
+  assert.match(builderPack.stablePrefix, /Object-agnostic: .*come from config, never src\/\.lean literals; IDs stay opaque/);
+  assert.ok(builderPack.dynamicTask.includes('2 Four-Pillars or 2 sham reprimands -> Host-Agent escalation'));
+  const reviewerPack = compileContextPack({ store: mockStore, repoDir: deltaRepo.repoDir, claim: { id: 'C-PACK', scope: ['src/edge/index.ts'] }, role: 'reviewer', baseSha: deltaRepo.baseSha, options: { commitSha: gamedSha } });
+  for (const phrase of ['Four-Pillars Blind White-Box Diff Review Protocol', 'alias/UFCS gate evasion', 'k>1', '2 strikes -> worktree preserved + Host-Agent escalation']) {
+    assert.ok(reviewerPack.dynamicTask.includes(phrase), phrase);
+  }
 });
 
 test('repository contains zero tracked private codename references', () => {

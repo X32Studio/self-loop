@@ -1,6 +1,11 @@
 {
+  "strict": true,
+  "strictEntries": true,
+  "noCycles": true,
+  "maxHomonyms": 0,
   "domains": {
     "foundation": {
+      "tier": 0,
       "home": "src/foundation/",
       "owns": [
         "src/schema.mjs",
@@ -9,9 +14,11 @@
       "entry": [
         "src/schema.mjs",
         "src/store.mjs"
-      ]
+      ],
+      "allowDeps": []
     },
     "context": {
+      "tier": 1,
       "home": "src/context/",
       "owns": [
         "src/graph.mjs",
@@ -24,9 +31,13 @@
         "src/intent.mjs",
         "src/pack.mjs",
         "src/debt.mjs"
+      ],
+      "allowDeps": [
+        "foundation"
       ]
     },
     "oracle": {
+      "tier": 2,
       "home": "src/oracle/",
       "owns": [
         "src/probe.mjs",
@@ -35,9 +46,14 @@
       "entry": [
         "src/probe.mjs",
         "src/cluster.mjs"
+      ],
+      "allowDeps": [
+        "foundation",
+        "context"
       ]
     },
     "execution": {
+      "tier": 3,
       "home": "src/execution/",
       "owns": [
         "src/train.mjs",
@@ -48,6 +64,11 @@
         "src/train.mjs",
         "src/runners.mjs",
         "src/scheduler.mjs"
+      ],
+      "allowDeps": [
+        "foundation",
+        "context",
+        "oracle"
       ]
     }
   },

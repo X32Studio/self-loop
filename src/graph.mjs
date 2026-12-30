@@ -4,46 +4,30 @@ import { execFileSync } from 'node:child_process';
 import { classifyPath, cleanGitEnv, isCodeFilePath, isTestFilePath, lexCode, listCommitTree, readBlobs, scopeCovers, scopesIntersect, sha256 } from './schema.mjs';
 
 const jsExtensions = ['.js', '.mjs', '.cjs', '.ts', '.tsx', '.jsx', '.mts', '.cts'];
-const extensions = new Set([...jsExtensions, '.py', '.go', '.rs']);
-const JS_CONFIGS = ['tsconfig.json', 'jsconfig.json'];
-const SELF_LOOP_LAYERS = [
-  ['schema', 'store'],
-  ['graph', 'intent', 'pack', 'debt'],
-  ['probe', 'cluster', 'audit'],
-  ['train', 'runners'],
-  ['scheduler'],
-  ['cli'],
-];
+const extensions = new Set([...jsExtensions, '.py', '.go', '.rs', '.lean']);
+const JS_CONFIGS = ['tsconfig.json', 'jsconfig.json'], isJsConfig = (f) => JS_CONFIGS.includes(path.posix.basename(f));
+const SELF_LOOP_LAYERS = [['schema', 'store'], ['graph', 'intent', 'pack', 'debt'], ['probe', 'cluster', 'audit'], ['train', 'runners'], ['scheduler'], ['cli']];
 const SELF_LOOP_MODULE_TO_LAYER = new Map(SELF_LOOP_LAYERS.flatMap((group, idx) => group.map((name) => [`src/${name}.mjs`, idx])));
 const IDENTIFIER = /^[\p{ID_Start}_$][\p{ID_Continue}$]*$/u;
-const KEYWORDS = new Set(('break case catch class const continue debugger default delete do else export extends false finally '
-  + 'for function if import in instanceof let new null return super switch this throw true try typeof var void while with yield').split(' '));
-const BUILTINS = new Set(('Array ArrayBuffer BigInt Boolean Buffer Date Error Function JSON Map Math Number Object Promise '
-  + 'Proxy Reflect RegExp Set String Symbol TypeError URL WeakMap WeakSet console globalThis process require module exports '
-  + 'undefined constructor prototype toString valueOf hasOwnProperty').split(' '));
+const KEYWORDS = new Set('break case catch class const continue debugger default delete do else export extends false finally for function if import in instanceof let new null return super switch this throw true try typeof var void while with yield'.split(' '));
+const BUILTINS = new Set('Array ArrayBuffer BigInt Boolean Buffer Date Error Function JSON Map Math Number Object Promise Proxy Reflect RegExp Set String Symbol TypeError URL WeakMap WeakSet console globalThis process require module exports undefined constructor prototype toString valueOf hasOwnProperty'.split(' '));
 const RUST_KINDS = new Set(['fn', 'trait', 'struct', 'enum', 'type', 'const', 'static', 'mod']);
+const RUST_CFG_ITEMS = new Set(['mod', 'use', 'fn', 'impl', 'extern', 'const', 'static', 'struct', 'enum', 'trait', 'type']);
 const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'lib', 'cli', 'types']);
 
 const sorted = (values) => [...new Set(values)].sort();
 const pushMap = (map, key, value) => (map.get(key) ?? map.set(key, []).get(key)).push(value);
 const asList = (value) => (Array.isArray(value) ? value : value ? [value] : []).map(String).filter(Boolean);
-const literal = (token) => (/^['"`]/.test(token ?? '') ? token.slice(1, -1) : null);
+const literal = (token) => { const m = /^(?:r(#*)"([\s\S]*)"\1|(['"`])([\s\S]*)\3)$/.exec(token ?? ''); return m ? (m[2] ?? m[4]) : null; };
 const relative = (root, file) => path.relative(root, path.resolve(root, file)).split(path.sep).join('/') || '.';
-const gitOut = (repoDir, args, maxBuffer = 16 * 1024 * 1024) => execFileSync('git', args, {
-  cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer,
-});
+const gitOut = (repoDir, args, maxBuffer = 16 * 1024 * 1024) => execFileSync('git', args, { cwd: repoDir, env: cleanGitEnv(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer });
 
 function* walk(root, file, entry, regularOnly = false) {
   if (file === '..' || file.startsWith('../')) return;
-  const absolute = path.join(root, file);
-  const stat = entry ?? fs.lstatSync(absolute, { throwIfNoEntry: false });
-  if (!stat?.isDirectory()) {
-    if (!regularOnly || stat?.isFile()) yield file;
-    return;
-  }
+  const absolute = path.join(root, file), stat = entry ?? fs.lstatSync(absolute, { throwIfNoEntry: false });
+  if (!stat?.isDirectory()) { if (!regularOnly || stat?.isFile()) yield file; return; }
   for (const child of fs.readdirSync(absolute, { withFileTypes: true })) {
-    if (child.name === '.git' || child.name === 'node_modules' || child.name === '.warp') continue;
-    yield* walk(root, path.posix.join(file, child.name), child, regularOnly);
+    if (child.name !== '.git' && child.name !== 'node_modules' && child.name !== '.warp') yield* walk(root, path.posix.join(file, child.name), child, regularOnly);
   }
 }
 
@@ -52,27 +36,18 @@ export function lex(source, ext) {
   return { tokens: toks, offsets: starts };
 }
 
-// Balanced delimiter helpers shared across Rust syntax scanners.
 function skipBack(tokens, closeIdx, open, close) {
   let depth = 1, k = closeIdx - 1;
   while (k >= 0 && depth > 0) { depth += tokens[k] === close ? 1 : tokens[k] === open ? -1 : 0; k--; }
   return k;
 }
-
 function findClose(tokens, openIdx, open, close, end = tokens.length - 1) {
-  let depth = 1;
-  for (let k = openIdx + 1; k <= end; k++) {
-    depth += tokens[k] === open ? 1 : tokens[k] === close ? -1 : 0;
-    if (!depth) return k;
-  }
+  for (let depth = 1, k = openIdx + 1; k <= end; k++) { if (!(depth += tokens[k] === open ? 1 : tokens[k] === close ? -1 : 0)) return k; }
   return end;
 }
-
-// Quote-aware helpers shared by JSONC and TOML parsing.
 function splitQuoted(text, sep) {
   const out = [];
-  let quote = null, depth = 0, start = 0;
-  for (let i = 0; i <= text.length; i++) {
+  for (let quote = null, depth = 0, start = 0, i = 0; i <= text.length; i++) {
     const c = text[i];
     if (quote) { if (c === '\\' && quote === '"') i++; else if (c === quote) quote = null; }
     else if (c === '"' || c === "'") quote = c;
@@ -82,10 +57,8 @@ function splitQuoted(text, sep) {
   }
   return out;
 }
-
 function stripQuotedLineComment(line) {
-  let quote = null;
-  for (let i = 0; i < line.length; i++) {
+  for (let quote = null, i = 0; i < line.length; i++) {
     const c = line[i];
     if (quote) { if (c === '\\' && quote === '"') i++; else if (c === quote) quote = null; }
     else if (c === '"' || c === "'") quote = c;
@@ -142,22 +115,64 @@ function rustVisibilityStart(tokens, i) {
   let s = i;
   while (s > 0) {
     if (['async', 'unsafe', 'const', 'default', 'extern'].includes(tokens[s - 1])) s--;
-    else if (/^['"]/.test(tokens[s - 1]) && tokens[s - 2] === 'extern') s -= 2;
+    else if (literal(tokens[s - 1]) !== null && tokens[s - 2] === 'extern') s -= 2;
     else break;
   }
-  if (tokens[s - 1] === ')') return { start: s, exported: false };
+  if (tokens[s - 1] === ')') { const p = skipBack(tokens, s - 1, '(', ')'); return { start: p >= 0 && tokens[p] === 'pub' ? p : s, exported: false }; }
   return tokens[s - 1] === 'pub' ? { start: s - 1, exported: true } : { start: s, exported: false };
 }
 
-function isCfgTestAttr(tokens, start) {
+function walkRustAttrs(tokens, start, onAttr) {
+  let first = start;
   for (let k = start - 1; k >= 0 && tokens[k] === ']';) {
     const j = skipBack(tokens, k, '[', ']');
     if (j < 0 || tokens[j] !== '#') break;
-    const inner = tokens.slice(j + 2, k);
-    if (inner.some((tok, m) => tok === 'cfg' && inner[m + 1] === '(' && inner[m + 2] === 'test' && inner[m + 3] === ')')) return true;
+    first = j;
+    const res = onAttr?.(j, k);
+    if (res !== undefined) return res;
     k = j - 1;
   }
-  return false;
+  return onAttr ? null : first;
+}
+
+const isCfgTestAttr = (tokens, start) => Boolean(walkRustAttrs(tokens, start, (j, k) => {
+  if (tokens[j + 2] !== 'cfg' || tokens[j + 3] !== '(') return undefined;
+  const end = findClose(tokens, j + 3, '(', ')', k - 1);
+  for (let m = j + 4; m < end; m++) {
+    if (tokens[m] === 'not' && tokens[m + 1] === '(') m = findClose(tokens, m + 1, '(', ')', end);
+    else if (tokens[m] === 'test' && tokens[m - 1] !== '=') return true;
+  }
+}));
+const rustPathAttr = (tokens, start) => walkRustAttrs(tokens, start, (j) => (tokens[j + 2] === 'path' && tokens[j + 3] === '=' ? literal(tokens[j + 4]) : undefined));
+
+function stripRustCfgTest(tokens) {
+  const drop = [];
+  for (let i = 0; i < tokens.length; i++) {
+    const tok = tokens[i];
+    if (tok !== '{' && (!RUST_CFG_ITEMS.has(tok) || ['.', ':', '#'].includes(tokens[i - 1]))) continue;
+    if ((tok === 'const' && ['fn', 'unsafe', 'async', 'extern'].includes(tokens[i + 1])) || (tok === 'extern' && tokens[i + 1] !== 'crate' && tokens[i + 1] !== '{' && !(literal(tokens[i + 1]) !== null && tokens[i + 2] === '{'))) continue;
+    const { start } = tok === '{' ? { start: i } : rustVisibilityStart(tokens, i);
+    if (!isCfgTestAttr(tokens, start)) continue;
+    const attrStart = walkRustAttrs(tokens, start), semiOnly = tok === 'use' || tok === 'type' || tok === 'static' || tok === 'const' || (tok === 'extern' && tokens[i + 1] === 'crate');
+    let end = tok === '{' ? findClose(tokens, i, '{', '}') : i;
+    for (let pDepth = 0, bDepth = 0; tok !== '{' && end < tokens.length; end++) {
+      const c = tokens[end];
+      if (c === '(' || c === '[') pDepth++;
+      else if ((c === ')' || c === ']') && pDepth > 0) pDepth--;
+      else if (semiOnly) { if (c === '{') bDepth++; else if (c === '}' && bDepth > 0) bDepth--; else if (!pDepth && !bDepth && c === ';') break; }
+      else if (!pDepth) {
+        if (c === ';') break;
+        if (c === '{') { const open = end, close = findClose(tokens, open, '{', '}'); end = close; if (tokens[open - 1] !== '<' && tokens[close + 1] !== '>') break; }
+      }
+    }
+    drop.push([attrStart, Math.min(end, tokens.length - 1)]); i = end;
+  }
+  if (!drop.length) return tokens;
+  const out = [];
+  let cur = 0;
+  for (const [a, b] of drop) { if (cur < a) out.push(...tokens.slice(cur, a)); cur = b + 1; }
+  if (cur < tokens.length) out.push(...tokens.slice(cur));
+  return out;
 }
 
 function rustDeclEnd(tokens, start, kind) {
@@ -166,8 +181,7 @@ function rustDeclEnd(tokens, start, kind) {
     const tok = tokens[i];
     if (!depth && tok === ';') return i;
     if (!depth && tok === '{') return withBody ? findClose(tokens, i, '{', '}') : Math.max(start, i - 1);
-    if (['(', '[', '<'].includes(tok)) depth++;
-    else if ([')', ']', '>'].includes(tok) && depth > 0) depth--;
+    if (['(', '[', '<'].includes(tok)) depth++; else if ([')', ']', '>'].includes(tok) && depth > 0) depth--;
   }
   return Math.min(start, tokens.length - 1);
 }
@@ -186,29 +200,19 @@ function extractRustUseExportNames(tokens, i, end, prefix = []) {
         const close = findClose(tokens, j, '{', '}', end);
         for (let k = j + 1, depth = 1, itemStart = j + 1; k <= close; k++) {
           depth += tokens[k] === '{' ? 1 : tokens[k] === '}' ? -1 : 0;
-          if (!depth || (tokens[k] === ',' && depth === 1)) {
-            if (itemStart < k) out.push(...extractRustUseExportNames(tokens, itemStart, k - 1, segs));
-            itemStart = k + 1;
-          }
+          if (!depth || (tokens[k] === ',' && depth === 1)) { if (itemStart < k) out.push(...extractRustUseExportNames(tokens, itemStart, k - 1, segs)); itemStart = k + 1; }
         }
-        j = close + 1;
-        break;
+        j = close + 1; break;
       }
       if (tokens[j] === '*') { out.push([...segs, '*'].join('::')); j++; break; }
       if (tokens[j] !== 'as') {
         const id = rustReadIdent(tokens, j);
         if (!id) break;
-        segs.push(id.name);
-        j = id.next;
+        segs.push(id.name); j = id.next;
         if (tokens[j] === ':' && tokens[j + 1] === ':') { j += 2; continue; }
       }
-      if (tokens[j] === 'as') {
-        const alias = rustReadIdent(tokens, j + 1);
-        if (alias) { out.push(alias.name); j = alias.next; } else j++;
-      } else {
-        const leaf = segs.at(-1) === 'self' ? segs.at(-2) : segs.at(-1);
-        if (leaf) out.push(leaf);
-      }
+      if (tokens[j] === 'as') { const alias = rustReadIdent(tokens, j + 1); if (alias) { out.push(alias.name); j = alias.next; } else j++; }
+      else { const leaf = segs.at(-1) === 'self' ? segs.at(-2) : segs.at(-1); if (leaf) out.push(leaf); }
       break;
     }
     if (tokens[j] === ',') j++; else break;
@@ -217,25 +221,21 @@ function extractRustUseExportNames(tokens, i, end, prefix = []) {
 }
 
 function parseRustImplTarget(tokens, i) {
-  let j = tokens[i + 1] === '<' ? findClose(tokens, i + 1, '<', '>') + 1 : i + 1;
-  let target = null, depth = 0;
-  const start = j;
-  const joinTarget = (end) => tokens.slice(start, end).filter((t) => t && t !== ':').join('::').replace(/(::)+/g, '::');
+  let j = tokens[i + 1] === '<' ? findClose(tokens, i + 1, '<', '>') + 1 : i + 1, target = null, depth = 0;
+  const start = j, joinTarget = (end) => tokens.slice(start, end).filter((t) => t && t !== ':').join('::').replace(/(::)+/g, '::');
   for (; j < tokens.length; j++) {
     const tok = tokens[j];
     if (!depth && tok === 'for') return null;
     if (!depth && (tok === 'where' || tok === '{')) break;
     if (!depth && tok === '<' && target === null) target = joinTarget(j);
-    if (['<', '(', '['].includes(tok)) depth++;
-    else if (['>', ')', ']'].includes(tok) && depth > 0) depth--;
+    if (['<', '(', '['].includes(tok)) depth++; else if (['>', ')', ']'].includes(tok) && depth > 0) depth--;
   }
   target ??= joinTarget(j);
   return target && /^[\w:]+$/.test(target) ? target.split('::').at(-1) : null;
 }
 
 function parseRustExports(tokens, lineAt, exposed, declarations, bindings) {
-  let depth = 0, implTarget = null, implDepth = -1;
-  for (let i = 0; i < tokens.length; i++) {
+  for (let depth = 0, implTarget = null, implDepth = -1, i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (!depth && tok === 'impl') { implTarget = parseRustImplTarget(tokens, i); implDepth = implTarget ? 1 : -1; }
     if (tok === '{') { depth++; continue; }
@@ -246,103 +246,165 @@ function parseRustExports(tokens, lineAt, exposed, declarations, bindings) {
       let end = i;
       while (end < tokens.length && tokens[end] !== ';') end++;
       const signature = tokens.slice(vis.start, Math.min(end + 1, tokens.length)).join(' ');
-      for (const name of extractRustUseExportNames(tokens, i + 1, end)) {
-        exposed.set(name, { at: i, local: name });
-        declarations.push({ name, kind: 'export', line: lineAt[vis.start], signature, exported: true });
-      }
-      i = end;
-      continue;
+      for (const name of extractRustUseExportNames(tokens, i + 1, end)) { exposed.set(name, { at: i, local: name }); declarations.push({ name, kind: 'export', line: lineAt[vis.start], signature, exported: true }); }
+      i = end; continue;
     }
     const atImpl = implTarget && depth === implDepth && ['fn', 'const', 'type'].includes(tok);
     if ((!depth || atImpl) && RUST_KINDS.has(tok) && !(tok === 'const' && tokens[i + 1] === 'fn')) {
       const ident = rustReadIdent(tokens, i + 1);
       if (!ident) continue;
       const vis = rustVisibilityStart(tokens, i), exported = vis.exported && !isCfgTestAttr(tokens, vis.start);
-      const kind = tok === 'fn' ? 'function' : tok === 'static' ? 'const' : tok;
-      const name = atImpl ? `${implTarget}::${ident.name}` : ident.name;
+      const kind = tok === 'fn' ? 'function' : tok === 'static' ? 'const' : tok, name = atImpl ? `${implTarget}::${ident.name}` : ident.name;
       const signature = tokens.slice(vis.start, Math.max(vis.start, rustDeclEnd(tokens, vis.start, kind)) + 1).join(' ');
       if (exported) exposed.set(name, { at: i + 1, local: name });
-      declarations.push({ name, kind, line: lineAt[vis.start], signature, exported });
-      bindings.add(i + 1);
+      declarations.push({ name, kind, line: lineAt[vis.start], signature, exported }); bindings.add(i + 1);
     }
   }
 }
 
-function resolveRustUseTree(t, start, base, files, imports, isCrateRoot = false) {
-  const pushMod = (cur, allowLib) => {
-    const hit = [cur + '.rs', cur + '/mod.rs', allowLib ? cur + '/lib.rs' : null].find((c) => c && files.has(c));
-    if (hit) imports.push(hit);
+function scanRustDeps(rawTokens, file, files, imports, ownerCrate) {
+  const t = isTestFilePath(file) ? rawTokens : stripRustCfgTest(rawTokens);
+  const dir = path.posix.dirname(file), stem = path.posix.basename(file, '.rs');
+  const isModRoot = ['lib', 'main', 'mod'].includes(stem), modDir = isModRoot ? dir : path.posix.join(dir, stem);
+  const root = ownerCrate?.srcDir ?? (file.split('/').includes('src') ? file.slice(0, file.lastIndexOf('src/') + 3) : dir);
+  const selfBase = isModRoot || [...files].some((f) => f.startsWith(modDir + '/')) ? modDir : dir;
+  const first = (...choices) => { const hit = choices.find((c) => c && c !== file && files.has(c)); if (hit) imports.push(hit); return hit ?? null; };
+  const pushMod = (cur, allowLib = false) => first(cur + '.rs', cur + '/mod.rs', allowLib ? cur + '/lib.rs' : null);
+  const isModCtx = (ctx) => Boolean(ctx && !ctx.unresolved && (ctx.isCrateRoot || ctx.hit || [...files].some((f) => f.startsWith(ctx.dir + '/'))));
+  const aliasMap = new Map(), useSpans = [], unraw = (s) => (s.startsWith('r#') ? s.slice(2) : s);
+  const resolveRoot = (rawName, leading = false) => {
+    if (!leading) {
+      if (rawName === 'crate') return { dir: root, isCrateRoot: true, hit: null };
+      if (rawName === 'self') return { dir: selfBase, isCrateRoot: selfBase === root && isModRoot, hit: null };
+      if (rawName === 'super') return { dir: path.posix.dirname(modDir), isCrateRoot: false, hit: null };
+      if (aliasMap.has(rawName)) return aliasMap.get(rawName);
+    }
+    const clean = unraw(rawName), target = ownerCrate ? (clean === ownerCrate.rustName ? ownerCrate : ownerCrate.depAliases.get(clean)) : null;
+    return target ? { dir: target.srcDir, isCrateRoot: true, hit: target === ownerCrate ? null : target.entry } : null;
   };
-  let j = start, cur = base;
-  while (j < t.length) {
-    if (t[j] === '{') {
-      for (j++; j < t.length && t[j] !== '}'; t[j] === ',' && j++) {
-        if (t[j] === 'self') { pushMod(cur, isCrateRoot); j += t[j + 1] === 'as' ? 3 : 1; }
-        else j = resolveRustUseTree(t, j, cur, files, imports, isCrateRoot);
+  const stepSeg = (ctx, rawSeg) => {
+    if (ctx.unresolved) return ctx;
+    if (rawSeg === 'self') { const h = pushMod(ctx.dir, ctx.isCrateRoot); return { ...ctx, hit: h ?? ctx.hit }; }
+    if (rawSeg === 'super') return { dir: path.posix.dirname(ctx.dir), isCrateRoot: false, hit: null };
+    const nextDir = path.posix.join(ctx.dir, unraw(rawSeg));
+    return { dir: nextDir, isCrateRoot: false, hit: pushMod(nextDir, false) };
+  };
+  const parseUse = (j, ctx) => {
+    while (j < t.length) {
+      let leading = false;
+      if (!ctx && t[j] === ':' && t[j + 1] === ':') { leading = true; j += 2; }
+      if (t[j] === '{') {
+        const close = findClose(t, j, '{', '}');
+        for (let k = j + 1; k < close;) { k = parseUse(k, ctx); if (t[k] === ',') k++; else if (k < close && t[k] !== '}') k++; }
+        return close + 1;
       }
-      return t[j] === '}' ? j + 1 : j;
+      if (t[j] === '*') { if (ctx && !ctx.unresolved) pushMod(ctx.dir, ctx.isCrateRoot); return j + 1; }
+      const id = rustReadIdent(t, j);
+      if (!id) return j;
+      j = id.next;
+      if (!ctx) { ctx = resolveRoot(id.name, leading) ?? { unresolved: true }; if (ctx.hit) first(ctx.hit); } else ctx = stepSeg(ctx, id.name);
+      if (t[j] === ':' && t[j + 1] === ':') { j += 2; continue; }
+      let local = id.name === 'self' ? null : id.name;
+      if (t[j] === 'as') { const al = rustReadIdent(t, j + 1); local = al && al.name !== '_' ? al.name : null; j = al ? al.next : j + 2; }
+      if (local && isModCtx(ctx)) aliasMap.set(local, ctx);
+      return j;
     }
-    if (t[j] === '*') { pushMod(cur, isCrateRoot); return j + 1; }
-    if (!/^\w+$/.test(t[j] ?? '')) return j;
-    const seg = t[j++];
-    if (seg === 'self') pushMod(cur, isCrateRoot);
-    else { cur = seg === 'super' ? path.posix.dirname(cur) : path.posix.join(cur, seg); pushMod(cur, false); }
-    if (t[j] === ':' && t[j + 1] === ':') { j += 2; continue; }
-    return t[j] === 'as' ? j + 2 : j;
+    return j;
+  };
+  for (let i = 0; i < t.length; i++) {
+    const tok = t[i], j = i + 1;
+    if (tok === 'include' && t[j] === '!' && ['(', '[', '{'].includes(t[j + 1])) { const inc = literal(t[j + 2]); if (inc) first(path.posix.join(dir, inc)); }
+    else if (tok === 'extern' && t[j] === 'crate') {
+      const cid = rustReadIdent(t, j + 1);
+      if (!cid) continue;
+      const orig = cid.name === 'self' ? ownerCrate : ownerCrate?.depAliases.get(unraw(cid.name));
+      if (orig?.entry && orig !== ownerCrate) first(orig.entry);
+      const al = t[cid.next] === 'as' ? rustReadIdent(t, cid.next + 1) : null;
+      if (al && al.name !== '_' && orig) aliasMap.set(al.name, { dir: orig.srcDir, isCrateRoot: true, hit: orig === ownerCrate ? null : orig.entry });
+    } else if (tok === 'mod') {
+      const mid = rustReadIdent(t, j);
+      if (!mid || t[mid.next] !== ';') continue;
+      const custom = rustPathAttr(t, rustVisibilityStart(t, i).start), name = unraw(mid.name);
+      if (custom) first(path.posix.join(modDir, custom), path.posix.join(dir, custom));
+      else first(path.posix.join(modDir, name + '.rs'), path.posix.join(modDir, name, 'mod.rs'), path.posix.join(dir, name + '.rs'), path.posix.join(dir, name, 'mod.rs'));
+    } else if (tok === 'use' && !['.', ':'].includes(t[i - 1])) {
+      let end = j;
+      while (end < t.length && t[end] !== ';') end++;
+      parseUse(j, null); useSpans.push([i, end]); i = end;
+    }
   }
-  return j;
+  for (let k = 0, s = 0; k < t.length; k++) {
+    while (s < useSpans.length && k > useSpans[s][1]) s++;
+    if (s < useSpans.length && k >= useSpans[s][0]) { k = useSpans[s][1]; continue; }
+    const leading = t[k] === ':' && t[k + 1] === ':' && t[k - 1] !== '>' && t[k - 1] !== ':' && Boolean(rustReadIdent(t, k + 2));
+    let p = leading ? k + 2 : k;
+    const firstId = rustReadIdent(t, p), secondId = firstId && t[firstId.next] === ':' && t[firstId.next + 1] === ':' ? rustReadIdent(t, firstId.next + 2) : null;
+    if (!secondId) continue;
+    const segs = [secondId.name];
+    for (p = secondId.next; t[p] === ':' && t[p + 1] === ':';) { const nxt = rustReadIdent(t, p + 2); if (!nxt) break; segs.push(nxt.name); p = nxt.next; }
+    let ctx = resolveRoot(firstId.name, leading);
+    if (ctx) { if (ctx.hit) first(ctx.hit); for (const seg of segs) ctx = stepSeg(ctx, seg); }
+    k = p - 1;
+  }
 }
 
-function foreign(t, file, ext, files, imports, goModule, cargoWorkspace = null) {
-  const dir = path.posix.dirname(file);
-  const ownerCrate = ext === '.rs' && cargoWorkspace ? cargoWorkspace.crateOfFile(file) : null;
-  const first = (...choices) => { const hit = choices.find((c) => c && files.has(c)); if (hit) imports.push(hit); };
+function deriveLeanRoots(available) {
+  const upper = new Set(['']), dirs = new Set();
+  for (const f of available) {
+    if (!f.endsWith('.lean')) continue;
+    const parts = path.posix.dirname(f).split('/').filter((p) => p && p !== '.'), upIdx = parts.findIndex((p) => p[0] >= 'A' && p[0] <= 'Z');
+    if (upIdx > 0) upper.add(parts.slice(0, upIdx).join('/'));
+    for (let i = 1; i <= parts.length; i++) dirs.add(parts.slice(0, i).join('/'));
+  }
+  return [...upper, ...[...dirs].filter((d) => !upper.has(d)).sort((a, b) => a.length - b.length || a.localeCompare(b))];
+}
+
+function foreign(t, file, ext, files, imports, goModule, cargoWorkspace = null, leanRoots = ['']) {
+  if (ext === '.rs') { scanRustDeps(t, file, files, imports, cargoWorkspace ? cargoWorkspace.crateOfFile(file) : null); return; }
+  const dir = path.posix.dirname(file), unLean = (s) => (s?.startsWith('«') && s.endsWith('»') ? s.slice(1, -1) : s);
+  const isLeanSeg = (s) => Boolean(s) && IDENTIFIER.test(unLean(s));
+  const first = (...choices) => { const hit = choices.find((c) => c && c !== file && files.has(c)); if (hit) imports.push(hit); };
   for (let i = 0; i < t.length; i++) {
     let j = i + 1;
     if (ext === '.py' && ['import', 'from'].includes(t[i])) {
       const from = t[i] === 'from';
+      const pyHit = (b, up) => first(b + '.py', path.posix.join(b, '__init__.py'), ...(!up ? [path.posix.join('src', b + '.py'), path.posix.join('src', b, '__init__.py'), path.posix.join(dir, b + '.py'), path.posix.join(dir, b, '__init__.py')] : []));
       do {
         const start = j;
         while (t[j] === '.') j++;
         const up = j - start, parts = [];
         if (t[j] !== 'import') { parts.push(t[j++]); while (t[j] === '.') { j++; parts.push(t[j++]); } }
         const base = path.posix.join(up ? dir : '.', '../'.repeat(Math.max(0, up - 1)), parts.join('/'));
-        first(base + '.py', path.posix.join(base, '__init__.py'), path.posix.join(dir, base + '.py'));
+        pyHit(base, up);
         if (from && t[j] === 'import') {
-          i = j++;
-          if (t[j] === '(') j++;
-          do { first(path.posix.join(base, t[j++] + '.py')); if (t[j] === 'as') j += 2; } while (t[j++] === ',');
+          i = j++; if (t[j] === '(') j++;
+          while (j < t.length && t[j] !== ')' && t[j] !== '*') {
+            const sym = t[j++];
+            if (!IDENTIFIER.test(sym ?? '')) break;
+            pyHit(path.posix.join(base, sym), up);
+            if (t[j] === 'as') j += 2;
+            if (t[j] === ',') j++; else break;
+          }
           break;
         }
         if (t[j] === 'as') j += 2;
       } while (t[j++] === ',');
     } else if (ext === '.go' && t[i] === 'import') {
-      const group = t[j] === '(';
-      if (group) j++;
+      const group = t[j] === '('; if (group) j++;
       for (; j < t.length && t[j] !== ')';) {
         const s = literal(t[j++]);
         if (!s) continue;
         const pkg = goModule && s.startsWith(goModule + '/') ? s.slice(goModule.length + 1) : s;
-        for (const f of files) if (path.posix.dirname(f) === pkg && f.endsWith('.go') && !f.endsWith('_test.go')) imports.push(f);
+        for (const f of files) if (f !== file && path.posix.dirname(f) === pkg && f.endsWith('.go') && !f.endsWith('_test.go')) imports.push(f);
         if (!group) break;
       }
-    } else if (ext === '.rs' && t[i] === 'extern' && t[j] === 'crate' && ownerCrate && ownerCrate.depAliases.get(t[j + 1])?.entry) {
-      imports.push(ownerCrate.depAliases.get(t[j + 1]).entry);
-    } else if (ext === '.rs' && t[i] === 'mod' && /^\w+$/.test(t[j] ?? '') && t[j + 1] === ';') {
-      const name = t[j], stem = path.posix.basename(file, '.rs'), base = path.posix.join(dir, name);
-      first(base + '.rs', base + '/mod.rs', !['lib', 'main', 'mod'].includes(stem) ? path.posix.join(dir, stem, name + '.rs') : null);
-    } else if (ext === '.rs' && t[i] === 'use') {
-      const root = ownerCrate?.srcDir ?? (file.split('/').includes('src') ? file.slice(0, file.lastIndexOf('src/') + 3) : dir);
-      const firstSeg = t[j], skipSep = () => { if (t[j] === ':' && t[j + 1] === ':') j += 2; };
-      if (firstSeg === 'crate' || firstSeg === 'self') { j++; skipSep(); resolveRustUseTree(t, j, firstSeg === 'crate' ? root : dir, files, imports, firstSeg === 'crate'); }
-      else if (firstSeg === 'super') {
-        let base = path.posix.dirname(dir);
-        for (j++; t[j] === ':' && t[j + 1] === ':' && t[j + 2] === 'super'; j += 3) base = path.posix.dirname(base);
-        skipSep(); resolveRustUseTree(t, j, base, files, imports, false);
-      } else if (ownerCrate && /^\w+$/.test(firstSeg ?? '')) {
-        const target = firstSeg === ownerCrate.rustName ? ownerCrate : ownerCrate.depAliases.get(firstSeg);
-        if (target?.entry) imports.push(target.entry);
-        if (target && t[j + 1] === ':' && t[j + 2] === ':') resolveRustUseTree(t, j + 3, target.srcDir, files, imports, true);
+    } else if (ext === '.lean' && t[i] === 'import' && t[i - 1] !== '.') {
+      if (['public', 'all', 'meta'].includes(t[j]) && t[j + 1] !== '.') j++;
+      if (isLeanSeg(t[j])) {
+        const parts = [unLean(t[j++])];
+        while (t[j] === '.' && isLeanSeg(t[j + 1])) { j++; parts.push(unLean(t[j++])); }
+        const rel = parts.join('/') + '.lean';
+        first(...leanRoots.map((r) => (r ? `${r}/${rel}` : rel))); i = j - 1;
       }
     }
   }
@@ -353,14 +415,11 @@ function declarationSignature(source, tokens, offsets, start, nameAt, kind) {
   for (let i = nameAt + 1; i < tokens.length; i++) {
     const token = tokens[i];
     if (!depth) {
-      if (token === ';' || token === ',' || token === '}') break;
-      if (token === ':' && ['def', 'class'].includes(tokens[nameAt - 1])) break;
-      if (token === '{' && (kind !== 'const' || tokens[i - 1] === '>')) break;
-      if (kind === 'function' && tokens[i - 1] === ')' && token !== ':') break;
+      if (token === ';' || token === ',' || token === '}' || (token === ':' && ['def', 'class'].includes(tokens[nameAt - 1]))) break;
+      if ((token === '{' && (kind !== 'const' || tokens[i - 1] === '>')) || (kind === 'function' && tokens[i - 1] === ')' && token !== ':')) break;
       if (kind === 'const' && source.slice(offsets[i - 1] + tokens[i - 1].length, offsets[i]).includes('\n') && !['=', '>', '.'].includes(tokens[i - 1])) break;
     }
-    if (['(', '[', '{'].includes(token)) depth++;
-    if ([')', ']', '}'].includes(token)) depth--;
+    if (['(', '[', '{'].includes(token)) depth++; else if ([')', ']', '}'].includes(token)) depth--;
     end = i;
   }
   return source.slice(offsets[start], offsets[end] + tokens[end].length).replace(/\s+/g, ' ').trim();
@@ -368,15 +427,12 @@ function declarationSignature(source, tokens, offsets, start, nameAt, kind) {
 
 function parseModule(source, ext) {
   const { tokens, offsets } = lex(source, ext);
-  const specs = jsExtensions.includes(ext) ? [] : null;
-  const exposed = new Map();
+  const specs = jsExtensions.includes(ext) ? [] : null, exposed = new Map();
   if (specs) javascript(tokens, (spec, aliases = []) => { if (spec) specs.push({ spec, aliases }); }, (at, name = tokens[at], local = name) => { if (name) exposed.set(name, { at, local }); });
   const lines = source.split(/\r?\n/), isRust = ext === '.rs';
   const declaration = specs ? /^(?:function|class|const|let|var)$/ : /^(?:class|const|let|var|def|fn|func)$/;
-  const declarations = [], referenceSites = new Map(), bindings = new Set();
-  const lineAt = new Uint32Array(tokens.length);
-  let line = 1, newline = source.indexOf('\n'), depth = 0;
-  for (let i = 0; i < tokens.length; i++) {
+  const declarations = [], referenceSites = new Map(), bindings = new Set(), lineAt = new Uint32Array(tokens.length);
+  for (let line = 1, newline = source.indexOf('\n'), depth = 0, i = 0; i < tokens.length; i++) {
     while (newline !== -1 && newline < offsets[i]) { line++; newline = source.indexOf('\n', newline + 1); }
     lineAt[i] = line;
     const token = tokens[i];
@@ -402,42 +458,49 @@ function parseModule(source, ext) {
   if (isRust) parseRustExports(tokens, lineAt, exposed, declarations, bindings);
   const locals = new Map(declarations.map((d) => [d.name, d]));
   for (const [name, { at, local }] of exposed) {
-    if (locals.has(name)) continue;
-    const l = lineAt[at], target = locals.get(local);
-    declarations.push({ name, kind: 'export', line: l, signature: target ? `${target.signature} as ${name}` : lines[l - 1].trim(), exported: true });
+    if (!locals.has(name)) declarations.push({ name, kind: 'export', line: lineAt[at], signature: locals.has(local) ? `${locals.get(local).signature} as ${name}` : lines[lineAt[at] - 1].trim(), exported: true });
   }
-  return { specs, tokens: specs ? null : tokens, exports: sorted(exposed.keys()), declarations,
-    defaultName: exposed.get('default')?.local, references: sorted(referenceSites.keys()), referenceSites };
+  return { specs, tokens: specs ? null : tokens, exports: sorted(exposed.keys()), declarations, defaultName: exposed.get('default')?.local, references: sorted(referenceSites.keys()), referenceSites };
 }
 
 function isSelfLoopKernelTree(available) {
   let kernelCount = 0;
   for (const f of available) {
-    if (/^src\/[^/]+\.mjs$/.test(f)) {
-      if (!SELF_LOOP_MODULE_TO_LAYER.has(f)) return false;
-      kernelCount++;
-    } else if (f.startsWith('src/')) return false;
+    if (/^src\/[^/]+\.mjs$/.test(f)) { if (!SELF_LOOP_MODULE_TO_LAYER.has(f)) return false; kernelCount++; }
+    else if (f.startsWith('src/')) return false;
   }
   return kernelCount > 0;
 }
 
-function parseJsonc(text) {
-  return JSON.parse(String(text).replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n]*|\/\*[\s\S]*?\*\/|,(\s*[}\]])/g,
-    (m, close) => close ?? (m[0] === '"' ? m : m.startsWith('//') ? '' : ' ')));
-}
+const parseJsonc = (text) => JSON.parse(String(text).replace(/"(?:[^"\\]|\\.)*"|\/\/[^\n]*|\/\*[\s\S]*?\*\/|,(\s*[}\]])/g,
+  (m, close) => close ?? (m[0] === '"' ? m : m.startsWith('//') ? '' : ' ')));
 
 function loadJsAliases(available, readSource) {
-  const file = JS_CONFIGS.find((f) => available.has(f));
-  if (!file) return null;
-  let opts;
-  try { opts = parseJsonc(readSource(file) || '{}').compilerOptions ?? {}; } catch { return null; }
-  const baseUrl = typeof opts.baseUrl === 'string' ? path.posix.normalize(opts.baseUrl) : null;
-  const paths = Object.entries(opts.paths ?? {}).filter(([, targets]) => Array.isArray(targets));
-  return baseUrl || paths.length ? { baseUrl, paths } : null;
+  const raw = new Map();
+  for (const f of available) if (isJsConfig(f)) try { raw.set(f, parseJsonc(readSource(f) || '{}')); } catch { /* ignore */ }
+  if (!raw.size) return null;
+  const atDir = (d, rel) => path.posix.normalize(d === '.' ? rel : path.posix.join(d, rel)) || '.';
+  const resolveCfg = (file, seen = new Set()) => {
+    if (!raw.has(file) || seen.has(file)) return null;
+    seen.add(file);
+    const doc = raw.get(file), dir = path.posix.dirname(file), opts = doc?.compilerOptions ?? {};
+    const ext = typeof doc?.extends === 'string' && doc.extends.startsWith('.') ? atDir(dir, doc.extends) : null;
+    const hit = ext ? [ext, ext + '.json', path.posix.join(ext, 'tsconfig.json')].find((c) => raw.has(c)) : null;
+    const parent = hit ? resolveCfg(hit, seen) : null;
+    const baseUrl = typeof opts.baseUrl === 'string' ? atDir(dir, opts.baseUrl) : (parent?.baseUrl ?? null);
+    const pathsBase = typeof opts.baseUrl === 'string' ? baseUrl : opts.paths ? (baseUrl ?? dir) : (parent?.pathsBase ?? baseUrl ?? dir);
+    const ownPaths = Object.entries(opts.paths ?? {}).filter(([, targets]) => Array.isArray(targets));
+    return { baseUrl, pathsBase, paths: ownPaths.length ? ownPaths : (parent?.paths ?? []) };
+  };
+  const byDir = new Map();
+  for (const name of [...JS_CONFIGS].reverse()) for (const f of raw.keys()) if (path.posix.basename(f) === name) byDir.set(path.posix.dirname(f), resolveCfg(f));
+  return (file) => {
+    for (let d = path.posix.dirname(file); ; d = path.posix.dirname(d)) { if (byDir.has(d)) return byDir.get(d); if (d === '.' || d === '/') return null; }
+  };
 }
 
 function aliasTargets(spec, aliases) {
-  const root = aliases?.baseUrl ?? '.', out = [];
+  const root = aliases?.pathsBase ?? aliases?.baseUrl ?? '.', out = [];
   for (const [pattern, targets] of aliases?.paths ?? []) {
     const star = pattern.indexOf('*');
     const middle = star < 0 ? (spec === pattern ? '' : null)
@@ -455,7 +518,9 @@ function resolveJsSpecifier(file, spec, available, aliases = null) {
     : [...aliasTargets(clean, aliases), ...(aliases?.baseUrl ? [path.posix.join(aliases.baseUrl, clean)] : [])];
   for (const base of bases) {
     const candidates = [base];
-    if (/\.[cm]?js$/.test(base)) candidates.push(base.replace(/js$/, 'ts'), base.replace(/js$/, 'tsx'));
+    if (/\.[cm]js$/.test(base)) candidates.push(base.slice(0, -2) + 'ts');
+    else if (base.endsWith('.jsx')) candidates.push(base.slice(0, -3) + 'tsx');
+    else if (base.endsWith('.js')) candidates.push(base.slice(0, -2) + 'ts', base.slice(0, -2) + 'tsx');
     for (const prefix of [base, base + '/index']) for (const suffix of [...jsExtensions, '.json']) candidates.push(prefix + suffix);
     const hit = candidates.find((c) => available.has(c));
     if (hit) return hit;
@@ -487,11 +552,14 @@ function parseCargoToml(text) {
     if (hdr) { sections[section = hdr[1].trim()] ??= {}; continue; }
     const eq = line.indexOf('=');
     if (eq <= 0) continue;
-    const key = line.slice(0, eq).trim().replace(/^['"]|['"]$/g, '');
+    const parts = splitQuoted(line.slice(0, eq).trim(), '.').map((s) => s.trim().replace(/^['"]|['"]$/g, '')).filter(Boolean);
+    if (!parts.length) continue;
     let valStr = line.slice(eq + 1).trim();
     const balanced = (s) => (s.match(/\[/g)?.length ?? 0) <= (s.match(/\]/g)?.length ?? 0) && (s.match(/\{/g)?.length ?? 0) <= (s.match(/\}/g)?.length ?? 0);
     while (!balanced(valStr) && i + 1 < rawLines.length) valStr += ' ' + stripQuotedLineComment(rawLines[++i]).trim();
-    (sections[section] ??= {})[key] = parseTomlValue(valStr);
+    const tbl = (sections[section] ??= {}), val = parseTomlValue(valStr);
+    if (parts.length > 1) { const prev = tbl[parts[0]]; (tbl[parts[0]] = typeof prev === 'object' && prev && !Array.isArray(prev) ? prev : {})[parts.slice(1).join('.')] = val; }
+    else tbl[parts[0]] = val;
   }
   return sections;
 }
@@ -499,11 +567,14 @@ function parseCargoToml(text) {
 function collectManifestDeps(sections) {
   const out = [];
   for (const [section, table] of Object.entries(sections)) {
-    const m = /^(?:target\..*\.)?(dev-|build-)?dependencies(?:\.([^.]+))?$/.exec(section);
+    const m = /^(?:target\..+?\.)?(dev-|build-)?dependencies(?:\.(.+))?$/.exec(section);
     if (!m) continue;
     const kind = m[1] === 'dev-' ? 'dev' : m[1] === 'build-' ? 'build' : 'normal';
-    if (m[2]) out.push({ alias: m[2].replace(/^['"]|['"]$/g, ''), spec: table, kind });
-    else for (const [alias, spec] of Object.entries(table)) if (spec && typeof spec === 'object') out.push({ alias, spec, kind });
+    if (m[2]) out.push({ alias: m[2].trim().replace(/^['"]|['"]$/g, ''), spec: table, kind });
+    else for (const [alias, spec] of Object.entries(table)) {
+      if (spec && typeof spec === 'object') out.push({ alias, spec, kind });
+      else if (typeof spec === 'string') out.push({ alias, spec: { version: spec }, kind });
+    }
   }
   return out;
 }
@@ -513,9 +584,8 @@ function loadCargoWorkspace(available, readSource) {
   if (!manifests.length) return null;
   const parsed = new Map();
   for (const m of manifests) try { parsed.set(m, parseCargoToml(readSource(m))); } catch { /* ignore */ }
-  const root = parsed.get('Cargo.toml'), ws = root?.workspace, wsDeps = ws ? (root['workspace.dependencies'] ?? {}) : {};
-  const members = Array.isArray(ws?.members) ? ws.members.map(String) : null;
-  const excludes = Array.isArray(ws?.exclude) ? ws.exclude.map(String) : [];
+  const root = parsed.get('Cargo.toml'), ws = root?.workspace, wsDeps = ws ? { ...ws.dependencies, ...root['workspace.dependencies'] } : {};
+  const members = Array.isArray(ws?.members) ? ws.members.map(String) : null, excludes = Array.isArray(ws?.exclude) ? ws.exclude.map(String) : [];
   const matches = (p, d) => new RegExp('^' + p.replace(/^\.\//, '').replace(/\/$/, '').replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*/g, '.*').replace(/\*/g, '[^/]*') + '$').test(d);
   const atDir = (dir, rel) => path.posix.normalize(dir === '.' ? rel : path.posix.join(dir, rel)) || '.';
   const crates = new Map(), byDir = new Map(), rawDepsByCrate = new Map();
@@ -524,23 +594,16 @@ function loadCargoWorkspace(available, readSource) {
     if (!pkg || typeof pkg.name !== 'string') continue;
     const dir = manifest === 'Cargo.toml' ? '.' : path.posix.dirname(manifest);
     if (members && dir !== '.' && (!members.some((p) => matches(p, dir)) || excludes.some((p) => matches(p, dir)))) continue;
-    const lib = sections.lib ?? {}, libPath = atDir(dir, typeof lib.path === 'string' ? lib.path : 'src/lib.rs');
-    const entry = available.has(libPath) ? libPath : null;
-    const info = {
-      name: pkg.name, rustName: (typeof lib.name === 'string' ? lib.name : pkg.name).replaceAll('-', '_'),
-      dir, manifest, entry, srcDir: entry ? path.posix.dirname(entry) : atDir(dir, 'src'), depAliases: new Map(),
-    };
-    crates.set(pkg.name, info);
-    byDir.set(dir, info);
-    rawDepsByCrate.set(info, collectManifestDeps(sections));
+    const lib = sections.lib ?? {}, libPath = atDir(dir, typeof lib.path === 'string' ? lib.path : 'src/lib.rs'), entry = available.has(libPath) ? libPath : null;
+    const info = { name: pkg.name, rustName: (typeof lib.name === 'string' ? lib.name : pkg.name).replaceAll('-', '_'), dir, manifest, entry, srcDir: entry ? path.posix.dirname(entry) : atDir(dir, 'src'), depAliases: new Map() };
+    crates.set(pkg.name, info); byDir.set(dir, info); rawDepsByCrate.set(info, collectManifestDeps(sections));
   }
   if (!crates.size) return null;
   const manifestEdges = [], seen = new Set();
   for (const [crate, rawDeps] of rawDepsByCrate) {
     for (const { alias, spec, kind } of rawDeps) {
-      const isWs = spec?.workspace === true, wsSpec = isWs ? wsDeps[typeof spec.package === 'string' ? spec.package : alias] : null;
-      const eff = wsSpec && typeof wsSpec === 'object' ? { ...wsSpec, ...spec } : spec;
-      const baseDir = wsSpec && typeof wsSpec === 'object' ? '.' : crate.dir;
+      const wsSpec = spec?.workspace === true ? wsDeps[typeof spec.package === 'string' ? spec.package : alias] : null;
+      const eff = wsSpec && typeof wsSpec === 'object' ? { ...wsSpec, ...spec } : spec, baseDir = wsSpec && typeof wsSpec === 'object' ? '.' : crate.dir;
       const target = (typeof eff?.path === 'string' && byDir.get(atDir(baseDir, eff.path))) || crates.get(typeof eff?.package === 'string' ? eff.package : alias) || null;
       if (!target || target === crate) continue;
       crate.depAliases.set(alias.replaceAll('-', '_'), target);
@@ -555,41 +618,32 @@ function loadCargoWorkspace(available, readSource) {
 function buildGraphFromReader({ available, selected, readSource, blobShaOf = null, blobCache = null }) {
   const nodes = new Map(), reverse = new Map(), importedAliases = [], unresolvedSpecifiers = [];
   const goModule = available.has('go.mod') && readSource('go.mod').match(/^module\s+(\S+)/m)?.[1];
-  const cargoWorkspace = loadCargoWorkspace(available, readSource);
-  const useSelfLoopKernelLayers = isSelfLoopKernelTree(available);
-  const jsAliases = loadJsAliases(available, readSource);
+  const cargoWorkspace = loadCargoWorkspace(available, readSource), useSelfLoopKernelLayers = isSelfLoopKernelTree(available);
+  const jsAliasesFor = loadJsAliases(available, readSource), leanRoots = deriveLeanRoots(available);
   for (const file of sorted(selected)) {
     const ext = path.posix.extname(file);
     if (!available.has(file) || !extensions.has(ext)) continue;
-    const blobSha = blobShaOf ? blobShaOf(file) : null;
-    const cached = blobSha && blobCache ? blobCache.get(`${ext}:${blobSha}`) : null;
+    const blobSha = blobShaOf ? blobShaOf(file) : null, cached = blobSha && blobCache ? blobCache.get(`${ext}:${blobSha}`) : null;
     const parsed = cached ?? parseModule(readSource(file), ext);
     if (!cached && blobSha && blobCache) blobCache.set(`${ext}:${blobSha}`, parsed);
     const imports = [];
     if (parsed.specs) {
+      const jsAliases = jsAliasesFor ? jsAliasesFor(file) : null;
       for (const { spec, aliases } of parsed.specs) {
         const hit = resolveJsSpecifier(file, spec, available, jsAliases);
         if (!hit) { if (spec?.startsWith('./') || spec?.startsWith('../') || aliasTargets(spec, jsAliases).length) unresolvedSpecifiers.push({ file, spec }); continue; }
         imports.push(hit);
         for (const { name, local } of aliases) importedAliases.push({ file, hit, name, local });
       }
-    } else foreign(parsed.tokens, file, ext, available, imports, goModule, cargoWorkspace);
-    const kernelLayer = useSelfLoopKernelLayers ? (SELF_LOOP_MODULE_TO_LAYER.get(file) ?? -1) : -1;
-    const inferred = file.match(/(?:^|\/)(?:layer[-_]?|l)(\d+)(?:[/_.-]|$)/i);
-    const node = {
-      imports: sorted(imports), exports: parsed.exports, declarations: parsed.declarations,
-      references: parsed.references, referenceSites: new Map(parsed.referenceSites), defaultName: parsed.defaultName,
-      blobSha, layer: inferred ? +inferred[1] : kernelLayer,
-    };
-    nodes.set(file, node);
-    if (!reverse.has(file)) reverse.set(file, []);
+    } else foreign(parsed.tokens, file, ext, available, imports, goModule, cargoWorkspace, leanRoots);
+    const kernelLayer = useSelfLoopKernelLayers ? (SELF_LOOP_MODULE_TO_LAYER.get(file) ?? -1) : -1, inferred = file.match(/(?:^|\/)(?:layer[-_]?|l)(\d+)(?:[/_.-]|$)/i);
+    const node = { imports: sorted(imports), exports: parsed.exports, declarations: parsed.declarations, references: parsed.references, referenceSites: new Map(parsed.referenceSites), defaultName: parsed.defaultName, blobSha, layer: inferred ? +inferred[1] : kernelLayer };
+    nodes.set(file, node); if (!reverse.has(file)) reverse.set(file, []);
     for (const target of node.imports) pushMap(reverse, target, file);
   }
   for (const { file, hit, name, local } of importedAliases) {
-    const original = name === 'default' ? nodes.get(hit)?.defaultName : name;
-    const sites = nodes.get(file).referenceSites;
-    if (!original || !IDENTIFIER.test(original) || original === local || !sites.has(local)) continue;
-    sites.set(original, [...(sites.get(original) ?? []), ...sites.get(local)]);
+    const original = name === 'default' ? nodes.get(hit)?.defaultName : name, sites = nodes.get(file).referenceSites;
+    if (original && IDENTIFIER.test(original) && original !== local && sites.has(local)) sites.set(original, [...(sites.get(original) ?? []), ...sites.get(local)]);
   }
   return { nodes, reverse, unresolvedSpecifiers, ...(cargoWorkspace ? { cargoWorkspace } : {}) };
 }
@@ -605,13 +659,11 @@ const defaultBlobParseCache = new Map();
 export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = defaultBlobParseCache } = {}) {
   const blobByFile = new Map();
   for (const { mode, type, sha, file } of listCommitTree(repoDir, commitSha)) {
-    if (type !== 'blob' || mode === '120000' || file.startsWith('.warp/') || file.startsWith('node_modules/') || file.includes('/node_modules/')) continue;
-    blobByFile.set(file, sha);
+    if (type === 'blob' && mode !== '120000' && !file.startsWith('.warp/') && !file.startsWith('node_modules/') && !file.includes('/node_modules/')) blobByFile.set(file, sha);
   }
-  const available = new Set(blobByFile.keys());
+  const available = new Set(blobByFile.keys()), neededShas = new Set();
   const selected = files ? [...available].filter((file) => files.some((p) => scopeCovers(p, file))) : [...available];
-  const neededShas = new Set(JS_CONFIGS.filter((f) => blobByFile.has(f)).map((f) => blobByFile.get(f)));
-  for (const f of available) if (f === 'Cargo.toml' || f.endsWith('/Cargo.toml')) neededShas.add(blobByFile.get(f));
+  for (const f of available) if (f === 'Cargo.toml' || f.endsWith('/Cargo.toml') || isJsConfig(f)) neededShas.add(blobByFile.get(f));
   for (const file of selected) {
     const ext = path.posix.extname(file), sha = blobByFile.get(file);
     if ((file === 'go.mod' || extensions.has(ext)) && (file === 'go.mod' || !blobCache?.has(`${ext}:${sha}`))) neededShas.add(sha);
@@ -621,8 +673,7 @@ export function scanCommitGraph(repoDir, commitSha, { files = null, blobCache = 
 }
 
 function seamLine({ symbol, direction, defFile, defLine, signature, sites }) {
-  const consumers = sites.slice(0, 3).join(', ') + (sites.length > 3 ? ` +${sites.length - 3}` : '');
-  const def = `${defFile}:L${defLine} ${symbol}`;
+  const consumers = sites.slice(0, 3).join(', ') + (sites.length > 3 ? ` +${sites.length - 3}` : ''), def = `${defFile}:L${defLine} ${symbol}`;
   const params = signature.match(/\([^\n]{0,70}\)/)?.[0] ?? (signature.includes('(') ? '(...)' : '');
   const line = direction === 'inbound' ? `IN  ${def} <- ${consumers}` : `OUT ${consumers} -> ${def}${params}`;
   return line.split(/\s+/).length < 40 ? line : line.split(/\s+/).slice(0, 38).join(' ') + '…';
@@ -633,14 +684,12 @@ export function compileSeamMap(graph, focalFiles = [], { maxSeams = 12 } = {}) {
   const prefixes = focalFiles.filter(Boolean).map((f) => path.posix.normalize(f.replaceAll('\\', '/')));
   const focal = new Set([...graph.nodes.keys()].filter((f) => prefixes.some((p) => f.startsWith(p) || scopeCovers(p, f))));
   if (!focal.size || maxSeams <= 0) return { seams: [], lines: [] };
-  const providers = new Map();
+  const providers = new Map(), ranked = new Map();
   for (const [defFile, node] of graph.nodes) {
     for (const { name: symbol, line: defLine, signature, exported } of node.declarations) {
-      if (!exported || symbol.length < 3 || BUILTINS.has(symbol) || KEYWORDS.has(symbol)) continue;
-      pushMap(providers, symbol, { symbol, defFile, defLine, signature });
+      if (exported && symbol.length >= 3 && !BUILTINS.has(symbol) && !KEYWORDS.has(symbol)) pushMap(providers, symbol, { symbol, defFile, defLine, signature });
     }
   }
-  const ranked = new Map();
   for (const [file, node] of graph.nodes) {
     const direction = focal.has(file) ? 'outbound' : 'inbound';
     for (const symbol of node.referenceSites?.keys() ?? node.references) {
@@ -653,13 +702,11 @@ export function compileSeamMap(graph, focalFiles = [], { maxSeams = 12 } = {}) {
         const score = Number(uses.some((s) => s.call)) * 3 + Number(direct.length > 0) * 2 + Number(uses.length > 1);
         const key = `${direction}:${def.defFile}:${symbol}`;
         const entry = ranked.get(key) ?? ranked.set(key, { score, seam: { ...def, direction, sites: [] } }).get(key);
-        entry.score = Math.max(entry.score, score);
-        entry.seam.sites.push(file);
+        entry.score = Math.max(entry.score, score); entry.seam.sites.push(file);
       }
     }
   }
-  const seams = [...ranked.values()].sort((a, b) => b.score - a.score || b.seam.sites.length - a.seam.sites.length || a.seam.symbol.localeCompare(b.seam.symbol))
-    .slice(0, Math.max(0, maxSeams)).map((e) => e.seam);
+  const seams = [...ranked.values()].sort((a, b) => b.score - a.score || b.seam.sites.length - a.seam.sites.length || a.seam.symbol.localeCompare(b.seam.symbol)).slice(0, Math.max(0, maxSeams)).map((e) => e.seam);
   return { seams, lines: seams.map(seamLine) };
 }
 
@@ -667,8 +714,7 @@ const exportedSignatures = (node) => new Map((node?.declarations ?? []).filter((
 
 export function detectCrossChangeSeams(repoDir, baseSha, changeASha, changeBSha) {
   if (typeof repoDir === 'object' && repoDir !== null) ({ repoDir, baseSha, changeASha, changeBSha } = repoDir);
-  const [base, a, b] = [baseSha, changeASha, changeBSha].map((sha) => scanCommitGraph(repoDir, sha).nodes);
-  const seams = [];
+  const [base, a, b] = [baseSha, changeASha, changeBSha].map((sha) => scanCommitGraph(repoDir, sha).nodes), seams = [];
   const compare = (provider, consumer, direction) => {
     const changed = [...consumer].filter(([f, n]) => base.get(f)?.blobSha !== n.blobSha);
     for (const providerFile of sorted([...base.keys(), ...provider.keys()])) {
@@ -678,15 +724,12 @@ export function detectCrossChangeSeams(repoDir, baseSha, changeASha, changeBSha)
       for (const symbol of sorted([...oldEx.keys(), ...newEx.keys()])) {
         if (oldEx.get(symbol) === newEx.get(symbol)) continue;
         for (const [consumerFile, node] of changed) {
-          if (consumerFile !== providerFile && (node.referenceSites.has(symbol) || (symbol === 'default' && node.imports.includes(providerFile)))) {
-            seams.push({ symbol, providerFile, consumerFile, direction });
-          }
+          if (consumerFile !== providerFile && (node.referenceSites.has(symbol) || (symbol === 'default' && node.imports.includes(providerFile)))) seams.push({ symbol, providerFile, consumerFile, direction });
         }
       }
     }
   };
-  compare(a, b, 'A->B');
-  compare(b, a, 'B->A');
+  compare(a, b, 'A->B'); compare(b, a, 'B->A');
   return { hasCrossSeam: seams.length > 0, seams };
 }
 
@@ -717,10 +760,7 @@ export function analyzeWorkGraphWidth(claims, contracts = []) {
   const dependents = new Map(wave.map((c) => [c.id, []])), remaining = new Map(), blocked = new Set();
   for (const claim of wave) {
     let count = 0;
-    for (const pre of new Set(claim.after ?? [])) {
-      if (dependents.has(pre)) { dependents.get(pre).push(claim.id); count++; }
-      else if (!completed.has(pre)) blocked.add(claim.id);
-    }
+    for (const pre of new Set(claim.after ?? [])) { if (dependents.has(pre)) { dependents.get(pre).push(claim.id); count++; } else if (!completed.has(pre)) blocked.add(claim.id); }
     remaining.set(claim.id, count);
   }
   const levels = [];
@@ -733,34 +773,33 @@ export function analyzeWorkGraphWidth(claims, contracts = []) {
       for (const child of dependents.get(id)) {
         if (blocked.has(id)) blocked.add(child);
         const count = remaining.get(child) - 1;
-        remaining.set(child, count);
-        if (!count) next.push(child);
+        remaining.set(child, count); if (!count) next.push(child);
       }
     }
     frontier = next;
   }
-  const blockedIds = sorted([...blocked, ...remaining.keys()]);
-  const criticalPathDepth = levels.length, frozen = contracts.filter((c) => c.frozen !== false);
+  const blockedIds = sorted([...blocked, ...remaining.keys()]), criticalPathDepth = levels.length;
+  const frozen = contracts.filter((c) => c.frozen !== false), serialBottlenecks = [];
   let covered = 0;
-  const serialBottlenecks = [];
   for (const claim of wave) {
     const scope = claim.scope ?? [], owned = frozen.some((c) => scopesIntersect(c.owns, scope));
     if (owned || frozen.some((c) => claim.contracts?.includes(c.id))) covered++;
     if (dependents.get(claim.id).length >= 2 && !owned) serialBottlenecks.push({ claimId: claim.id, dependentsCount: dependents.get(claim.id).length, suggestedContractScope: scope });
   }
   return {
-    hasCycle: remaining.size > 0, blockedIds, levels, totalClaims,
-    maxParallelWidth: levels.reduce((m, l) => Math.max(m, l.length), 0), criticalPathDepth,
+    hasCycle: remaining.size > 0, blockedIds, levels, totalClaims, maxParallelWidth: levels.reduce((m, l) => Math.max(m, l.length), 0), criticalPathDepth,
     parallelismRatio: criticalPathDepth > 0 ? Number(((totalClaims - blockedIds.length) / criticalPathDepth).toFixed(4)) : 1,
     readyNowIds: levels[0] ?? [], contractCoverageRatio: totalClaims ? Number((covered / totalClaims).toFixed(4)) : 0, serialBottlenecks,
   };
 }
 
 export function checkLayerViolations(graph, layerRules = {}) {
-  const rules = (layerRules instanceof Map ? [...layerRules] : Object.entries(layerRules)).sort(([a], [b]) => b.length - a.length);
+  const rules = layerRules instanceof Map ? [...layerRules] : Object.entries(layerRules ?? {});
   const classify = (file) => {
-    const rule = rules.find(([prefix]) => file === prefix || file.startsWith(prefix.replace(/\/$/, '') + '/'));
-    return rule ? { layer: rule[1], dir: rule[0] !== file } : { layer: graph.nodes.get(file)?.layer ?? -1, dir: false };
+    let best = null, bestScore = -1;
+    for (const entry of rules) { const score = areaSpecificity(entry[0], file); if (score > bestScore) { best = entry; bestScore = score; } }
+    if (!best) return { layer: graph.nodes.get(file)?.layer ?? -1, dir: false };
+    return typeof best[1] === 'object' && best[1] !== null ? { layer: best[1].layer, dir: Boolean(best[1].dir) } : { layer: best[1], dir: best[0] !== file };
   };
   const violations = [];
   let totalEdges = 0, coveredEdges = 0;
@@ -769,15 +808,12 @@ export function checkLayerViolations(graph, layerRules = {}) {
     const f = classify(from), t = classify(to);
     if (f.layer >= 0 && t.layer >= 0) {
       coveredEdges++;
-      if (f.dir && t.dir ? t.layer > f.layer : t.layer > 0 && t.layer >= f.layer) {
-        violations.push({ from, to, fromLayer: f.layer, toLayer: t.layer, ...extra, fixHint });
-      }
+      if (f.dir && t.dir ? t.layer > f.layer : t.layer > 0 && t.layer >= f.layer) violations.push({ from, to, fromLayer: f.layer, toLayer: t.layer, ...extra, fixHint });
     }
   };
   for (const [from, node] of graph.nodes) for (const to of node.imports) checkEdge(from, to);
   for (const e of graph.cargoWorkspace?.manifestEdges ?? []) {
-    if (e.kind === 'normal') checkEdge(e.from, e.to, { kind: 'manifest-layer-violation' },
-      `Remove workspace dependency ${e.toCrate} from ${e.from} and invert via a lower-layer trait/SPI crate.`);
+    if (e.kind === 'normal') checkEdge(e.from, e.to, { kind: 'manifest-layer-violation' }, `Remove workspace dependency ${e.toCrate} from ${e.from} and invert via a lower-layer trait/SPI crate.`);
   }
   const vacuous = rules.length === 0 && ![...graph.nodes.values()].some((n) => n.layer >= 0);
   const unlayeredFiles = rules.length ? [...graph.nodes.keys()].filter((f) => classifyPath(f) === 'src' && classify(f).layer < 0).sort() : [];
@@ -785,30 +821,21 @@ export function checkLayerViolations(graph, layerRules = {}) {
 }
 
 function readDomainsDoc(repoDir, commitSha) {
-  try {
-    return JSON.parse(commitSha ? gitOut(repoDir, ['show', `${commitSha}:domains.json`]) : fs.readFileSync(path.join(repoDir, 'domains.json'), 'utf8'));
-  } catch { return null; }
+  try { return JSON.parse(commitSha ? gitOut(repoDir, ['show', `${commitSha}:domains.json`]) : fs.readFileSync(path.join(repoDir, 'domains.json'), 'utf8')); } catch { return null; }
 }
-
 function stripScopeTail(raw) {
   let p = String(raw ?? '').replaceAll('\\', '/');
   if (p.startsWith('./')) p = p.slice(2);
   while (p.endsWith('/**') || p.endsWith('/*') || p.endsWith('/')) p = p.slice(0, Math.max(0, p.lastIndexOf('/')));
   return p;
 }
-
 const areaSpecificity = (pattern, file) => {
-  const p = String(pattern ?? '').replaceAll('\\', '/');
-  const norm = p.startsWith('./') ? p.slice(2) : p;
+  const p = String(pattern ?? '').replaceAll('\\', '/'), norm = p.startsWith('./') ? p.slice(2) : p;
   return !scopeCovers(norm, file) ? -1 : norm === file ? 1e6 + norm.length : stripScopeTail(norm).length;
 };
-
 function mostSpecificDomain(domains, file) {
   let best = null, bestScore = -1;
-  for (const d of domains) {
-    const score = Math.max(-1, ...d.areas.map((a) => areaSpecificity(a, file)));
-    if (score > bestScore) { best = d; bestScore = score; }
-  }
+  for (const d of domains) { const score = Math.max(-1, ...d.areas.map((a) => areaSpecificity(a, file))); if (score > bestScore) { best = d; bestScore = score; } }
   return best;
 }
 
@@ -821,8 +848,7 @@ export function claimDomains(repoDir, claim) {
   if (!scope.length) return [];
   const declared = Object.entries(doc?.domains ?? {});
   if (declared.length >= 2) {
-    const domains = declared.map(([name, d]) => ({ name, areas: [...asList(d?.home), ...asList(d?.owns)].filter(product) })).filter((d) => d.areas.length);
-    const hit = new Set();
+    const domains = declared.map(([name, d]) => ({ name, areas: [...asList(d?.home), ...asList(d?.owns)].filter(product) })).filter((d) => d.areas.length), hit = new Set();
     for (const s of scope) {
       const clean = stripScopeTail(s);
       for (const d of domains) for (const a of d.areas) { const ca = stripScopeTail(a); if (ca && (scopeCovers(s, ca) || scopeCovers(s, `${ca}/_`))) hit.add(d.name); }
@@ -843,17 +869,28 @@ export function claimDomains(repoDir, claim) {
 }
 
 export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = null, domainsConfig = null } = {}) {
-  const doc = domainsConfig ?? readDomainsDoc(repoDir, commitSha);
+  const doc = domainsConfig ?? readDomainsDoc(repoDir, commitSha), strictDoc = doc?.strict === true;
   const g = graph ?? (commitSha ? scanCommitGraph(repoDir, commitSha) : scanModuleGraph(repoDir));
+  const policy = {
+    strict: strictDoc, strictEntries: typeof doc?.strictEntries === 'boolean' ? doc.strictEntries : strictDoc,
+    noCycles: typeof doc?.noCycles === 'boolean' ? doc.noCycles : strictDoc,
+    maxHomonyms: Number.isInteger(doc?.maxHomonyms) ? doc.maxHomonyms : null, maxFanOut: Number.isInteger(doc?.maxFanOut) ? doc.maxFanOut : null,
+  };
   const domains = Object.entries(doc?.domains ?? {}).filter(([, d]) => typeof d?.home === 'string').map(([name, d]) => ({
-    name, areas: [d.home, ...asList(d.owns)], entries: asList(d.entry).flatMap((e) => [e, path.posix.join(d.home, e)]),
-    allowDeps: Array.isArray(d.allowDeps) ? new Set(d.allowDeps.map(String)) : null,
+    name, home: d.home, areas: [d.home, ...asList(d.owns)], entries: asList(d.entry).flatMap((e) => [e, path.posix.join(d.home, e)]),
+    allowDeps: Array.isArray(d.allowDeps) ? new Set(d.allowDeps.map(String)) : strictDoc ? new Set() : null,
+    maxFanOut: Number.isInteger(d.maxFanOut) ? d.maxFanOut : policy.maxFanOut,
+    tier: typeof d.tier === 'number' && Number.isFinite(d.tier) ? d.tier : null, deps: new Set(), firstEdge: new Map(),
   }));
   const adapters = asList(doc?.adapters), domainOf = (f) => mostSpecificDomain(domains, f);
+  const tierRules = new Map(), tiers = domains.filter((d) => d.tier !== null).map((d) => d.tier);
+  for (const d of domains) if (d.tier !== null) for (const a of d.areas) tierRules.set(a, { layer: d.tier, dir: true });
+  if (tiers.length) { const top = Math.max(...tiers) + 1; for (const a of adapters) if (!tierRules.has(a)) tierRules.set(a, { layer: top, dir: true }); }
   const deepImportEdges = [], forbiddenDepEdges = [];
   const checkEdge = (from, to, kind) => {
     const own = domainOf(from), target = domainOf(to);
     if (!target || target === own) return;
+    if (own) { own.deps.add(target.name); if (!own.firstEdge.has(target.name)) own.firstEdge.set(target.name, { from, to }); }
     if (kind === 'import' && !target.entries.some((e) => scopeCovers(e, to))) deepImportEdges.push({ from, to, domain: target.name });
     if (own?.allowDeps && !own.allowDeps.has(target.name)) forbiddenDepEdges.push({ from, to, fromDomain: own.name, toDomain: target.name, kind });
   };
@@ -871,7 +908,10 @@ export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = n
     homonyms: homonymGroups.length, unresolvedSpecifiers: (g.unresolvedSpecifiers ?? []).length,
     ...(domains.some((d) => d.allowDeps) || forbiddenDepEdges.length ? { forbiddenDeps: forbiddenDepEdges.length, forbiddenDepEdges } : {}),
     ...(manifestCycles.length ? { manifestCycles } : {}),
-  }, { homonymGroups: { value: homonymGroups }, unownedFilePaths: { value: unownedFilePaths } });
+  }, {
+    homonymGroups: { value: homonymGroups }, unownedFilePaths: { value: unownedFilePaths }, policy: { value: policy },
+    tierRules: { value: tierRules }, domainDetails: { value: domains }, fanOutByDomain: { value: new Map(domains.map((d) => [d.name, d.deps.size])) },
+  });
 }
 
 function findManifestCycles(edges) {
@@ -883,10 +923,8 @@ function findManifestCycles(edges) {
   }
   return findStronglyConnectedComponents({ nodes, reverse }).cycleComponents;
 }
-
 const retirePath = (target) => {
-  const raw = String(target ?? ''), at = Math.max(raw.lastIndexOf(':'), raw.lastIndexOf('#'));
-  const file = at > 0 ? raw.slice(0, at) : raw;
+  const raw = String(target ?? ''), at = Math.max(raw.lastIndexOf(':'), raw.lastIndexOf('#')), file = at > 0 ? raw.slice(0, at) : raw;
   return /[/.]/.test(file) ? file : null;
 };
 
@@ -908,9 +946,7 @@ export function detectDispatchCollisions(claims, { graph = null, ignoreDefaultWi
       const sharedPaths = touch[a].includes('*') || touch[b].includes('*') ? ['*']
         : sorted(touch[a].flatMap((x) => touch[b].filter((y) => scopesIntersect([x], [y])).map((y) => (scopeCovers(y, x) ? x : y))));
       if (!sharedPaths.length) continue;
-      collisions.push({ claimA: claims[a].id, claimB: claims[b].id, sharedPaths });
-      clash[a].add(b);
-      clash[b].add(a);
+      collisions.push({ claimA: claims[a].id, claimB: claims[b].id, sharedPaths }); clash[a].add(b); clash[b].add(a);
     }
   }
   let best = 0;
@@ -952,18 +988,29 @@ export function findStronglyConnectedComponents(graph) {
     }
     comp.sort();
     const cid = components.length, isCyclic = comp.length > 1 || Boolean(graph.nodes.get(comp[0])?.imports.includes(comp[0]));
-    components.push(comp);
-    if (isCyclic) cycleComponents.push(comp);
+    components.push(comp); if (isCyclic) cycleComponents.push(comp);
     for (const node of comp) { compIdByNode.set(node, isCyclic ? cid : -1); sccSizeByNode.set(node, isCyclic ? comp.length : 0); }
   }
   const intraCycleEdges = [];
-  for (const [from, node] of graph.nodes) {
-    const cid = compIdByNode.get(from);
-    if (cid >= 0) for (const to of node.imports) if (compIdByNode.get(to) === cid) intraCycleEdges.push({ from, to });
-  }
-  return { components, cycleComponents, sccSizeByNode, intraCycleEdges };
+  for (const [from, node] of graph.nodes) { const cid = compIdByNode.get(from); if (cid >= 0) for (const to of node.imports) if (compIdByNode.get(to) === cid) intraCycleEdges.push({ from, to }); }
+  return { components, cycleComponents, sccSizeByNode, intraCycleEdges, compIdByNode };
 }
 
+function prodSubgraph(g) {
+  const nodes = new Map(), reverse = new Map();
+  for (const [f, n] of g.nodes) {
+    if (isTestFilePath(f)) continue;
+    const imports = n.imports.filter((to) => !isTestFilePath(to));
+    nodes.set(f, { imports }); if (!reverse.has(f)) reverse.set(f, []);
+    for (const to of imports) pushMap(reverse, to, f);
+  }
+  return { nodes, reverse };
+}
+const mergeLayerRules = (layerRules, tierRules) => {
+  const out = new Map(tierRules ?? []);
+  for (const [k, v] of layerRules instanceof Map ? layerRules : Object.entries(layerRules ?? {})) out.set(k, v);
+  return out;
+};
 export function detectGitRenames(repoDir, baseSha, headSha) {
   const renames = new Map();
   if (!repoDir || !baseSha || !headSha || baseSha === headSha) return renames;
@@ -981,41 +1028,49 @@ export function diffArchitectureRatchet(baseGraph, headGraph, { renames = new Ma
     const baseFile = mapToBase(file), baseSize = baseScc.sccSizeByNode.get(baseFile) ?? 0;
     return headSize > 0 && headSize > baseSize ? [{ file, baseFile, baseCycleSize: baseSize, headCycleSize: headSize }] : [];
   });
+  const baseEdgeCounts = new Map(), headEdgesByComp = new Map(), shrunkComps = new Set();
+  for (const e of baseScc.intraCycleEdges) baseEdgeCounts.set(baseScc.compIdByNode.get(e.from), (baseEdgeCounts.get(baseScc.compIdByNode.get(e.from)) ?? 0) + 1);
+  for (const e of headScc.intraCycleEdges) pushMap(headEdgesByComp, headScc.compIdByNode.get(e.from), e);
+  for (const [cid, edges] of headEdgesByComp) {
+    const comp = headScc.components[cid], baseCids = new Set(comp.map((u) => baseScc.compIdByNode.get(mapToBase(u)))), [bCid] = baseCids;
+    if (baseCids.size === 1 && bCid >= 0 && comp.length < baseScc.components[bCid].length && edges.length < (baseEdgeCounts.get(bCid) ?? 0)) shrunkComps.add(cid);
+  }
   const baseCycleEdgeSet = new Set(baseScc.intraCycleEdges.map((e) => `${e.from}\0${e.to}`));
   const newCycleEdges = headScc.intraCycleEdges.filter((e) => !baseCycleEdgeSet.has(`${mapToBase(e.from)}\0${mapToBase(e.to)}`));
+  const blockingCycleEdges = newCycleEdges.filter((e) => !shrunkComps.has(headScc.compIdByNode.get(e.from)));
   const removedExports = [...headGraph.nodes].flatMap(([file, headNode]) => {
     const baseFile = mapToBase(file), baseNode = baseGraph.nodes.get(baseFile), headSet = new Set(headNode.exports);
     const missing = baseNode ? baseNode.exports.filter((name) => !headSet.has(name)) : [];
     return missing.length ? [{ file, baseFile, missing }] : [];
   });
-  return {
-    ok: layerCheck.ok && (!strict || !grownCycleModules.length),
+  return Object.defineProperty({
+    ok: layerCheck.ok && (!strict || (!grownCycleModules.length && !blockingCycleEdges.length)),
     coveredEdges: layerCheck.coveredEdges, totalEdges: layerCheck.totalEdges, violations: layerCheck.violations,
-    baseCycles: baseScc.cycleComponents.length, headCycles: headScc.cycleComponents.length,
-    grownCycleModules, newCycleEdges, removedExports,
-  };
+    baseCycles: baseScc.cycleComponents.length, headCycles: headScc.cycleComponents.length, grownCycleModules, newCycleEdges, removedExports,
+  }, 'blockingCycleEdges', { value: blockingCycleEdges });
 }
 
 export function evaluateArchitectureCohesion(repoDir, {
   baseSha = null, headSha = null, headGraph = null, baseGraph = null, layerRules = {}, strict = true, deltaOnly = false, writes = null,
 } = {}) {
-  if (Array.isArray(writes) && !writes.some((f) => isCodeFilePath(f) || f === 'domains.json' || f === 'Cargo.toml' || f.endsWith('/Cargo.toml') || JS_CONFIGS.includes(f))) {
+  if (Array.isArray(writes) && !writes.some((f) => isCodeFilePath(f) || f === 'domains.json' || f === 'Cargo.toml' || f.endsWith('/Cargo.toml') || isJsConfig(f))) {
     return { ok: true, findings: [], lv: null, domains: null, ratchet: null };
   }
-  const hg = headGraph ?? (headSha ? scanCommitGraph(repoDir, headSha) : scanModuleGraph(repoDir)), hasLayers = Object.keys(layerRules ?? {}).length > 0;
+  const hg = headGraph ?? (headSha ? scanCommitGraph(repoDir, headSha) : scanModuleGraph(repoDir));
+  const domains = analyzeDomainArchitecture(repoDir, { graph: hg, commitSha: headSha });
+  const effLayers = mergeLayerRules(layerRules, domains.tierRules), hasLayers = effLayers.size > 0;
   let bg = baseGraph, ratchet = null, baseDomains = null, baseLv = null;
   const renames = baseSha ? detectGitRenames(repoDir, baseSha, headSha ?? (() => { try { return gitOut(repoDir, ['rev-parse', 'HEAD']).trim(); } catch { return null; } })()) : new Map();
   const mapToBase = (f) => renames.get(f) ?? f;
   if (bg || baseSha) {
     try {
       bg = bg ?? scanCommitGraph(repoDir, baseSha);
-      ratchet = diffArchitectureRatchet(bg, hg, { renames, layerRules, strict });
-      baseLv = checkLayerViolations(bg, layerRules);
       baseDomains = analyzeDomainArchitecture(repoDir, { graph: bg, commitSha: baseSha });
+      ratchet = diffArchitectureRatchet(bg, hg, { renames, layerRules: effLayers, strict });
+      baseLv = checkLayerViolations(bg, mergeLayerRules(layerRules, baseDomains.tierRules));
     } catch { bg = null; }
   }
-  const lv = checkLayerViolations(hg, layerRules), domains = analyzeDomainArchitecture(repoDir, { graph: hg, commitSha: headSha });
-  const vacuous = Boolean(lv.vacuous || (hasLayers && lv.coveredEdges === 0 && lv.totalEdges > 0));
+  const lv = checkLayerViolations(hg, effLayers), vacuous = Boolean(lv.vacuous || (hasLayers && lv.coveredEdges === 0 && lv.totalEdges > 0));
   const baseViolSet = deltaOnly && baseLv ? new Set(baseLv.violations.map((v) => `${v.from}\0${v.to}\0${v.kind ?? ''}`)) : null;
   const baseUnlayered = deltaOnly && baseLv ? new Set(baseLv.unlayeredFiles) : null;
   const baseForbidden = deltaOnly && baseDomains ? new Set((baseDomains.forbiddenDepEdges ?? []).map((e) => `${e.from}\0${e.to}\0${e.kind}`)) : null;
@@ -1023,21 +1078,39 @@ export function evaluateArchitectureCohesion(repoDir, {
   const baseHomonymDirs = baseDomains ? new Map(baseDomains.homonymGroups.map((h) => [h.name, h.dirs])) : null;
   const baseCycles = deltaOnly && baseDomains ? new Set((baseDomains.manifestCycles ?? []).map((c) => c.join('\0'))) : null;
   let deepFindings = [];
-  if (strict && domains.configured && baseDomains?.configured && domains.deepImports > baseDomains.deepImports) {
-    const baseDeep = new Set(baseDomains.deepImportEdges.map((e) => `${e.from}\0${e.to}`));
-    const added = domains.deepImportEdges.filter((e) => !baseDeep.has(`${mapToBase(e.from)}\0${mapToBase(e.to)}`));
-    deepFindings = (added.length ? added : domains.deepImportEdges).map((e) => ({ from: e.from, to: e.to, kind: 'domain-deep-import-growth', fixHint: `Domain ${e.domain} deep imports grew (${baseDomains.deepImports} -> ${domains.deepImports}); import via domain entry.` }));
+  if (strict && domains.configured) {
+    if (!deltaOnly && domains.policy.strictEntries) deepFindings = domains.deepImportEdges.map((e) => ({ from: e.from, to: e.to, kind: 'domain-deep-import', fixHint: `Domain ${e.domain} deep import ${e.from} -> ${e.to} bypasses declared entry.` }));
+    else if (baseDomains?.configured) {
+      const baseDeep = new Set(baseDomains.deepImportEdges.map((e) => `${e.from}\0${e.to}`));
+      const added = domains.deepImportEdges.filter((e) => !baseDeep.has(`${mapToBase(e.from)}\0${mapToBase(e.to)}`));
+      if (added.length) deepFindings = added.map((e) => ({ from: e.from, to: e.to, kind: 'domain-deep-import-growth', fixHint: `New deep import into domain ${e.domain} (${e.from} -> ${e.to}); import via domain entry.` }));
+    }
   }
+  const isGrownHomonym = (h) => { const b = new Set(baseHomonymDirs?.get(h.name) ?? []); return h.dirs.length > b.size || h.dirs.some((d) => !b.has(d)); };
+  const homonymHits = !strict ? []
+    : !deltaOnly && domains.policy.maxHomonyms !== null && domains.homonyms > domains.policy.maxHomonyms
+      ? [...domains.homonymGroups].sort((a, b) => Number(isGrownHomonym(b)) - Number(isGrownHomonym(a))).slice(0, domains.homonyms - domains.policy.maxHomonyms)
+      : baseHomonymDirs ? domains.homonymGroups.filter(isGrownHomonym) : [];
+  const fanOutHits = !strict || !domains.configured ? [] : domains.domainDetails.filter((d) =>
+    Number.isInteger(d.maxFanOut) && d.deps.size > (deltaOnly ? Math.max(d.maxFanOut, baseDomains?.fanOutByDomain?.get(d.name) ?? 0) : d.maxFanOut));
+  const prodCycles = strict && !deltaOnly && domains.policy.noCycles ? findStronglyConnectedComponents(prodSubgraph(hg)).cycleComponents : [];
+  const grownNodeSet = new Set((ratchet?.grownCycleModules ?? []).map((g) => g.file));
+  const extraCycleEdges = (ratchet?.blockingCycleEdges ?? []).filter((e) => !grownNodeSet.has(e.from) || !grownNodeSet.has(e.to));
   const findings = [
     ...(baseViolSet ? lv.violations.filter((v) => !baseViolSet.has(`${mapToBase(v.from)}\0${mapToBase(v.to)}\0${v.kind ?? ''}`)) : lv.violations),
-    ...(strict && !deltaOnly && vacuous && hasLayers ? [{ from: '.', to: '.', kind: 'vacuous-layer-check', fixHint: 'Layer rules matched zero edges; check layer rules in .warp/config.json.' }] : []),
-    ...(strict && hasLayers && !vacuous ? lv.unlayeredFiles.filter((f) => !baseUnlayered || !baseUnlayered.has(mapToBase(f))).map((f) => ({ from: f, to: '.', kind: 'unlayered-source', fixHint: `Source file ${f} matches no rule in layerRules; assign its module layer in .warp/config.json.` })) : []),
+    ...(strict && !deltaOnly && vacuous && hasLayers ? [{ from: '.', to: '.', kind: 'vacuous-layer-check', fixHint: 'Layer rules matched zero edges; check layer rules in .warp/config.json or domains.json.' }] : []),
+    ...(strict && hasLayers && !vacuous ? lv.unlayeredFiles.filter((f) => !baseUnlayered || !baseUnlayered.has(mapToBase(f))).map((f) => ({ from: f, to: '.', kind: 'unlayered-source', fixHint: `Source file ${f} matches no rule in layerRules or domains.json tiers.` })) : []),
     ...deepFindings,
     ...(domains.forbiddenDepEdges ?? []).filter((e) => !baseForbidden || !baseForbidden.has(`${mapToBase(e.from)}\0${mapToBase(e.to)}\0${e.kind}`)).map((e) => ({ from: e.from, to: e.to, kind: 'domain-dep-violation', fixHint: `Domain ${e.fromDomain} may not depend on ${e.toDomain} (${e.kind} edge); update domains.json allowDeps or invert the dependency.` })),
+    ...fanOutHits.map((d) => ({ from: [...d.firstEdge.values()][0]?.from ?? d.home, to: [...d.deps].sort().join(', '), kind: 'domain-fanout-exceeded', fixHint: `Domain ${d.name} imports ${d.deps.size} external domains (${[...d.deps].sort().join(', ')}), exceeding maxFanOut ${d.maxFanOut}.` })),
     ...(strict && domains.configured ? domains.unownedFilePaths.filter((f) => !baseUnowned || !baseUnowned.has(mapToBase(f))).map((f) => ({ from: f, to: 'domains.json', kind: 'domain-unowned-file', fixHint: `Source file ${f} belongs to no domain or adapter in domains.json; place it inside its cohesive owning module home or declare its domain.` })) : []),
-    ...(strict && baseHomonymDirs ? domains.homonymGroups.filter((h) => h.dirs.length > (baseHomonymDirs.get(h.name)?.length ?? 1)).map((h) => ({ from: h.files.find((f) => !bg?.nodes.has(mapToBase(f))) ?? h.files[0], to: h.dirs.join(', '), kind: 'homonym-growth', fixHint: `Scattered homonym module "${h.name}" spans ${h.dirs.length} directories (${h.dirs.join(', ')}); consolidate related functionality into one cohesive module home instead of scattering across directories.` })) : []),
+    ...homonymHits.map((h) => ({ from: h.files.find((f) => !bg?.nodes.has(mapToBase(f))) ?? h.files[0], to: h.dirs.join(', '), kind: 'homonym-growth', fixHint: `Scattered homonym module "${h.name}" spans ${h.dirs.length} directories (${h.dirs.join(', ')}); consolidate related functionality into one cohesive module home.` })),
     ...(domains.manifestCycles ?? []).filter((cycle) => !baseCycles || !baseCycles.has(cycle.join('\0'))).map((cycle) => ({ from: cycle[0], to: cycle.at(-1), kind: 'manifest-cycle', fixHint: `Workspace crate cycle detected in Cargo.toml: ${cycle.join(' -> ')} -> ${cycle[0]}.` })),
-    ...(strict && ratchet ? ratchet.grownCycleModules.map((g) => ({ from: g.file, to: g.file, kind: 'cycle-growth', fixHint: `Cycle size for ${g.file} grew (${g.baseCycleSize} -> ${g.headCycleSize}); break the new cycle edge.` })) : []),
+    ...prodCycles.map((cycle) => ({ from: cycle[0], to: cycle.at(-1), kind: 'module-cycle', fixHint: `Production module cycle detected: ${cycle.join(' -> ')} -> ${cycle[0]}.` })),
+    ...(strict && ratchet ? [
+      ...ratchet.grownCycleModules.map((g) => ({ from: g.file, to: g.file, kind: 'cycle-growth', fixHint: `Cycle size for ${g.file} grew (${g.baseCycleSize} -> ${g.headCycleSize}); break the new cycle edge.` })),
+      ...extraCycleEdges.map((e) => ({ from: e.from, to: e.to, kind: 'cycle-growth', fixHint: `New intra-cycle back-edge ${e.from} -> ${e.to} added inside an existing cycle; break the cycle edge.` })),
+    ] : []),
   ];
   return { ok: findings.length === 0, findings, lv, domains, ratchet };
 }
