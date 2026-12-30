@@ -19,7 +19,7 @@ import * as graphMod from './graph.mjs';
 
 const hostHooks = hosts.hooks;
 const harnesses = Object.keys(hostHooks);
-const BANNER = 'Self-Loop v6.3';
+const BANNER = 'Self-Loop v7.0';
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
@@ -1006,9 +1006,9 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
         probe: flags.cmd ? { id: flags['probe-id'] ?? `P-chal-${Date.now()}`, surface: flags.surface ?? 'cli', command: flags.cmd, holdout: Boolean(flags.holdout), timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs) } : null,
       };
       const adj = await adjudicateChallenge({ store, repoDir, candidateSha, baseSha, challenge, siblingCandidateShas: flags.siblings ? flags.siblings.split(',').map((r) => gitSha(repoDir, r)) : [], requireGreenWitness: Boolean(flags['require-green-witness']) });
-      if (adj.reason === 'sham-verification-reprimand' || adj.reason === 'sham-verification-host-escalation') {
+      if (adj.strike || adj.escalatedToHost) {
         tryPassiveFeedback(() => recordFeedbackEvent({ repoDir, stateDir, cfg, kind: 'integrity-violation', operation: 'challenge', reason: adj.reason,
-          title: adj.escalatedToHost ? `Host-Agent escalation on ${flags.claim}` : `Sham-verification reprimand (${adj.strike}/2) on ${flags.claim}`, summary: adj.summary ?? adj.reprimand ?? adj.evidence ?? '' }));
+          title: adj.escalatedToHost ? `Host-Agent escalation on ${flags.claim}` : `Four-Pillars/integrity reprimand (${adj.strike}/2) on ${flags.claim}`, summary: adj.summary ?? adj.reprimand ?? adj.evidence ?? '' }));
       }
       emit(flags, adj, [`CHALLENGE DISPOSITION: ${adj.disposition} (${adj.reason}${adj.pillar ? ` · ${adj.pillar}` : ''})`, ...(adj.reprimand ? [adj.reprimand] : []), ...(adj.summary ? [adj.summary] : [])].join('\n'));
       return 0;

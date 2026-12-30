@@ -6,7 +6,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { spawn, execFile, execFileSync } from 'node:child_process';
 import {
-  DEFAULT_STATE_DIR_NAME, FOUR_PILLARS, SETTLED_CLAIM_STATES, TERMINAL_OR_ISOLATED_STATES,
+  DEFAULT_STATE_DIR_NAME, FOUR_PILLARS, SETTLED_CLAIM_STATES,
   cleanGitEnv, collectCommitChangedLines, computeEvidenceKey, diagnosticRank, isIndependentVendor,
   isLinuxOwnerDead, listCommitTree, managedWorktreesDir, mapLimit, normalizeChallenge,
   normalizeProbe, normalizeVendor, parseWorktreePorcelain, readLinuxBootId,
@@ -811,7 +811,7 @@ async function certifyTrial({
   };
 }
 
-// ---- Challenge adjudication (Zero Prose Veto + Four-Pillars + 2-strike sham escalation) ----
+// ---- Challenge adjudication (Zero Prose Veto + Unified 2-Strike Four-Pillars Escalation) ----
 
 const dedupKey = probe => `${probe.cwd || '.'}\0${probe.command.trim().replace(/\s+/g, ' ')}`;
 
@@ -886,65 +886,46 @@ export async function adjudicateChallenge({
       }
     }
     if (!lineAnchored && !entityAnchored) return note('evidence-outside-diff', { pillar: norm.pillar, evidence: norm.evidence });
-    const baseOut = { pillar: norm.pillar, evidence: norm.evidence };
-    if (rawPillar === 'sham-verification') {
-      const priorByCommit = new Map();
-      for (const c of store.listChallenges(norm.claimId)) {
-        if (c.pillar === 'sham-verification' && (c.disposition === 'BLOCK' || c.disposition === 'CONTESTED')) {
-          const key = c.candidateSha ?? c.id;
-          if (!priorByCommit.has(key)) priorByCommit.set(key, c);
-        }
+    const baseOut = { pillar: norm.pillar, evidence: norm.evidence }, isSham = rawPillar === 'sham-verification';
+    const priorByCommit = new Map();
+    for (const c of store.listChallenges(norm.claimId)) {
+      if (FOUR_PILLARS.has(c.pillar) && (c.disposition === 'BLOCK' || c.disposition === 'CONTESTED')) {
+        const key = c.candidateSha ?? c.id;
+        if (!priorByCommit.has(key)) priorByCommit.set(key, c);
       }
-      const changeOrder = new Map((store.listChangesForClaim?.(norm.claimId) ?? []).map((ch, idx) => [ch.headCommit, idx]));
-      const candOrder = changeOrder.get(candidateSha);
-      const siblingSet = new Set([candidateSha, ...(siblingCandidateShas ?? [])]);
-      const priorOtherCommits = [...priorByCommit.entries()]
-        .filter(([sha]) => !siblingSet.has(sha) && (candOrder === undefined || !changeOrder.has(sha) || changeOrder.get(sha) < candOrder))
-        .map(([, c]) => c);
-      if (priorOtherCommits.length >= 2) {
-        const history = [
-          ...priorOtherCommits.slice(0, 2).map((c, idx) => `Strike ${idx + 1} (${String(c.candidateSha ?? '').slice(0, 10)}): ${c.evidence}`),
-          `Final failure (${candidateSha.slice(0, 10)}): ${norm.evidence}`,
-        ];
-        const summary = `[HOST-AGENT ESCALATION — 2 RECTIFICATIONS FAILED] Agent failed 2 mandatory sham-verification rectifications across distinct commits (${history.join(' | ')}). `
-          + 'Subagent loop halted; existing worktree & partial code preserved for Host Agent takeover, vendor swap, or Owner ruling.';
-        store.putChallenge(norm, 'CONTESTED');
-        if (claim && !SETTLED_CLAIM_STATES.has(claim.state)) {
-          store.transitionClaim(claim.id, 'CONTESTED', { lastFailureSummary: summary }, { spendBudget: false, cause: 'sham-verification-host-escalation' });
-        }
-        store.appendEvent?.('claim.escalated_to_host', {
-          claimId: norm.claimId, candidateSha, proberVendor: norm.proberVendor, proberModel: norm.proberModel, strikes: 2, history, worktreePreserved: true,
-        });
-        return { disposition: 'CONTESTED', reason: 'sham-verification-host-escalation', ...baseOut, escalatedToHost: true, strikes: 2, history, worktreePreserved: true, summary };
-      }
-      const strike = priorOtherCommits.length + 1;
-      const reprimand = `[SEVERE INTEGRITY REPRIMAND ${strike}/2 — MANDATORY RECTIFICATION] `
-        + `Impartial cross-vendor auditor convicted sham/perfunctory verification or intent evasion: ${norm.evidence}. `
-        + 'Your worktree is preserved, NOT discarded. Falsify the implicit premise of your previous attempt with a direct command before patching; '
-        + 'rip out every mock/stub, canned passphrase, vacuous probe, or rigid shortcut and prove real end-to-end NORTH_STAR behavior now '
-        + `(${strike === 1 ? 'rectification attempt 1 of 2' : 'FINAL rectification attempt 2 of 2 — failing again halts your loop and hands your worktree & violation dossier to the Host Agent'}).`;
-      store.putChallenge(norm, 'BLOCK');
-      if (claim && !SETTLED_CLAIM_STATES.has(claim.state) && claim.state !== 'CONTESTED') {
-        store.transitionClaim(claim.id, 'REPAIR', { lastFailureSummary: reprimand }, { spendBudget: false, cause: `sham-verification-reprimand-${strike}` });
-      }
-      store.appendEvent?.('claim.sham_reprimanded', {
-        claimId: norm.claimId, candidateSha, proberVendor: norm.proberVendor, proberModel: norm.proberModel, strike, evidence: norm.evidence,
-      });
-      return { disposition: 'BLOCK', reason: 'sham-verification-reprimand', ...baseOut, strike, rectificationAttempt: strike, maxRectifications: 2, worktreePreserved: true, reprimand };
     }
-    const priorBlocks = store.listChallenges(norm.claimId).filter(c => c.disposition === 'BLOCK' && c.pillar && c.pillar !== 'sham-verification');
-    if (priorBlocks.length > 0 || (claim && claim.repairBudgetRemaining <= 0)) {
+    const changeOrder = new Map((store.listChangesForClaim?.(norm.claimId) ?? []).map((ch, idx) => [ch.headCommit, idx]));
+    const candOrder = changeOrder.get(candidateSha), siblingSet = new Set([candidateSha, ...(siblingCandidateShas ?? [])]);
+    const priorOtherCommits = [...priorByCommit.entries()]
+      .filter(([sha]) => !siblingSet.has(sha) && (candOrder === undefined || !changeOrder.has(sha) || changeOrder.get(sha) < candOrder))
+      .map(([, c]) => c);
+    if (priorOtherCommits.length >= 2) {
+      const reason = isSham ? 'sham-verification-host-escalation' : 'four-pillars-host-escalation';
+      const history = [
+        ...priorOtherCommits.slice(0, 2).map((c, idx) => `Strike ${idx + 1} (${String(c.candidateSha ?? '').slice(0, 10)} [${c.pillar}]): ${c.evidence}`),
+        `Final failure (${candidateSha.slice(0, 10)} [${norm.pillar}]): ${norm.evidence}`,
+      ];
+      const summary = `[HOST-AGENT ESCALATION — 2 RECTIFICATIONS FAILED] Agent failed 2 mandatory architectural/integrity rectifications across distinct commits (${history.join(' | ')}). `
+        + 'Subagent loop halted; existing worktree & partial code preserved for Host Agent takeover, vendor swap, or Owner ruling.';
       store.putChallenge(norm, 'CONTESTED');
       if (claim && !SETTLED_CLAIM_STATES.has(claim.state)) {
-        store.transitionClaim(claim.id, 'CONTESTED', { lastFailureSummary: `CONTESTED ${norm.pillar}: ${norm.evidence}` }, { spendBudget: false, cause: 'four-pillars-contested' });
+        store.transitionClaim(claim.id, 'CONTESTED', { lastFailureSummary: summary }, { spendBudget: false, cause: reason });
       }
-      return { disposition: 'CONTESTED', reason: 'four-pillars-dispute-cap', ...baseOut };
+      store.appendEvent?.('claim.escalated_to_host', { claimId: norm.claimId, pillar: norm.pillar, candidateSha, proberVendor: norm.proberVendor, proberModel: norm.proberModel, strikes: 2, history, worktreePreserved: true });
+      return { disposition: 'CONTESTED', reason, ...baseOut, escalatedToHost: true, strikes: 2, history, worktreePreserved: true, summary };
     }
+    const strike = priorOtherCommits.length + 1, reason = isSham ? 'sham-verification-reprimand' : 'four-pillars-reprimand';
+    const body = isSham
+      ? `sham/perfunctory verification or intent evasion [${norm.pillar}]: ${norm.evidence}. Your worktree is preserved, NOT discarded. Falsify the implicit premise of your previous attempt with a direct command before patching; rip out every mock/stub, canned passphrase, vacuous probe, or rigid shortcut and prove real end-to-end NORTH_STAR behavior now`
+      : `an architectural/Four-Pillars violation [${norm.pillar}]: ${norm.evidence}. Your worktree is preserved, NOT discarded. Rectify from first principles via root-cause single-home (k=1) unification — no cosmetic file-renaming, wrapper layers, or local special-casing`;
+    const reprimand = `[SEVERE INTEGRITY REPRIMAND ${strike}/2 — MANDATORY RECTIFICATION] Impartial cross-vendor auditor convicted ${body} `
+      + `(${strike === 1 ? 'rectification attempt 1 of 2' : 'FINAL rectification attempt 2 of 2 — failing again halts your loop and hands your worktree & violation dossier to the Host Agent'}).`;
     store.putChallenge(norm, 'BLOCK');
-    if (claim && !TERMINAL_OR_ISOLATED_STATES.has(claim.state) && claim.state !== 'REPAIR') {
-      store.transitionClaim(claim.id, 'REPAIR', { lastFailureSummary: `FOUR-PILLARS BLOCK [${norm.pillar}]: ${norm.evidence}` }, { cause: 'four-pillars-block' });
+    if (claim && !SETTLED_CLAIM_STATES.has(claim.state) && claim.state !== 'CONTESTED') {
+      store.transitionClaim(claim.id, 'REPAIR', { lastFailureSummary: reprimand }, { spendBudget: false, cause: `${reason}-${strike}` });
     }
-    return { disposition: 'BLOCK', reason: 'four-pillars-violation', ...baseOut };
+    store.appendEvent?.(isSham ? 'claim.sham_reprimanded' : 'claim.four_pillars_reprimanded', { claimId: norm.claimId, pillar: norm.pillar, candidateSha, proberVendor: norm.proberVendor, proberModel: norm.proberModel, strike, evidence: norm.evidence });
+    return { disposition: 'BLOCK', reason, ...baseOut, strike, rectificationAttempt: strike, maxRectifications: 2, worktreePreserved: true, reprimand };
   }
 
   const key = dedupKey(norm.probe);

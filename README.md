@@ -1,4 +1,4 @@
-# Self-Loop v6.3
+# Self-Loop v7.0
 
 **Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
@@ -13,7 +13,7 @@
 
 Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
 
-**Self-Loop v6.3** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
+**Self-Loop v7.0** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
 
 ---
 
@@ -69,11 +69,11 @@ self-loop push --dry-run main
 self-loop push --wait-ci main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v6.3.0` (add `--wait-ci` to gate release sign-off on green CI).
+The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v7.0.0` (add `--wait-ci` to gate release sign-off on green CI).
 
 ---
 
-## Self-Loop v6.3 · Four First-Principles Quantities & Verified Capabilities
+## Self-Loop v7.0 · Four First-Principles Quantities & Verified Capabilities
 
 Run these commands from the repository root. The first four rows use test fixtures so you can reproduce the behavior even with an empty local store.
 
@@ -87,7 +87,7 @@ Run these commands from the repository root. The first four rows use test fixtur
 | Dependencies | Zero npm runtime dependencies. The kernel uses built-in `node:sqlite` and Git. | `cat package.json` |
 | Fast suite | Fast unit and combat test suites covering train isolation, contracts, intent, CLI combat and anti-rot. | `npm test` |
 | Soak suite | CI repeats the four steady-state checks at 20,000 rounds each to verify promotion history bounding, failed-attempt bounding, prefix stability and fixed-head evidence key retention. | `npm run test:soak` |
-| Architecture, single-home cohesion & context | Most-specific `domains.json` subdomains, `layerRules` coverage (`unlayered-source`), `domain-unowned-file`, and scattered `homonym-growth` ratchets run in `check --strict`, `selfcheck` and `admit`. | `./bin/self-loop check --repo . --strict --docs --context` |
+| Architecture, stateless `domains.json` cohesion & context | Strict stateless `domains.json` (`strict`, `strictEntries`, `noCycles`, `maxHomonyms`, `maxFanOut`, `tier`, fail-closed `allowDeps`, Cargo manifest cycles) and `layerRules` run in `check --strict`, `selfcheck`, `admit` and integrated candidate-train merges. | `./bin/self-loop check --repo . --strict --docs --context` |
 
 ### Object-agnostic gate (`agnosticPolicy`)
 
@@ -117,9 +117,9 @@ Before spawning any coding agent, `self-loop matrix` runs registered reproductio
 - **Already green** behavioral claims can become `MOOT`. A cleanup claim stays open until the train verifies the change.
 - **Shared failure signature + overlapping dependency cone -> 1 Root-Cause Cluster.** Only one builder is dispatched for the cluster representative; when its patch is admitted (`self-loop admit`), the kernel sweeps sibling probes and closes collateral tickets automatically.
 
-### 3. Zero-Prose-Veto, Four-Pillars Blind Review, Anti-Sham Deterrence & 70/30 Holdout Probes (`src/schema.mjs`, `src/pack.mjs`)
+### 3. Zero-Prose-Veto, Four-Pillars Blind Review, Unified 2-Strike Deterrence & 70/30 Holdout Probes (`src/schema.mjs`, `src/pack.mjs`, `src/probe.mjs`)
 - **Four Pillars (First Principles · Modularity · Single Source of Truth · Single Control Plane):** Fail closed on missing or invalid state while preserving raw data; avoid unauthorized compatibility shims or hardcoded test samples; escalate stale standing probes exclusively via `self-loop contest`.
-- **Nitpicking is unrepresentable:** The `Challenge` schema contains no prose veto field. An adversarial reviewer (`self-loop challenge`) can `BLOCK` a candidate **only** by submitting an executable public-surface probe that fails on the candidate commit (confirmed on immediate re-run) or a cross-vendor Four-Pillars / Anti-Sham diff violation (`case-overfit | boundary-coupling | dual-truth | dual-control-plane | sham-verification`) anchored to a real added/modified `<file>:<line>` (capped at 2 repair rounds before escalating to `CONTESTED` or the Host Agent). Text-only style preferences are recorded as non-blocking `NOTE`s. Use `self-loop pack --claim <id> --role reviewer` for a context-blind diff review pack and `self-loop promote --require-review` to enforce cross-vendor coverage.
+- **Nitpicking is unrepresentable & unified 2-strike deterrence:** The `Challenge` schema contains no prose veto field. An adversarial reviewer (`self-loop challenge`) can `BLOCK` a candidate **only** by submitting an executable public-surface probe that fails on the candidate commit (confirmed on immediate re-run) or a cross-vendor Four-Pillars diff/integrity violation (`case-overfit | boundary-coupling | dual-truth | dual-control-plane | sham-verification`). Every convicted pillar across all 5 categories triggers the unified 2-Strike Severe Reprimand & Host-Agent Escalation engine (`k=1`): Strikes 1 and 2 preserve the worktree in place, block `promote` unconditionally (even without `--require-review`), and require independent cross-vendor re-audit on the rectification commit; a 3rd convicted commit escalates to `CONTESTED` (`escalatedToHost: true`) for Host-Agent takeover. Text-only style preferences are recorded as non-blocking `NOTE`s. Use `self-loop pack --claim <id> --role reviewer` for a context-blind diff review pack and `self-loop promote --require-review` to enforce cross-vendor coverage across all claims.
 - **70/30 Holdout Blindness:** Probes marked `holdout: true` are mechanically stripped from `builder` context packs (`self-loop pack --role builder`) and evaluated only by the kernel, catching hardcoded special-casing (`overfitDetected`).
 
 ### 4. Dual-Frontier Merge Train (`src/train.mjs`)

@@ -1,12 +1,13 @@
 import { execFileSync } from 'node:child_process';
+import fs from 'node:fs';
 import path from 'node:path';
 import {
-  ISOLATED_CLAIM_STATES, cleanGitEnv, collectCommitChangedPaths, isIndependentVendor,
+  FOUR_PILLARS, ISOLATED_CLAIM_STATES, cleanGitEnv, collectCommitChangedPaths, isIndependentVendor,
   isTestFilePath as isTest, normalizeScopePath, readBlobs, scopesIntersect, sha256,
 } from './schema.mjs';
 import * as debtMod from './debt.mjs';
 import { isCleanupClaim } from './cluster.mjs';
-import { lex, extractCommitContractSurface, diffSurfaceSignatures } from './graph.mjs';
+import { lex, extractCommitContractSurface, diffSurfaceSignatures, evaluateArchitectureCohesion } from './graph.mjs';
 import { checkWriteFences } from './intent.mjs';
 import { evaluateProbe, certifyStanding } from './probe.mjs';
 export { formatClaimCommitMessage, validateCommitShape } from './schema.mjs';
@@ -20,6 +21,11 @@ const VERIFICATION_UNKNOWN = new Error('verification-unknown');
 
 const isIsolated = (store, claimId) => ISOLATED_CLAIM_STATES.has(store.getClaim?.(claimId)?.state);
 const isBlocking = (x) => x.disposition === 'BLOCK' || x.disposition === 'CONTESTED';
+const hasPillar = (x) => Boolean(x.pillar && FOUR_PILLARS.has(x.pillar));
+const readLayerRules = (dir) => {
+  try { const c = dir ? JSON.parse(fs.readFileSync(path.join(dir, 'config.json'), 'utf8')) : {}; return c.layerRules ?? c.architecture?.layers ?? c.layers ?? {}; }
+  catch { return {}; }
+};
 const targets = (claim) => [].concat(claim?.retire ?? claim?.retires ?? claim?.retireTargets ?? []).filter(Boolean);
 const probesFor = (store, claim) => claim.requiredProbeIds.map(id => store.getProbe(id));
 const defaultGate = debtMod.evaluateEntropyGate;
@@ -46,7 +52,7 @@ export function partitionContestedChanges(store, pendingChanges, { requireReview
   for (let i = 0; i < pendingChanges.length; i++) {
     const ch = pendingChanges[i];
     if (!isolatedClaimIds.has(ch.claimId) || store.getClaim?.(ch.claimId)?.state !== 'RETIRED') continue;
-    if ((store.listChallenges?.(ch.claimId) ?? []).some(x => x.pillar === 'sham-verification' && x.disposition !== 'NOTE')) continue;
+    if ((store.listChallenges?.(ch.claimId) ?? []).some(x => hasPillar(x) && x.disposition !== 'NOTE')) continue;
     const writes = ch.writes ?? [];
     if (writes.length && pendingChanges.slice(i + 1).some(later => !isolatedClaimIds.has(later.claimId) && !contestedClaimIds.has(later.claimId) && scopesIntersect(writes, [...(later.writes ?? []), ...(later.reads ?? [])]))) substrateIds.add(ch.id);
   }
@@ -57,11 +63,11 @@ export function partitionContestedChanges(store, pendingChanges, { requireReview
   for (const ch of latestChanges) {
     const challenges = store.listChallenges?.(ch.claimId) ?? [];
     for (const x of challenges) {
-      if (x.candidateSha === ch.headCommit && isBlocking(x) && (requireReview || x.pillar === 'sham-verification')) {
+      if (x.candidateSha === ch.headCommit && isBlocking(x) && (requireReview || hasPillar(x))) {
         unresolvedChallenges.push({ changeId: ch.id, claimId: ch.claimId, challengeId: x.id, disposition: x.disposition, pillar: x.pillar ?? null, evidence: x.evidence ?? null, notes: x.notes ?? '' });
       }
     }
-    if ((requireReview || challenges.some(x => x.pillar === 'sham-verification' && isBlocking(x)))
+    if ((requireReview || challenges.some(x => hasPillar(x) && isBlocking(x)))
         && !challenges.some(x => x.candidateSha === ch.headCommit && x.disposition === 'NOTE'
           && !x.pillar && !x.evidence && isIndependentVendor(x.proberVendor, ch.builderVendor ?? ch.vendor ?? null))) {
       unreviewedChanges.push({ changeId: ch.id, claimId: ch.claimId });
@@ -284,7 +290,7 @@ async function prepareAdmission({
     return violations ?? [];
   };
   const changed = (a, b) => collectCommitChangedPaths(repoDir, a, b);
-  const integratedWrites = fenced || checkContracts ? changed(parentSha, commitSha) : [];
+  const integratedWrites = policyEnabled ? changed(parentSha, commitSha) : [];
   const refuseFenced = violations => reject('fence-violation', {
     violations, mergeOnly: commitSha !== headSha && crossings(changed(baseSha, headSha)).length === 0,
   });
@@ -334,9 +340,11 @@ async function prepareAdmission({
   }
   for (const gateFn of typeof entropyGateFn === 'function' && entropyGateFn !== defaultGate ? [defaultGate, entropyGateFn] : [defaultGate]) {
     const gate = await gateFn(repoDir, { baseSha: parentSha, headSha: commitSha, claim: subject, stateDir: store.rootDir });
-    if (!gate.ok) return reject(gate.reason, {
-      violations: gate.violations, detail: gate.detail || gate.violations?.map(v => v.detail).join('\n') || gate.reason,
-    });
+    if (!gate.ok) return reject(gate.reason, { violations: gate.violations, detail: gate.detail || gate.violations?.map(v => v.detail).join('\n') || gate.reason });
+  }
+  if (policyEnabled) {
+    const arch = evaluateArchitectureCohesion(repoDir, { baseSha: parentSha, headSha: commitSha, layerRules: readLayerRules(store?.rootDir), strict: true, deltaOnly: true, writes: integratedWrites });
+    if (!arch.ok) return reject('architecture-cohesion', { violations: arch.findings, detail: arch.findings.map(f => `${f.from} -> ${f.to} [${f.kind}]: ${f.fixHint}`).join('\n') });
   }
   const failure = await witnessFailure(store, repoDir, subject, parentSha, commitSha);
   if (failure) return reject(failure, { detail: failure });

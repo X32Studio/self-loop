@@ -399,15 +399,36 @@ test('contest CLI, context-blind reviewer pack, four-pillars challenge adjudicat
   assert.equal(downgradedPromo.reason, 'missing-independent-review');
   assert.deepEqual(downgradedPromo.unreviewed.map((u) => u.claimId), ['REV-1']);
 
-  // Valid cross-vendor violation: round 1 BLOCK -> REPAIR, round 2 CONTESTED (no budget spend).
+  // Unified 2-strike architectural Four-Pillars reprimand -> Host-Agent escalation across distinct commits.
   const first = cliJson(['challenge', '--id', 'fp-1', '--claim', 'REV-1', '--commit', head, '--vendor', 'beta', '--pillar', 'dual-truth', '--evidence', 'src/index.mjs:2 duplicate constant']);
   assert.equal(first.disposition, 'BLOCK');
-  const blockedPromo = cliJson(['promote', '--require-review'], 1);
+  assert.equal(first.reason, 'four-pillars-reprimand');
+  assert.equal(first.strike, 1);
+  assert.equal(first.worktreePreserved, true);
+  assert.ok(first.reprimand.includes('SEVERE INTEGRITY REPRIMAND 1/2') && first.reprimand.includes('[dual-truth]'));
+  const firstDup = cliJson(['challenge', '--id', 'fp-1b', '--claim', 'REV-1', '--commit', head, '--vendor', 'gamma', '--pillar', 'boundary-coupling', '--evidence', 'src/index.mjs:2 duplicate challenge on same commit']);
+  assert.deepEqual([firstDup.disposition, firstDup.reason, firstDup.strike], ['BLOCK', 'four-pillars-reprimand', 1]);
+  const blockedPromo = cliJson(['promote'], 1);
   assert.equal(blockedPromo.reason, 'unresolved-challenge');
   assert.equal(blockedPromo.unresolved[0].pillar, 'dual-truth');
 
-  const second = cliJson(['challenge', '--id', 'fp-2', '--claim', 'REV-1', '--commit', head, '--vendor', 'beta', '--pillar', 'dual-truth', '--evidence', 'src/index.mjs:2 still duplicate']);
-  assert.equal(second.disposition, 'CONTESTED');
+  // Rectification commit #2 requires independent cross-vendor re-review even without --require-review, and 2nd pillar conviction records strike 2.
+  const head2 = commit('rev change 2', { 'src/index.mjs': 'export const value = 2;\nexport const secondGate = () => value;\n' });
+  assert.equal(cliJson(['admit', '--claim', 'REV-1', '--commit', head2, '--base', head, '--vendor', 'alpha', '--allow-green-base']).admitted, true);
+  const unrev2 = cliJson(['promote'], 1);
+  assert.equal(unrev2.reason, 'missing-independent-review');
+  assert.deepEqual(unrev2.unreviewed.map((u) => u.claimId), ['REV-1']);
+  const second = cliJson(['challenge', '--id', 'fp-2', '--claim', 'REV-1', '--commit', head2, '--vendor', 'beta', '--pillar', 'dual-control-plane', '--evidence', 'src/index.mjs:2 parallel control gate']);
+  assert.deepEqual([second.disposition, second.reason, second.strike], ['BLOCK', 'four-pillars-reprimand', 2]);
+  assert.ok(second.reprimand.includes('FINAL rectification attempt 2 of 2') && second.reprimand.includes('[dual-control-plane]'));
+
+  // Commit #3 failing 2nd architectural rectification triggers Host-Agent escalation (CONTESTED, escalatedToHost: true).
+  const head3 = commit('rev change 3', { 'src/index.mjs': 'export const value = 2;\nexport const coupled = () => value;\n' });
+  assert.equal(cliJson(['admit', '--claim', 'REV-1', '--commit', head3, '--base', head2, '--vendor', 'alpha', '--allow-green-base']).admitted, true);
+  const third = cliJson(['challenge', '--id', 'fp-3', '--claim', 'REV-1', '--commit', head3, '--vendor', 'gamma', '--pillar', 'boundary-coupling', '--evidence', 'src/index.mjs:2 cross-boundary bypass']);
+  assert.deepEqual([third.disposition, third.reason, third.escalatedToHost, third.strikes, third.worktreePreserved],
+    ['CONTESTED', 'four-pillars-host-escalation', true, 2, true]);
+  assert.ok(third.summary.includes('HOST-AGENT ESCALATION — 2 RECTIFICATIONS FAILED'));
   const store = openStore(path.join(repoDir, '.warp'));
   try {
     assert.equal(store.getClaim('REV-1').state, 'CONTESTED');
@@ -422,7 +443,9 @@ test('contest CLI, context-blind reviewer pack, four-pillars challenge adjudicat
     store.close();
   }
   assert.equal(cliJson(['dispatch', '--claim', 'BRK-ADD'], 1).reason, 'entropy-breaker');
-  assert.equal(cliJson(['promote'], 1).reason, 'contested-claim');
+  const contestedPromo = cliJson(['promote'], 1);
+  assert.equal(contestedPromo.reason, 'contested-claim');
+  assert.equal(contestedPromo.contested[0].escalatedToHost, true);
   // Test entropy-breaker directly by dropping the contested REV-1 challenge/admission in the fixture store.
   const clearStore = openStore(path.join(repoDir, '.warp'));
   try {
@@ -1063,6 +1086,7 @@ test('v6.3.0 single-home cohesion · multi-root pack @DOMAINS homonyms and stric
   assert.deepEqual(scHomonymJson.violations.filter((v) => v.kind === 'homonym-growth').length, 2, 'catches both 1->2 new homonym and 2->3 spread');
   const admHomonym = run(['admit', '--claim', 'COHESION-01', '--json'], 1).json;
   assert.equal(admHomonym.reason, 'architecture-cohesion');
+  assert.match(admHomonym.hint, /Do not dodge via prefix\/suffix file renaming/);
 
   // 2. Deep-importing a nested subdomain's private file ('plane/runner.mjs' instead of 'plane/index.mjs') fails selfcheck & admit.
   fs.unlinkSync(path.join(disp.worktree, 'packages/edge/pages/runner.mjs'));

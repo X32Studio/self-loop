@@ -5,9 +5,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { openStore } from '../src/store.mjs';
-import { scanModuleGraph, extractCommitContractSurface, checkLayerViolations } from '../src/graph.mjs';
+import { scanModuleGraph, extractCommitContractSurface, checkLayerViolations, evaluateArchitectureCohesion } from '../src/graph.mjs';
 import { buildFailureMatrix, sweepCollateralFixes } from '../src/cluster.mjs';
-import { checkOccCompatibility, admitToCandidateTrain, advanceVerifiedTrain, ddminFaults, partitionContestedChanges } from '../src/train.mjs';
+import { checkOccCompatibility, admitBatch, admitToCandidateTrain, advanceVerifiedTrain, ddminFaults, partitionContestedChanges } from '../src/train.mjs';
 import { normalizeProbe, computeEvidenceKey } from '../src/schema.mjs';
 import { evaluateProbe, adjudicateChallenge } from '../src/probe.mjs';
 import { createWorktreePool, formatClaimCommitMessage, validateCommitShape } from '../src/runners.mjs';
@@ -393,4 +393,49 @@ test('BFS model check · exhaustive direct-code state exploration proves sham 2-
   assert.deepEqual([blocked.advancedTo, blocked.conflicts[0].reason], [null, 'missing-independent-review']);
   await adjudicateChallenge({ store: rs, repoDir, candidateSha: SA[1].sha, baseSha: S0, challenge: { id: 'ok2', claimId: 'A', proberVendor: 'beta', notes: 'FOUR-PILLARS-CLEAN' } });
   assert.equal((await advanceVerifiedTrain({ store: rs, repoDir, pendingChanges: [c1, c2], syncCandidate: true, batchVerifierFn: async () => true })).advancedTo, SA[1].sha);
+});
+
+test('integrated candidate train refuses cross-claim cycle growth when individually acyclic parallel claims merge', async (t) => {
+  const { store, repoDir, git, baseSha } = fixture(t, {
+    'domains.json': JSON.stringify({
+      strict: true, noCycles: true,
+      domains: {
+        a: { home: 'src/a/', entry: ['src/a/index.mjs'], allowDeps: ['b'] },
+        b: { home: 'src/b/', entry: ['src/b/index.mjs'], allowDeps: ['a'] },
+      },
+    }),
+    'src/a/index.mjs': 'export const a = () => 1;\n',
+    'src/b/index.mjs': 'export const b = () => 2;\n',
+  });
+  store.setVerifiedHead(baseSha, null);
+  store.setCandidateHead(baseSha, null);
+  const branch = (claimId, file, body) => {
+    git('checkout', '-q', '--detach', baseSha);
+    fs.writeFileSync(path.join(repoDir, file), body);
+    git('add', file);
+    git('commit', '-qm', claimId);
+    const headCommit = git('rev-parse', 'HEAD');
+    git('checkout', '-q', '--detach', baseSha);
+    assert.equal(evaluateArchitectureCohesion(repoDir, { baseSha, headSha: headCommit, strict: true, deltaOnly: true, writes: [file] }).ok, true);
+    store.putClaim({ id: claimId, state: 'RACING', repairBudgetRemaining: 1 });
+    return store.putChange({ id: 'chg-' + claimId, claimId, baseCommit: baseSha, headCommit, writes: [file] });
+  };
+  const changeA = branch('CLAIM-A', 'src/a/index.mjs', "import { b } from '../b/index.mjs';\nexport const a = () => b();\n");
+  const changeB = branch('CLAIM-B', 'src/b/index.mjs', "import { a } from '../a/index.mjs';\nexport const b = () => a();\n");
+
+  const batchRes = await admitBatch({ store, repoDir, changes: [changeA, changeB], verify: async () => null });
+  assert.deepEqual(batchRes.admissions.map((a) => a.change.claimId), ['CLAIM-A']);
+  assert.equal(batchRes.newCandidateHead, changeA.headCommit);
+  assert.equal(batchRes.failures.length, 1);
+  assert.deepEqual([batchRes.failures[0].change.claimId, batchRes.failures[0].reason, batchRes.failures[0].mergeOnly],
+    ['CLAIM-B', 'architecture-cohesion', undefined]);
+  assert.ok(batchRes.failures[0].violations.some((v) => v.kind === 'cycle-growth'));
+
+  const directRes = await admitToCandidateTrain({
+    store, repoDir, change: changeB, trunkChanges: [changeA],
+    verifyRebasedFn: async () => assert.fail('cross-claim cycle must be rejected before running probes'),
+  });
+  assert.deepEqual([directRes.admitted, directRes.reason, directRes.mergeOnly, store.getFrontier().candidateHead],
+    [false, 'architecture-cohesion', undefined, changeA.headCommit]);
+  assert.ok(directRes.violations.some((v) => v.kind === 'cycle-growth'));
 });

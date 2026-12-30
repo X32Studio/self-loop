@@ -13,6 +13,8 @@ import { admitBatch, advanceVerifiedTrain, checkContractSurfaces, partitionConte
 import { gitRaw as git, gitSha, snapshotWorktree, updateGitRef, createWorktreePool, inspectCommitDiff } from './runners.mjs';
 
 const ADMITTED_STATES = new Set(['MOOT', 'LANDED', 'PROVEN']); // a prerequisite in one of these is in the candidate head
+const COHESION_NOTICE = 'Do not dodge via prefix/suffix file renaming, wrappers, or alias tricks (convictable Four-Pillars strike: 2 strikes -> Host-Agent escalation).';
+const formatCohesionHint = (findings, indent = '') => [...findings.map((f) => `${indent}${f.from} -> ${f.to} [${f.kind}]: ${f.fixHint}`), `${indent}${COHESION_NOTICE}`].join('\n');
 function checkCohesion(repoDir, baseSha, headSha, writes, cfg = {}, evaluate = graphMod.evaluateArchitectureCohesion) {
   const layerRules = cfg.layerRules ?? cfg.architecture?.layers ?? cfg.layers ?? {};
   const arch = evaluate(repoDir, { baseSha, headSha, layerRules, strict: true, deltaOnly: true, writes });
@@ -279,7 +281,7 @@ async function harvest({ store, repoDir, stateDir, flags, cfg }, workPool, item)
   item.alarms = gate.alarms;
   if (!gate.ok) return refuse(gate.reason, { violations: gate.violations, hint: gate.detail || gate.violations.map(v => v.detail).join('\n') });
   const arch = checkCohesion(repoDir, baseSha, headSha, diff.writes, cfg);
-  if (arch) return refuse('architecture-cohesion', { violations: arch.findings, hint: arch.findings.map((f) => `${f.from} -> ${f.to} [${f.kind}]: ${f.fixHint}`).join('\n') });
+  if (arch) return refuse('architecture-cohesion', { violations: arch.findings, hint: formatCohesionHint(arch.findings) });
   const measuredTokens = flags.tokens !== undefined && flags.tokens !== true ? Number(flags.tokens) : null;
   const change = store.putChange({
     ...diff, id: flags['change-id'] ?? `chg-${claim.id}-${Date.now()}`, claimId: claim.id,
@@ -342,6 +344,7 @@ export async function admitClaims(request) {
     const free = rebase || outcome === 'UNKNOWN' || ['pending-retirement', 'subtraction-vacuous', 'vacuous-claim', 'empty-dispatch-diff', 'seam-regression'].includes(reason);
     if (reason === 'contract-drift') detail.hint = detail.violations.map(describeContractDrift).join('\n') + '\n' +
       (rebase ? `Rebuild on the current candidate head: self-loop dispatch --claim ${id} --reset` : 'Keep the frozen exports, or register the provider claim with --allow-contract-update.');
+    else if (reason === 'architecture-cohesion' && detail.violations) detail.hint ??= formatCohesionHint(detail.violations);
     if (item.started && !ISOLATED_CLAIM_STATES.has(claim.state)) {
       const failed = evaluation?.receipts.find(r => !r.passed && !store.getProbe(r.probeId)?.holdout);
       const state = free ? 'ARMED' : claim.repairBudgetRemaining ? 'REPAIR' : 'QUARANTINE';
@@ -542,8 +545,7 @@ export async function runSelfcheck({ repoDir, stateDir, flags, openStore, loadCo
     }
     const arch = checkCohesion(repoDir, baseSha, commitSha, writes, homeCfg);
     if (arch) {
-      const archText = arch.findings.map((f) => `  ${f.from} -> ${f.to} [${f.kind}]: ${f.fixHint}`).join('\n');
-      return { code: 1, payload: { commitSha, passed: false, outcome: 'architecture-cohesion', violations: arch.findings, alarms, delta }, text: [`SELFCHECK ${id} ARCHITECTURE-COHESION`, archText, ...alarms.map((a) => '  ATTENTION: ' + a.detail)].join('\n') };
+      return { code: 1, payload: { commitSha, passed: false, outcome: 'architecture-cohesion', violations: arch.findings, alarms, delta }, text: [`SELFCHECK ${id} ARCHITECTURE-COHESION`, formatCohesionHint(arch.findings, '  '), ...alarms.map((a) => '  ATTENTION: ' + a.detail)].join('\n') };
     }
     const requiredProbeIds = probes.filter((p) => p && !p.holdout).map((p) => store.putProbe(p).id);
     const res = await evaluateClaimProbes({ store, repoDir, commitSha, claim: { id, requiredProbeIds }, includeHoldout: false, jobs: flags.jobs });
@@ -590,7 +592,7 @@ export async function promoteClaims({ store, repoDir, flags, cfg = {}, stateDir 
   if (contestedChanges.length) {
     const contested = [...new Map(contestedChanges.map((ch) => [ch.claimId, ch])).values()].map((ch) => {
       const claim = store.getClaim(ch.claimId);
-      const escalatedToHost = store.listChallenges(ch.claimId).some((x) => x.disposition === 'CONTESTED' && x.pillar === 'sham-verification' && (!x.candidateSha || x.candidateSha === ch.headCommit));
+      const escalatedToHost = store.listChallenges(ch.claimId).some((x) => x.disposition === 'CONTESTED' && Boolean(x.pillar) && (!x.candidateSha || x.candidateSha === ch.headCommit));
       return { changeId: ch.id, claimId: ch.claimId, state: claim?.state ?? 'UNKNOWN', escalatedToHost, summary: claim?.lastFailureSummary ?? '' };
     });
     return refused('contested-claim', { contestedClaimIds: [...contestedClaimIds], changeIds: contestedChanges.map((c) => c.id), contested },
