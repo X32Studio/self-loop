@@ -1109,3 +1109,63 @@ test('v6.3.0 single-home cohesion · multi-root pack @DOMAINS homonyms and stric
   assert.equal(scClean.status, 0, scClean.stderr);
   assert.equal(run(['admit', '--claim', 'COHESION-01', '--allow-green-base', '--json']).json.admitted, true);
 });
+
+test('v7.1.0 CLI · check --strict --diagnose 12-axis JSON/text report, probeStats hygiene, @DIAGNOSIS dispatch pack & maxFileLines selfcheck/admit gate', t => {
+  const domains = {
+    strict: true,
+    maxFileLines: 6,
+    domains: {
+      core: { tier: 0, pure: true, home: 'src/core/', entry: ['src/core/index.mjs'], allowDeps: [] },
+      app: { tier: 1, home: 'src/app/', entry: ['src/app/index.mjs'], allowDeps: ['core'], maxFanOut: 1 },
+    },
+    adapters: ['src/cli.mjs'],
+  };
+  const { run } = gateRepo(t, {
+    'AGENTS.md': '# Agents\nFollow domains.json boundaries.\n',
+    'domains.json': JSON.stringify(domains, null, 2) + '\n',
+    'src/core/index.mjs': 'export const add = (a, b) => a + b;\n',
+    'src/app/index.mjs': "import { add } from '../core/index.mjs';\nexport const runApp = () => add(1, 2);\n",
+    'src/cli.mjs': "import { runApp } from './app/index.mjs';\nexport const cli = () => runApp();\n",
+  });
+  run(['probe', 'add', '--id', 'P-UNCACHED', '--cmd', 'true']);
+  run(['probe', 'add', '--id', 'P-OLD-DEM', '--tier', 'demoted', '--reads', 'src/core/index.mjs', '--cmd', 'true']);
+
+  const diagRes = run(['check', '--strict', '--diagnose', '--json']).json;
+  assert.equal(diagRes.ok, true);
+  assert.equal(diagRes.diagnosis.ok, true);
+  assert.equal(Object.keys(diagRes.diagnosis.axes).length, 12);
+  assert.deepEqual(diagRes.diagnosis.axes.verificationAuthenticity.uncachedActiveProbes, ['P-UNCACHED']);
+  assert.deepEqual(diagRes.diagnosis.axes.verificationAuthenticity.staleDemotedProbes, ['P-OLD-DEM']);
+  assert.ok(diagRes.diagnosis.prescriptions.some((p) => p.includes('AT CAP app (1/1 deps)')));
+
+  const textOut = run(['check', '--strict', '--diagnose']).stdout;
+  assert.match(textOut, /DIAGNOSIS \(12\/12 axes green\):/);
+  assert.match(textOut, /PRESCRIPTION: AT CAP app/);
+
+  run(['fix', '--id', 'APP-EXT', '--title', 'Extend app behavior cleanly', '--scope', 'src/app/**', '--reads', 'src/app/index.mjs', '--probe', 'grep -q "add(2, 3)" src/app/index.mjs']);
+  const disp = run(['dispatch', '--claim', 'APP-EXT', '--json']).json;
+  const packBody = fs.readFileSync(disp.packFile, 'utf8');
+  assert.match(packBody, /## @DIAGNOSIS\n- app \(tier 1, 1 files, maxFanOut 1, maxFileLines 6L\):/);
+
+  // Exceeding maxFileLines (7 lines > 6L) fails selfcheck & admit with domain-file-too-large!
+  fs.writeFileSync(path.join(disp.worktree, 'src/app/index.mjs'), [
+    "import { add } from '../core/index.mjs';",
+    'export const a1 = 1;',
+    'export const a2 = 2;',
+    'export const a3 = 3;',
+    'export const a4 = 4;',
+    'export const a5 = 5;',
+    'export const runApp = () => add(2, 3);',
+  ].join('\n') + '\n');
+  const scBig = spawnSync(warpBin, ['selfcheck', '--repo', disp.worktree, '--claim', 'APP-EXT', '--json'], { encoding: 'utf8' });
+  assert.equal(scBig.status, 1);
+  assert.ok(JSON.parse(scBig.stdout).violations.some((v) => v.kind === 'domain-file-too-large' && v.from === 'src/app/index.mjs'));
+  assert.equal(run(['admit', '--claim', 'APP-EXT', '--json'], 1).json.reason, 'architecture-cohesion');
+
+  // Splitting into a cohesive submodule within maxFileLines passes selfcheck & admit!
+  fs.writeFileSync(path.join(disp.worktree, 'src/app/math.mjs'), 'export const pair = [2, 3];\n');
+  fs.writeFileSync(path.join(disp.worktree, 'src/app/index.mjs'), "import { add } from '../core/index.mjs';\nimport { pair } from './math.mjs';\nexport const runApp = () => add(2, 3) + pair[0];\n");
+  const scOk = spawnSync(warpBin, ['selfcheck', '--repo', disp.worktree, '--claim', 'APP-EXT', '--json'], { encoding: 'utf8' });
+  assert.equal(scOk.status, 0, scOk.stderr);
+  assert.equal(run(['admit', '--claim', 'APP-EXT', '--json']).json.admitted, true);
+});

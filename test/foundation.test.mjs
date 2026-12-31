@@ -24,6 +24,7 @@ import { scratch } from './helpers/store-fixture.mjs';
 import {
   analyzeDomainArchitecture,
   checkLayerViolations,
+  diagnoseArchitecture,
   diffArchitectureRatchet,
   evaluateArchitectureCohesion,
   lex as graphLex,
@@ -539,7 +540,7 @@ test('v7.0.0 · strict stateless domains.json verifier and delta ratchets block 
       'acme-plane': { tier: 1, home: 'src/plane/', entry: ['src/plane/index.ts'], allowDeps: ['acme-core'] },
       'acme-edge': { tier: 2, home: 'src/edge/', entry: ['src/edge/index.ts'], allowDeps: ['acme-core', 'acme-pod', 'acme-plane'] }, // inherits maxFanOut: 1
     },
-    adapters: ['src/cli/'],
+    adapters: ['src/cli/', 'src/gates/'],
   };
   const { repoDir } = createTempGitRepoFixture(t, {
     'domains.json': JSON.stringify(strictDomains),
@@ -642,4 +643,185 @@ test('repository contains zero tracked private codename references', () => {
     if (enRe.test(text) || text.includes(zh)) hits.push(file);
   }
   assert.deepEqual(hits, []);
+});
+
+test('v7.1.0 · unused-manifest-dep, maxFileLines, fixture-clean homonyms, 12-axis diagnoseArchitecture (pure-domain-io, zeroMock, hubKnots, lateralPeerDeps, wideEntries) & pack @DIAGNOSIS', t => {
+  // 1. Cargo unused-manifest-dep + maxFileLines + fixture-clean homonyms + intra- vs cross-language homonyms.
+  const cargoDomains = {
+    strict: true,
+    maxFileLines: 10,
+    domains: {
+      spi: { tier: 0, home: 'crates/spi/', entry: ['crates/spi/src/lib.rs'], allowDeps: [] },
+      unused: { tier: 0, home: 'crates/unused/', entry: ['crates/unused/src/lib.rs'], allowDeps: [] },
+      core: { tier: 1, home: 'crates/core/', owns: ['crates/core/**', 'formal/**'], entry: ['crates/core/src/lib.rs'], allowDeps: ['spi', 'unused'] },
+    },
+  };
+  const cargoRepo = createTempGitRepoFixture(t, {
+    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+    'domains.json': JSON.stringify(cargoDomains),
+    'crates/spi/Cargo.toml': '[package]\nname = "acme-spi"\nversion = "0.1.0"\n',
+    'crates/spi/src/lib.rs': 'pub mod policy;\npub struct Token;\n',
+    'crates/spi/src/policy.rs': 'pub fn allow() -> bool { true }\n',
+    'crates/spi/src/fixtures/helper.rs': 'pub fn sample() {}\n',
+    'crates/unused/Cargo.toml': '[package]\nname = "acme-unused"\nversion = "0.1.0"\n',
+    'crates/unused/src/lib.rs': 'pub fn idle() {}\n',
+    'crates/core/Cargo.toml': [
+      '[package]',
+      'name = "acme-core"',
+      'version = "0.1.0"',
+      '[dependencies]',
+      'acme-spi = { path = "../spi" }',
+      'acme-unused = { path = "../unused" }',
+    ].join('\n') + '\n',
+    'crates/core/src/lib.rs': [
+      'pub mod policy;',
+      'pub mod spec;',
+      'use acme_spi::Token;',
+      ...Array.from({ length: 9 }, (_, i) => `pub const C_${i}: usize = ${i};`),
+      '#[cfg(test)]',
+      'use acme_unused::idle;',
+    ].join('\n') + '\n',
+    'crates/core/src/policy.rs': 'pub fn check() -> bool { true }\n',
+    'crates/core/src/spec.rs': 'pub fn spec_fn() {}\n',
+    'crates/core/src/testdata/helper.rs': 'pub fn fixture_copy() {}\n',
+    'formal/Acme/spec.lean': 'def specVal : Nat := 1\n',
+  });
+
+  const domReport = analyzeDomainArchitecture(cargoRepo.repoDir);
+  assert.equal(domReport.unusedDeps, 1);
+  assert.deepEqual(domReport.unusedManifestDeps, [
+    { from: 'crates/core/Cargo.toml', to: 'crates/unused/Cargo.toml', fromCrate: 'acme-core', toCrate: 'acme-unused' },
+  ]);
+  // `helper.rs` under `fixtures/` and `testdata/` is excluded from homonymGroups; only `policy` (.rs/.rs) and `spec` (.rs/.lean) remain!
+  assert.deepEqual(domReport.homonymGroups.map((h) => h.name), ['policy', 'spec']);
+  assert.equal(domReport.oversizedFiles.length, 1);
+  assert.equal(domReport.oversizedFiles[0].file, 'crates/core/src/lib.rs');
+
+  const badCohesion = evaluateArchitectureCohesion(cargoRepo.repoDir, { strict: true, deltaOnly: false });
+  assert.equal(badCohesion.ok, false);
+  assert.ok(badCohesion.findings.some((f) => f.kind === 'unused-manifest-dep' && f.from === 'crates/core/Cargo.toml' && f.to === 'crates/unused/Cargo.toml'));
+  assert.ok(badCohesion.findings.some((f) => f.kind === 'domain-file-too-large' && f.from === 'crates/core/src/lib.rs'));
+
+  const cargoDiag = diagnoseArchitecture(cargoRepo.repoDir);
+  assert.equal(Object.keys(cargoDiag.axes).length, 12);
+  assert.deepEqual(cargoDiag.axes.singleTruth.intraLangHomonyms.map((h) => h.name), ['policy']);
+  assert.deepEqual(cargoDiag.axes.singleTruth.crossLangHomonyms.map((h) => h.name), ['spec']);
+  assert.equal(cargoDiag.axes.occam.ok, false);
+  assert.equal(cargoDiag.axes.cohesionCoupling.ok, false);
+
+  // Fix unused dep + split oversized file + remove intra-lang homonym -> stateless cohesion passes!
+  fs.unlinkSync(path.join(cargoRepo.repoDir, 'crates/core/src/policy.rs'));
+  const fixedSha = cargoRepo.commit('fix unused dep & split file', {
+    'crates/core/Cargo.toml': '[package]\nname = "acme-core"\nversion = "0.1.0"\n[dependencies]\nacme-spi = { path = "../spi" }\n',
+    'crates/core/src/lib.rs': 'pub mod spec;\nuse acme_spi::Token;\npub fn boot(_t: Token) {}\n',
+  });
+  const fixedCohesion = evaluateArchitectureCohesion(cargoRepo.repoDir, { headSha: fixedSha, strict: true, deltaOnly: false });
+  assert.equal(fixedCohesion.ok, true);
+  assert.deepEqual(fixedCohesion.findings, []);
+
+  // 2. 12-axis matrix: pure-domain-io, zeroMock (ignoring gate/scanner scripts), hubKnots, lateralPeerDeps, wideEntries, sdpInversions, domainCycles, ceilingFiles, microShards & @DIAGNOSIS.
+  const matrixDomains = {
+    strict: true,
+    noCycles: false,
+    zeroMock: true,
+    ceilingLines: 15,
+    microShardLines: 6,
+    domains: {
+      base: { tier: 0, pure: true, home: 'src/base/', entry: ['src/base/index.ts', 'src/base/a.ts', 'src/base/b.ts', 'src/base/c.ts'], allowDeps: ['hub'] },
+      d1: { tier: 0, home: 'src/d1/', entry: ['src/d1/index.ts'], allowDeps: [] },
+      d2: { tier: 0, home: 'src/d2/', entry: ['src/d2/index.ts'], allowDeps: [] },
+      d3: { tier: 0, home: 'src/d3/', entry: ['src/d3/index.ts'], allowDeps: [] },
+      d4: { tier: 0, home: 'src/d4/', entry: ['src/d4/index.ts'], allowDeps: [] },
+      hub: { tier: 1, home: 'src/hub/', entry: ['src/hub/index.ts'], allowDeps: ['base', 'd1', 'd2', 'd3', 'd4', 'peer'] },
+      peer: { tier: 1, home: 'src/peer/', entry: ['src/peer/index.ts'], allowDeps: ['base'] },
+      c1: { tier: 2, harnessAdapter: true, home: 'src/c1/', entry: ['src/c1/index.ts'], allowDeps: ['hub'] },
+      c2: { tier: 2, home: 'src/c2/', entry: ['src/c2/index.ts'], allowDeps: ['hub'] },
+      c3: { tier: 2, home: 'src/c3/', entry: ['src/c3/index.ts'], allowDeps: ['hub'] },
+    },
+    adapters: ['src/cli/', 'src/gates/'],
+  };
+  const matrixRepo = createTempGitRepoFixture(t, {
+    'domains.json': JSON.stringify(matrixDomains),
+    'src/base/index.ts': "import fs from 'node:fs';\nexport const read = () => fs.existsSync('.');\n", // pure-domain-io!
+    'src/base/a.ts': "import { hub } from '../hub/index.ts';\nexport const a = () => hub.unwrap();\n", // cross-file domain cycle base <-> hub + purePanic
+    'src/base/b.ts': 'export const b = 1;\n',
+    'src/base/c.ts': 'export const c = 2;\n',
+    'src/base/tiny.ts': 'export const tiny = 1;\n', // non-entry microShard (<=30L wrapperShard)
+    'src/d1/index.ts': 'export const d1 = 1;\n',
+    'src/d2/index.ts': 'export const d2 = 2;\n',
+    'src/d3/index.ts': 'export const d3 = 3;\n',
+    'src/d4/index.ts': 'export const d4 = 4;\n',
+    'src/hub/index.ts': [
+      "import { b } from '../base/b.ts';",
+      "import { d1 } from '../d1/index.ts';",
+      "import { d2 } from '../d2/index.ts';",
+      "import { d3 } from '../d3/index.ts';",
+      "import { d4 } from '../d4/index.ts';",
+      "import { peer } from '../peer/index.ts';",
+      '// @ts-ignore',
+      'export const rx = new RegExp("x");',
+      'export const vendor = "claude";',
+      'export const poll = () => setInterval(() => {}, 500);',
+      'export const swallow = () => { try { rx.test("x"); } catch {} };',
+      ...Array.from({ length: 6 }, (_, i) => `export const H_${i} = ${i};`),
+      'export const hub = { unwrap: () => [b, d1, d2, d3, d4, peer] };',
+    ].join('\n') + '\n',
+    'src/peer/index.ts': "import { c } from '../base/c.ts';\nexport const peer = c;\n",
+    'src/c1/index.ts': "import { hub } from '../hub/index.ts';\nexport const adapterVendor = 'openai';\nexport const c1 = hub;\n",
+    'src/c2/index.ts': "import { hub } from '../hub/index.ts';\nexport const c2 = hub;\n",
+    'src/c3/index.ts': "import { hub } from '../hub/index.ts';\nexport const c3 = hub;\n",
+    'src/cli/entry.ts': "import { c1 } from '../c1/index.ts';\nexport const main = c1;\n",
+    'src/gates/no_mock_scanner.ts': 'export const FORBIDDEN_MOCKS = ["mockall", "sinon", "wiremock"];\nexport const RX = /\\b(?:mockall|sinon)\\b/;\n',
+    'test/bad.test.ts': "import sinon from 'sinon';\nexport const spy = sinon;\n",
+  });
+
+  const mCohesion = evaluateArchitectureCohesion(matrixRepo.repoDir, { strict: true, deltaOnly: false });
+  assert.ok(mCohesion.findings.some((f) => f.kind === 'pure-domain-io' && f.from === 'src/base/index.ts'));
+  assert.ok(mCohesion.findings.some((f) => f.kind === 'mock-artifact' && f.from === 'test/bad.test.ts'));
+  assert.equal(mCohesion.findings.some((f) => f.kind === 'mock-artifact' && f.from.includes('no_mock_scanner')), false, 'gate/scanner script excluded from mockArtifacts');
+
+  const diag = diagnoseArchitecture(matrixRepo.repoDir, { ceilingLines: 15, microShardLines: 6 });
+  assert.deepEqual(Object.keys(diag.axes), [
+    'firstPrinciples', 'cohesionCoupling', 'singleControlPlane', 'singleTruth', 'modularity', 'occam',
+    'acyclicity', 'privilegeIsolation', 'externalizedPolicy', 'harnessNeutralityReactivity', 'failClosedHygiene', 'verificationAuthenticity',
+  ]);
+  assert.equal(diag.axes.firstPrinciples.lintEscapes, 1);
+  assert.equal(diag.axes.firstPrinciples.regexFiles, 1);
+  assert.ok(diag.axes.cohesionCoupling.ceilingFiles.some((c) => c.file === 'src/hub/index.ts'));
+  assert.deepEqual(diag.axes.cohesionCoupling.microShards.map((s) => s.file), ['src/base/tiny.ts'], 'declared entries & adapters excluded from microShards');
+  assert.equal(diag.axes.occam.wrapperShards.length, 1);
+  // hub has ca=4 (base, c1, c2, c3), ce=6 (base, d1..d4, peer) -> knotScore = 24 >= 20 -> hubKnot!
+  assert.ok(diag.axes.cohesionCoupling.hubKnots.some((k) => k.domain === 'hub' && k.ca === 4 && k.ce === 6 && k.knotScore === 24));
+  // hub (tier 1) -> peer (tier 1) -> lateralPeerDeps!
+  assert.deepEqual(diag.axes.cohesionCoupling.lateralPeerDeps, [{ fromDomain: 'hub', toDomain: 'peer', tier: 1 }]);
+  // base (ca=3, ce=1 -> I=0.25) -> hub (ca=4, ce=6 -> I=0.60) -> 0.25 + 0.20 < 0.60 -> sdpInversion!
+  assert.ok(diag.axes.cohesionCoupling.sdpInversions.some((s) => s.from === 'base' && s.to === 'hub'));
+  // base has 4 entries (>3) -> wideEntries!
+  assert.deepEqual(diag.axes.modularity.wideEntries, [{ domain: 'base', entryCount: 4 }]);
+  // base <-> hub across different files -> domainCycles === 1 while prodFileCycles === 0!
+  assert.equal(diag.axes.acyclicity.domainCycles, 1);
+  assert.equal(diag.axes.acyclicity.prodFileCycles, 0);
+  assert.equal(diag.axes.acyclicity.ok, false);
+  assert.deepEqual(diag.axes.privilegeIsolation.ambientIoInPureDomains, ['src/base/index.ts']);
+  assert.equal(diag.axes.privilegeIsolation.ok, false);
+  assert.equal(diag.axes.externalizedPolicy.hardcodedTimeouts, 1);
+  // c1 has harnessAdapter: true ('openai' exempt), hub does not ('claude' counted -> 1)!
+  assert.equal(diag.axes.harnessNeutralityReactivity.vendorBranchLeaks, 1);
+  assert.equal(diag.axes.harnessNeutralityReactivity.pollingLoops, 1);
+  assert.equal(diag.axes.failClosedHygiene.pureDomainPanics, 1);
+  assert.equal(diag.axes.failClosedHygiene.prodUnwraps, 1);
+  assert.equal(diag.axes.failClosedHygiene.emptyCatches, 1);
+  assert.deepEqual(diag.axes.verificationAuthenticity.mockArtifacts, ['test/bad.test.ts']);
+  assert.equal(diag.axes.verificationAuthenticity.ok, false);
+
+  // Forward @DIAGNOSIS block in compileContextPack on strict domains.json repos.
+  const store = { listDecisions: () => [], listContracts: () => [], getProbe: () => null };
+  const pack = compileContextPack({
+    store, repoDir: matrixRepo.repoDir, claim: { id: 'C-DIAG', scope: ['src/base/a.ts', 'src/hub/index.ts'] },
+    role: 'builder', options: { preferWorktree: true },
+  });
+  assert.match(pack.dynamicTask, /## @DOMAINS\n[\s\S]*?\n\n## @DIAGNOSIS\n/);
+  assert.match(pack.dynamicTask, /- base \(tier 0, 5 files, pure\): .*wide-entry \(4>3; narrow facade\).*micro-shards <6L \(tiny\.ts; fold if touched\).*pure-domain-io \(index\.ts\).*prodUnwraps=1/);
+  assert.match(pack.dynamicTask, /- hub \(tier 1, 1 files\): .*hub-knot \(Ca=4, Ce=6, knot=24.*lateral-peer \(hub->peer@T1\).*ceiling >=15L \(index\.ts:\d+L; split instead of appending\).*hardcodedTimeouts=1/);
+  assert.ok(pack.dynamicTask.includes('Verify forward rules: `self-loop check --repo . --strict --diagnose` && `self-loop selfcheck --claim C-DIAG`'));
 });

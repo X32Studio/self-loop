@@ -1,4 +1,4 @@
-# Self-Loop v7.0
+# Self-Loop v7.1
 
 **Verify the merge. Isolate conflicts. Ship the changes that still pass.**
 
@@ -13,7 +13,7 @@
 
 Most multi-agent frameworks automate **human bureaucracy** with role prompts, stage gates, Markdown plans and review by argument. As the cost of generating code approaches zero, what limits how fast you can ship and how long you can keep shipping? We track **Four First-Principles Physical Quantities (4Q)** — **(1) Verification Throughput**, **(2) Intent Channel Bitrate**, **(3) Contract Graph Width** and **(4) Full-Lifecycle Cleanliness**.
 
-**Self-Loop v7.0** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
+**Self-Loop v7.1** is a **zero-dependency deterministic kernel** built on `node:sqlite` in WAL mode and Git’s `read-tree`, `merge-tree` and `alternates`. Agents propose commits and executable probes. **Only the kernel mints `Receipt`s in clean, isolated checkouts.** An agent’s “green” can’t advance a commit, and a prose objection can’t block it. Run `self-loop status` for the live frontier, receipt counts, zero-retest ratio and outcome summary.
 
 ---
 
@@ -28,7 +28,7 @@ git clone https://github.com/X32Studio/self-loop.git
 cd self-loop
 npm test            # Fast unit & combat test suites
 npm run test:soak   # 4 steady-state tests at 20,000 rounds each
-./bin/self-loop check --repo . --strict --docs --context
+./bin/self-loop check --repo . --strict --docs --context --diagnose
 ```
 
 The [execution train tests](./test/execution-train.test.mjs), [lockfile tests](./test/seams-contracts.test.mjs) and [cleanup tests](./test/entropy-lifecycle.test.mjs) exercise collateral clustering, merge-train isolation and anti-rot safeguards.
@@ -69,11 +69,11 @@ self-loop push --dry-run main
 self-loop push --wait-ci main
 ```
 
-The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v7.0.0` (add `--wait-ci` to gate release sign-off on green CI).
+The default remote is `origin`. Use `--remote <name|url>` to choose another. Pass `--wait-ci` (optional `--ci-timeout-ms <n>`) to poll GitHub Actions on Verified Head after pushing and fail closed with log excerpts + feedback capture if any CI run fails. With no refs, the CLI uses the current branch. From detached HEAD, specify a destination such as `HEAD:main`. Every source must point to Verified Head or an ancestor. Tracked edits and force pushes are refused. To publish a verified branch and a release tag together, use `self-loop push main v7.1.0` (add `--wait-ci` to gate release sign-off on green CI).
 
 ---
 
-## Self-Loop v7.0 · Four First-Principles Quantities & Verified Capabilities
+## Self-Loop v7.1 · Four First-Principles Quantities & Verified Capabilities
 
 Run these commands from the repository root. The first four rows use test fixtures so you can reproduce the behavior even with an empty local store.
 
@@ -87,7 +87,7 @@ Run these commands from the repository root. The first four rows use test fixtur
 | Dependencies | Zero npm runtime dependencies. The kernel uses built-in `node:sqlite` and Git. | `cat package.json` |
 | Fast suite | Fast unit and combat test suites covering train isolation, contracts, intent, CLI combat and anti-rot. | `npm test` |
 | Soak suite | CI repeats the four steady-state checks at 20,000 rounds each to verify promotion history bounding, failed-attempt bounding, prefix stability and fixed-head evidence key retention. | `npm run test:soak` |
-| Architecture, stateless `domains.json` cohesion & context | Strict stateless `domains.json` (`strict`, `strictEntries`, `noCycles`, `maxHomonyms`, `maxFanOut`, `tier`, fail-closed `allowDeps`, Cargo manifest cycles) and `layerRules` run in `check --strict`, `selfcheck`, `admit` and integrated candidate-train merges. | `./bin/self-loop check --repo . --strict --docs --context` |
+| Architecture, 12-axis `--diagnose` matrix, stateless `domains.json` cohesion & context | 12-axis diagnosis matrix (`check --diagnose` + forward `@DIAGNOSIS` pack guidance), strict stateless `domains.json` (`strict`, `strictEntries`, `noCycles`, `maxHomonyms`, `maxFanOut`, `maxFileLines`, `pure`, `zeroMock`, `tier`, fail-closed `allowDeps`, `unused-manifest-dep`, Cargo manifest cycles) and `layerRules` run in `check --strict`, `selfcheck`, `admit` and candidate-train merges. | `./bin/self-loop check --repo . --strict --docs --context --diagnose` |
 
 ### Object-agnostic gate (`agnosticPolicy`)
 
@@ -223,7 +223,7 @@ For independent work, use `self-loop dispatch --ready --json` and give each work
 - `self-loop promote [--verify-cmd "<cmd>"] [--verify-timeout-ms <n>] [--target <branch>] [--jobs <n>] [--full-sweep] [--budget-decision <id>] [--json]` — Certify standing obligations in parallel, isolate red set & advance Verified Head
 - `self-loop push [--remote <name|url>] [--dry-run] [--wait-ci] [--ci-timeout-ms <n>] [--json] [<ref>...]` — Publish only Verified Head certified refs to a Git remote
 - `self-loop hook pre-tool [--harness auto|antigravity|claude]` — Guard direct pushes, host hook settings & active builder checkouts
-- `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--sync-docs] [--context] [--json]` — Architecture layer DAG, domain boundaries, SCC cycle ratchet, doc sync & context hygiene gate
+- `self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--sync-docs] [--context] [--diagnose] [--json]` — Architecture layer DAG, domain boundaries, SCC cycle ratchet, doc sync & context hygiene gate
 - `self-loop gc [--json]` — Trigger bounded frontier & byte-ring .warp compaction
 - `self-loop sweep [--dry-run] [--json]` — Stop abandoned Linux task descendants and report ambiguous services
 - `self-loop status [--json]` — Display live kernel frontier, claim states, receipts & outcome summary

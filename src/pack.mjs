@@ -38,7 +38,7 @@ const DECLARATION = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:pub(?:\([^)
 const MEMBER = /^(?: {2,4}|\t)(?:(?:static|async|public|private|protected|readonly|get|set|pub)\s+)*(?:(?:def|fn|func)\s+\w+|#?[\w$]+\s*\([^)]*\)\s*(?::[^={]+)?\{)/;
 const CONTROL = /^\s*(?:if|for|while|switch|catch|return|else|do|try|with|function)\b/;
 const STOP_WORDS = new Set('the and for with that this from not are was has have will should must can its but out all any when then than into true false null undefined none return const let var function class export import default async await new def self error failed expected actual assert test probe exit node file line'.split(' '));
-const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'lib', 'cli', 'types']);
+const HOMONYM_SKIP = new Set(['index', 'mod', 'main', 'lib', 'cli', 'types']), FIXTURE_RE = /(?:^|\/)(?:fixtures|__fixtures__|testdata)\//i;
 export const SELFCHECK_MANIFEST_FILENAME = '.warp-selfcheck.json';
 export const estimateTokens = (text) => Math.ceil(String(text).length / 4);
 const blobCache = new Map(), treeCache = new Map();
@@ -72,9 +72,8 @@ function snapshotSource(repoDir, ref) {
 }
 
 function worktreeSource(repoDir) {
-  const root = path.resolve(repoDir);
+  const root = path.resolve(repoDir), statOf = (abs) => { try { return abs ? fs.statSync(abs) : null; } catch { return null; } };
   const resolve = (f) => { const abs = path.resolve(root, f), rel = path.relative(root, abs); return !rel || rel.startsWith('..') || path.isAbsolute(rel) ? null : abs; };
-  const statOf = (abs) => { try { return abs ? fs.statSync(abs) : null; } catch { return null; } };
   return {
     sha: null, has: (f) => statOf(resolve(f))?.isFile() === true, prefetch() {},
     list(base) {
@@ -89,17 +88,14 @@ function worktreeSource(repoDir) {
     read: (f) => { const abs = resolve(f); try { return statOf(abs)?.size <= MAX_FILE_BYTES ? fs.readFileSync(abs, 'utf8') : null; } catch { return null; } },
   };
 }
-
 function resolveConeFiles(source, entries) {
   const files = new Set();
   for (const entry of entries) {
-    const parts = normalizeScopePath(entry).split('/'), glob = parts.findIndex((p) => p.includes('*'));
-    const base = (glob < 0 ? parts : parts.slice(0, glob)).join('/');
+    const parts = normalizeScopePath(entry).split('/'), glob = parts.findIndex((p) => p.includes('*')), base = (glob < 0 ? parts : parts.slice(0, glob)).join('/');
     if (base) for (const file of source.list(base)) { if (files.size >= MAX_CONE_FILES) break; if (scopeCovers(entry, file)) files.add(file); }
   }
   return [...files].sort(byCodeUnit);
 }
-
 function loadFiles(source, files) {
   source.prefetch(files);
   const loaded = [];
@@ -128,7 +124,7 @@ function domainLines(source, claimScope) {
       if (seenFiles.has(file)) continue;
       seenFiles.add(file);
       const name = path.posix.basename(file).replace(/\.[^.]+$/, '');
-      if (!HOMONYM_SKIP.has(name) && !isTestFilePath(file) && CODE_FILE_RE.test(file)) dirs.set(name, new Set([...(dirs.get(name) ?? []), path.posix.dirname(file)]));
+      if (!HOMONYM_SKIP.has(name) && !isTestFilePath(file) && !FIXTURE_RE.test(file) && CODE_FILE_RE.test(file)) dirs.set(name, new Set([...(dirs.get(name) ?? []), path.posix.dirname(file)]));
     }
   }
   const homonyms = [...dirs].filter(([, d]) => d.size > 1).map(([name]) => name).sort(byCodeUnit);
@@ -137,6 +133,59 @@ function domainLines(source, claimScope) {
   if (asList(doc.adapters).length) lines.push(clip(`adapters: ${asList(doc.adapters).join(', ')}`, MAX_LINE_CHARS));
   if (homonyms.length) lines.push(clip(`homonyms (same name, several dirs; consolidate into one module home, do not add more): ${homonyms.join(', ')}`, MAX_LINE_CHARS));
   return ['', '## @DOMAINS', ...lines];
+}
+
+function diagnosisLines(source, claimScope, claimId) {
+  if (!source.has('domains.json')) return [];
+  source.prefetch(['domains.json']);
+  let doc;
+  try { doc = JSON.parse(source.read('domains.json') ?? 'null'); } catch { return []; }
+  if ((!doc?.strict && !doc?.diagnose) || !doc?.domains || typeof doc.domains !== 'object') return [];
+  const all = Object.entries(doc.domains).filter(([, d]) => typeof d?.home === 'string');
+  const touched = all.filter(([, d]) => !claimScope.length || scopesIntersect([d.home, ...asList(d.owns)], claimScope));
+  if (!touched.length) return [];
+  const adapters = asList(doc.adapters), effCeiling = Number.isInteger(doc.ceilingLines) ? doc.ceilingLines : 850, effMicro = Number.isInteger(doc.microShardLines) ? doc.microShardLines : 80;
+  const spec = (pat, f) => { const p = normalizeScopePath(pat); if (!scopeCovers(p, f)) return -1; let s = p; while (s.endsWith('/**') || s.endsWith('/*') || s.endsWith('/')) s = s.slice(0, Math.max(0, s.lastIndexOf('/'))); return p === f ? 1e6 + p.length : s.length; };
+  const ownerOf = (f) => all.reduce((best, [n, d]) => { const sc = Math.max(-1, ...[d.home, ...asList(d.owns)].map((a) => spec(a, f))); return sc > best.sc ? { name: n, sc } : best; }, { name: null, sc: -1 }).name;
+  const bases = [...new Set(touched.slice(0, 6).flatMap(([, d]) => [d.home, ...asList(d.owns)]).map((e) => { const ps = normalizeScopePath(e).split('/'), g = ps.findIndex((p) => p.includes('*')); return (g < 0 ? ps : ps.slice(0, g)).join('/'); }).filter(Boolean))];
+  const candidateFiles = [...new Set(bases.flatMap((b) => source.list(b)))].filter((f) => !isTestFilePath(f) && !FIXTURE_RE.test(f) && CODE_FILE_RE.test(f));
+  source.prefetch(candidateFiles);
+  const byDom = new Map(touched.slice(0, 6).map(([n]) => [n, []]));
+  for (const f of candidateFiles) { const own = ownerOf(f); if (byDom.has(own)) byDom.get(own).push(f); }
+  const rows = touched.slice(0, 6).map(([name, d]) => {
+    const entriesRaw = asList(d.entry), entryCount = new Set(entriesRaw).size, entries = entriesRaw.flatMap((e) => [e, path.posix.join(d.home, e)]);
+    const tier = typeof d.tier === 'number' ? d.tier : null, allow = asList(d.allowDeps), ce = allow.length;
+    const ca = all.filter(([on, od]) => on !== name && asList(od.allowDeps).includes(name)).length;
+    const maxFanOut = Number.isInteger(d.maxFanOut) ? d.maxFanOut : (Number.isInteger(doc.maxFanOut) ? doc.maxFanOut : null);
+    const maxFileLines = d.maxFileLines === null ? null : (Number.isInteger(d.maxFileLines) ? d.maxFileLines : (Number.isInteger(doc.maxFileLines) ? doc.maxFileLines : null));
+    const lateral = allow.filter((dep) => tier !== null && doc.domains[dep]?.tier === tier);
+    const ceiling = [], shards = [], pureIo = [];
+    let timeouts = 0, unwraps = 0;
+    for (const f of byDom.get(name) ?? []) {
+      const body = source.read(f) ?? '';
+      if (body.includes('\0')) continue;
+      const lines = body.replace(/\n$/, '').split('\n').length;
+      if (lines >= effCeiling) ceiling.push(`${path.posix.basename(f)}:${lines}L`);
+      if (lines < effMicro && !adapters.some((a) => scopeCovers(a, f)) && !entries.some((e) => scopeCovers(e, f))) shards.push(path.posix.basename(f));
+      if (d.pure === true && /\bstd::(?:\{[^{}]*\b)?(?:fs|net|process|env)\b|\bnode:(?:fs|net|child_process|http|https)\b/.test(body)) pureIo.push(path.posix.basename(f));
+      if (!/(?:config|limits|seed|constants)\./i.test(f) && /\bDuration::from_(?:secs|millis)\s*\(\s*\d+|\bset(?:Timeout|Interval)\s*\([^,]+,\s*\d+/.test(body)) timeouts++;
+      if (/\.(?:unwrap|expect)\s*\(/.test(body)) unwraps++;
+    }
+    const meta = [tier !== null && `tier ${tier}`, `${(byDom.get(name) ?? []).length} files`, maxFanOut !== null && `maxFanOut ${maxFanOut}`, maxFileLines !== null && `maxFileLines ${maxFileLines}L`, d.pure === true && 'pure'].filter(Boolean).join(', ');
+    const notes = [
+      `entry ${entriesRaw.join(', ') || '(none)'}`,
+      entryCount > 3 && `wide-entry (${entryCount}>3; narrow facade)`,
+      ca >= 3 && ce >= 5 && ca * ce >= 20 && `hub-knot (Ca=${ca}, Ce=${ce}, knot=${ca * ce}; split narrow core vs leaf loop)`,
+      lateral.length && `lateral-peer (${lateral.map((p) => `${name}->${p}@T${tier}`).join(', ')})`,
+      ceiling.length && `ceiling >=${effCeiling}L (${ceiling.slice(0, 3).join(', ')}; split instead of appending)`,
+      shards.length && `micro-shards <${effMicro}L (${shards.slice(0, 3).join(', ')}; fold if touched)`,
+      pureIo.length && `pure-domain-io (${pureIo.join(', ')})`,
+      unwraps > 0 && `prodUnwraps=${unwraps}`,
+      timeouts > 0 && `hardcodedTimeouts=${timeouts}`,
+    ].filter(Boolean).join(' · ');
+    return clip(`- ${name} (${meta}): ${notes}`, 2 * MAX_LINE_CHARS);
+  });
+  return ['', '## @DIAGNOSIS', ...rows, `Verify forward rules: \`self-loop check --repo . --strict --diagnose\` && \`self-loop selfcheck --claim ${claimId}\``];
 }
 
 const renderDecision = (d) => `- [${d.id}] (${[d.kind, d.tier, ...(d.status === 'assumed' ? ['ASSUMED'] : [])].join(' · ')}) ${clip(oneLine(d.text), MAX_LINE_CHARS)} [${d.sourceWordId ?? 'no-source-word'}]`;
@@ -171,73 +220,54 @@ function readWitnessFile(store, repoDir, witnessPath) {
   const hit = candidates.find((f) => { const r = path.relative(root, f); return r && !r.startsWith('..') && !path.isAbsolute(r) && fs.statSync(f, { throwIfNoEntry: false })?.isFile(); });
   try { return hit ? fs.readFileSync(hit, 'utf8') : ''; } catch { return ''; }
 }
-
 function resolveFailureWitness({ store, repoDir, claim, failureWitness, holdoutCleared }) {
-  const explicit = failureWitness && typeof failureWitness === 'object'
-    ? [failureWitness.witnessText, failureWitness.stdoutPreview && `[stdout]\n${failureWitness.stdoutPreview}`, failureWitness.stderrPreview && `[stderr]\n${failureWitness.stderrPreview}`].filter(Boolean).join('\n')
-    : failureWitness;
-  const texts = (typeof explicit === 'string' && explicit.trim() ? [explicit] : [claim.lastFailureSummary, readWitnessFile(store, repoDir, claim.lastWitnessPath)])
-    .filter((p) => typeof p === 'string' && p.trim());
+  const explicit = failureWitness && typeof failureWitness === 'object' ? [failureWitness.witnessText, failureWitness.stdoutPreview && `[stdout]\n${failureWitness.stdoutPreview}`, failureWitness.stderrPreview && `[stderr]\n${failureWitness.stderrPreview}`].filter(Boolean).join('\n') : failureWitness;
+  const texts = (typeof explicit === 'string' && explicit.trim() ? [explicit] : [claim.lastFailureSummary, readWitnessFile(store, repoDir, claim.lastWitnessPath)]).filter((p) => typeof p === 'string' && p.trim());
   if (!texts.length || holdoutCleared) return texts.join('\n');
   const holdouts = (claim.requiredProbeIds ?? []).map((id) => store.getProbe(id)).filter((p) => p?.holdout);
   const shown = texts.filter((t) => !HOLDOUT_VERDICT.test(t) && !holdouts.some((p) => t.includes(p.command) || new RegExp(`(?<![\\w.-])${p.id.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(?![\\w.-])`).test(t)));
   if (shown.length < texts.length) shown.unshift(HOLDOUT_WITNESS_NOTICE);
   return shown.join('\n');
 }
-
 function witnessFrames(source, witness, cone) {
   const frames = new Map();
   for (const m of witness.matchAll(LOCATION)) {
-    const parts = (m[1] ?? m[3]).split('/').filter((p) => p && p !== '.');
-    const file = parts.map((_, i) => parts.slice(i).join('/')).find((c) => source.has(c)), line = Number(m[2] ?? m[4]);
+    const parts = (m[1] ?? m[3]).split('/').filter((p) => p && p !== '.'), file = parts.map((_, i) => parts.slice(i).join('/')).find((c) => source.has(c)), line = Number(m[2] ?? m[4]);
     if (file && line > 0) frames.set(`${file}:${line}`, { file, line });
   }
   return [...frames.values()].sort((a, b) => Number(!cone.has(a.file)) - Number(!cone.has(b.file))).slice(0, 8);
 }
-
-const termsOf = (text) => (String(text).match(/[A-Za-z_$][\w$]*/g) ?? []).flatMap((w) =>
-  [...new Set([w, ...w.split(/[_$]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Za-z])(?=\d)/)].map((f) => f.toLowerCase()))].filter((t) => t.length >= 3 && !STOP_WORDS.has(t)));
-
+const termsOf = (text) => (String(text).match(/[A-Za-z_$][\w$]*/g) ?? []).flatMap((w) => [...new Set([w, ...w.split(/[_$]+|(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Za-z])(?=\d)/)].map((f) => f.toLowerCase()))].filter((t) => t.length >= 3 && !STOP_WORDS.has(t)));
 function declarationsOf(lines) {
   return lines.flatMap((line, i) => {
     if (!DECLARATION.test(line) && !(MEMBER.test(line) && !CONTROL.test(line))) return [];
-    const rank = /^(?:export\s+)?(?:declare\s+)?(?:const|let|var|static)\b/.test(line) ? 3
-      : /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function|class|def|fn|func)\b/.test(line) ? Number(!line.startsWith('export ')) : 2;
+    const rank = /^(?:export\s+)?(?:declare\s+)?(?:const|let|var|static)\b/.test(line) ? 3 : /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function|class|def|fn|func)\b/.test(line) ? Number(!line.startsWith('export ')) : 2;
     return [{ i, rank, text: clip(line.trim().replace(/\s*[{:]\s*$/, ''), 100) }];
   }).sort((a, b) => a.rank - b.rank);
 }
-
 function renderOutline(entry) {
   const header = `### ${entry.file} (${entry.lines.length} lines)`, rows = [], seen = new Set();
   let room = entry.outlineBudget - header.length - 24, omitted = 0;
   for (const { i, rank, text } of entry.declarations) {
     if ((rank === 3 && entry.shown[i]) || seen.has(text)) continue;
-    seen.add(text);
-    const row = `L${i + 1}: ${text}`;
+    seen.add(text); const row = `L${i + 1}: ${text}`;
     if (row.length + 1 > room) { omitted++; continue; }
     rows.push(row); room -= row.length + 1;
   }
   return rows.length ? [header, ...rows, ...(omitted ? [`… +${omitted} more declarations`] : [])].join('\n') : '';
 }
-
 function take(entry, from, to, room) {
   let spent = entry.opened ? 14 : entry.overhead, added = 0;
   for (let i = Math.max(0, from); i < Math.min(entry.lines.length, to); i++) {
     if (entry.shown[i]) continue;
-    const cost = entry.lines[i].length + entry.gutter;
-    if (spent + cost > room) break;
+    const cost = entry.lines[i].length + entry.gutter; if (spent + cost > room) break;
     entry.shown[i] = 1; spent += cost; added++;
   }
   return added ? ((entry.opened = true), spent) : 0;
 }
-
 function renderFile(entry) {
   const total = entry.lines.length, ranges = [];
-  for (let i = 0; i < total; i++) {
-    if (!entry.whole && !entry.shown[i]) continue;
-    if (ranges.length && ranges.at(-1)[1] === i) ranges.at(-1)[1] = i + 1;
-    else ranges.push([i + 1, i + 1]);
-  }
+  for (let i = 0; i < total; i++) if (entry.whole || entry.shown[i]) { if (ranges.length && ranges.at(-1)[1] === i) ranges.at(-1)[1] = i + 1; else ranges.push([i + 1, i + 1]); }
   if (!ranges.length) return null;
   const included = ranges.reduce((s, [a, b]) => s + b - a + 1, 0), fence = (note, body) => `### ${entry.file}${note}\n\`\`\`\n${body}\n\`\`\``;
   if (ranges.length === 1 && ranges[0][0] === 1) return { text: fence(included < total ? ` (first ${included} of ${total} lines)` : '', entry.lines.slice(0, included).join('\n')), included, ranges };
@@ -304,39 +334,19 @@ function renderCode({ source, cone, charBudget, queryText, witness }) {
 
 export function writeSelfcheckManifest(wtDir, { claim, visibleProbes = [], filename = SELFCHECK_MANIFEST_FILENAME, stateDir = undefined, repoDir = undefined } = {}) {
   if (!claim || typeof claim.id !== 'string') throw new TypeError('writeSelfcheckManifest requires a claim');
-  const probes = visibleProbes.filter((p) => p && p.holdout !== true && p.flaky !== true);
-  const manifest = {
-    v: 1, kind: 'warp-selfcheck', claimId: claim.id,
-    claim: {
-      id: claim.id, title: claim.title ?? claim.id, requiredProbeIds: probes.map((p) => p.id),
-      subtract: Boolean(claim.subtract), retire: retireOf(claim), bad: claim.bad ?? null,
-      minTokens: minTokensOf(claim), ...(claim.consolidate ? { consolidate: true, mutate: claim.mutate } : {}),
-    },
-    visibleProbes: probes, stateDir, ...(repoDir ? { repoDir } : {}),
-  };
-  const file = path.resolve(wtDir, filename);
+  const probes = visibleProbes.filter((p) => p && p.holdout !== true && p.flaky !== true), file = path.resolve(wtDir, filename);
+  const manifest = { v: 1, kind: 'warp-selfcheck', claimId: claim.id, claim: { id: claim.id, title: claim.title ?? claim.id, requiredProbeIds: probes.map((p) => p.id), subtract: Boolean(claim.subtract), retire: retireOf(claim), bad: claim.bad ?? null, minTokens: minTokensOf(claim), ...(claim.consolidate ? { consolidate: true, mutate: claim.mutate } : {}) }, visibleProbes: probes, stateDir, ...(repoDir ? { repoDir } : {}) };
   return fs.writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8'), file;
 }
-
 function finalizePack({ roleName, claim, prefixHash, stablePrefix, dynamicTask, tokenBudget, visibleProbes = [], included = [], omitted = [], failureWitness = '', snapshotSha = null, page = 0, moreDecisions = 0, extra = {} }) {
   const maxTaskChars = Math.max(0, 4 * (Math.floor(tokenBudget) - estimateTokens(stablePrefix)));
-  const task = estimateTokens(stablePrefix) + estimateTokens(dynamicTask) > tokenBudget ? dynamicTask.slice(0, maxTaskChars) : dynamicTask;
-  const totalEstimatedTokens = estimateTokens(stablePrefix) + estimateTokens(task);
-  return {
-    role: roleName, claimId: claim.id, prefixHash, stablePrefix, dynamicTask: task, fullPrompt: stablePrefix + task,
-    visibleProbes, totalEstimatedTokens, estimatedTokens: totalEstimatedTokens,
-    coneFiles: included, omittedFiles: omitted, filesIncluded: included.map((f) => f.path), filesOmitted: omitted,
-    failureWitness, snapshotSha, decisionPage: page, decisionsOmitted: moreDecisions, ...extra,
-  };
+  const task = estimateTokens(stablePrefix) + estimateTokens(dynamicTask) > tokenBudget ? dynamicTask.slice(0, maxTaskChars) : dynamicTask, totalEstimatedTokens = estimateTokens(stablePrefix) + estimateTokens(task);
+  return { role: roleName, claimId: claim.id, prefixHash, stablePrefix, dynamicTask: task, fullPrompt: stablePrefix + task, visibleProbes, totalEstimatedTokens, estimatedTokens: totalEstimatedTokens, coneFiles: included, omittedFiles: omitted, filesIncluded: included.map((f) => f.path), filesOmitted: omitted, failureWitness, snapshotSha, decisionPage: page, decisionsOmitted: moreDecisions, ...extra };
 }
-
 function buildReviewerTask({ store, repoDir, claim, active, allContracts, visibleProbes, source, stablePrefix, budgetChars, options, baseSha, snapshotSha }) {
   const commitSha = resolveCommit(repoDir, options.commitSha ?? baseSha ?? snapshotSha ?? 'HEAD');
   const matched = commitSha && store.listChangesForClaim?.(claim.id).findLast((ch) => ch.headCommit === commitSha);
-  const diffBase = resolveReviewBase(repoDir, commitSha, {
-    explicitBase: options.diffBase ?? (options.commitSha && baseSha ? baseSha : null),
-    changeBase: matched?.baseCommit ?? null, verifiedHead: store.getFrontier?.()?.verifiedHead ?? null,
-  });
+  const diffBase = resolveReviewBase(repoDir, commitSha, { explicitBase: options.diffBase ?? (options.commitSha && baseSha ? baseSha : null), changeBase: matched?.baseCommit ?? null, verifiedHead: store.getFrontier?.()?.verifiedHead ?? null });
   let rawDiff = '';
   if (commitSha) try { rawDiff = gitExec(repoDir, diffBase ? ['diff', '--no-renames', `${diffBase}..${commitSha}`] : ['show', '--format=', '--no-renames', commitSha]); } catch { rawDiff = ''; }
   const pinnedContracts = allContracts.filter((c) => c && c.frozen !== false).sort((a, b) => byCodeUnit(String(a.id), String(b.id))).slice(0, MAX_PINNED_CONTRACTS);
@@ -437,7 +447,7 @@ export function compileContextPack({
   const fullWitness = resolveFailureWitness({ store, repoDir, claim, failureWitness, holdoutCleared });
   const witness = clipWitness(fullWitness, Math.min(2400, Math.floor(budgetChars * 0.25)));
   if (witness) head.push('', '## Latest Failure Witness', 'The last attempt at this claim was rejected with:', '```', witness, '```');
-  head.push(...domainLines(source, claimScope));
+  head.push(...domainLines(source, claimScope), ...diagnosisLines(source, claimScope, claim.id));
   if (options.seamLines?.length) head.push('', '## Architecture Seams (@SEAMS)', ...options.seamLines);
   if (options.fixtureLines?.length) head.push('', '## Shared Test Harnesses (@FIXTURES)', 'Import these in a new test instead of copying them:', ...options.fixtureLines.map((line) => clip(oneLine(line), MAX_LINE_CHARS)));
   const foot = ['', '## Self-check', `Run \`self-loop selfcheck --claim ${claim.id}\` before reporting done (clean-checkout Kernel receipts only; cross-vendor audit checks NORTH_STAR, probes, receipts & Four-Pillars wrong-design rules — worktree preserved: 2 Four-Pillars or 2 sham reprimands -> Host-Agent escalation).`, ''];

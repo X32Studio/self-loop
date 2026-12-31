@@ -380,10 +380,10 @@ test('C4 · status reports physical facts without magic scores, intent audit fla
   assert.ok(st.outcomes);
   const status = run(['status'], { expect: 0 }).stdout.trimEnd().split('\n');
   assert.deepEqual(status.map((l) => l.split(':')[0].trim()),
-    ['=== Self-Loop v7.0 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'AGNOSTIC POLICY']);
+    ['=== Self-Loop v7.1 ===', 'Verified Head', 'Candidate Head', 'Claims', 'Receipts', 'Efficiency', 'Work Eliminated', 'Anti-Nitpick', 'AGNOSTIC POLICY']);
   assert.match(status[4], /^Receipts {8}: 0 \(0 pass \| 0 fail \| 0 unknown \| median 0ms\) \| OCC zero-retest 0\/0 \(0\.0%\)$/);
   const help = run(['help'], { expect: 0 }).stdout.split('\n');
-  assert.equal(help[0], 'Self-Loop v7.0 — Deterministic Oracle & Incremental Behavioral Claim Engine');
+  assert.equal(help[0], 'Self-Loop v7.1 — Deterministic Oracle & Incremental Behavioral Claim Engine');
   for (const dead of ['run', 'twin', 'audit', 'entropy', 'debt', 'strength', 'docs', 'where', 'watch', 'verify', 'consolidate', 'metrics']) {
     assert.ok(!help.some((l) => l.startsWith(`  self-loop ${dead} `)), dead);
   }

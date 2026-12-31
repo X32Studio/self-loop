@@ -19,7 +19,7 @@ import * as graphMod from './graph.mjs';
 
 const hostHooks = hosts.hooks;
 const harnesses = Object.keys(hostHooks);
-const BANNER = 'Self-Loop v7.0';
+const BANNER = 'Self-Loop v7.1';
 const manifestName = packMod.SELFCHECK_MANIFEST_FILENAME ?? '.warp-selfcheck.json';
 const isMain = process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href;
 
@@ -109,8 +109,8 @@ export const CLI_COMMANDS = [
   { cmd: 'push', usage: 'self-loop push [--remote <name|url>] [--dry-run] [--wait-ci] [--ci-timeout-ms <n>] [--json] [<ref>...]', summary: 'Publish only Verified Head certified refs to a Git remote',
     flags: { 'remote <name|url>': 'Git remote (default: origin)', 'dry-run': 'Check eligibility without pushing', 'wait-ci': 'Wait for GitHub Actions CI on Verified Head', 'ci-timeout-ms <n>': 'Max CI wait ms (default 600000)' } },
   { cmd: 'hook', usage: 'self-loop hook pre-tool [--harness auto|' + harnesses.join('|') + ']', summary: 'Guard direct pushes, host hook settings & active builder checkouts', flags: { 'harness <h>': 'auto (default) | ' + harnesses.join(' | ') } },
-  { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--sync-docs] [--context] [--json]', summary: 'Architecture layer DAG, domain boundaries, SCC cycle ratchet, doc sync & context hygiene gate',
-    flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth or agnosticPolicy object-coupling growth', 'docs': 'Also check generated docs', 'sync-docs': 'Synchronize generated documentation blocks', 'context': 'Audit context files for dead paths, shadow briefs & conflicting rules' } },
+  { cmd: 'check', usage: 'self-loop check [--base <sha>] [--commit <sha>] [--strict] [--docs] [--sync-docs] [--context] [--diagnose] [--json]', summary: 'Architecture layer DAG, domain boundaries, SCC cycle ratchet, doc sync & context hygiene gate',
+    flags: { 'base <sha>': 'Ratchet base', 'commit <sha>': 'Commit to check', 'strict': 'Fail on cycle growth or agnosticPolicy object-coupling growth', 'docs': 'Also check generated docs', 'sync-docs': 'Synchronize generated documentation blocks', 'context': 'Audit context files for dead paths, shadow briefs & conflicting rules', 'diagnose': 'Emit 12-axis architecture diagnosis matrix & forward prescriptions' } },
   { cmd: 'gc', usage: 'self-loop gc [--json]', summary: 'Trigger bounded frontier & byte-ring .warp compaction', flags: {} },
   { cmd: 'sweep', usage: 'self-loop sweep [--dry-run] [--json]', summary: 'Stop abandoned Linux task descendants and report ambiguous services', flags: { 'dry-run': 'List candidates without signaling' } },
   { cmd: 'status', usage: 'self-loop status [--json]', summary: 'Display live kernel frontier, claim states, receipts & outcome summary', flags: {} },
@@ -158,22 +158,15 @@ export function syncGeneratedDocs(repoDir, { checkOnly = false, files = ['ARCHIT
   for (const rel of files) {
     const abs = path.join(repoDir, rel);
     if (!fs.existsSync(abs)) continue;
-    const before = fs.readFileSync(abs, 'utf8');
-    let after = before;
+    const before = fs.readFileSync(abs, 'utf8'); let after = before;
     for (const [re, block] of replacements) after = after.replace(re, block);
     if (after !== before) {
       driftedFiles.push(rel);
-      if (!checkOnly) {
-        const tmp = `${abs}.tmp.${process.pid}`;
-        fs.writeFileSync(tmp, after, 'utf8');
-        fs.renameSync(tmp, abs);
-        updatedFiles.push(rel);
-      }
+      if (!checkOnly) { const tmp = `${abs}.tmp.${process.pid}`; fs.writeFileSync(tmp, after, 'utf8'); fs.renameSync(tmp, abs); updatedFiles.push(rel); }
     }
   }
   return { ok: driftedFiles.length === 0, driftedFiles, updatedFiles };
 }
-
 function ensureGitExclude(repoDir) {
   try {
     const excludeFile = path.resolve(repoDir, git(repoDir, ['rev-parse', '--git-common-dir']).trim(), 'info', 'exclude');
@@ -182,45 +175,30 @@ function ensureGitExclude(repoDir) {
     if (!cur.split('\n').some((l) => ['.warp', '.warp/'].includes(l.trim()))) fs.appendFileSync(excludeFile, (cur.endsWith('\n') || !cur ? '' : '\n') + '.warp/\n', 'utf8');
   } catch { /* not a git directory */ }
 }
-
 function positiveInteger(raw, name) {
   if (raw === true || !/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(Number(raw))) throw new Error(`Expected a positive integer for --${name}`);
   return Number(raw);
 }
-
 function msFlag(flags, name, fallback) {
   if (flags[name] === undefined) return fallback;
-  const raw = String(flags[name]).trim();
-  const ms = Number(raw);
-  if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) {
-    throw new Error(`Invalid --${name}: ${flags[name]} (expected positive integer ms 1..2147483647)`);
-  }
+  const raw = String(flags[name]).trim(), ms = Number(raw);
+  if (!/^[1-9]\d*$/.test(raw) || !Number.isSafeInteger(ms) || ms < 1 || ms > 2_147_483_647) throw new Error(`Invalid --${name}: ${flags[name]} (expected positive integer ms 1..2147483647)`);
   return ms;
 }
-
 function cleanupFields(repoDir, flags, occam = false) {
   const paths = (v) => { if (v === true) throw new Error('Expected a path list for --retire'); return v ? listFlag(v) : []; };
-  const enabled = (v) => v === true || v === 'true';
-  const retire = [...paths(flags.retire), ...paths(flags.retires)].map((t) => t.replace(/:([\w$]+)$/, '#$1'));
+  const enabled = (v) => v === true || v === 'true', retire = [...paths(flags.retire), ...paths(flags.retires)].map((t) => t.replace(/:([\w$]+)$/, '#$1'));
   const subtract = enabled(flags.subtract) || retire.length > 0;
-  if ((occam || /^OCCAM[-_]/i.test(String(flags.id).trim())) && !subtract) {
-    throw new Error(`OCCAM claim ${flags.id} requires --subtract or --retire <path[#sym],..>`);
-  }
+  if ((occam || /^OCCAM[-_]/i.test(String(flags.id).trim())) && !subtract) throw new Error(`OCCAM claim ${flags.id} requires --subtract or --retire <path[#sym],..>`);
   const min = flags['min-tokens'], budget = flags['test-budget'];
   if (flags.bad === true || flags.bad === '') throw new Error('--bad requires a commit');
   if (budget !== undefined && !(String(budget).trim() !== '' && Number.isSafeInteger(Number(budget)) && Number(budget) >= 0)) throw new Error('Expected a non-negative integer for --test-budget');
-  return {
-    subtract, retire,
-    minTokens: min == null ? 1 : positiveInteger(min, 'min-tokens'), bad: flags.bad ? gitSha(repoDir, flags.bad) : null,
-    testBudget: budget === undefined ? null : Number(budget), retireTests: enabled(flags['retire-tests']),
-  };
+  return { subtract, retire, minTokens: min == null ? 1 : positiveInteger(min, 'min-tokens'), bad: flags.bad ? gitSha(repoDir, flags.bad) : null, testBudget: budget === undefined ? null : Number(budget), retireTests: enabled(flags['retire-tests']) };
 }
-
 function pendingRetirementFiles(store, repoDir) {
   const owed = new Set(store.listRetirements().flatMap((r) => r.files ?? []));
   return owed.size ? trackedFiles(repoDir, tipRef(store.getFrontier())).filter((f) => owed.has(f)).sort() : [];
 }
-
 let retirementCarried = false;
 function registrationRefusal(claims, pendingFiles, repoDir) {
   for (const c of claims) {
@@ -230,43 +208,26 @@ function registrationRefusal(claims, pendingFiles, repoDir) {
   }
   for (const { id, title } of claims) {
     const t = typeof title === 'string' ? title.trim() : '';
-    if (t && (t.toLowerCase() === String(id ?? '').trim().toLowerCase() || /^(?:v\d+[-_.:]|wave\s*\d+|track\s*\d+|s\d+[-_]t\d+)\b/i.test(t))) {
-      return refusal('procedural-title', `claim ${id}: "${t}" names the process, not the behavior; state what the change makes true`, { claimId: id });
-    }
+    if (t && (t.toLowerCase() === String(id ?? '').trim().toLowerCase() || /^(?:v\d+[-_.:]|wave\s*\d+|track\s*\d+|s\d+[-_]t\d+)\b/i.test(t))) return refusal('procedural-title', `claim ${id}: "${t}" names the process, not the behavior; state what the change makes true`, { claimId: id });
   }
-  const executes = (c) => (c.subtract || c.retireTests || c.retire?.length)
-    && pendingFiles.some((f) => [...(c.retire ?? []).map((r) => r.split('#')[0]), ...listFlag(c.scope), ...listFlag(c.writeScope)].some((t) => scopeCovers(t, f)));
+  const executes = (c) => (c.subtract || c.retireTests || c.retire?.length) && pendingFiles.some((f) => [...(c.retire ?? []).map((r) => r.split('#')[0]), ...listFlag(c.scope), ...listFlag(c.writeScope)].some((t) => scopeCovers(t, f)));
   if (!pendingFiles.length || retirementCarried || claims.some(executes)) return null;
   return refusal('unexecuted-retirement', `retired file(s) still in the candidate tree: ${pendingFiles.slice(0, 5).join(', ')}. Register a --subtract / --retire claim scoped to them first`, { pendingFiles });
 }
-
 const probeEnv = (flags, cfg) => ({
-  timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs),
-  gitRefs: flags['git-refs'] ? String(flags['git-refs']).split(',') : [],
-  ...(flags.ratchet || flags['ratchet-target'] !== undefined || flags['ratchet-up']
-    ? { ratchet: { direction: flags['ratchet-up'] ? 'up' : 'down', target: flags['ratchet-target'] !== undefined ? Number(flags['ratchet-target']) : null } } : {}),
+  timeoutMs: msFlag(flags, 'timeout-ms', cfg.probe?.timeoutMs), gitRefs: flags['git-refs'] ? String(flags['git-refs']).split(',') : [],
+  ...(flags.ratchet || flags['ratchet-target'] !== undefined || flags['ratchet-up'] ? { ratchet: { direction: flags['ratchet-up'] ? 'up' : 'down', target: flags['ratchet-target'] !== undefined ? Number(flags['ratchet-target']) : null } } : {}),
 });
-function probeTier(flags) {
-  if (flags.tier === undefined) return undefined;
-  if (!PROBE_TIERS.includes(flags.tier)) throw new Error(`Invalid --tier: ${flags.tier} (expected ${PROBE_TIERS.join(' | ')})`);
-  return flags.tier;
-}
+function probeTier(flags) { if (flags.tier === undefined) return undefined; if (!PROBE_TIERS.includes(flags.tier)) throw new Error(`Invalid --tier: ${flags.tier} (expected ${PROBE_TIERS.join(' | ')})`); return flags.tier; }
 const seamLinesFor = (repoDir, claim, baseSha) => graphMod.compileSeamMap(baseSha ? graphMod.scanCommitGraph(repoDir, baseSha) : graphMod.scanModuleGraph(repoDir), claim.scope ?? []).lines;
 const decisionProbes = (store, ids) => ids.flatMap((id) => store.getDecision(id)?.probeIds ?? []).filter((id) => store.getProbe(id));
 function claimContracts(store, flags) {
-  const ids = listFlag(flags.contracts);
-  const unknown = ids.filter((id) => !store.getContract(id));
+  const ids = listFlag(flags.contracts), unknown = ids.filter((id) => !store.getContract(id));
   if (unknown.length) throw new Error(`Unknown contract(s): ${unknown.join(', ')}. Freeze first: self-loop contract freeze --id <C> --owns <f,..>`);
   return ids;
 }
-
-const EMPTY_RESOURCES = Object.freeze({
-  managedWorktrees: [], unmanagedWorktrees: [], unmanagedWorktreeCount: 0, prunableWorktrees: [], prunableManagedCount: 0,
-  prunedManagedRegistrations: 0, shadowStateDirs: [], shadowStateDirCount: 0, reclaimableScratchDirs: [],
-  reclaimableScratchCount: 0, reclaimedScratchDirs: 0, reclaimedBytes: 0, unsafeRuntimeBase: false,
-});
+const EMPTY_RESOURCES = Object.freeze({ managedWorktrees: [], unmanagedWorktrees: [], unmanagedWorktreeCount: 0, prunableWorktrees: [], prunableManagedCount: 0, prunedManagedRegistrations: 0, shadowStateDirs: [], shadowStateDirCount: 0, reclaimableScratchDirs: [], reclaimableScratchCount: 0, reclaimedScratchDirs: 0, reclaimedBytes: 0, unsafeRuntimeBase: false });
 const safeReconcileResources = (repoDir, stateDir, opts) => { try { return reconcileWorkspaceResources(repoDir, stateDir, opts); } catch { return { ...EMPTY_RESOURCES }; } };
-
 function captureResourceFeedback(repoDir, stateDir, resources, cfg = null) {
   if (!resources) return;
   for (const [hit, reason, title, summary] of [
@@ -275,41 +236,18 @@ function captureResourceFeedback(repoDir, stateDir, resources, cfg = null) {
     [resources.reclaimedScratchDirs > 0, 'crashed-scratch-reclaimed', 'Reclaimed dead-owner runtime scratch directories', `Reclaimed ${resources.reclaimedScratchDirs} dir(s), ${resources.reclaimedBytes} byte(s)`],
   ]) if (hit) tryPassiveFeedback(() => recordFeedbackEvent({ repoDir, stateDir, cfg, kind: 'friction', operation: 'gc', reason, title, summary }));
 }
-
 function computeOutcomes(store, repoDir, stateDir, resources = null, cfg = null) {
   const res = resources ?? safeReconcileResources(repoDir, stateDir);
-  return {
-    unmanagedWorktreeCount: res.unmanagedWorktreeCount, unmanagedWorktrees: res.unmanagedWorktrees,
-    shadowStateDirCount: res.shadowStateDirCount, shadowStateDirs: res.shadowStateDirs,
-    reclaimableScratchCount: res.reclaimableScratchCount, unknownReceipts: store.oracleMetrics().unknownReceipts,
-    contestedCount: store.listClaims({ states: ['CONTESTED'] }).length, quarantinedCount: store.statusSnapshot().quarantinedCount,
-    openFeedbackCount: tryPassiveFeedback(() => listFeedbackEvents({ stateDir, cfg, status: 'open' }).length, null),
-  };
+  return { unmanagedWorktreeCount: res.unmanagedWorktreeCount, unmanagedWorktrees: res.unmanagedWorktrees, shadowStateDirCount: res.shadowStateDirCount, shadowStateDirs: res.shadowStateDirs, reclaimableScratchCount: res.reclaimableScratchCount, unknownReceipts: store.oracleMetrics().unknownReceipts, contestedCount: store.listClaims({ states: ['CONTESTED'] }).length, quarantinedCount: store.statusSnapshot().quarantinedCount, openFeedbackCount: tryPassiveFeedback(() => listFeedbackEvents({ stateDir, cfg, status: 'open' }).length, null) };
 }
-
-function loadConfig(stateDir) {
-  const cfgPath = path.join(stateDir, 'config.json');
-  try { return fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')) : {}; } catch { return {}; }
-}
-
+function loadConfig(stateDir) { const cfgPath = path.join(stateDir, 'config.json'); try { return fs.existsSync(cfgPath) ? JSON.parse(fs.readFileSync(cfgPath, 'utf8')) : {}; } catch { return {}; } }
 const hookLock = 'host supervisor hook configuration (~/' + Object.values(hostHooks).join(', ~/') + ') is human-only; agents may never modify or disarm their own hooks.';
 const pushLock = "direct 'git push' is blocked. Certify changes with 'self-loop promote' and publish via 'self-loop push'.";
 const toolPath = (cwd, file, home = os.homedir()) => path.resolve(cwd, file.replace(/^(?:~|\$HOME|\$\{HOME\})(?=\/|$)/, () => home));
-
-function canonicalPath(file) {
-  let parent = file;
-  while (parent !== path.dirname(parent)) {
-    try { return path.join(fs.realpathSync(parent), path.relative(parent, file)); } catch { parent = path.dirname(parent); }
-  }
-  return file;
-}
-
+function canonicalPath(file) { let parent = file; while (parent !== path.dirname(parent)) { try { return path.join(fs.realpathSync(parent), path.relative(parent, file)); } catch { parent = path.dirname(parent); } } return file; }
 function hostHook(file) {
   const target = path.join(canonicalPath(path.dirname(file)), path.basename(file));
-  return Object.values(hostHooks).some((name) => {
-    const hook = path.join(os.homedir(), name);
-    return target.startsWith(path.join(canonicalPath(path.dirname(hook)), path.basename(hook))) || canonicalPath(file) === canonicalPath(hook);
-  });
+  return Object.values(hostHooks).some((name) => { const hook = path.join(os.homedir(), name); return target.startsWith(path.join(canonicalPath(path.dirname(hook)), path.basename(hook))) || canonicalPath(file) === canonicalPath(hook); });
 }
 
 function orchestratorLock(file) {
@@ -438,26 +376,16 @@ function preToolHook(sub, harness) {
 
 function refusePush(flags, reason, details = {}) {
   if (flags.json) console.log(JSON.stringify({ ok: false, reason, ...details }));
-  else {
-    console.error(`PUSH REFUSED (${reason}): ${details.stderr || details.hint || details.ref || ''}`.trim());
-    if (details.failedLogExcerpt) console.error(details.failedLogExcerpt);
-  }
+  else { console.error(`PUSH REFUSED (${reason}): ${details.stderr || details.hint || details.ref || ''}`.trim()); if (details.failedLogExcerpt) console.error(details.failedLogExcerpt); }
   return 1;
 }
-
 function resolveGitHubRepoSlug(repoDir, remote) {
   if (process.env.SELF_LOOP_GH_REPO?.trim()) return process.env.SELF_LOOP_GH_REPO.trim();
   let url = String(remote ?? '').trim();
-  if (!url.includes('://') && !url.includes('@') && !url.includes('/')) {
-    try { url = git(repoDir, ['remote', 'get-url', url]).trim(); } catch { return null; }
-  }
-  const idx = url.toLowerCase().indexOf('github.com');
-  if (idx < 0) return null;
-  let tail = url.slice(idx + 10);
-  if (!tail.startsWith(':') && !tail.startsWith('/')) return null;
-  tail = tail.slice(1);
-  while (tail.endsWith('/')) tail = tail.slice(0, -1);
-  if (tail.endsWith('.git')) tail = tail.slice(0, -4);
+  if (!url.includes('://') && !url.includes('@') && !url.includes('/')) { try { url = git(repoDir, ['remote', 'get-url', url]).trim(); } catch { return null; } }
+  const idx = url.toLowerCase().indexOf('github.com'); if (idx < 0) return null;
+  let tail = url.slice(idx + 10); if (!tail.startsWith(':') && !tail.startsWith('/')) return null;
+  tail = tail.slice(1).replace(/\/+$/, '').replace(/\.git$/, '');
   const parts = tail.split('/').filter(Boolean);
   return parts.length === 2 ? `${parts[0]}/${parts[1]}` : null;
 }
@@ -567,19 +495,14 @@ async function pushVerified(repoDir, stateDir, flags, refs) {
 }
 
 function resolveAuthoritativeWorkspace(cwd, flags, cmd) {
-  if (flags.repo || flags.state) {
-    const repoDir = path.resolve(flags.repo ?? cwd);
-    return { repoDir, stateDir: path.resolve(flags.state ?? path.join(repoDir, DEFAULT_STATE_DIR_NAME)) };
-  }
+  if (flags.repo || flags.state) { const repoDir = path.resolve(flags.repo ?? cwd); return { repoDir, stateDir: path.resolve(flags.state ?? path.join(repoDir, DEFAULT_STATE_DIR_NAME)) }; }
   if (cmd !== 'init' && cmd !== 'selfcheck') {
     for (let dir = path.resolve(cwd); ; dir = path.dirname(dir)) {
       const mPath = path.join(dir, manifestName);
       if (fs.existsSync(mPath)) {
         try {
           const m = JSON.parse(fs.readFileSync(mPath, 'utf8'));
-          if (typeof m?.repoDir === 'string' && m.repoDir.trim() && typeof m?.stateDir === 'string' && m.stateDir.trim()) {
-            return { repoDir: path.resolve(m.repoDir), stateDir: path.resolve(m.stateDir) };
-          }
+          if (typeof m?.repoDir === 'string' && m.repoDir.trim() && typeof m?.stateDir === 'string' && m.stateDir.trim()) return { repoDir: path.resolve(m.repoDir), stateDir: path.resolve(m.stateDir) };
         } catch { /* fall through */ }
       }
       if (path.dirname(dir) === dir) break;
@@ -589,40 +512,26 @@ function resolveAuthoritativeWorkspace(cwd, flags, cmd) {
       if (res.status === 0) {
         const [top, common] = res.stdout.trim().split('\n').map((s) => s.trim()).filter(Boolean);
         const mainRepo = top && common && path.basename(path.resolve(cwd, common)) === '.git' ? path.dirname(path.resolve(cwd, common)) : null;
-        if (mainRepo && mainRepo !== path.resolve(cwd, top) && fs.existsSync(path.join(mainRepo, DEFAULT_STATE_DIR_NAME, 'warp.sqlite'))) {
-          return { repoDir: mainRepo, stateDir: path.join(mainRepo, DEFAULT_STATE_DIR_NAME) };
-        }
+        if (mainRepo && mainRepo !== path.resolve(cwd, top) && fs.existsSync(path.join(mainRepo, DEFAULT_STATE_DIR_NAME, 'warp.sqlite'))) return { repoDir: mainRepo, stateDir: path.join(mainRepo, DEFAULT_STATE_DIR_NAME) };
       }
     } catch { /* not a linked worktree */ }
   }
   const repoDir = path.resolve(cwd);
   return { repoDir, stateDir: path.join(repoDir, DEFAULT_STATE_DIR_NAME) };
 }
-
 const taskCommands = new Set(['init', 'wave', 'matrix', 'dispatch', 'admit', 'promote', 'selfcheck', 'challenge']);
 export async function runCli(argv = process.argv.slice(2)) {
-  const { positional, flags } = parseArgs(argv);
-  const cmd = positional[0] ?? 'status', sub = positional[1];
+  const { positional, flags } = parseArgs(argv), cmd = positional[0] ?? 'status', sub = positional[1];
   if (cmd === 'push' && argv.some((a) => a.startsWith('+') || ['-f', '--force', '--force-with-lease'].includes(a.split('=')[0]))) return refusePush(flags, 'force-push-forbidden');
   const helpFor = cmd === 'help' ? sub : flags.help ? positional[0] : null;
   if (helpFor && VALID_COMMAND_SET.has(helpFor) && helpFor !== 'help') { console.log(renderCommandHelp(helpFor)); return 0; }
   if (cmd === 'help' || flags.help) {
-    console.log([`${BANNER} — Deterministic Oracle & Incremental Behavioral Claim Engine`,
-      'Commands (`self-loop` or `warp`); `self-loop <command> --help` lists every flag:',
-      ...CLI_COMMANDS.map((c) => `  ${c.usage.padEnd(76)} ${c.summary}`)].join('\n'));
+    console.log([`${BANNER} — Deterministic Oracle & Incremental Behavioral Claim Engine`, 'Commands (`self-loop` or `warp`); `self-loop <command> --help` lists every flag:', ...CLI_COMMANDS.map((c) => `  ${c.usage.padEnd(76)} ${c.summary}`)].join('\n'));
     return 0;
   }
-  if (!VALID_COMMAND_SET.has(cmd)) {
-    const msg = `Unknown command: ${cmd}. Run 'self-loop help' for available commands.`;
-    if (flags.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2)); else console.error(msg);
-    return 1;
-  }
+  if (!VALID_COMMAND_SET.has(cmd)) { const msg = `Unknown command: ${cmd}. Run 'self-loop help' for available commands.`; if (flags.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2)); else console.error(msg); return 1; }
   const unknown = unknownFlags(cmd, flags);
-  if (unknown.length) {
-    const msg = `Unknown flag for '${cmd}': ${unknown.join(', ')}. Run 'self-loop ${cmd} --help'.`;
-    if (flags.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2)); else console.error(msg);
-    return 2;
-  }
+  if (unknown.length) { const msg = `Unknown flag for '${cmd}': ${unknown.join(', ')}. Run 'self-loop ${cmd} --help'.`; if (flags.json) console.log(JSON.stringify({ ok: false, error: msg }, null, 2)); else console.error(msg); return 2; }
   const { repoDir, stateDir } = resolveAuthoritativeWorkspace(process.cwd(), flags, cmd);
   if (cmd === 'sweep') {
     const result = await sweepTasks(taskScope(repoDir), { dryRun: Boolean(flags['dry-run']), inspect: true });
@@ -654,41 +563,54 @@ async function runCommand({ positional, cmd, sub, flags, repoDir, stateDir }) {
     if (flags['sync-docs']) {
       const res = syncGeneratedDocs(repoDir, { checkOnly: false });
       const msg = res.ok ? 'WARP DOCS: IN SYNC' : `WARP DOCS SYNCED: ${res.updatedFiles.join(', ')}`;
-      if (!flags.strict && !flags.context && !flags.base && !flags.commit) { emit(flags, res, msg); return 0; }
+      if (!flags.strict && !flags.context && !flags.diagnose && !flags.base && !flags.commit) { emit(flags, res, msg); return 0; }
       if (!flags.json) console.log(msg);
     }
-    const cfg = loadConfig(stateDir);
-    const layerRules = cfg.layerRules ?? cfg.architecture?.layers ?? cfg.layers ?? {};
+    const cfg = loadConfig(stateDir), layerRules = cfg.layerRules ?? cfg.architecture?.layers ?? cfg.layers ?? {};
     const strict = Boolean(flags.strict || cfg.strictRatchet || cfg.architecture?.strict);
     const headCommitSha = flags.commit ? gitSha(repoDir, flags.commit) : null;
     const headGraph = headCommitSha ? graphMod.scanCommitGraph(repoDir, headCommitSha) : graphMod.scanModuleGraph(repoDir);
-    let baseSha = flags.base ? gitSha(repoDir, flags.base) : null;
-    if (!baseSha && fs.existsSync(path.join(stateDir, 'warp.sqlite'))) {
+    let baseSha = flags.base ? gitSha(repoDir, flags.base) : null, probeStats = null;
+    if ((!baseSha || flags.diagnose) && fs.existsSync(path.join(stateDir, 'warp.sqlite'))) {
       const roStore = openStore(stateDir);
-      try { baseSha = roStore.getFrontier().verifiedHead; } finally { roStore.close(); }
+      try {
+        if (!baseSha) baseSha = roStore.getFrontier().verifiedHead;
+        if (flags.diagnose) {
+          const ps = roStore.listProbes();
+          probeStats = {
+            uncachedActiveProbes: ps.filter((p) => (p.tier ?? 'active') === 'active' && p.pure !== false && !p.reads?.length).map((p) => p.id),
+            staleDemotedProbes: ps.filter((p) => p.tier === 'demoted').map((p) => p.id),
+          };
+        }
+      } finally { roStore.close(); }
     }
-    const arch = graphMod.evaluateArchitectureCohesion(repoDir, {
-      baseSha, headSha: headCommitSha, headGraph, layerRules, strict, deltaOnly: false,
-    });
-    const { lv, domains, ratchet } = arch;
-    const scc = graphMod.findStronglyConnectedComponents(headGraph);
-    const docsRes = flags.docs ? syncGeneratedDocs(repoDir, { checkOnly: true }) : null;
-    const context = flags.context ? scanContextHygiene(repoDir) : null;
+    const arch = graphMod.evaluateArchitectureCohesion(repoDir, { baseSha, headSha: headCommitSha, headGraph, layerRules, strict, deltaOnly: false });
+    const { lv, domains, ratchet } = arch, scc = graphMod.findStronglyConnectedComponents(headGraph);
+    const docsRes = flags.docs ? syncGeneratedDocs(repoDir, { checkOnly: true }) : null, context = flags.context ? scanContextHygiene(repoDir) : null;
     let agnostic;
     try { agnostic = scanObjectAgnosticism(repoDir, { stateDir, commitSha: headCommitSha, baseSha }); } catch { agnostic = scanObjectAgnosticism(repoDir, { stateDir, commitSha: headCommitSha }); }
+    const diagnosis = flags.diagnose ? graphMod.diagnoseArchitecture(repoDir, {
+      graph: headGraph, commitSha: headCommitSha, baseSha, layerRules, strict, agnostic,
+      docsInSync: docsRes?.ok ?? null, contextOk: context?.ok ?? null, probeStats,
+    }) : null;
     const findings = [
       ...arch.findings,
       ...(docsRes && !docsRes.ok ? docsRes.driftedFiles.map((f) => ({ from: f, to: f, kind: 'doc-drift', fixHint: `Run 'self-loop check --sync-docs' to update generated blocks in ${f}.` })) : []),
       ...(context && !context.ok ? context.issues.map((i) => ({ from: `${i.file}:${i.line}`, to: i.kind, kind: `context-${i.kind}`, fixHint: i.detail })) : []),
       ...(strict ? agnostic.regressions.map((r) => ({ from: r.sites[0], to: `${r.kind}:${r.term}`, kind: 'object-coupling', fixHint: `${r.kind} "${r.term}" grew ${r.base} -> ${r.head} (${r.sites.slice(0, 4).join(', ')}${r.sites.length > 4 ? ` +${r.sites.length - 4}` : ''}); move it to config (agnosticPolicy.allowPaths) or read it from data.` })) : []),
     ];
-    const ok = findings.length === 0 && (!context || context.ok), advisories = agnostic.notice ? [`AGNOSTIC POLICY: ${agnostic.notice}`] : [];
+    const ok = findings.length === 0 && (!context || context.ok) && (!strict || !diagnosis || diagnosis.ok), advisories = agnostic.notice ? [`AGNOSTIC POLICY: ${agnostic.notice}`] : [];
+    const diagText = diagnosis ? [
+      `DIAGNOSIS (${Object.values(diagnosis.axes).filter((a) => a.ok).length}/${Object.keys(diagnosis.axes).length} axes green): ${Object.entries(diagnosis.axes).map(([k, v]) => `${k}=${v.ok ? 'OK' : 'FAIL'}`).join(' | ')}`,
+      ...diagnosis.prescriptions.map((p) => `  PRESCRIPTION: ${p}`),
+    ] : [];
     emit(flags, {
       ok, findings, coveredEdges: lv.coveredEdges, totalEdges: lv.totalEdges, cycles: scc.cycleComponents.length, domains,
       ...(ratchet ? { grownCycleModules: ratchet.grownCycleModules, newCycleEdges: ratchet.newCycleEdges, removedExports: ratchet.removedExports } : {}),
       ...(docsRes ? { docsInSync: docsRes.ok, driftedDocs: docsRes.driftedFiles } : {}), ...(context ? { context } : {}),
       agnosticPolicy: agnostic.state, advisories, ...(agnostic.configured ? { agnostic: { hits: agnostic.hits.length, baseHits: agnostic.baseHits, regressions: agnostic.regressions } } : {}),
-    }, [ok ? 'WARP CHECK: CLEAN' : `WARP CHECK FAILED:\n${findings.map((f) => `  ${f.from} -> ${f.to}: ${f.fixHint}`).join('\n')}`, ...advisories].join('\n'));
+      ...(diagnosis ? { diagnosis } : {}),
+    }, [ok ? 'WARP CHECK: CLEAN' : `WARP CHECK FAILED:\n${findings.map((f) => `  ${f.from} -> ${f.to}: ${f.fixHint}`).join('\n')}`, ...diagText, ...advisories].join('\n'));
     return ok ? 0 : 1;
   }
   if (cmd === 'feedback' && sub !== 'promote-claim') {
