@@ -135,20 +135,23 @@ function walkRustAttrs(tokens, start, onAttr) {
 const isCfgTestAttr = (tokens, start) => Boolean(walkRustAttrs(tokens, start, (j, k) => {
   if (tokens[j + 2] !== 'cfg' || tokens[j + 3] !== '(') return undefined;
   const end = findClose(tokens, j + 3, '(', ')', k - 1);
-  for (let m = j + 4; m < end; m++) {
-    if (tokens[m] === 'not' && tokens[m + 1] === '(') m = findClose(tokens, m + 1, '(', ')', end);
-    else if (tokens[m] === 'test' && tokens[m - 1] !== '=') return true;
-  }
+  for (let m = j + 4; m < end; m++) if (tokens[m] === 'not' && tokens[m + 1] === '(') m = findClose(tokens, m + 1, '(', ')', end); else if (tokens[m] === 'test' && tokens[m - 1] !== '=') return true;
+}));
+const isRustTestAttr = (tokens, start) => Boolean(walkRustAttrs(tokens, start, (j, k) => {
+  const end = tokens[k - 1] === ')' ? skipBack(tokens, k - 1, '(', ')') : k - 1;
+  if (end < j + 2 || tokens[end] !== 'test') return undefined;
+  for (let p = j + (tokens[j + 2] === ':' && tokens[j + 3] === ':' ? 4 : 2); p < end; p += 3) if (!IDENTIFIER.test(tokens[p]) || tokens[p + 1] !== ':' || tokens[p + 2] !== ':') return undefined;
+  return true;
 }));
 const rustPathAttr = (tokens, start) => walkRustAttrs(tokens, start, (j) => (tokens[j + 2] === 'path' && tokens[j + 3] === '=' ? literal(tokens[j + 4]) : undefined));
-function stripRustCfgTest(tokens) {
+function rustTestDropRanges(tokens, { includeTestFns = false } = {}) {
   const drop = [];
   for (let i = 0; i < tokens.length; i++) {
     const tok = tokens[i];
     if (tok !== '{' && (!RUST_CFG_ITEMS.has(tok) || ['.', ':', '#'].includes(tokens[i - 1]))) continue;
     if ((tok === 'const' && ['fn', 'unsafe', 'async', 'extern'].includes(tokens[i + 1])) || (tok === 'extern' && tokens[i + 1] !== 'crate' && tokens[i + 1] !== '{' && !(literal(tokens[i + 1]) !== null && tokens[i + 2] === '{'))) continue;
     const { start } = tok === '{' ? { start: i } : rustVisibilityStart(tokens, i);
-    if (!isCfgTestAttr(tokens, start)) continue;
+    if (!isCfgTestAttr(tokens, start) && !(includeTestFns && isRustTestAttr(tokens, start))) continue;
     const attrStart = walkRustAttrs(tokens, start), semiOnly = tok === 'use' || tok === 'type' || tok === 'static' || tok === 'const' || (tok === 'extern' && tokens[i + 1] === 'crate');
     let end = tok === '{' ? findClose(tokens, i, '{', '}') : i;
     for (let pDepth = 0, bDepth = 0; tok !== '{' && end < tokens.length; end++) {
@@ -160,7 +163,10 @@ function stripRustCfgTest(tokens) {
     }
     drop.push([attrStart, Math.min(end, tokens.length - 1)]); i = end;
   }
-  if (!drop.length) return tokens;
+  return drop;
+}
+function stripRustCfgTest(tokens) {
+  const drop = rustTestDropRanges(tokens); if (!drop.length) return tokens;
   const out = []; let cur = 0;
   for (const [a, b] of drop) { if (cur < a) out.push(...tokens.slice(cur, a)); cur = b + 1; }
   if (cur < tokens.length) out.push(...tokens.slice(cur));
@@ -405,43 +411,45 @@ function declarationSignature(source, tokens, offsets, start, nameAt, kind) {
   return source.slice(offsets[start], offsets[end] + tokens[end].length).replace(/\s+/g, ' ').trim();
 }
 
-function computeFileMetrics(source, tokens, offsets, kinds) {
-  const strip = (pred) => {
+function computeFileMetrics(source, tokens, offsets, kinds, isRust = false) {
+  const drop = isRust ? rustTestDropRanges(tokens, { includeTestFns: true }) : [], strip = (pred) => {
     let out = '', cur = 0;
-    for (let i = 0; i < tokens.length; i++) if (pred(kinds[i])) { out += source.slice(cur, offsets[i]) + ' '; cur = offsets[i] + tokens[i].length; }
+    for (let i = 0, d = 0; i < tokens.length; i++) {
+      if (d < drop.length && i === drop[d][0]) { const [, b] = drop[d++]; out += source.slice(cur, offsets[i]) + ' '; cur = offsets[b] + tokens[b].length; i = b; }
+      else if (pred(kinds[i])) { out += source.slice(cur, offsets[i]) + ' '; cur = offsets[i] + tokens[i].length; }
+    }
     return out + source.slice(cur);
   };
   const noRx = strip((k) => k === LEX_KINDS.R), noLit = strip((k) => k === LEX_KINDS.R || k === LEX_KINDS.S);
   let mock = false, vendorLeak = false;
-  for (let i = 0; i < tokens.length; i++) {
-    const tok = tokens[i], k = kinds[i];
+  for (let i = 0, d = 0; i < tokens.length; i++) {
+    while (d < drop.length && i > drop[d][1]) d++;
+    const inTest = d < drop.length && i >= drop[d][0], tok = tokens[i], k = kinds[i];
     if (k === LEX_KINDS.W) {
       if (MOCK_WORDS.has(tok) || ((tok === 'jest' || tok === 'vi') && tokens[i + 1] === '.' && tokens[i + 2] === 'mock' && tokens[i + 3] === '(')
         || (tok === 'unittest' && tokens[i + 1] === '.' && tokens[i + 2] === 'mock')) mock = true;
     } else if (k === LEX_KINDS.S) {
       const val = literal(tok) ?? '';
-      if (/^(?:claude|codex|cursor|openai|anthropic|opencode)$/i.test(val)) vendorLeak = true;
+      if (!inTest && /^(?:claude|codex|cursor|openai|anthropic|opencode)$/i.test(val)) vendorLeak = true;
       if (MOCK_SPECS.has(val) && (['from', 'import'].includes(tokens[i - 1]) || (tokens[i - 1] === '(' && ['import', 'require'].includes(tokens[i - 2])))) mock = true;
     }
   }
   return {
-    lines: source.replace(/\n$/, '').split('\n').length,
+    lines: source.replace(/\n$/, '').split('\n').length, vendorLeak, mock,
     lintEscapes: (noLit.match(/#!\s*\[allow\(|#\[allow\(|@ts-ignore|@ts-expect-error|eslint-disable/g) ?? []).length,
-    dynRegex: /\bnew\s+RegExp\s*\(|\bRegex::new\s*\(/.test(noLit),
+    dynRegex: /\bnew\s+RegExp\s*\(|\bRegex::new\s*\(/.test(noLit), emptyCatch: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(noRx),
     ambientIo: /\bstd::(?:\{[^{}]*\b)?(?:fs|net|process|env)\b|\bnode:(?:fs|net|child_process|http|https)\b/.test(noRx),
     globalMutable: /\bstatic\s+mut\b|\b(?:OnceLock|LazyLock)\s*<\s*(?:std::sync::|parking_lot::|tokio::sync::)?(?:Mutex|RwLock)\b|\blazy_static!\s*\{/.test(noLit),
     hardcodedTimeout: /\bDuration::from_(?:secs|millis)\s*\(\s*\d+|\bset(?:Timeout|Interval)\s*\([^,]+,\s*\d+/.test(noRx),
-    silentTruncation: /\.truncate\s*\(\s*\d+\s*\)/.test(noLit), vendorLeak, mock,
-    pollingLoop: /\b(?:while|loop)\b[\s\S]{0,120}\bsleep\s*\(|\bsetInterval\s*\(/.test(noRx),
-    purePanic: /\.(?:unwrap|expect)\s*\(|\b(?:todo|unimplemented)!\s*\(/.test(noLit),
-    prodUnwrap: /\.(?:unwrap|expect)\s*\(/.test(noLit), emptyCatch: /\bcatch\s*(?:\([^)]*\))?\s*\{\s*\}/.test(noRx),
+    silentTruncation: /\.truncate\s*\(\s*\d+\s*\)/.test(noLit), pollingLoop: /\b(?:while|loop)\b[\s\S]{0,120}\bsleep\s*\(|\bsetInterval\s*\(/.test(noRx),
+    purePanic: /\.(?:unwrap|expect)\s*\(|\b(?:todo|unimplemented)!\s*\(/.test(noLit), prodUnwrap: /\.(?:unwrap|expect)\s*\(/.test(noLit),
   };
 }
 function parseModule(source, ext) {
   const { toks: tokens, starts: offsets, kinds } = lexCode(String(source), ext || '.js', { splitOps: true, expandTemplates: true });
   const specs = jsExtensions.includes(ext) ? [] : null, exposed = new Map();
   if (specs) javascript(tokens, (spec, aliases = []) => { if (spec) specs.push({ spec, aliases }); }, (at, name = tokens[at], local = name) => { if (name) exposed.set(name, { at, local }); });
-  const lines = source.split(/\r?\n/), isRust = ext === '.rs', metrics = computeFileMetrics(String(source), tokens, offsets, kinds);
+  const lines = source.split(/\r?\n/), isRust = ext === '.rs', metrics = computeFileMetrics(String(source), tokens, offsets, kinds, isRust);
   const declaration = specs ? /^(?:function|class|const|let|var)$/ : /^(?:class|const|let|var|def|fn|func)$/;
   const declarations = [], referenceSites = new Map(), bindings = new Set(), lineAt = new Uint32Array(tokens.length);
   for (let line = 1, newline = source.indexOf('\n'), depth = 0, i = 0; i < tokens.length; i++) {
@@ -830,10 +838,9 @@ export function analyzeDomainArchitecture(repoDir, { graph = null, commitSha = n
   const g = graph ?? (commitSha ? scanCommitGraph(repoDir, commitSha) : scanModuleGraph(repoDir));
   const metricsOf = (f) => {
     if (g.nodes.get(f)?.metrics) return g.nodes.get(f).metrics;
-    let src = '';
-    try { src = commitSha ? gitOut(repoDir, ['show', `${commitSha}:${f}`]) : fs.readFileSync(path.join(repoDir, f), 'utf8'); } catch {}
-    const { toks, starts, kinds } = lexCode(src, path.posix.extname(f) || '.js', { splitOps: true, expandTemplates: true });
-    return computeFileMetrics(src, toks, starts, kinds);
+    let src = ''; try { src = commitSha ? gitOut(repoDir, ['show', `${commitSha}:${f}`]) : fs.readFileSync(path.join(repoDir, f), 'utf8'); } catch {}
+    const ext = path.posix.extname(f) || '.js', { toks, starts, kinds } = lexCode(src, ext, { splitOps: true, expandTemplates: true });
+    return computeFileMetrics(src, toks, starts, kinds, ext === '.rs');
   };
   const policy = {
     strict: strictDoc, strictEntries: typeof doc?.strictEntries === 'boolean' ? doc.strictEntries : strictDoc,

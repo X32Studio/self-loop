@@ -825,3 +825,78 @@ test('v7.1.0 · unused-manifest-dep, maxFileLines, fixture-clean homonyms, 12-ax
   assert.match(pack.dynamicTask, /- hub \(tier 1, 1 files\): .*hub-knot \(Ca=4, Ce=6, knot=24.*lateral-peer \(hub->peer@T1\).*ceiling >=15L \(index\.ts:\d+L; split instead of appending\).*hardcodedTimeouts=1/);
   assert.ok(pack.dynamicTask.includes('Verify forward rules: `self-loop check --repo . --strict --diagnose` && `self-loop selfcheck --claim C-DIAG`'));
 });
+
+test('v7.1.1 · Rust #[cfg(test)] and #[test]/#[*::test] spans stripped from production metrics while zeroMock still catches test mocks', t => {
+  const domains = {
+    strict: true,
+    zeroMock: true,
+    domains: {
+      core: { tier: 0, pure: true, home: 'crates/core/', entry: ['crates/core/src/lib.rs'], allowDeps: [] },
+    },
+  };
+  const pureWithInlineTests = [
+    'pub fn add(a: i32, b: i32) -> Result<i32, &' + "'static str> {",
+    '  a.checked_add(b).ok_or("overflow")',
+    '}',
+    '#[tokio::test(flavor = "multi_thread")]',
+    'async fn standalone_async_test() {',
+    '  let _ = std::time::Duration::from_secs(5);',
+    '  let _ = "openai";',
+    '  assert_eq!(add(1, 2).expect("sum"), 3);',
+    '}',
+    '#[cfg(test)]',
+    'mod tests {',
+    '  use std::fs;',
+    '  #[allow(dead_code)]',
+    '  #[test]',
+    '  fn t() {',
+    '    let _ = fs::metadata(".");',
+    '    let _ = std::env::var("X").unwrap();',
+    '  }',
+    '}',
+  ].join('\n') + '\n';
+
+  const repo = createTempGitRepoFixture(t, {
+    'Cargo.toml': '[workspace]\nmembers = ["crates/*"]\n',
+    'domains.json': JSON.stringify(domains),
+    'crates/core/Cargo.toml': '[package]\nname = "acme-core"\nversion = "0.1.0"\n',
+    'crates/core/src/lib.rs': pureWithInlineTests,
+  });
+
+  // 1) Pure Rust code with inline #[cfg(test)] mod tests & #[*::test] passes cohesion and 0 panics/unwraps/leaks.
+  const cleanCohesion = evaluateArchitectureCohesion(repo.repoDir, { strict: true, deltaOnly: false });
+  assert.equal(cleanCohesion.ok, true);
+  assert.deepEqual(cleanCohesion.findings, []);
+  const cleanDiag = diagnoseArchitecture(repo.repoDir);
+  assert.equal(cleanDiag.ok, true);
+  assert.equal(cleanDiag.axes.privilegeIsolation.ambientIoInPureDomains.length, 0);
+  assert.equal(cleanDiag.axes.failClosedHygiene.pureDomainPanics, 0);
+  assert.equal(cleanDiag.axes.failClosedHygiene.prodUnwraps, 0);
+  assert.equal(cleanDiag.axes.firstPrinciples.lintEscapes, 0);
+  assert.equal(cleanDiag.axes.externalizedPolicy.hardcodedTimeouts, 0);
+  assert.equal(cleanDiag.axes.harnessNeutralityReactivity.vendorBranchLeaks, 0);
+
+  // 2) Adding `use mockito::Server;` inside #[cfg(test)] mod tests STILL triggers `mock-artifact` under zeroMock: true.
+  const mockSha = repo.commit('add mockito inside cfg(test)', {
+    'crates/core/src/lib.rs': pureWithInlineTests.replace('use std::fs;', 'use std::fs;\n  use mockito::Server;'),
+  });
+  const mockCohesion = evaluateArchitectureCohesion(repo.repoDir, { headSha: mockSha, strict: true, deltaOnly: false });
+  assert.equal(mockCohesion.ok, false);
+  assert.deepEqual(mockCohesion.findings.map((f) => [f.kind, f.from]), [['mock-artifact', 'crates/core/src/lib.rs']]);
+  const mockDiag = diagnoseArchitecture(repo.repoDir, { commitSha: mockSha });
+  assert.equal(mockDiag.axes.verificationAuthenticity.ok, false);
+  assert.deepEqual(mockDiag.axes.verificationAuthenticity.mockArtifacts, ['crates/core/src/lib.rs']);
+
+  // 3) Adding `let _ = std::fs::read("x");` (and `.unwrap()`) in non-test production Rust code STILL triggers `pure-domain-io` & panic metrics.
+  const ioSha = repo.commit('add prod std::fs in non-test fn', {
+    'crates/core/src/lib.rs': pureWithInlineTests + 'pub fn leak_io() { let _ = std::fs::read("x").unwrap(); }\n',
+  });
+  const ioCohesion = evaluateArchitectureCohesion(repo.repoDir, { headSha: ioSha, strict: true, deltaOnly: false });
+  assert.equal(ioCohesion.ok, false);
+  assert.deepEqual(ioCohesion.findings.map((f) => [f.kind, f.from]), [['pure-domain-io', 'crates/core/src/lib.rs']]);
+  const ioDiag = diagnoseArchitecture(repo.repoDir, { commitSha: ioSha });
+  assert.equal(ioDiag.axes.privilegeIsolation.ok, false);
+  assert.deepEqual(ioDiag.axes.privilegeIsolation.ambientIoInPureDomains, ['crates/core/src/lib.rs']);
+  assert.equal(ioDiag.axes.failClosedHygiene.pureDomainPanics, 1);
+  assert.equal(ioDiag.axes.failClosedHygiene.prodUnwraps, 1);
+});
